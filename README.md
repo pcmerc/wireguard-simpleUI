@@ -49,11 +49,27 @@ Prerequisites: Docker with the Compose plugin, a Linux host with WireGuard
 support (kernel module, or `/dev/net/tun` for the userspace fallback), and UDP
 port 51820 reachable from the internet.
 
+Prebuilt images are published to GitHub Container Registry for `linux/amd64`
+and `linux/arm64`, so you don't need to clone the repository or install Go.
+
 ```bash
-git clone https://github.com/pcmerc/wireguard-simpleUI.git
-cd wireguard-simpleUI
-cp .env.example .env    # set WGSUI_ENDPOINT (public host name or IP) and WGSUI_BASE_URL
-docker compose up -d --build
+mkdir wireguard-simpleui && cd wireguard-simpleui
+curl -fsSLO https://raw.githubusercontent.com/pcmerc/wireguard-simpleUI/main/docker-compose.yml
+curl -fsSL -o .env https://raw.githubusercontent.com/pcmerc/wireguard-simpleUI/main/.env.example
+```
+
+Edit `.env`: set `WGSUI_ENDPOINT` (the public host name or IP clients connect
+to), `WGSUI_BASE_URL`, and the image to run:
+
+```bash
+WGSUI_IMAGE=ghcr.io/pcmerc/wireguard-simpleui:latest
+```
+
+Then start it and read the initial administrator password:
+
+```bash
+docker compose pull
+docker compose up -d --no-build
 docker compose logs wireguard-simpleui | grep -A3 "initial administrator"
 ```
 
@@ -65,32 +81,74 @@ yourself. You must change it at first sign-in, and administrators must enrol in
 The UI listens on `127.0.0.1:5000`. Publish it through a TLS reverse proxy
 (see [TLS](#tls)), or use the built-in ACME mode.
 
-### Prebuilt images
+### Image tags
 
-Instead of building locally, use the images published to GitHub Container
-Registry for `linux/amd64` and `linux/arm64`. Set `WGSUI_IMAGE` in `.env`, then
-start without building:
+Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
+
+| Tag | Contents |
+| --- | --- |
+| `latest` | The latest release |
+| `X.Y.Z`, `X.Y` | A specific release, or the latest patch of a minor release |
+| `main` | The latest build of the `main` branch (unreleased; not for production) |
+| `sha-<commit>` | The build of a specific commit |
+| any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
+
+Pin a release tag such as `0.1.0` in production so upgrades happen only when
+you change it. Each image carries an SBOM and build provenance, which you can
+inspect:
 
 ```bash
-echo 'WGSUI_IMAGE=ghcr.io/pcmerc/wireguard-simpleui:latest' >> .env
+docker buildx imagetools inspect ghcr.io/pcmerc/wireguard-simpleui:latest --format '{{ json .Provenance }}'
+docker buildx imagetools inspect ghcr.io/pcmerc/wireguard-simpleui:latest --format '{{ json .SBOM }}'
+```
+
+### Upgrading
+
+Change `WGSUI_IMAGE` in `.env` if you pin a version, then:
+
+```bash
 docker compose pull
 docker compose up -d --no-build
 ```
 
-| Tag | Contents |
-| --- | --- |
-| `latest`, `X.Y.Z`, `X.Y` | Latest release, or a specific release |
-| `main`, `sha-<commit>` | Latest build of `main`, or a specific commit |
-| any tag + `-amneziawg` | The same build with AmneziaWG (experimental) |
+The database schema is migrated automatically at start. Data lives in the
+`wgsui-data` volume; back it up before upgrading.
 
-Other deployments:
+### Other deployments
+
+PostgreSQL or MySQL instead of SQLite: download the matching override file,
+set `POSTGRES_PASSWORD` or `MYSQL_PASSWORD` in `.env`, and start both files.
 
 ```bash
-# PostgreSQL or MySQL instead of SQLite (set POSTGRES_PASSWORD / MYSQL_PASSWORD in .env)
-docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
-docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d
+curl -fsSLO https://raw.githubusercontent.com/pcmerc/wireguard-simpleUI/main/docker-compose.postgres.yml
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --no-build
+```
 
-# AmneziaWG (experimental): build the image target that includes awg and amneziawg-go
+```bash
+curl -fsSLO https://raw.githubusercontent.com/pcmerc/wireguard-simpleUI/main/docker-compose.mysql.yml
+docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d --no-build
+```
+
+AmneziaWG (experimental): use the `-amneziawg` image and switch the
+implementation in `.env`:
+
+```bash
+WGSUI_IMAGE=ghcr.io/pcmerc/wireguard-simpleui:latest-amneziawg
+WGSUI_WG_IMPLEMENTATION=amneziawg
+```
+
+### Building the image yourself
+
+To build from source instead, clone the repository and leave `WGSUI_IMAGE`
+unset. Compose then builds the image locally:
+
+```bash
+git clone https://github.com/pcmerc/wireguard-simpleUI.git
+cd wireguard-simpleUI
+cp .env.example .env    # set WGSUI_ENDPOINT and WGSUI_BASE_URL
+docker compose up -d --build
+
+# AmneziaWG (experimental)
 WGSUI_BUILD_TARGET=amneziawg WGSUI_WG_IMPLEMENTATION=amneziawg docker compose up -d --build
 ```
 

@@ -1,0 +1,141 @@
+{{define "content"}}
+{{$d := .Data}}{{$c := $d.Row}}
+<div class="detail-head">
+  <div class="detail-title">
+    {{template "avatar" (av $ $c.Email $c.Name)}}
+    <div>
+      <h2>{{$c.Name}}</h2>
+      <div class="tags">
+        {{template "status_badge" (badge $ $c)}}
+        {{if $c.GroupName}}<span class="tag">{{$c.GroupName}}</span>{{end}}
+        {{if not $c.Managed}}<span class="tag tag-info">{{.T "client.device_key"}}</span>{{end}}
+        {{if $c.HasPSK}}<span class="tag">PSK</span>{{end}}
+        {{if $c.FilterEnabled}}<span class="tag tag-warn">{{.T "client.filtered"}}</span>{{end}}
+      </div>
+    </div>
+  </div>
+  <div class="actions">
+    <a class="btn" href="/clients">{{.T "action.back"}}</a>
+    {{if $d.CanState}}
+      {{if $c.Enabled}}
+      <form method="post" action="/clients/{{$c.ID}}/disable">{{template "csrf" .}}<button class="btn" type="submit">{{.T "action.disable"}}</button></form>
+      {{else}}
+      <form method="post" action="/clients/{{$c.ID}}/enable">{{template "csrf" .}}<button class="btn" type="submit">{{.T "action.enable"}}</button></form>
+      {{end}}
+    {{end}}
+    {{if $d.CanEdit}}<a class="btn btn-primary" href="/clients/{{$c.ID}}/edit">{{.T "action.edit"}}</a>{{end}}
+  </div>
+</div>
+
+{{if $d.NewLink}}
+<div class="alert alert-success">
+  <p><b>{{.T "otl.created"}}</b> {{.T "otl.created_hint"}}</p>
+  <div class="copy-row">
+    <input type="text" readonly value="{{$d.NewLink}}" id="otl-link" class="mono">
+    <button type="button" class="btn btn-sm" data-copy-target="#otl-link">{{.T "action.copy"}}</button>
+  </div>
+  <small>{{.T "otl.expires"}} <time datetime="{{.ISO $d.NewLinkExp}}" data-local>{{.When $d.NewLinkExp}}</time></small>
+</div>
+{{end}}
+
+<div class="detail-grid">
+  <section class="card">
+    <h3>{{.T "client.traffic"}}</h3>
+    <div class="mini-stats">
+      <div><span class="stat-label">{{.T "client.rx"}}</span><b data-stat="rx">{{bytes $c.Stat.RxBytes}}</b></div>
+      <div><span class="stat-label">{{.T "client.tx"}}</span><b data-stat="tx">{{bytes $c.Stat.TxBytes}}</b></div>
+      <div><span class="stat-label">{{.T "client.handshake"}}</span><b>{{if $c.HasStat}}{{.Ago $c.Stat.LatestHandshake}}{{else}}{{.T "time.never"}}{{end}}</b></div>
+    </div>
+    <div class="chart-box">
+      <canvas id="traffic-chart" data-stats-url="/clients/{{$c.ID}}/stats.json" data-label-rx="{{.T "client.rx_rate"}}" data-label-tx="{{.T "client.tx_rate"}}" data-empty="{{.T "client.chart_empty"}}" aria-label="{{.T "client.traffic"}}" role="img"></canvas>
+    </div>
+  </section>
+
+  <section class="card">
+    <h3>{{.T "client.details"}}</h3>
+    <dl class="kv">
+      <dt>{{.T "client.addresses"}}</dt><dd><code>{{join $c.Addresses ", "}}</code></dd>
+      {{if $c.RoutedIPs}}<dt>{{.T "client.routed_ips"}}</dt><dd><code>{{join $c.RoutedIPs ", "}}</code></dd>{{end}}
+      <dt>{{.T "client.allowed_ips"}}</dt><dd><code>{{if $c.AllowedIPs}}{{join $c.AllowedIPs ", "}}{{else}}{{join $d.Settings.AllowedIPs ", "}} <span class="muted">({{.T "client.default"}})</span>{{end}}</code></dd>
+      <dt>{{.T "client.endpoint"}}</dt><dd>{{if $c.Stat.Endpoint}}<code>{{$c.Stat.Endpoint}}</code>{{else}}—{{end}}</dd>
+      <dt>{{.T "client.public_key"}}</dt><dd><code class="break">{{$c.PublicKey}}</code> <button type="button" class="btn btn-xs" data-copy="{{$c.PublicKey}}">{{.T "action.copy"}}</button></dd>
+      {{if $c.Email}}<dt>{{.T "client.email"}}</dt><dd>{{$c.Email}}</dd>{{end}}
+      {{if $c.OwnerName}}<dt>{{.T "client.owner"}}</dt><dd>{{$c.OwnerName}}</dd>{{end}}
+      <dt>{{.T "client.expires"}}</dt><dd>{{if $c.ExpiresAt}}<time class="{{if $c.Expired}}text-danger{{else if $c.Expiring}}text-warn{{end}}" datetime="{{.ISO $c.ExpiresAt}}" data-local>{{.When $c.ExpiresAt}}</time>{{else}}{{.T "client.never"}}{{end}}</dd>
+      <dt>{{.T "client.created"}}</dt><dd><time datetime="{{.ISO $c.CreatedAt}}" data-local>{{.When $c.CreatedAt}}</time></dd>
+      {{if $c.FilterEnabled}}<dt>{{.T "client.filter_rules"}}</dt><dd>{{if $c.FilterRules}}<ul class="plain">{{range $c.FilterRules}}<li><code>{{.}}</code></li>{{end}}</ul>{{else}}<span class="text-warn">{{.T "client.filter_deny_all"}}</span>{{end}}</dd>{{end}}
+      {{if $c.Notes}}<dt>{{.T "client.notes"}}</dt><dd class="pre">{{$c.Notes}}</dd>{{end}}
+    </dl>
+  </section>
+</div>
+
+{{if $d.CanSecrets}}
+<section class="card">
+  <h3>{{.T "client.configuration"}}</h3>
+  {{if not $c.Managed}}<p class="hint">{{.T "client.template_hint"}}</p>{{end}}
+  <div class="btn-row">
+    <a class="btn btn-primary" href="/clients/{{$c.ID}}/config"><span class="ico ico-download"></span>{{if $c.Managed}}{{.T "client.download"}}{{else}}{{.T "client.download_template"}}{{end}}</a>
+    <button type="button" class="btn" hx-get="/clients/{{$c.ID}}/config?view=1" hx-target="#config-view" hx-swap="innerHTML">{{.T "client.show_config"}}</button>
+    {{if $c.Managed}}
+    <button type="button" class="btn" data-toggle-target="#qr-box"><span class="ico ico-qr"></span>{{.T "client.qr"}}</button>
+    <a class="btn" href="/clients/{{$c.ID}}/qr.png?download=1">{{.T "client.qr_download"}}</a>
+    {{end}}
+  </div>
+  <div id="config-view"></div>
+  {{if $c.Managed}}
+  <div id="qr-box" class="qr-box" hidden data-qr-src="/clients/{{$c.ID}}/qr.png"><img alt="{{.T "client.qr"}}" width="320" height="320"></div>
+  {{end}}
+
+  <div class="sub-grid">
+    <div class="sub">
+      <h4>{{.T "otl.title"}}</h4>
+      <p class="hint">{{.T "otl.hint"}}</p>
+      <div class="btn-row">
+        <form method="post" action="/clients/{{$c.ID}}/otl">{{template "csrf" .}}<button class="btn btn-sm" type="submit" {{if not $c.Enabled}}disabled{{end}}>{{.T "otl.create"}}</button></form>
+        {{if $d.OTLCount}}
+        <form method="post" action="/clients/{{$c.ID}}/otl">{{template "csrf" .}}<input type="hidden" name="action" value="revoke"><button class="btn btn-sm" type="submit">{{.T "otl.revoke" $d.OTLCount}}</button></form>
+        {{end}}
+      </div>
+    </div>
+    <div class="sub">
+      <h4>{{.T "client.keys"}}</h4>
+      <form method="post" action="/clients/{{$c.ID}}/keys" data-confirm="{{.T "client.rotate_confirm"}}">
+        {{template "csrf" .}}<input type="hidden" name="action" value="generate">
+        <button class="btn btn-sm" type="submit">{{if $c.Managed}}{{.T "client.rotate_keys"}}{{else}}{{.T "client.switch_managed"}}{{end}}</button>
+      </form>
+      <form method="post" action="/clients/{{$c.ID}}/keys" class="inline-form" data-confirm="{{.T "client.rotate_confirm"}}">
+        {{template "csrf" .}}<input type="hidden" name="action" value="register">
+        <input type="text" name="public_key" placeholder="{{.T "client.new_public_key"}}" maxlength="44" required class="mono" aria-label="{{.T "client.new_public_key"}}">
+        <button class="btn btn-sm" type="submit">{{.T "client.register_key"}}</button>
+      </form>
+    </div>
+    <div class="sub">
+      <h4>{{.T "client.psk"}}</h4>
+      <p class="hint">{{if $c.HasPSK}}{{.T "client.psk_on"}}{{else}}{{.T "client.psk_off"}}{{end}}</p>
+      <div class="btn-row">
+        <form method="post" action="/clients/{{$c.ID}}/psk" {{if $c.HasPSK}}data-confirm="{{.T "client.psk_confirm"}}"{{end}}>{{template "csrf" .}}<input type="hidden" name="action" value="set"><button class="btn btn-sm" type="submit">{{if $c.HasPSK}}{{.T "client.psk_rotate"}}{{else}}{{.T "client.psk_add"}}{{end}}</button></form>
+        {{if $c.HasPSK}}<form method="post" action="/clients/{{$c.ID}}/psk" data-confirm="{{.T "client.psk_confirm"}}">{{template "csrf" .}}<input type="hidden" name="action" value="remove"><button class="btn btn-sm" type="submit">{{.T "client.psk_remove"}}</button></form>{{end}}
+      </div>
+    </div>
+  </div>
+</section>
+{{end}}
+
+{{if $d.CanDelete}}
+<section class="card card-danger">
+  <div class="card-head">
+    <div><h3>{{.T "client.delete"}}</h3><p class="hint">{{.T "client.delete_hint"}}</p></div>
+    <form method="post" action="/clients/{{$c.ID}}/delete" data-confirm="{{.T "client.delete_confirm" $c.Name}}">{{template "csrf" .}}<button class="btn btn-danger" type="submit">{{.T "action.delete"}}</button></form>
+  </div>
+</section>
+{{end}}
+<script src="/static/vendor/chart.umd.min.js?v={{.Ver}}" defer></script>
+<script src="/static/js/charts.js?v={{.Ver}}" defer></script>
+{{end}}
+
+{{define "config_view"}}
+<div class="config-view">
+  <pre id="config-text" class="code">{{index .Data "Config"}}</pre>
+  <button type="button" class="btn btn-sm" data-copy-target="#config-text">{{.T "action.copy"}}</button>
+</div>
+{{end}}

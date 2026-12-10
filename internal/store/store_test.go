@@ -1,0 +1,142 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func open(t *testing.T) *Store {
+	t.Helper()
+	s, err := Open(context.Background(), "sqlite", "", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func TestUsersAndUniqueness(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	u := &User{Username: "alice", Role: "user", ClientQuota: -1}
+	if err := s.CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateUser(ctx, &User{Username: "alice", Role: "user"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate username: %v", err)
+	}
+	if _, err := s.GetUser(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing user: %v", err)
+	}
+	got, err := s.GetUserByUsername(ctx, "alice")
+	if err != nil || got.ID != u.ID {
+		t.Fatal("lookup by username")
+	}
+}
+
+func TestClientScope(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	mk := func(name, group, owner string) {
+		if err := s.CreateClient(ctx, &Client{Name: name, PublicKey: name, GroupID: group, OwnerID: owner, Addresses: []string{"10.0.0." + name}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("1", "g1", "")
+	mk("2", "g2", "")
+	mk("3", "", "u1")
+	mk("4", "g2", "u1")
+	count := func(sc ClientScope) int {
+		cs, err := s.ListClients(ctx, sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(cs)
+	}
+	if n := count(ClientScope{All: true}); n != 4 {
+		t.Errorf("all: %d", n)
+	}
+	if n := count(ClientScope{GroupIDs: []string{"g1"}}); n != 1 {
+		t.Errorf("g1: %d", n)
+	}
+	if n := count(ClientScope{GroupIDs: []string{"g1"}, OwnerID: "u1"}); n != 3 {
+		t.Errorf("g1 or u1: %d", n)
+	}
+	if n := count(ClientScope{OwnerID: "u1"}); n != 2 {
+		t.Errorf("u1: %d", n)
+	}
+	if n := count(ClientScope{}); n != 0 {
+		t.Errorf("empty scope must match nothing: %d", n)
+	}
+}
+
+func TestOneTimeLinkSingleUse(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	c := &Client{Name: "c", PublicKey: "pk"}
+	if err := s.CreateClient(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	if err := s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: "h", ClientID: c.ID, ExpiresAt: now + 60}); err != nil {
+		t.Fatal(err)
+	}
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if ok, err := s.ConsumeOneTimeLink(ctx, "h", now); err == nil && ok {
+				wins.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if wins.Load() != 1 {
+		t.Fatalf("link consumed %d times", wins.Load())
+	}
+	if err := s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: "old", ClientID: c.ID, ExpiresAt: now - 1}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := s.ConsumeOneTimeLink(ctx, "old", now); ok {
+		t.Fatal("expired link consumed")
+	}
+}
+
+func TestTOTPReplay(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	u := &User{Username: "bob", Role: "user"}
+	if err := s.CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := s.AdvanceTOTPStep(ctx, u.ID, 100); !ok {
+		t.Fatal("first use rejected")
+	}
+	if ok, _ := s.AdvanceTOTPStep(ctx, u.ID, 100); ok {
+		t.Fatal("replay accepted")
+	}
+	if ok, _ := s.AdvanceTOTPStep(ctx, u.ID, 99); ok {
+		t.Fatal("older step accepted")
+	}
+}
+
+func TestDisableExpired(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	now := time.Now().Unix()
+	for i, exp := range []int64{0, now - 10, now + 1000} {
+		if err := s.CreateClient(ctx, &Client{Name: "c", PublicKey: string(rune('a' + i)), Enabled: true, ExpiresAt: exp}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.DisableExpiredClients(ctx, now)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("expired: %d %v", len(got), err)
+	}
+}

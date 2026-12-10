@@ -1,0 +1,31 @@
+{{define "content"}}
+{{$u := .User}}{{$d := .Data}}
+<div class="detail-grid">
+<form method="post" action="/profile" class="card form">
+  {{template "csrf" .}}
+  <div class="detail-title">{{template "avatar" (av $ $u.Email $u.Name)}}<div><h2>{{$u.Username}}</h2><span class="badge role-{{$u.Role}}">{{.T (printf "role.%s" $u.Role)}}</span> {{range $d.Groups}}<span class="tag">{{.}}</span>{{end}}</div></div>
+  <label class="field"><span>{{.T "user.display_name"}}</span><input type="text" name="display_name" value="{{$u.DisplayName}}" maxlength="128"></label>
+  <label class="field"><span>{{.T "client.email"}}</span><input type="email" name="email" value="{{$u.Email}}" maxlength="254"><small>{{.T "profile.gravatar_hint"}}</small></label>
+  <label class="field"><span>{{.T "profile.language"}}</span>
+    <select name="language">
+      <option value="">{{.T "profile.language_auto"}}</option>
+      {{range .Languages}}<option value="{{.Code}}" lang="{{.Code}}" {{if eq .Code $u.Language}}selected{{end}}>{{.Name}}</option>{{end}}
+    </select></label>
+  <label class="field"><span>{{.T "profile.theme"}}</span>
+    <select data-theme-select>
+      <option value="auto">{{.T "theme.auto"}}</option><option value="light">{{.T "theme.light"}}</option><option value="dark">{{.T "theme.dark"}}</option>
+    </select></label>
+  <div class="form-actions"><button type="submit" class="btn btn-primary">{{.T "action.save"}}</button></div>
+</form>
+
+<section class="card">
+  <h2>{{.T "user.security"}}</h2>
+  <dl class="kv">
+    <dt>{{.T "login.password"}}</dt><dd>{{if $u.PasswordHash}}<a class="btn btn-sm" href="/profile/password">{{.T "password.change"}}</a>{{else}}<span class="muted">{{.T "user.sso_only"}}</span> <a class="btn btn-sm" href="/profile/password">{{.T "password.set"}}</a>{{end}}</dd>
+    <dt>{{.T "mfa.two_factor"}}</dt><dd>{{if $u.TOTPEnabled}}<span class="badge badge-ok">{{.T "status.enabled"}}</span> <small class="muted">{{.T "user.recovery_left" $d.Recovery}}</small>{{else}}<span class="badge badge-idle">{{.T "user.no_2fa"}}</span>{{end}} <a class="btn btn-sm" href="/profile/2fa">{{.T "mfa.manage"}}</a></dd>
+    <dt>SSO</dt><dd>{{range $d.SSO}}<span class="tag">{{.Provider}}: {{.Email}}</span>{{else}}—{{end}}</dd>
+    <dt>{{.T "user.last_login"}}</dt><dd>{{.AgoUnix $u.LastLoginAt}}</dd>
+  </dl>
+</section>
+</div>
+{{end}}

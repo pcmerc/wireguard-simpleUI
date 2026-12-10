@@ -1,0 +1,43 @@
+{{define "content"}}
+{{$d := .Data}}
+{{if $d.Codes}}
+<section class="card form-narrow">
+  <h2>{{.T "mfa.recovery_codes"}}</h2>
+  <div class="alert alert-info">{{.T "mfa.recovery_once"}}</div>
+  <pre class="code codes" id="codes">{{range $d.Codes}}{{.}}
+{{end}}</pre>
+  <div class="btn-row"><button type="button" class="btn btn-sm" data-copy-target="#codes">{{.T "action.copy"}}</button><a class="btn btn-primary" href="/">{{.T "mfa.done"}}</a></div>
+</section>
+{{else if not $d.Enabled}}
+<section class="card form-narrow">
+  {{if $d.Required}}<div class="alert alert-info">{{.T "mfa.required"}}</div>{{end}}
+  <h2>{{.T "mfa.setup_title"}}</h2>
+  <ol class="steps">
+    <li>{{.T "mfa.step_scan"}}</li>
+    <li>{{.T "mfa.step_code"}}</li>
+  </ol>
+  <div class="qr-box"><img src="{{$d.QR}}" alt="{{.T "mfa.qr_alt"}}" width="220" height="220"></div>
+  <details><summary>{{.T "mfa.manual"}}</summary><code class="break">{{$d.Secret}}</code></details>
+  <form method="post" action="/profile/2fa/enable" class="form" autocomplete="off">
+    {{template "csrf" .}}
+    <label class="field"><span>{{.T "mfa.code"}}</span><input type="text" name="code" inputmode="numeric" pattern="[0-9 ]{6,7}" autocomplete="one-time-code" required maxlength="7" class="code-input" autofocus></label>
+    <button type="submit" class="btn btn-primary btn-block">{{.T "mfa.enable"}}</button>
+  </form>
+</section>
+{{else}}
+<section class="card form-narrow">
+  <h2>{{.T "mfa.two_factor"}} <span class="badge badge-ok">{{.T "status.enabled"}}</span></h2>
+  <p class="hint">{{.T "mfa.reauth_hint"}}</p>
+  <form method="post" action="/profile/2fa/recovery" class="form" autocomplete="off">
+    {{template "csrf" .}}
+    <label class="field"><span>{{.T "mfa.code"}}</span><input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" class="code-input"></label>
+    {{if .User.PasswordHash}}<label class="field"><span>{{.T "mfa.or_password"}}</span><input type="password" name="password" autocomplete="current-password" maxlength="256"></label>{{end}}
+    <div class="btn-row">
+      <button type="submit" class="btn">{{.T "mfa.regenerate"}}</button>
+      {{if not $d.Required}}<button type="submit" class="btn btn-danger" formaction="/profile/2fa/disable" data-confirm="{{.T "mfa.disable_confirm"}}">{{.T "mfa.disable"}}</button>{{end}}
+    </div>
+  </form>
+  {{if $d.Required}}<p class="hint">{{.T "mfa.required_cannot_disable"}}</p>{{end}}
+</section>
+{{end}}
+{{end}}

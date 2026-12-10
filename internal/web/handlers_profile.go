@@ -1,0 +1,403 @@
+package web
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"net/http"
+	"strings"
+	"time"
+
+	qrcode "github.com/skip2/go-qrcode"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/auth"
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+)
+
+func totpAAD(userID string) string { return "user:" + userID + ":totp" }
+
+// ---- profile ----
+
+type profileData struct {
+	SSO      []*store.SSOIdentity
+	Recovery int
+	Groups   []string
+	Required bool
+}
+
+func (s *Server) profilePage(w http.ResponseWriter, r *http.Request, status int, errs []string) {
+	rc := getRC(r)
+	d := profileData{}
+	d.SSO, _ = s.svc.Store.ListSSOIdentities(r.Context(), rc.user.ID)
+	d.Recovery, _ = s.svc.Store.CountRecoveryCodes(r.Context(), rc.user.ID)
+	gm, _, _ := s.nameMaps(r)
+	for _, id := range rc.subject.GroupIDs {
+		d.Groups = append(d.Groups, gm[id])
+	}
+	if st := s.settings(r); st != nil {
+		d.Required = st.Requires2FA(rc.user.Role)
+	}
+	s.render(w, r, status, "profile", &Page{Title: "profile.title", Active: "profile", Data: d, Errors: errs})
+}
+
+func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
+	s.profilePage(w, r, http.StatusOK, nil)
+}
+
+func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
+	rc := getRC(r)
+	u := *rc.user
+	var errs []string
+	var ok bool
+	if u.DisplayName, ok = core.CleanText(r.PostFormValue("display_name"), 128); !ok {
+		errs = append(errs, "display name is invalid")
+	}
+	u.Email = strings.ToLower(strings.TrimSpace(r.PostFormValue("email")))
+	if u.Email != "" && !core.ValidEmail(u.Email) {
+		errs = append(errs, "email address is invalid")
+	}
+	if l := r.PostFormValue("language"); l == "" || s.i18n.Has(l) {
+		u.Language = l
+	}
+	if len(errs) > 0 {
+		s.profilePage(w, r, http.StatusUnprocessableEntity, errs)
+		return
+	}
+	if err := s.svc.Store.UpdateUser(r.Context(), &u); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.audit(r, "profile.updated", u.Username, "")
+	redirect(w, r, "/profile?flash=flash.profile_saved")
+}
+
+func (s *Server) handlePasswordPage(w http.ResponseWriter, r *http.Request) {
+	s.render(w, r, http.StatusOK, "password", &Page{Title: "password.title", Active: "profile"})
+}
+
+func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rc := getRC(r)
+	u := *rc.user
+	current := r.PostFormValue("current_password")
+	next := r.PostFormValue("new_password")
+	confirm := r.PostFormValue("confirm_password")
+	fail := func(key string) {
+		s.render(w, r, http.StatusUnprocessableEntity, "password", &Page{Title: "password.title", Active: "profile", Errors: []string{key}})
+	}
+	if !s.mfa.Allow("pw:" + u.ID) {
+		fail("login.err_rate_limited")
+		return
+	}
+	// Accounts without a password (SSO only) may set one; everybody else
+	// must prove knowledge of the current password.
+	if u.PasswordHash != "" && !auth.VerifyPassword(ctx, u.PasswordHash, current) {
+		s.audit(r, "password.change_failed", u.Username, "wrong current password")
+		fail("password.err_current")
+		return
+	}
+	if next != confirm {
+		fail("password.err_mismatch")
+		return
+	}
+	if err := auth.CheckPasswordPolicy(next, u.Username); err != nil {
+		fail(err.Error())
+		return
+	}
+	if current != "" && current == next {
+		fail("password.err_same")
+		return
+	}
+	h, err := auth.HashPassword(ctx, next)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	u.PasswordHash, u.MustChangePassword = h, false
+	if err := s.svc.Store.UpdateUser(ctx, &u); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	// End every other session of this user.
+	_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, rc.session.IDHash)
+	s.audit(r, "password.changed", u.Username, "")
+	redirect(w, r, "/profile?flash=flash.password_changed")
+}
+
+// ---- 2FA ----
+
+type twoFAData struct {
+	Enabled  bool
+	Required bool
+	Secret   string
+	QR       template.URL
+	Codes    []string
+}
+
+func (s *Server) handle2FAPage(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rc := getRC(r)
+	u := rc.user
+	d := &twoFAData{Enabled: u.TOTPEnabled}
+	if st := s.settings(r); st != nil {
+		d.Required = st.Requires2FA(u.Role)
+	}
+	if !u.TOTPEnabled {
+		// Start (or restart) enrolment with a fresh secret stored sealed
+		// but not yet active.
+		secret := auth.NewTOTPSecret()
+		sealed, err := s.svc.Box.SealString(secret, totpAAD(u.ID))
+		if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		if err := s.svc.Store.SetTOTP(ctx, u.ID, sealed, false); err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		d.Secret = secret
+		png, err := qrcode.Encode(auth.TOTPURL("wireguard-simpleUI", u.Username, secret), qrcode.Medium, 256)
+		if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		d.QR = template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(png))
+	}
+	s.render(w, r, http.StatusOK, "twofa", &Page{Title: "mfa.setup_title", Active: "profile", Data: d})
+}
+
+func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rc := getRC(r)
+	u, err := s.svc.Store.GetUser(ctx, rc.user.ID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	if u.TOTPEnabled {
+		redirect(w, r, "/profile/2fa")
+		return
+	}
+	if !s.mfa.Allow("enrol:" + u.ID) {
+		redirect(w, r, "/profile/2fa?flash=flash.err_rate_limited")
+		return
+	}
+	secret, err := s.svc.Box.OpenString(u.TOTPSecret, totpAAD(u.ID))
+	step, ok := auth.ValidateTOTP(secret, r.PostFormValue("code"), time.Now())
+	if err != nil || secret == "" || !ok {
+		redirect(w, r, "/profile/2fa?flash=flash.err_code_invalid")
+		return
+	}
+	if err := s.svc.Store.SetTOTP(ctx, u.ID, u.TOTPSecret, true); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	_, _ = s.svc.Store.AdvanceTOTPStep(ctx, u.ID, step)
+	codes, err := s.newRecoveryCodes(r, u.ID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.audit(r, "2fa.enabled", u.Username, "")
+	s.render(w, r, http.StatusOK, "twofa", &Page{Title: "mfa.setup_title", Active: "profile", Flash: "flash.2fa_enabled", FlashKind: "success",
+		Data: &twoFAData{Enabled: true, Codes: codes}})
+}
+
+func (s *Server) newRecoveryCodes(r *http.Request, userID string) ([]string, error) {
+	codes := auth.NewRecoveryCodes(10)
+	hashes := make([]string, len(codes))
+	for i, c := range codes {
+		hashes[i] = auth.HashRecoveryCode(s.svc.Box, userID, c)
+	}
+	return codes, s.svc.Store.ReplaceRecoveryCodes(r.Context(), userID, hashes)
+}
+
+// verifySecondFactorOrPassword re-authenticates a sensitive change.
+func (s *Server) reauth(r *http.Request, u *store.User) bool {
+	ctx := r.Context()
+	if !s.mfa.Allow("reauth:" + u.ID) {
+		return false
+	}
+	if pw := r.PostFormValue("password"); pw != "" && u.PasswordHash != "" {
+		return auth.VerifyPassword(ctx, u.PasswordHash, pw)
+	}
+	if code := r.PostFormValue("code"); code != "" && u.TOTPEnabled {
+		secret, err := s.svc.Box.OpenString(u.TOTPSecret, totpAAD(u.ID))
+		if err != nil {
+			return false
+		}
+		if step, ok := auth.ValidateTOTP(secret, code, time.Now()); ok {
+			ok, _ := s.svc.Store.AdvanceTOTPStep(ctx, u.ID, step)
+			return ok
+		}
+	}
+	return false
+}
+
+func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
+	rc := getRC(r)
+	if st := s.settings(r); st != nil && st.Requires2FA(rc.user.Role) {
+		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_required")
+		return
+	}
+	if !s.reauth(r, rc.user) {
+		s.audit(r, "2fa.disable_failed", rc.user.Username, "re-authentication failed")
+		redirect(w, r, "/profile/2fa?flash=flash.err_reauth")
+		return
+	}
+	_ = s.svc.Store.SetTOTP(r.Context(), rc.user.ID, "", false)
+	_ = s.svc.Store.ReplaceRecoveryCodes(r.Context(), rc.user.ID, nil)
+	s.audit(r, "2fa.disabled", rc.user.Username, "")
+	redirect(w, r, "/profile?flash=flash.2fa_disabled")
+}
+
+func (s *Server) handle2FARecovery(w http.ResponseWriter, r *http.Request) {
+	rc := getRC(r)
+	if !rc.user.TOTPEnabled {
+		redirect(w, r, "/profile/2fa")
+		return
+	}
+	if !s.reauth(r, rc.user) {
+		redirect(w, r, "/profile/2fa?flash=flash.err_reauth")
+		return
+	}
+	codes, err := s.newRecoveryCodes(r, rc.user.ID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.audit(r, "2fa.recovery_regenerated", rc.user.Username, "")
+	s.render(w, r, http.StatusOK, "twofa", &Page{Title: "mfa.setup_title", Active: "profile", Data: &twoFAData{Enabled: true, Codes: codes}})
+}
+
+// ---- one-time links (public) ----
+
+func (s *Server) loadOTL(w http.ResponseWriter, r *http.Request) (*store.OneTimeLink, *store.Client, bool) {
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	if !s.otl.Allow(getRC(r).ip) {
+		s.errorPage(w, r, http.StatusTooManyRequests, "error.rate_limited")
+		return nil, nil, false
+	}
+	token := r.PathValue("token")
+	if len(token) != 43 {
+		s.errorPage(w, r, http.StatusNotFound, "otl.invalid")
+		return nil, nil, false
+	}
+	l, err := s.svc.Store.GetOneTimeLink(r.Context(), secure.HashToken(token), time.Now().Unix())
+	if err != nil {
+		s.errorPage(w, r, http.StatusNotFound, "otl.invalid")
+		return nil, nil, false
+	}
+	c, err := s.svc.Store.GetClient(r.Context(), l.ClientID)
+	if err != nil || !c.Enabled || c.Expired(time.Now()) {
+		s.errorPage(w, r, http.StatusNotFound, "otl.invalid")
+		return nil, nil, false
+	}
+	return l, c, true
+}
+
+func (s *Server) handleOTLPage(w http.ResponseWriter, r *http.Request) {
+	l, c, ok := s.loadOTL(w, r)
+	if !ok {
+		return
+	}
+	// Viewing the page does not consume the link (link previews would
+	// otherwise burn it); only the POST actions do.
+	s.render(w, r, http.StatusOK, "otl", &Page{Title: "otl.title", Data: map[string]any{
+		"Name": c.Name, "Managed": c.Managed(), "Expires": l.ExpiresAt, "Token": r.PathValue("token"),
+	}})
+}
+
+func (s *Server) consumeOTL(w http.ResponseWriter, r *http.Request) (*store.Client, string, bool) {
+	l, c, ok := s.loadOTL(w, r)
+	if !ok {
+		return nil, "", false
+	}
+	used, err := s.svc.Store.ConsumeOneTimeLink(r.Context(), l.TokenHash, time.Now().Unix())
+	if err != nil || !used {
+		s.errorPage(w, r, http.StatusGone, "otl.invalid")
+		return nil, "", false
+	}
+	text, err := s.svc.ClientConfig(r.Context(), c)
+	if err != nil {
+		s.serverError(w, r, err)
+		return nil, "", false
+	}
+	s.svc.Audit(r.Context(), nil, getRC(r).ip, "otl.used", c.Name, "one-time link consumed")
+	return c, text, true
+}
+
+func (s *Server) handleOTLDownload(w http.ResponseWriter, r *http.Request) {
+	c, text, ok := s.consumeOTL(w, r)
+	if !ok {
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, core.ConfigFilename(c)))
+	_, _ = w.Write([]byte(text))
+}
+
+func (s *Server) handleOTLQR(w http.ResponseWriter, r *http.Request) {
+	_, c, ok := s.loadOTL(w, r)
+	if !ok {
+		return
+	}
+	if !c.Managed() {
+		s.errorPage(w, r, http.StatusBadRequest, "client.qr_unavailable")
+		return
+	}
+	c, text, ok := s.consumeOTL(w, r)
+	if !ok {
+		return
+	}
+	png, err := qrcode.Encode(text, qrcode.Medium, 512)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.render(w, r, http.StatusOK, "otl", &Page{Title: "otl.title", Data: map[string]any{
+		"Name": c.Name, "QR": template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(png)), "Used": true,
+	}})
+}
+
+// ---- metrics ----
+
+func (s *Server) metricsAuthorized(w http.ResponseWriter, r *http.Request) bool {
+	if !s.cfg.Metrics.Enabled {
+		http.NotFound(w, r)
+		return false
+	}
+	if s.cfg.Metrics.AllowUnauthenticated && s.cfg.Metrics.Token == "" {
+		return true
+	}
+	h := r.Header.Get("Authorization")
+	token, ok := strings.CutPrefix(h, "Bearer ")
+	if !ok || !secure.Equal(token, s.cfg.Metrics.Token) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="metrics"`)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if s.metricsAuthorized(w, r) {
+		s.metricsHandler.ServeHTTP(w, r)
+	}
+}
+
+func (s *Server) handleMetricsJSON(w http.ResponseWriter, r *http.Request) {
+	if !s.metricsAuthorized(w, r) {
+		return
+	}
+	snap, err := s.metricsSrc.Build(r.Context())
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(snap)
+}

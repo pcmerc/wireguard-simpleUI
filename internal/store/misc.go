@@ -1,0 +1,209 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
+)
+
+// ---- sessions ----
+
+// CreateSession inserts a session.
+func (s *Store) CreateSession(ctx context.Context, ss *Session) error {
+	_, err := s.exec(ctx, s.db, `INSERT INTO sessions (id_hash, user_id, mfa_pending, created_at, last_seen, expires_at, ip, user_agent)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		ss.IDHash, ss.UserID, ss.MFAPending, ss.CreatedAt, ss.LastSeen, ss.ExpiresAt, ss.IP, truncate(ss.UserAgent, 500))
+	return wrapErr(err)
+}
+
+// GetSession returns a session by its token hash.
+func (s *Store) GetSession(ctx context.Context, idHash string) (*Session, error) {
+	ss := &Session{}
+	err := s.queryRow(ctx, s.db, `SELECT id_hash, user_id, mfa_pending, created_at, last_seen, expires_at, ip, user_agent
+		FROM sessions WHERE id_hash = ?`, idHash).
+		Scan(&ss.IDHash, &ss.UserID, &ss.MFAPending, &ss.CreatedAt, &ss.LastSeen, &ss.ExpiresAt, &ss.IP, &ss.UserAgent)
+	if err != nil {
+		return nil, wrapErr(err)
+	}
+	return ss, nil
+}
+
+// TouchSession updates the last activity time.
+func (s *Store) TouchSession(ctx context.Context, idHash string, at int64) error {
+	_, err := s.exec(ctx, s.db, `UPDATE sessions SET last_seen = ? WHERE id_hash = ?`, at, idHash)
+	return err
+}
+
+// DeleteSession removes a session.
+func (s *Store) DeleteSession(ctx context.Context, idHash string) error {
+	_, err := s.exec(ctx, s.db, `DELETE FROM sessions WHERE id_hash = ?`, idHash)
+	return err
+}
+
+// DeleteUserSessions removes all sessions of a user except keepHash.
+func (s *Store) DeleteUserSessions(ctx context.Context, userID, keepHash string) error {
+	_, err := s.exec(ctx, s.db, `DELETE FROM sessions WHERE user_id = ? AND id_hash <> ?`, userID, keepHash)
+	return err
+}
+
+// PurgeSessions deletes expired and idle sessions.
+func (s *Store) PurgeSessions(ctx context.Context, at int64, idleBefore int64) error {
+	_, err := s.exec(ctx, s.db, `DELETE FROM sessions WHERE expires_at <= ? OR last_seen < ?`, at, idleBefore)
+	return err
+}
+
+// ---- one-time links ----
+
+// CreateOneTimeLink stores a link.
+func (s *Store) CreateOneTimeLink(ctx context.Context, l *OneTimeLink) error {
+	l.CreatedAt = now()
+	_, err := s.exec(ctx, s.db, `INSERT INTO one_time_links (token_hash, client_id, created_by, created_at, expires_at, used_at)
+		VALUES (?, ?, ?, ?, ?, 0)`, l.TokenHash, l.ClientID, l.CreatedBy, l.CreatedAt, l.ExpiresAt)
+	return wrapErr(err)
+}
+
+// GetOneTimeLink returns an unused, unexpired link.
+func (s *Store) GetOneTimeLink(ctx context.Context, tokenHash string, at int64) (*OneTimeLink, error) {
+	l := &OneTimeLink{}
+	err := s.queryRow(ctx, s.db, `SELECT token_hash, client_id, created_by, created_at, expires_at, used_at FROM one_time_links
+		WHERE token_hash = ? AND used_at = 0 AND expires_at > ?`, tokenHash, at).
+		Scan(&l.TokenHash, &l.ClientID, &l.CreatedBy, &l.CreatedAt, &l.ExpiresAt, &l.UsedAt)
+	if err != nil {
+		return nil, wrapErr(err)
+	}
+	return l, nil
+}
+
+// ConsumeOneTimeLink atomically marks a link as used. It returns false when
+// the link was already used or has expired.
+func (s *Store) ConsumeOneTimeLink(ctx context.Context, tokenHash string, at int64) (bool, error) {
+	res, err := s.exec(ctx, s.db, `UPDATE one_time_links SET used_at = ? WHERE token_hash = ? AND used_at = 0 AND expires_at > ?`, at, tokenHash, at)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// ListActiveOneTimeLinks returns the number of active links for a client.
+func (s *Store) CountActiveOneTimeLinks(ctx context.Context, clientID string, at int64) (int, error) {
+	var n int
+	err := s.queryRow(ctx, s.db, `SELECT COUNT(*) FROM one_time_links WHERE client_id = ? AND used_at = 0 AND expires_at > ?`, clientID, at).Scan(&n)
+	return n, err
+}
+
+// RevokeOneTimeLinks expires all active links for a client.
+func (s *Store) RevokeOneTimeLinks(ctx context.Context, clientID string) error {
+	_, err := s.exec(ctx, s.db, `DELETE FROM one_time_links WHERE client_id = ?`, clientID)
+	return err
+}
+
+// PurgeOneTimeLinks deletes used or expired links older than before.
+func (s *Store) PurgeOneTimeLinks(ctx context.Context, before int64) error {
+	_, err := s.exec(ctx, s.db, `DELETE FROM one_time_links WHERE expires_at < ? OR (used_at > 0 AND used_at < ?)`, before, before)
+	return err
+}
+
+// ---- audit ----
+
+// AddAudit appends an audit entry.
+func (s *Store) AddAudit(ctx context.Context, e *AuditEntry) error {
+	if e.ID == "" {
+		e.ID = secure.RandomID()
+	}
+	if e.At == 0 {
+		e.At = time.Now().UnixNano()
+	}
+	_, err := s.exec(ctx, s.db, `INSERT INTO audit_log (id, at, actor_id, actor, action, target, details, ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.ID, e.At, e.ActorID, truncate(e.Actor, 250), e.Action, truncate(e.Target, 250), truncate(e.Details, 4000), e.IP)
+	return err
+}
+
+// ListAudit returns entries newest first. When query is not empty only
+// entries whose actor, action or target contain it are returned.
+func (s *Store) ListAudit(ctx context.Context, query string, limit, offset int) ([]*AuditEntry, int, error) {
+	where := ""
+	var args []any
+	if query = strings.ToLower(strings.TrimSpace(query)); query != "" {
+		pat := "%" + escapeLike(query) + "%"
+		where = ` WHERE LOWER(actor) LIKE ? ESCAPE '!' OR LOWER(action) LIKE ? ESCAPE '!' OR LOWER(target) LIKE ? ESCAPE '!'`
+		args = []any{pat, pat, pat}
+	}
+	var total int
+	if err := s.queryRow(ctx, s.db, `SELECT COUNT(*) FROM audit_log`+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	rows, err := s.query(ctx, s.db, `SELECT id, at, actor_id, actor, action, target, details, ip FROM audit_log`+where+
+		` ORDER BY at DESC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var out []*AuditEntry
+	for rows.Next() {
+		e := &AuditEntry{}
+		if err := rows.Scan(&e.ID, &e.At, &e.ActorID, &e.Actor, &e.Action, &e.Target, &e.Details, &e.IP); err != nil {
+			return nil, 0, err
+		}
+		out = append(out, e)
+	}
+	return out, total, rows.Err()
+}
+
+// PurgeAudit deletes entries older than before (unix nanoseconds).
+func (s *Store) PurgeAudit(ctx context.Context, before int64) error {
+	_, err := s.exec(ctx, s.db, `DELETE FROM audit_log WHERE at < ?`, before)
+	return err
+}
+
+func escapeLike(s string) string {
+	r := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+	return r.Replace(s)
+}
+
+// ---- settings ----
+
+// GetSetting returns a setting value; ok is false when it is not set.
+func (s *Store) GetSetting(ctx context.Context, name string) (string, bool, error) {
+	var v string
+	err := s.queryRow(ctx, s.db, `SELECT val FROM app_settings WHERE name = ?`, name).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return v, true, nil
+}
+
+// SetSetting creates or replaces a setting.
+func (s *Store) SetSetting(ctx context.Context, name, val string) error {
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		var n int
+		if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM app_settings WHERE name = ?`, name).Scan(&n); err != nil {
+			return err
+		}
+		var err error
+		if n > 0 {
+			_, err = s.exec(ctx, tx, `UPDATE app_settings SET val = ? WHERE name = ?`, val, name)
+		} else {
+			_, err = s.exec(ctx, tx, `INSERT INTO app_settings (name, val) VALUES (?, ?)`, name, val)
+		}
+		return err
+	})
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	// avoid cutting a UTF-8 sequence in half
+	for n > 0 && (s[n]&0xC0) == 0x80 {
+		n--
+	}
+	return s[:n]
+}

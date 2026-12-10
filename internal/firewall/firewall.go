@@ -1,0 +1,322 @@
+// Package firewall programs NAT, forwarding and per-client filtering rules
+// for the WireGuard interface with iptables or nftables.
+//
+// Both backends own their objects exclusively (iptables: WGSUI-* chains plus
+// one jump rule per hook; nftables: the "inet wgsimpleui" table) and replace
+// them atomically on every change, so they never edit rules they did not
+// create. Every value written into a rule set is a typed, validated value
+// (netip prefixes, validated interface names, integers); no free-form user
+// text is ever interpolated.
+package firewall
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// Backend names.
+const (
+	BackendAuto     = "auto"
+	BackendIPTables = "iptables"
+	BackendNFTables = "nftables"
+	BackendNone     = "none"
+)
+
+// Rule is an allowed destination for a filtered client.
+type Rule struct {
+	Dest     netip.Prefix
+	Proto    string // "", "tcp", "udp" or "icmp"
+	PortFrom int    // 0 = any port
+	PortTo   int
+}
+
+// String renders the rule in its canonical user-facing form.
+func (r Rule) String() string {
+	s := r.Dest.Masked().String()
+	if r.Proto != "" {
+		s += " " + r.Proto
+	}
+	if r.PortFrom > 0 {
+		s += " " + strconv.Itoa(r.PortFrom)
+		if r.PortTo > r.PortFrom {
+			s += "-" + strconv.Itoa(r.PortTo)
+		}
+	}
+	return s
+}
+
+func (r Rule) portSpec(sep string) string {
+	if r.PortTo > r.PortFrom {
+		return strconv.Itoa(r.PortFrom) + sep + strconv.Itoa(r.PortTo)
+	}
+	return strconv.Itoa(r.PortFrom)
+}
+
+// ParseRule parses "CIDR [tcp|udp|icmp] [port|from-to]".
+func ParseRule(s string) (Rule, error) {
+	f := strings.Fields(strings.ToLower(s))
+	if len(f) == 0 || len(f) > 3 {
+		return Rule{}, fmt.Errorf("invalid rule %q: expected \"CIDR [tcp|udp|icmp] [port[-port]]\"", s)
+	}
+	var r Rule
+	p, err := parsePrefix(f[0])
+	if err != nil {
+		return Rule{}, fmt.Errorf("invalid rule %q: %v", s, err)
+	}
+	r.Dest = p.Masked()
+	if len(f) >= 2 {
+		switch f[1] {
+		case "tcp", "udp", "icmp":
+			r.Proto = f[1]
+		case "any", "all":
+		default:
+			return Rule{}, fmt.Errorf("invalid rule %q: protocol must be tcp, udp or icmp", s)
+		}
+	}
+	if len(f) == 3 {
+		if r.Proto != "tcp" && r.Proto != "udp" {
+			return Rule{}, fmt.Errorf("invalid rule %q: ports require tcp or udp", s)
+		}
+		from, to, ok := strings.Cut(f[2], "-")
+		a, err1 := strconv.Atoi(from)
+		b := a
+		var err2 error
+		if ok {
+			b, err2 = strconv.Atoi(to)
+		}
+		if err1 != nil || err2 != nil || a < 1 || a > 65535 || b < a || b > 65535 {
+			return Rule{}, fmt.Errorf("invalid rule %q: bad port", s)
+		}
+		r.PortFrom, r.PortTo = a, b
+		if b == a {
+			r.PortTo = 0
+		}
+	}
+	return r, nil
+}
+
+func parsePrefix(s string) (netip.Prefix, error) {
+	if strings.Contains(s, "/") {
+		p, err := netip.ParsePrefix(s)
+		if err != nil || p.Addr().Zone() != "" {
+			return netip.Prefix{}, fmt.Errorf("invalid CIDR %q", s)
+		}
+		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()), nil
+	}
+	a, err := netip.ParseAddr(s)
+	if err != nil || a.Zone() != "" {
+		return netip.Prefix{}, fmt.Errorf("invalid address %q", s)
+	}
+	a = a.Unmap()
+	return netip.PrefixFrom(a, a.BitLen()), nil
+}
+
+// Client is the firewall view of an enabled WireGuard client.
+type Client struct {
+	ID      string         // hex identifier, used in rule comments
+	Sources []netip.Prefix // client tunnel addresses and routed networks
+	Filter  bool           // restrict to Allow
+	Allow   []Rule
+}
+
+// Spec is the complete desired firewall state.
+type Spec struct {
+	Interface       string
+	ListenPort      int
+	Networks        []netip.Prefix // server networks (masqueraded)
+	NAT             bool
+	WANInterface    string // optional: restrict masquerade to this interface
+	ClientIsolation bool   // block client-to-client traffic
+	OpenListenPort  bool   // accept the WireGuard UDP port on INPUT
+	Clients         []Client
+}
+
+var (
+	ifaceRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,15}$`)
+	idRe    = regexp.MustCompile(`^[a-f0-9]{1,64}$`)
+)
+
+// Validate ensures every value is safe to place in a rule set.
+func (s *Spec) Validate() error {
+	if !ifaceRe.MatchString(s.Interface) {
+		return errors.New("firewall: invalid interface name")
+	}
+	if s.WANInterface != "" && !ifaceRe.MatchString(s.WANInterface) {
+		return errors.New("firewall: invalid WAN interface name")
+	}
+	if s.ListenPort < 0 || s.ListenPort > 65535 {
+		return errors.New("firewall: invalid listen port")
+	}
+	for _, c := range s.Clients {
+		if !idRe.MatchString(c.ID) {
+			return errors.New("firewall: invalid client id")
+		}
+		for _, r := range c.Allow {
+			switch r.Proto {
+			case "", "tcp", "udp", "icmp":
+			default:
+				return errors.New("firewall: invalid protocol")
+			}
+			if r.PortFrom < 0 || r.PortFrom > 65535 || r.PortTo < 0 || r.PortTo > 65535 {
+				return errors.New("firewall: invalid port")
+			}
+		}
+	}
+	return nil
+}
+
+// Backend applies a Spec.
+type Backend interface {
+	Name() string
+	Apply(ctx context.Context, s *Spec) error
+	Cleanup(ctx context.Context, iface string) error
+}
+
+// Runner executes a command with optional stdin. It is replaceable in tests.
+type Runner func(ctx context.Context, stdin string, name string, args ...string) (string, error)
+
+// ExecRunner runs commands directly (never through a shell).
+func ExecRunner(ctx context.Context, stdin, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return string(out), fmt.Errorf("%s: %w: %s", name, err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
+// Detect resolves "auto" to a concrete backend: nftables when the nft tool
+// works, otherwise iptables when available, otherwise none.
+func Detect(ctx context.Context, run Runner) string {
+	if _, err := exec.LookPath("nft"); err == nil {
+		if _, err := run(ctx, "", "nft", "list", "tables"); err == nil {
+			return BackendNFTables
+		}
+	}
+	if _, err := exec.LookPath("iptables"); err == nil {
+		if _, err := run(ctx, "", "iptables", "-w", "-S", "FORWARD"); err == nil {
+			return BackendIPTables
+		}
+	}
+	return BackendNone
+}
+
+// New returns the backend with the given (concrete) name.
+func New(name string, run Runner) (Backend, error) {
+	switch name {
+	case BackendIPTables:
+		return &IPTables{run: run}, nil
+	case BackendNFTables:
+		return &NFTables{run: run}, nil
+	case BackendNone:
+		return noneBackend{}, nil
+	}
+	return nil, fmt.Errorf("firewall: unknown backend %q", name)
+}
+
+type noneBackend struct{}
+
+func (noneBackend) Name() string                          { return BackendNone }
+func (noneBackend) Apply(context.Context, *Spec) error    { return nil }
+func (noneBackend) Cleanup(context.Context, string) error { return nil }
+
+// Manager owns the active backend and allows switching at runtime.
+type Manager struct {
+	mu      sync.Mutex
+	run     Runner
+	log     *slog.Logger
+	backend Backend
+	setting string // configured value (may be auto)
+	lastErr error
+	iface   string
+}
+
+// NewManager creates a manager using run to execute commands.
+func NewManager(run Runner, log *slog.Logger) *Manager {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	return &Manager{run: run, log: log}
+}
+
+// Apply programs s using the backend named by setting (auto/iptables/
+// nftables/none), cleaning up the previous backend when it changes.
+func (m *Manager) Apply(ctx context.Context, setting string, s *Spec) error {
+	if err := s.Validate(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	name := setting
+	if name == BackendAuto || name == "" {
+		name = Detect(ctx, m.run)
+	}
+	if m.backend == nil || m.backend.Name() != name || m.iface != s.Interface {
+		if m.backend != nil {
+			if err := m.backend.Cleanup(ctx, m.iface); err != nil {
+				m.log.Warn("cleaning up previous firewall backend failed", "backend", m.backend.Name(), "err", err)
+			}
+		}
+		b, err := New(name, m.run)
+		if err != nil {
+			return err
+		}
+		m.backend = b
+		m.log.Info("firewall backend selected", "setting", setting, "backend", name)
+	}
+	m.setting, m.iface = setting, s.Interface
+	m.lastErr = m.backend.Apply(ctx, s)
+	return m.lastErr
+}
+
+// Cleanup removes all rules created by the active backend.
+func (m *Manager) Cleanup(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.backend == nil {
+		return nil
+	}
+	return m.backend.Cleanup(ctx, m.iface)
+}
+
+// Status returns the active backend name and the last apply error.
+func (m *Manager) Status() (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.backend == nil {
+		return "", nil
+	}
+	return m.backend.Name(), m.lastErr
+}
+
+func split(ps []netip.Prefix) (v4, v6 []netip.Prefix) {
+	for _, p := range ps {
+		if p.Addr().Is4() {
+			v4 = append(v4, p.Masked())
+		} else {
+			v6 = append(v6, p.Masked())
+		}
+	}
+	return
+}
+
+func rulesFor(rs []Rule, v6 bool) []Rule {
+	var out []Rule
+	for _, r := range rs {
+		if r.Dest.Addr().Is6() == v6 {
+			out = append(out, r)
+		}
+	}
+	return out
+}

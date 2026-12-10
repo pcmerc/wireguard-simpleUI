@@ -1,0 +1,728 @@
+package web
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/auth"
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
+)
+
+// ---- dashboard ----
+
+type dashboard struct {
+	Total, Enabled, Connected, Expiring int
+	Rx, Tx                              int64
+	Live                                []clientRow
+	SyncedAt                            time.Time
+	SyncErr                             string
+	FirewallBackend                     string
+	FirewallErr                         string
+	Device                              string
+	Kind                                string
+	Endpoint                            string
+	ServerKey                           string
+}
+
+func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
+	rc := getRC(r)
+	clients, err := s.svc.Store.ListClients(r.Context(), rc.subject.Scope())
+	if err != nil {
+		return nil, err
+	}
+	d := &dashboard{Device: s.svc.Device.Name(), Kind: s.svc.Device.Kind()}
+	for _, row := range s.rows(r, clients) {
+		d.Total++
+		if row.Enabled {
+			d.Enabled++
+		}
+		if row.Expiring {
+			d.Expiring++
+		}
+		if row.HasStat {
+			d.Rx += row.Stat.RxBytes
+			d.Tx += row.Stat.TxBytes
+		}
+		if row.Connected {
+			d.Connected++
+			d.Live = append(d.Live, row)
+		}
+	}
+	sort.Slice(d.Live, func(i, j int) bool {
+		return d.Live[i].Stat.TxBytes+d.Live[i].Stat.RxBytes > d.Live[j].Stat.TxBytes+d.Live[j].Stat.RxBytes
+	})
+	if rc.subject.IsAdmin() {
+		var syncErr error
+		d.SyncedAt, syncErr = s.svc.Status()
+		if syncErr != nil {
+			d.SyncErr = syncErr.Error()
+		}
+		var fwErr error
+		d.FirewallBackend, fwErr = s.svc.Firewall.Status()
+		if fwErr != nil {
+			d.FirewallErr = fwErr.Error()
+		}
+		if st := s.settings(r); st != nil {
+			d.Endpoint = wg.FormatEndpoint(st.Endpoint, st.ListenPort)
+		}
+		d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
+	}
+	return d, nil
+}
+
+func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	d, err := s.buildDashboard(r)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.render(w, r, http.StatusOK, "dashboard", &Page{Title: "dashboard.title", Active: "dashboard", Data: d})
+}
+
+func (s *Server) handleDashboardLive(w http.ResponseWriter, r *http.Request) {
+	d, err := s.buildDashboard(r)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.render(w, r, http.StatusOK, "dashboard", &Page{Partial: "dashboard_live", Data: d})
+}
+
+// ---- users ----
+
+type userRow struct {
+	*store.User
+	Groups []string
+	SSO    []string
+	Locked bool
+}
+
+func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	users, err := s.svc.Store.ListUsers(ctx)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	gm, _, _ := s.nameMaps(r)
+	now := time.Now().Unix()
+	var rows []userRow
+	for _, u := range users {
+		row := userRow{User: u, Locked: u.LockedUntil > now}
+		ids, _ := s.svc.Store.UserGroupIDs(ctx, u.ID)
+		for _, id := range ids {
+			row.Groups = append(row.Groups, gm[id])
+		}
+		links, _ := s.svc.Store.ListSSOIdentities(ctx, u.ID)
+		for _, l := range links {
+			row.SSO = append(row.SSO, l.Provider)
+		}
+		rows = append(rows, row)
+	}
+	s.render(w, r, http.StatusOK, "users", &Page{Title: "users.title", Active: "users", Data: rows})
+}
+
+type userForm struct {
+	IsNew          bool
+	U              *store.User
+	GroupIDs       []string
+	Groups         []*store.Group
+	SSO            []*store.SSOIdentity
+	Recovery       int
+	NewPassword    string
+	Self           bool
+	Locked         bool
+	QuotaInherited bool
+}
+
+func (s *Server) userFormPage(w http.ResponseWriter, r *http.Request, status int, f *userForm, errs []string, flash string) {
+	f.Groups, _ = s.svc.Store.ListGroups(r.Context())
+	if !f.IsNew {
+		f.SSO, _ = s.svc.Store.ListSSOIdentities(r.Context(), f.U.ID)
+		f.Recovery, _ = s.svc.Store.CountRecoveryCodes(r.Context(), f.U.ID)
+		f.Self = f.U.ID == getRC(r).user.ID
+		f.Locked = f.U.LockedUntil > time.Now().Unix()
+	}
+	title := "user.edit"
+	if f.IsNew {
+		title = "user.new"
+	}
+	p := &Page{Title: title, Active: "users", Data: f, Errors: errs}
+	if flash != "" {
+		p.Flash, p.FlashKind = flash, "success"
+	}
+	s.render(w, r, status, "user_form", p)
+}
+
+func (s *Server) handleUserNew(w http.ResponseWriter, r *http.Request) {
+	s.userFormPage(w, r, http.StatusOK, &userForm{IsNew: true, U: &store.User{Role: rbac.RoleUser, ClientQuota: -1, MustChangePassword: true}}, nil, "")
+}
+
+// parseUserForm reads common user fields into u.
+func (s *Server) parseUserForm(r *http.Request, u *store.User) (groups []string, errs []string) {
+	var ok bool
+	u.Username = core.NormalizeUsername(r.PostFormValue("username"))
+	if !core.ValidUsername(u.Username) {
+		errs = append(errs, "username must be 2-64 characters: a-z, 0-9, . _ - @")
+	}
+	if u.DisplayName, ok = core.CleanText(r.PostFormValue("display_name"), 128); !ok {
+		errs = append(errs, "display name is invalid")
+	}
+	u.Email = strings.ToLower(strings.TrimSpace(r.PostFormValue("email")))
+	if u.Email != "" && !core.ValidEmail(u.Email) {
+		errs = append(errs, "email address is invalid")
+	}
+	u.Role = r.PostFormValue("role")
+	if !rbac.ValidRole(u.Role) {
+		errs = append(errs, "invalid role")
+	}
+	u.Disabled = r.PostFormValue("disabled") == "on"
+	u.MustChangePassword = r.PostFormValue("must_change_password") == "on"
+	u.ClientQuota = -1
+	if v := strings.TrimSpace(r.PostFormValue("client_quota")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 || n > 10000 {
+			errs = append(errs, "quota must be empty (inherit) or 0-10000")
+		}
+		u.ClientQuota = n
+	}
+	all, _ := s.svc.Store.ListGroups(r.Context())
+	for _, id := range r.PostForm["groups"] {
+		if slices.ContainsFunc(all, func(g *store.Group) bool { return g.ID == id }) {
+			groups = append(groups, id)
+		}
+	}
+	return groups, errs
+}
+
+func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	_ = r.ParseForm()
+	u := &store.User{}
+	groups, errs := s.parseUserForm(r, u)
+	password := r.PostFormValue("password")
+	generated := false
+	if password == "" && r.PostFormValue("generate_password") == "on" {
+		password, generated = auth.GeneratePassword(), true
+	}
+	if password != "" {
+		if err := auth.CheckPasswordPolicy(password, u.Username); err != nil {
+			errs = append(errs, err.Error())
+		}
+	} else if len(s.cfg.Auth.Providers) == 0 {
+		errs = append(errs, "password.required")
+	}
+	if len(errs) == 0 {
+		if password != "" {
+			h, err := auth.HashPassword(ctx, password)
+			if err != nil {
+				s.serverError(w, r, err)
+				return
+			}
+			u.PasswordHash = h
+		}
+		err := s.svc.Store.CreateUser(ctx, u)
+		if errors.Is(err, store.ErrConflict) {
+			errs = append(errs, "username already exists")
+		} else if err != nil {
+			s.serverError(w, r, err)
+			return
+		} else if err := s.svc.Store.SetUserGroups(ctx, u.ID, groups); err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+	}
+	if len(errs) > 0 {
+		s.userFormPage(w, r, http.StatusUnprocessableEntity, &userForm{IsNew: true, U: u, GroupIDs: groups}, errs, "")
+		return
+	}
+	s.audit(r, "user.created", u.Username, fmt.Sprintf("role=%s groups=%d", u.Role, len(groups)))
+	f := &userForm{U: u, GroupIDs: groups}
+	if generated {
+		f.NewPassword = password // shown once
+	}
+	s.userFormPage(w, r, http.StatusOK, f, nil, "flash.user_created")
+}
+
+func (s *Server) loadUser(w http.ResponseWriter, r *http.Request) (*store.User, bool) {
+	u, err := s.svc.Store.GetUser(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.notFound(w, r)
+		return nil, false
+	}
+	return u, true
+}
+
+func (s *Server) handleUserEdit(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.loadUser(w, r)
+	if !ok {
+		return
+	}
+	ids, _ := s.svc.Store.UserGroupIDs(r.Context(), u.ID)
+	s.userFormPage(w, r, http.StatusOK, &userForm{U: u, GroupIDs: ids}, nil, "")
+}
+
+// wouldRemoveLastAdmin reports whether changing u to (role, disabled)
+// removes the last active administrator.
+func (s *Server) wouldRemoveLastAdmin(r *http.Request, u *store.User, role string, disabled bool) bool {
+	if u.Role != rbac.RoleAdmin || u.Disabled {
+		return false
+	}
+	if role == rbac.RoleAdmin && !disabled {
+		return false
+	}
+	n, err := s.svc.Store.CountActiveAdmins(r.Context())
+	return err != nil || n <= 1
+}
+
+func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	u, ok := s.loadUser(w, r)
+	if !ok {
+		return
+	}
+	_ = r.ParseForm()
+	before := *u
+	updated := *u
+	groups, errs := s.parseUserForm(r, &updated)
+	if s.wouldRemoveLastAdmin(r, u, updated.Role, updated.Disabled) {
+		errs = append(errs, "user.err_last_admin")
+	}
+	if u.ID == getRC(r).user.ID && (updated.Disabled || updated.Role != u.Role) {
+		errs = append(errs, "user.err_self")
+	}
+	if len(errs) == 0 {
+		err := s.svc.Store.UpdateUser(ctx, &updated)
+		if errors.Is(err, store.ErrConflict) {
+			errs = append(errs, "username already exists")
+		} else if err != nil {
+			s.serverError(w, r, err)
+			return
+		} else if err := s.svc.Store.SetUserGroups(ctx, u.ID, groups); err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+	}
+	if len(errs) > 0 {
+		s.userFormPage(w, r, http.StatusUnprocessableEntity, &userForm{U: &updated, GroupIDs: groups}, errs, "")
+		return
+	}
+	// Privilege changes and disabling end existing sessions.
+	if before.Role != updated.Role || (!before.Disabled && updated.Disabled) {
+		_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, "")
+	}
+	s.audit(r, "user.updated", updated.Username, fmt.Sprintf("role=%s disabled=%t groups=%d", updated.Role, updated.Disabled, len(groups)))
+	redirect(w, r, "/users/"+u.ID+"?flash=flash.user_updated")
+}
+
+func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	u, ok := s.loadUser(w, r)
+	if !ok {
+		return
+	}
+	self := u.ID == getRC(r).user.ID
+	switch r.PostFormValue("action") {
+	case "reset_password":
+		pw := auth.GeneratePassword()
+		h, err := auth.HashPassword(ctx, pw)
+		if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		u.PasswordHash, u.MustChangePassword = h, true
+		if err := s.svc.Store.UpdateUser(ctx, u); err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		_ = s.svc.Store.UnlockUser(ctx, u.ID)
+		if !self {
+			_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, "")
+		}
+		s.audit(r, "user.password_reset", u.Username, "")
+		ids, _ := s.svc.Store.UserGroupIDs(ctx, u.ID)
+		s.userFormPage(w, r, http.StatusOK, &userForm{U: u, GroupIDs: ids, NewPassword: pw}, nil, "flash.password_reset")
+		return
+	case "reset_2fa":
+		_ = s.svc.Store.SetTOTP(ctx, u.ID, "", false)
+		_ = s.svc.Store.ReplaceRecoveryCodes(ctx, u.ID, nil)
+		if !self {
+			_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, "")
+		}
+		s.audit(r, "user.2fa_reset", u.Username, "")
+		redirect(w, r, "/users/"+u.ID+"?flash=flash.2fa_reset")
+	case "unlock":
+		_ = s.svc.Store.UnlockUser(ctx, u.ID)
+		s.audit(r, "user.unlocked", u.Username, "")
+		redirect(w, r, "/users/"+u.ID+"?flash=flash.user_unlocked")
+	case "revoke_sessions":
+		keep := ""
+		if self {
+			keep = getRC(r).session.IDHash
+		}
+		_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, keep)
+		s.audit(r, "user.sessions_revoked", u.Username, "")
+		redirect(w, r, "/users/"+u.ID+"?flash=flash.sessions_revoked")
+	case "unlink_sso":
+		_ = s.svc.Store.UnlinkSSOIdentities(ctx, u.ID)
+		s.audit(r, "user.sso_unlinked", u.Username, "")
+		redirect(w, r, "/users/"+u.ID+"?flash=flash.user_updated")
+	case "delete":
+		if self {
+			redirect(w, r, "/users/"+u.ID+"?flash=flash.err_self")
+			return
+		}
+		if s.wouldRemoveLastAdmin(r, u, "", true) {
+			redirect(w, r, "/users/"+u.ID+"?flash=flash.err_last_admin")
+			return
+		}
+		if err := s.svc.Store.DeleteUser(ctx, u.ID); err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		s.audit(r, "user.deleted", u.Username, "")
+		redirect(w, r, "/users?flash=flash.user_deleted")
+	default:
+		s.errorPage(w, r, http.StatusBadRequest, "error.bad_request")
+	}
+}
+
+// ---- groups ----
+
+func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
+	groups, err := s.svc.Store.ListGroups(r.Context())
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	clients, _ := s.svc.Store.ListClients(r.Context(), store.ClientScope{All: true})
+	counts := map[string]int{}
+	for _, c := range clients {
+		counts[c.GroupID]++
+	}
+	s.render(w, r, http.StatusOK, "groups", &Page{Title: "groups.title", Active: "groups",
+		Data: map[string]any{"Groups": groups, "ClientCounts": counts}})
+}
+
+type groupForm struct {
+	IsNew   bool
+	G       *store.Group
+	Members []string
+	Users   []*store.User
+}
+
+func (s *Server) groupFormPage(w http.ResponseWriter, r *http.Request, status int, f *groupForm, errs []string) {
+	f.Users, _ = s.svc.Store.ListUsers(r.Context())
+	title := "group.edit"
+	if f.IsNew {
+		title = "group.new"
+	}
+	s.render(w, r, status, "group_form", &Page{Title: title, Active: "groups", Data: f, Errors: errs})
+}
+
+func (s *Server) handleGroupNew(w http.ResponseWriter, r *http.Request) {
+	s.groupFormPage(w, r, http.StatusOK, &groupForm{IsNew: true, G: &store.Group{ClientQuota: -1}}, nil)
+}
+
+func (s *Server) parseGroupForm(r *http.Request, g *store.Group) (members []string, errs []string) {
+	_ = r.ParseForm()
+	var ok bool
+	if g.Name, ok = core.CleanText(r.PostFormValue("name"), 128); !ok || g.Name == "" {
+		errs = append(errs, "name is required (max 128 characters)")
+	}
+	if g.Description, ok = core.CleanText(r.PostFormValue("description"), 500); !ok {
+		errs = append(errs, "description is too long")
+	}
+	g.ClientQuota = -1
+	if v := strings.TrimSpace(r.PostFormValue("client_quota")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 || n > 10000 {
+			errs = append(errs, "quota must be empty or 0-10000")
+		}
+		g.ClientQuota = n
+	}
+	users, _ := s.svc.Store.ListUsers(r.Context())
+	for _, id := range r.PostForm["members"] {
+		if slices.ContainsFunc(users, func(u *store.User) bool { return u.ID == id }) {
+			members = append(members, id)
+		}
+	}
+	return members, errs
+}
+
+func (s *Server) setGroupMembers(r *http.Request, groupID string, members []string) error {
+	ctx := r.Context()
+	users, err := s.svc.Store.ListUsers(ctx)
+	if err != nil {
+		return err
+	}
+	for _, u := range users {
+		ids, err := s.svc.Store.UserGroupIDs(ctx, u.ID)
+		if err != nil {
+			return err
+		}
+		has, want := slices.Contains(ids, groupID), slices.Contains(members, u.ID)
+		if has == want {
+			continue
+		}
+		if want {
+			ids = append(ids, groupID)
+		} else {
+			ids = slices.DeleteFunc(ids, func(x string) bool { return x == groupID })
+		}
+		if err := s.svc.Store.SetUserGroups(ctx, u.ID, ids); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleGroupCreate(w http.ResponseWriter, r *http.Request) {
+	g := &store.Group{}
+	members, errs := s.parseGroupForm(r, g)
+	if len(errs) == 0 {
+		if err := s.svc.Store.CreateGroup(r.Context(), g); errors.Is(err, store.ErrConflict) {
+			errs = append(errs, "a group with this name already exists")
+		} else if err != nil {
+			s.serverError(w, r, err)
+			return
+		} else if err := s.setGroupMembers(r, g.ID, members); err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+	}
+	if len(errs) > 0 {
+		s.groupFormPage(w, r, http.StatusUnprocessableEntity, &groupForm{IsNew: true, G: g, Members: members}, errs)
+		return
+	}
+	s.audit(r, "group.created", g.Name, fmt.Sprintf("members=%d", len(members)))
+	redirect(w, r, "/groups?flash=flash.group_saved")
+}
+
+func (s *Server) handleGroupEdit(w http.ResponseWriter, r *http.Request) {
+	g, err := s.svc.Store.GetGroup(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.notFound(w, r)
+		return
+	}
+	members, _ := s.svc.Store.GroupMemberIDs(r.Context(), g.ID)
+	s.groupFormPage(w, r, http.StatusOK, &groupForm{G: g, Members: members}, nil)
+}
+
+func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
+	g, err := s.svc.Store.GetGroup(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.notFound(w, r)
+		return
+	}
+	members, errs := s.parseGroupForm(r, g)
+	if len(errs) == 0 {
+		if err := s.svc.Store.UpdateGroup(r.Context(), g); errors.Is(err, store.ErrConflict) {
+			errs = append(errs, "a group with this name already exists")
+		} else if err != nil {
+			s.serverError(w, r, err)
+			return
+		} else if err := s.setGroupMembers(r, g.ID, members); err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+	}
+	if len(errs) > 0 {
+		s.groupFormPage(w, r, http.StatusUnprocessableEntity, &groupForm{G: g, Members: members}, errs)
+		return
+	}
+	s.audit(r, "group.updated", g.Name, fmt.Sprintf("members=%d quota=%d", len(members), g.ClientQuota))
+	redirect(w, r, "/groups?flash=flash.group_saved")
+}
+
+func (s *Server) handleGroupDelete(w http.ResponseWriter, r *http.Request) {
+	g, err := s.svc.Store.GetGroup(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.notFound(w, r)
+		return
+	}
+	if err := s.svc.Store.DeleteGroup(r.Context(), g.ID); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.audit(r, "group.deleted", g.Name, "")
+	redirect(w, r, "/groups?flash=flash.group_deleted")
+}
+
+// ---- settings ----
+
+type settingsData struct {
+	S               core.Settings
+	ServerKey       string
+	Implementation  string
+	ActiveFirewall  string
+	FirewallErr     string
+	Interface       string
+	Roles           []string
+	ProvidersConfig int
+}
+
+func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request, status int, st core.Settings, errs []string, flash string) {
+	d := settingsData{S: st, Implementation: s.cfg.WireGuard.Implementation, Interface: s.svc.Device.Name(), Roles: rbac.Roles,
+		ProvidersConfig: len(s.cfg.Auth.Providers)}
+	d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
+	var fwErr error
+	d.ActiveFirewall, fwErr = s.svc.Firewall.Status()
+	if fwErr != nil {
+		d.FirewallErr = fwErr.Error()
+	}
+	p := &Page{Title: "settings.title", Active: "settings", Data: d, Errors: errs}
+	if flash != "" {
+		p.Flash, p.FlashKind = flash, "success"
+	}
+	s.render(w, r, status, "settings", p)
+}
+
+func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
+	st, err := s.svc.Settings(r.Context())
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.settingsPage(w, r, http.StatusOK, st, nil, "")
+}
+
+func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
+	st, err := s.svc.Settings(r.Context())
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	_ = r.ParseForm()
+	var errs []string
+	atoi := func(name string, dst *int) {
+		v := strings.TrimSpace(r.PostFormValue(name))
+		if v == "" {
+			*dst = 0
+			return
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			errs = append(errs, name+" must be a number")
+		}
+		*dst = n
+	}
+	st.Endpoint = r.PostFormValue("endpoint")
+	atoi("listen_port", &st.ListenPort)
+	st.Addresses = splitList(r.PostFormValue("addresses"))
+	st.DNS = splitList(r.PostFormValue("dns"))
+	atoi("mtu", &st.MTU)
+	atoi("persistent_keepalive", &st.PersistentKeepalive)
+	st.AllowedIPs = splitList(r.PostFormValue("allowed_ips"))
+	st.FirewallBackend = r.PostFormValue("firewall_backend")
+	st.WANInterface = strings.TrimSpace(r.PostFormValue("wan_interface"))
+	st.NAT = r.PostFormValue("nat") == "on"
+	st.ClientIsolation = r.PostFormValue("client_isolation") == "on"
+	st.OpenListenPort = r.PostFormValue("open_listen_port") == "on"
+	atoi("one_time_link_hours", &st.OneTimeLinkHours)
+	var quota int
+	atoi("default_user_quota", &quota)
+	st.DefaultUserQuota = int64(quota)
+	st.Gravatar = r.PostFormValue("gravatar") == "on"
+	atoi("audit_retention_days", &st.AuditRetentionDays)
+	st.Require2FARoles = nil
+	for _, role := range r.PostForm["require_2fa"] {
+		if rbac.ValidRole(role) {
+			st.Require2FARoles = append(st.Require2FARoles, role)
+		}
+	}
+	if s.cfg.WireGuard.Implementation == "amneziawg" {
+		atoi("awg_jc", &st.Amnezia.Jc)
+		atoi("awg_jmin", &st.Amnezia.Jmin)
+		atoi("awg_jmax", &st.Amnezia.Jmax)
+		atoi("awg_s1", &st.Amnezia.S1)
+		atoi("awg_s2", &st.Amnezia.S2)
+		for i, dst := range []*uint32{&st.Amnezia.H1, &st.Amnezia.H2, &st.Amnezia.H3, &st.Amnezia.H4} {
+			v := strings.TrimSpace(r.PostFormValue(fmt.Sprintf("awg_h%d", i+1)))
+			if v == "" {
+				*dst = 0
+				continue
+			}
+			n, err := strconv.ParseUint(v, 10, 32)
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("H%d must be a 32-bit number", i+1))
+			}
+			*dst = uint32(n)
+		}
+	}
+	if len(errs) == 0 {
+		if err := s.svc.SaveSettings(r.Context(), st); err != nil {
+			errs = append(errs, strings.Split(err.Error(), "\n")...)
+		}
+	}
+	if len(errs) > 0 {
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, errs, "")
+		return
+	}
+	s.audit(r, "settings.updated", "server", fmt.Sprintf("endpoint=%s port=%d firewall=%s nat=%t isolation=%t",
+		st.Endpoint, st.ListenPort, st.FirewallBackend, st.NAT, st.ClientIsolation))
+	redirect(w, r, "/settings?flash=flash.settings_saved")
+}
+
+func (s *Server) handleAmneziaRandomize(w http.ResponseWriter, r *http.Request) {
+	st, err := s.svc.Settings(r.Context())
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	rnd := func(lo, hi int) int {
+		b := secure.RandomBytes(4)
+		v := int(uint32(b[0])<<24|uint32(b[1])<<16|uint32(b[2])<<8|uint32(b[3])) & 0x7fffffff
+		return lo + v%(hi-lo+1)
+	}
+	a := wg.Amnezia{Jc: rnd(3, 10), Jmin: 50, Jmax: 1000, S1: rnd(15, 150)}
+	for {
+		a.S2 = rnd(15, 150)
+		if a.S1+56 != a.S2 {
+			break
+		}
+	}
+	seen := map[uint32]bool{}
+	for _, h := range []*uint32{&a.H1, &a.H2, &a.H3, &a.H4} {
+		for {
+			v := uint32(rnd(5, 2147483647))
+			if !seen[v] {
+				seen[v], *h = true, v
+				break
+			}
+		}
+	}
+	st.Amnezia = a
+	s.settingsPage(w, r, http.StatusOK, st, nil, "flash.amnezia_generated")
+}
+
+// ---- audit ----
+
+func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if len(q) > 100 {
+		q = q[:100]
+	}
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	page = max(page, 1)
+	const per = 50
+	entries, total, err := s.svc.Store.ListAudit(r.Context(), q, per, (page-1)*per)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	pages := max(1, (total+per-1)/per)
+	s.render(w, r, http.StatusOK, "audit", &Page{Title: "audit.title", Active: "audit", Data: map[string]any{
+		"Entries": entries, "Q": q, "Page": page, "Pages": pages, "Total": total,
+	}})
+}

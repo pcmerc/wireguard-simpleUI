@@ -1,0 +1,83 @@
+{{define "layout"}}<!DOCTYPE html>
+<html lang="{{.Lang}}" dir="{{.Dir}}" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<meta name="csrf-token" content="{{.CSRF}}">
+<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"selfRequestsOnly":true,"historyCacheSize":0}'>
+<title>{{.T .Title}} · wireguard-simpleUI</title>
+<link rel="icon" href="/static/img/logo.svg?v={{.Ver}}" type="image/svg+xml">
+<link rel="stylesheet" href="/static/css/app.css?v={{.Ver}}">
+<script src="/static/js/theme.js?v={{.Ver}}"></script>
+<script src="/static/vendor/htmx.min.js?v={{.Ver}}" defer></script>
+<script src="/static/js/app.js?v={{.Ver}}" defer></script>
+</head>
+<body>
+{{if .User}}
+<div class="shell">
+  <aside class="sidebar" id="sidebar">
+    <a class="brand" href="/"><img src="/static/img/logo.svg?v={{.Ver}}" alt="" width="28" height="28"><span>wireguard-<b>simpleUI</b></span></a>
+    <nav class="nav">
+      {{if .Can "clients:view"}}
+      <a href="/" class="{{if .ActiveIs "dashboard"}}active{{end}}"><span class="ico ico-home"></span>{{.T "nav.dashboard"}}</a>
+      <a href="/clients" class="{{if .ActiveIs "clients"}}active{{end}}"><span class="ico ico-devices"></span>{{.T "nav.clients"}}</a>
+      {{end}}
+      {{if .Can "users:manage"}}
+      <div class="nav-section">{{.T "nav.administration"}}</div>
+      <a href="/users" class="{{if .ActiveIs "users"}}active{{end}}"><span class="ico ico-users"></span>{{.T "nav.users"}}</a>
+      {{end}}
+      {{if .Can "groups:manage"}}
+      <a href="/groups" class="{{if .ActiveIs "groups"}}active{{end}}"><span class="ico ico-groups"></span>{{.T "nav.groups"}}</a>
+      {{end}}
+      {{if .Can "settings:manage"}}
+      <a href="/settings" class="{{if .ActiveIs "settings"}}active{{end}}"><span class="ico ico-settings"></span>{{.T "nav.settings"}}</a>
+      {{end}}
+      {{if .Can "audit:view"}}
+      <a href="/audit" class="{{if .ActiveIs "audit"}}active{{end}}"><span class="ico ico-audit"></span>{{.T "nav.audit"}}</a>
+      {{end}}
+    </nav>
+    <div class="sidebar-foot">
+      <a href="/profile" class="me {{if .ActiveIs "profile"}}active{{end}}">
+        {{template "avatar" (av $ .User.Email .User.Name)}}
+        <span class="me-text"><b>{{.User.Name}}</b><small>{{.T (printf "role.%s" .User.Role)}}</small></span>
+      </a>
+      <div class="foot-actions">
+        <button type="button" class="icon-btn" data-theme-toggle title="{{.T "theme.toggle"}}" aria-label="{{.T "theme.toggle"}}"><span class="ico ico-theme"></span></button>
+        <form method="post" action="/logout">
+          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+          <button type="submit" class="icon-btn" title="{{.T "nav.logout"}}" aria-label="{{.T "nav.logout"}}"><span class="ico ico-logout"></span></button>
+        </form>
+      </div>
+    </div>
+  </aside>
+  <div class="main">
+    <header class="topbar">
+      <button type="button" class="icon-btn menu-btn" data-sidebar-toggle aria-label="{{.T "nav.menu"}}"><span class="ico ico-menu"></span></button>
+      <h1>{{.T .Title}}</h1>
+    </header>
+    <main class="content">
+      {{template "flash" .}}
+      {{template "content" .}}
+    </main>
+    <footer class="footer">wireguard-simpleUI {{.AppVersion}}</footer>
+  </div>
+</div>
+{{else}}
+<div class="auth-shell">
+  <div class="auth-card">
+    <div class="auth-brand"><img src="/static/img/logo.svg?v={{.Ver}}" alt="" width="40" height="40"><span>wireguard-<b>simpleUI</b></span></div>
+    {{template "flash" .}}
+    {{template "content" .}}
+  </div>
+  <div class="auth-foot">
+    <button type="button" class="icon-btn" data-theme-toggle title="{{.T "theme.toggle"}}" aria-label="{{.T "theme.toggle"}}"><span class="ico ico-theme"></span></button>
+    <nav class="lang-list" aria-label="{{.T "profile.language"}}">
+      {{range .Languages}}<a href="/lang?l={{.Code}}&amp;next={{$.Path}}" class="{{if eq .Code $.Lang}}active{{end}}" lang="{{.Code}}">{{.Name}}</a>{{end}}
+    </nav>
+  </div>
+</div>
+{{end}}
+</body>
+</html>{{end}}

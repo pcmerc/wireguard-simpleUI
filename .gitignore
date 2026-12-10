@@ -1,0 +1,24 @@
+# Build output
+/bin/
+/dist/
+/wireguard-simpleui
+*.exe
+*.test
+*.out
+coverage.*
+
+# Local runtime data and secrets
+/data/
+/dev-data/
+*.key
+*.pem
+.env
+.env.*
+!.env.example
+config.yaml
+!config.example.yaml
+
+# Editors / OS
+.idea/
+.DS_Store
+*.swp

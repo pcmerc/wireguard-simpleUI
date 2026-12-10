@@ -1,0 +1,77 @@
+{{define "content"}}
+{{$d := .Data}}{{$s := $d.S}}
+<form method="post" action="/settings" class="form form-wide">
+  {{template "csrf" .}}
+  <section class="card">
+    <h2>{{.T "settings.server"}}</h2>
+    <dl class="kv">
+      <dt>{{.T "dashboard.interface"}}</dt><dd><code>{{$d.Interface}}</code> <span class="badge badge-muted">{{$d.Implementation}}</span></dd>
+      <dt>{{.T "settings.public_key"}}</dt><dd><code class="break">{{$d.ServerKey}}</code></dd>
+    </dl>
+    <div class="grid-2">
+      <label class="field"><span>{{.T "settings.endpoint"}} *</span><input type="text" name="endpoint" value="{{$s.Endpoint}}" placeholder="vpn.example.com" maxlength="255"><small>{{.T "settings.endpoint_hint"}}</small></label>
+      <label class="field"><span>{{.T "settings.listen_port"}}</span><input type="number" name="listen_port" value="{{$s.ListenPort}}" min="1" max="65535" required></label>
+      <label class="field"><span>{{.T "settings.addresses"}}</span><input type="text" name="addresses" value="{{join $s.Addresses ", "}}" class="mono" required><small>{{.T "settings.addresses_hint"}}</small></label>
+      <label class="field"><span>{{.T "client.allowed_ips"}}</span><input type="text" name="allowed_ips" value="{{join $s.AllowedIPs ", "}}" class="mono"><small>{{.T "settings.allowed_ips_hint"}}</small></label>
+      <label class="field"><span>{{.T "settings.dns"}}</span><input type="text" name="dns" value="{{join $s.DNS ", "}}" class="mono"></label>
+      <div class="grid-2 tight">
+        <label class="field"><span>{{.T "settings.mtu"}}</span><input type="number" name="mtu" value="{{if $s.MTU}}{{$s.MTU}}{{end}}" min="1280" max="9000" placeholder="auto"></label>
+        <label class="field"><span>{{.T "settings.keepalive"}}</span><input type="number" name="persistent_keepalive" value="{{$s.PersistentKeepalive}}" min="0" max="65535"></label>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>{{.T "settings.firewall"}}</h2>
+    {{if $d.FirewallErr}}<div class="alert alert-error"><code>{{$d.FirewallErr}}</code></div>{{end}}
+    <div class="grid-2">
+      <label class="field"><span>{{.T "settings.firewall_backend"}}</span>
+        <select name="firewall_backend">
+          {{range $b := (list "auto" "nftables" "iptables" "none")}}<option value="{{$b}}" {{if eq $b $s.FirewallBackend}}selected{{end}}>{{$.T (printf "firewall.%s" $b)}}</option>{{end}}
+        </select>
+        <small>{{.T "settings.firewall_active"}} <b>{{if $d.ActiveFirewall}}{{$d.ActiveFirewall}}{{else}}—{{end}}</b></small></label>
+      <label class="field"><span>{{.T "settings.wan_interface"}}</span><input type="text" name="wan_interface" value="{{$s.WANInterface}}" maxlength="15" placeholder="eth0" class="mono"><small>{{.T "settings.wan_hint"}}</small></label>
+    </div>
+    <label class="check"><input type="checkbox" name="nat" {{if $s.NAT}}checked{{end}}> {{.T "settings.nat"}}</label>
+    <label class="check"><input type="checkbox" name="client_isolation" {{if $s.ClientIsolation}}checked{{end}}> {{.T "settings.isolation"}}</label>
+    <label class="check"><input type="checkbox" name="open_listen_port" {{if $s.OpenListenPort}}checked{{end}}> {{.T "settings.open_port"}}</label>
+  </section>
+
+  {{if eq $d.Implementation "amneziawg"}}
+  <section class="card">
+    <div class="card-head"><h2>AmneziaWG <span class="badge badge-warn">{{.T "settings.experimental"}}</span></h2>
+      <button type="submit" class="btn btn-sm" formaction="/settings/amnezia/randomize" formnovalidate>{{.T "settings.amnezia_random"}}</button></div>
+    <p class="hint">{{.T "settings.amnezia_hint"}}</p>
+    <div class="grid-5">
+      <label class="field"><span>Jc</span><input type="number" name="awg_jc" value="{{$s.Amnezia.Jc}}" min="0" max="128"></label>
+      <label class="field"><span>Jmin</span><input type="number" name="awg_jmin" value="{{$s.Amnezia.Jmin}}" min="0" max="1280"></label>
+      <label class="field"><span>Jmax</span><input type="number" name="awg_jmax" value="{{$s.Amnezia.Jmax}}" min="0" max="1280"></label>
+      <label class="field"><span>S1</span><input type="number" name="awg_s1" value="{{$s.Amnezia.S1}}" min="0" max="1132"></label>
+      <label class="field"><span>S2</span><input type="number" name="awg_s2" value="{{$s.Amnezia.S2}}" min="0" max="1188"></label>
+      <label class="field"><span>H1</span><input type="number" name="awg_h1" value="{{$s.Amnezia.H1}}" min="0"></label>
+      <label class="field"><span>H2</span><input type="number" name="awg_h2" value="{{$s.Amnezia.H2}}" min="0"></label>
+      <label class="field"><span>H3</span><input type="number" name="awg_h3" value="{{$s.Amnezia.H3}}" min="0"></label>
+      <label class="field"><span>H4</span><input type="number" name="awg_h4" value="{{$s.Amnezia.H4}}" min="0"></label>
+    </div>
+  </section>
+  {{end}}
+
+  <section class="card">
+    <h2>{{.T "settings.security"}}</h2>
+    <fieldset class="field"><legend>{{.T "settings.require_2fa"}}</legend>
+      <div class="check-row">{{range $d.Roles}}<label class="check"><input type="checkbox" name="require_2fa" value="{{.}}" {{if contains $s.Require2FARoles .}}checked{{end}}> {{$.T (printf "role.%s" .)}}</label>{{end}}</div>
+    </fieldset>
+    <div class="grid-3">
+      <label class="field"><span>{{.T "settings.otl_hours"}}</span><input type="number" name="one_time_link_hours" value="{{$s.OneTimeLinkHours}}" min="1" max="720"></label>
+      <label class="field"><span>{{.T "settings.default_quota"}}</span><input type="number" name="default_user_quota" value="{{$s.DefaultUserQuota}}" min="-1" max="10000"><small>{{.T "settings.default_quota_hint"}}</small></label>
+      <label class="field"><span>{{.T "settings.audit_retention"}}</span><input type="number" name="audit_retention_days" value="{{$s.AuditRetentionDays}}" min="1" max="3650"></label>
+    </div>
+    <label class="check"><input type="checkbox" name="gravatar" {{if $s.Gravatar}}checked{{end}}> {{.T "settings.gravatar"}}</label>
+    <p class="hint">{{.T "settings.sso_hint" $d.ProvidersConfig}}</p>
+  </section>
+
+  <div class="form-actions">
+    <button type="submit" class="btn btn-primary">{{.T "action.save"}}</button>
+  </div>
+</form>
+{{end}}

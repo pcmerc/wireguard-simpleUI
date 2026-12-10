@@ -1,0 +1,74 @@
+{{define "content"}}
+{{$f := .Data}}{{$u := $f.U}}
+{{if $f.NewPassword}}
+<div class="alert alert-success">
+  <p><b>{{.T "user.password_once"}}</b></p>
+  <div class="copy-row"><input type="text" readonly value="{{$f.NewPassword}}" id="new-pw" class="mono"><button type="button" class="btn btn-sm" data-copy-target="#new-pw">{{.T "action.copy"}}</button></div>
+</div>
+{{end}}
+<form method="post" action="{{if $f.IsNew}}/users{{else}}/users/{{$u.ID}}{{end}}" class="form form-wide" autocomplete="off">
+  {{template "csrf" .}}
+  <section class="card">
+    <h2>{{.T "user.account"}}</h2>
+    <div class="grid-2">
+      <label class="field"><span>{{.T "user.username"}} *</span><input type="text" name="username" value="{{$u.Username}}" required maxlength="64" autocapitalize="none" spellcheck="false"></label>
+      <label class="field"><span>{{.T "user.display_name"}}</span><input type="text" name="display_name" value="{{$u.DisplayName}}" maxlength="128"></label>
+      <label class="field"><span>{{.T "client.email"}}</span><input type="email" name="email" value="{{$u.Email}}" maxlength="254"><small>{{.T "user.email_hint"}}</small></label>
+      <label class="field"><span>{{.T "user.role"}}</span>
+        <select name="role" {{if $f.Self}}disabled{{end}}>
+          {{range roles}}<option value="{{.}}" {{if eq . $u.Role}}selected{{end}}>{{$.T (printf "role.%s" .)}} — {{$.T (printf "role.%s_desc" .)}}</option>{{end}}
+        </select>
+        {{if $f.Self}}<input type="hidden" name="role" value="{{$u.Role}}"><small>{{.T "user.self_role"}}</small>{{end}}
+      </label>
+    </div>
+    <fieldset class="field"><legend>{{.T "user.groups"}}</legend>
+      {{if $f.Groups}}<div class="check-grid">{{range $f.Groups}}<label class="check"><input type="checkbox" name="groups" value="{{.ID}}" {{if contains $f.GroupIDs .ID}}checked{{end}}> {{.Name}}</label>{{end}}</div>
+      {{else}}<p class="hint">{{.T "groups.empty"}} <a href="/groups/new">{{.T "group.new"}}</a></p>{{end}}
+      <small>{{.T "user.groups_hint"}}</small></fieldset>
+    <div class="grid-2">
+      <label class="field"><span>{{.T "user.quota"}}</span><input type="number" name="client_quota" min="0" max="10000" value="{{if ge $u.ClientQuota 0}}{{$u.ClientQuota}}{{end}}" placeholder="{{.T "user.quota_inherit"}}"><small>{{.T "user.quota_hint"}}</small></label>
+    </div>
+    <label class="check"><input type="checkbox" name="must_change_password" {{if $u.MustChangePassword}}checked{{end}}> {{.T "user.must_change"}}</label>
+    <label class="check"><input type="checkbox" name="disabled" {{if $u.Disabled}}checked{{end}} {{if $f.Self}}disabled{{end}}> {{.T "user.disabled"}}</label>
+  </section>
+  {{if $f.IsNew}}
+  <section class="card">
+    <h2>{{.T "login.password"}}</h2>
+    <label class="field"><span>{{.T "user.initial_password"}}</span><input type="password" name="password" autocomplete="new-password" maxlength="256"><small>{{.T "password.policy"}}</small></label>
+    <label class="check"><input type="checkbox" name="generate_password"> {{.T "user.generate_password"}}</label>
+  </section>
+  {{end}}
+  <div class="form-actions">
+    <a class="btn" href="/users">{{.T "action.cancel"}}</a>
+    <button type="submit" class="btn btn-primary">{{if $f.IsNew}}{{.T "user.create"}}{{else}}{{.T "action.save"}}{{end}}</button>
+  </div>
+</form>
+
+{{if not $f.IsNew}}
+<section class="card">
+  <h2>{{.T "user.security"}}</h2>
+  <dl class="kv">
+    <dt>{{.T "user.last_login"}}</dt><dd>{{.AgoUnix $u.LastLoginAt}}</dd>
+    <dt>2FA</dt><dd>{{if $u.TOTPEnabled}}<span class="badge badge-ok">{{.T "status.enabled"}}</span> {{.T "user.recovery_left" $f.Recovery}}{{else}}<span class="badge badge-idle">{{.T "user.no_2fa"}}</span>{{end}}</dd>
+    <dt>{{.T "user.password_set"}}</dt><dd>{{if $u.PasswordHash}}{{.T "common.yes"}}{{else}}{{.T "common.no"}} ({{.T "user.sso_only"}}){{end}}</dd>
+    <dt>SSO</dt><dd>{{range $f.SSO}}<span class="tag">{{.Provider}}: {{.Email}}</span>{{else}}—{{end}}</dd>
+    {{if $f.Locked}}<dt>{{.T "user.locked"}}</dt><dd class="text-warn">{{.T "user.locked_until"}} <time datetime="{{.ISO $u.LockedUntil}}" data-local>{{.When $u.LockedUntil}}</time></dd>{{end}}
+  </dl>
+  <div class="btn-row">
+    <form method="post" action="/users/{{$u.ID}}/action" data-confirm="{{.T "user.reset_password_confirm"}}">{{template "csrf" .}}<input type="hidden" name="action" value="reset_password"><button class="btn btn-sm" type="submit">{{.T "user.reset_password"}}</button></form>
+    {{if $u.TOTPEnabled}}<form method="post" action="/users/{{$u.ID}}/action" data-confirm="{{.T "user.reset_2fa_confirm"}}">{{template "csrf" .}}<input type="hidden" name="action" value="reset_2fa"><button class="btn btn-sm" type="submit">{{.T "user.reset_2fa"}}</button></form>{{end}}
+    {{if $f.Locked}}<form method="post" action="/users/{{$u.ID}}/action">{{template "csrf" .}}<input type="hidden" name="action" value="unlock"><button class="btn btn-sm" type="submit">{{.T "user.unlock"}}</button></form>{{end}}
+    <form method="post" action="/users/{{$u.ID}}/action">{{template "csrf" .}}<input type="hidden" name="action" value="revoke_sessions"><button class="btn btn-sm" type="submit">{{.T "user.revoke_sessions"}}</button></form>
+    {{if $f.SSO}}<form method="post" action="/users/{{$u.ID}}/action" data-confirm="{{.T "user.unlink_confirm"}}">{{template "csrf" .}}<input type="hidden" name="action" value="unlink_sso"><button class="btn btn-sm" type="submit">{{.T "user.unlink_sso"}}</button></form>{{end}}
+  </div>
+</section>
+{{if not $f.Self}}
+<section class="card card-danger">
+  <div class="card-head">
+    <div><h3>{{.T "user.delete"}}</h3><p class="hint">{{.T "user.delete_hint"}}</p></div>
+    <form method="post" action="/users/{{$u.ID}}/action" data-confirm="{{.T "user.delete_confirm" $u.Username}}">{{template "csrf" .}}<input type="hidden" name="action" value="delete"><button class="btn btn-danger" type="submit">{{.T "action.delete"}}</button></form>
+  </div>
+</section>
+{{end}}
+{{end}}
+{{end}}

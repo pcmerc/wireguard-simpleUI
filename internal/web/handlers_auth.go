@@ -1,0 +1,424 @@
+package web
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/auth"
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+)
+
+type loginData struct {
+	Username   string
+	Next       string
+	LocalLogin bool
+	Providers  []*auth.Provider
+}
+
+func (s *Server) loginPage(w http.ResponseWriter, r *http.Request, status int, username, errKey string) {
+	p := &Page{Title: "login.title", Data: loginData{
+		Username: username, Next: safeNext(r.FormValue("next")), LocalLogin: s.cfg.Auth.LocalLogin, Providers: s.provList,
+	}}
+	if errKey != "" {
+		p.Errors = []string{errKey}
+	}
+	s.render(w, r, status, "login", p)
+}
+
+func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
+	rc := getRC(r)
+	if rc.user != nil && rc.session != nil && !rc.session.MFAPending {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	errKey := ""
+	if e := r.URL.Query().Get("error"); strings.HasPrefix(e, "login.err_") {
+		errKey = e
+	}
+	s.loginPage(w, r, http.StatusOK, "", errKey)
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rc := getRC(r)
+	if !s.cfg.Auth.LocalLogin {
+		s.forbidden(w, r)
+		return
+	}
+	username := core.NormalizeUsername(r.PostFormValue("username"))
+	password := r.PostFormValue("password")
+	if len(username) > 128 {
+		username = username[:128]
+	}
+	if !s.loginIP.Allow(rc.ip) || !s.loginUser.Allow(username) {
+		s.audit(r, "login.rate_limited", username, "")
+		s.loginPage(w, r, http.StatusTooManyRequests, username, "login.err_rate_limited")
+		return
+	}
+	u, err := s.svc.Store.GetUserByUsername(ctx, username)
+	if err != nil {
+		auth.VerifyDummy(ctx, password)
+		s.audit(r, "login.failed", username, "unknown user")
+		s.loginPage(w, r, http.StatusUnauthorized, username, "login.err_invalid")
+		return
+	}
+	ok := auth.VerifyPassword(ctx, u.PasswordHash, password)
+	locked := u.LockedUntil > time.Now().Unix()
+	if !ok || locked || u.Disabled {
+		reason := "bad password"
+		switch {
+		case locked:
+			reason = "account locked"
+		case u.Disabled && ok:
+			reason = "account disabled"
+		}
+		if !ok && !locked {
+			failures := u.FailedLogins + 1
+			until := int64(0)
+			if d := auth.LockoutDuration(failures, int64(s.cfg.Auth.LockoutThreshold)); d > 0 {
+				until = time.Now().Add(d).Unix()
+				reason += fmt.Sprintf("; locked for %s", d)
+			}
+			_ = s.svc.Store.RecordLoginFailure(ctx, u.ID, until)
+		}
+		s.audit(r, "login.failed", username, reason)
+		// One generic message: never reveal whether the user exists, is
+		// disabled or locked.
+		s.loginPage(w, r, http.StatusUnauthorized, username, "login.err_invalid")
+		return
+	}
+	_ = s.svc.Store.RecordLoginSuccess(ctx, u.ID)
+	if err := s.startSession(w, r, u, u.TOTPEnabled); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	next := safeNext(r.PostFormValue("next"))
+	if u.TOTPEnabled {
+		s.audit(r, "login.password_ok", username, "awaiting second factor")
+		http.Redirect(w, r, "/login/2fa?next="+urlQueryEscape(next), http.StatusSeeOther)
+		return
+	}
+	s.audit(r, "login.success", username, "password")
+	http.Redirect(w, r, next, http.StatusSeeOther)
+}
+
+func (s *Server) handleMFAPage(w http.ResponseWriter, r *http.Request) {
+	rc := getRC(r)
+	if rc.session == nil || !rc.session.MFAPending {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	s.render(w, r, http.StatusOK, "login_2fa", &Page{Title: "mfa.title", Data: map[string]any{"Next": safeNext(r.FormValue("next"))}})
+}
+
+func (s *Server) handleMFA(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rc := getRC(r)
+	if rc.session == nil || !rc.session.MFAPending {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	u := rc.user
+	fail := func(status int, key string) {
+		s.render(w, r, status, "login_2fa", &Page{Title: "mfa.title", Errors: []string{key},
+			Data: map[string]any{"Next": safeNext(r.PostFormValue("next"))}})
+	}
+	if !s.mfa.Allow(rc.session.IDHash) || !s.mfa.Allow("ip:"+rc.ip) {
+		// Too many attempts: kill the half-authenticated session.
+		_ = s.svc.Store.DeleteSession(ctx, rc.session.IDHash)
+		s.clearSessionCookie(w)
+		s.audit(r, "login.mfa_rate_limited", u.Username, "")
+		http.Redirect(w, r, "/login?error=login.err_rate_limited", http.StatusSeeOther)
+		return
+	}
+	code := strings.TrimSpace(r.PostFormValue("code"))
+	verified, method := false, ""
+	if len(strings.ReplaceAll(code, " ", "")) == 6 {
+		secret, err := s.svc.Box.OpenString(u.TOTPSecret, "user:"+u.ID+":totp")
+		if err == nil {
+			if step, ok := auth.ValidateTOTP(secret, code, time.Now()); ok {
+				// Reject replays of an already used code.
+				verified, _ = s.svc.Store.AdvanceTOTPStep(ctx, u.ID, step)
+				method = "totp"
+			}
+		}
+	} else if code != "" {
+		verified, _ = s.svc.Store.UseRecoveryCode(ctx, u.ID, auth.HashRecoveryCode(s.svc.Box, u.ID, code))
+		method = "recovery code"
+	}
+	if !verified {
+		s.audit(r, "login.mfa_failed", u.Username, "")
+		fail(http.StatusUnauthorized, "mfa.err_invalid")
+		return
+	}
+	if err := s.startSession(w, r, u, false); err != nil { // rotate session id
+		s.serverError(w, r, err)
+		return
+	}
+	s.audit(r, "login.success", u.Username, "second factor: "+method)
+	http.Redirect(w, r, safeNext(r.PostFormValue("next")), http.StatusSeeOther)
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	rc := getRC(r)
+	if rc.session != nil {
+		_ = s.svc.Store.DeleteSession(r.Context(), rc.session.IDHash)
+		if rc.user != nil {
+			s.audit(r, "logout", rc.user.Username, "")
+		}
+	}
+	s.clearSessionCookie(w)
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+func (s *Server) handleLang(w http.ResponseWriter, r *http.Request) {
+	l := r.URL.Query().Get("l")
+	if s.i18n.Has(l) {
+		http.SetCookie(w, &http.Cookie{Name: "wgsui_lang", Value: l, Path: "/", MaxAge: 365 * 86400,
+			HttpOnly: true, Secure: s.cfg.SecureCookies(), SameSite: http.SameSiteLaxMode})
+	}
+	http.Redirect(w, r, safeNext(r.URL.Query().Get("next")), http.StatusSeeOther)
+}
+
+// ---- SSO ----
+
+type ssoCookie struct {
+	auth.LoginState
+	Next string `json:"x"`
+}
+
+const ssoAAD = "sso:state"
+
+func (s *Server) handleSSOStart(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.providers[r.PathValue("provider")]
+	if !ok {
+		s.notFound(w, r)
+		return
+	}
+	if !s.loginIP.Allow(getRC(r).ip) {
+		http.Redirect(w, r, "/login?error=login.err_rate_limited", http.StatusSeeOther)
+		return
+	}
+	u, st, err := p.AuthURL(r.Context())
+	if err != nil {
+		s.log.Error("SSO start failed", "provider", p.Cfg.ID, "err", err)
+		http.Redirect(w, r, "/login?error=login.err_sso", http.StatusSeeOther)
+		return
+	}
+	raw, _ := json.Marshal(ssoCookie{LoginState: *st, Next: safeNext(r.URL.Query().Get("next"))})
+	sealed, err := s.svc.Box.Seal(raw, ssoAAD)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: s.cookieName("wgsui_sso"), Value: sealed, Path: "/", MaxAge: int(auth.StateTTL.Seconds()),
+		HttpOnly: true, Secure: s.cfg.SecureCookies(), SameSite: http.SameSiteLaxMode,
+	})
+	http.Redirect(w, r, u, http.StatusFound)
+}
+
+func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	p, ok := s.providers[r.PathValue("provider")]
+	if !ok {
+		s.notFound(w, r)
+		return
+	}
+	fail := func(reason string, err error) {
+		s.log.Warn("SSO login rejected", "provider", p.Cfg.ID, "reason", reason, "err", err)
+		s.audit(r, "login.sso_failed", p.Cfg.ID, reason)
+		http.Redirect(w, r, "/login?error=login.err_sso", http.StatusSeeOther)
+	}
+	c, err := r.Cookie(s.cookieName("wgsui_sso"))
+	// The state cookie is single use.
+	http.SetCookie(w, &http.Cookie{Name: s.cookieName("wgsui_sso"), Value: "", Path: "/", MaxAge: -1,
+		HttpOnly: true, Secure: s.cfg.SecureCookies(), SameSite: http.SameSiteLaxMode})
+	if err != nil {
+		fail("missing state cookie", err)
+		return
+	}
+	raw, err := s.svc.Box.Open(c.Value, ssoAAD)
+	if err != nil {
+		fail("invalid state cookie", err)
+		return
+	}
+	var st ssoCookie
+	if err := json.Unmarshal(raw, &st); err != nil {
+		fail("invalid state cookie", err)
+		return
+	}
+	if e := r.URL.Query().Get("error"); e != "" {
+		fail("provider returned an error", errors.New(truncateStr(e, 100)))
+		return
+	}
+	id, err := p.Exchange(ctx, &st.LoginState, r.URL.Query().Get("state"), r.URL.Query().Get("code"))
+	if err != nil {
+		fail("exchange failed", err)
+		return
+	}
+	decision := p.Authorize(id)
+	if !decision.Allowed {
+		fail("identity not on allowlist: "+id.Email, nil)
+		return
+	}
+	u, err := s.resolveSSOUser(r, p, id, decision)
+	if err != nil {
+		fail(err.Error(), nil)
+		return
+	}
+	if u.Disabled {
+		fail("account disabled: "+u.Username, nil)
+		return
+	}
+	_ = s.svc.Store.RecordLoginSuccess(ctx, u.ID)
+	if err := s.startSession(w, r, u, u.TOTPEnabled); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	if u.TOTPEnabled {
+		http.Redirect(w, r, "/login/2fa?next="+urlQueryEscape(st.Next), http.StatusSeeOther)
+		return
+	}
+	s.audit(r, "login.success", u.Username, "sso: "+p.Cfg.ID)
+	http.Redirect(w, r, safeNext(st.Next), http.StatusSeeOther)
+}
+
+// resolveSSOUser finds, links or provisions the account for an identity.
+func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Identity, d auth.Decision) (*store.User, error) {
+	ctx := r.Context()
+	var u *store.User
+	if link, err := s.svc.Store.GetSSOIdentity(ctx, p.Cfg.ID, id.Subject); err == nil {
+		if u, err = s.svc.Store.GetUser(ctx, link.UserID); err != nil {
+			return nil, errors.New("linked account no longer exists")
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	created := false
+	if u == nil {
+		// Link a pre-created account with the same verified email address.
+		matches, err := s.svc.Store.FindUsersByEmail(ctx, id.Email)
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case len(matches) == 1:
+			u = matches[0]
+		case len(matches) > 1:
+			return nil, errors.New("several accounts share this email address")
+		case p.Cfg.AutoCreate:
+			if !rbac.ValidRole(d.Role) {
+				d.Role = rbac.RoleUser
+			}
+			username, err := s.uniqueUsername(r, id)
+			if err != nil {
+				return nil, err
+			}
+			name, _ := core.CleanText(id.Name, 128)
+			u = &store.User{Username: username, Email: id.Email, DisplayName: name, Role: d.Role, ClientQuota: -1}
+			if err := s.svc.Store.CreateUser(ctx, u); err != nil {
+				return nil, err
+			}
+			created = true
+			s.audit(r, "user.provisioned", username, fmt.Sprintf("sso %s, role %s", p.Cfg.ID, d.Role))
+		default:
+			return nil, errors.New("no account for " + id.Email + " and auto_create is disabled")
+		}
+		if err := s.svc.Store.LinkSSOIdentity(ctx, &store.SSOIdentity{Provider: p.Cfg.ID, Subject: id.Subject, UserID: u.ID, Email: id.Email}); err != nil {
+			return nil, err
+		}
+	}
+	if created || p.Cfg.SyncOnLogin {
+		if err := s.applySSOMappings(r, u, d, created, len(p.Cfg.GroupMappings) > 0); err != nil {
+			return nil, err
+		}
+	}
+	return u, nil
+}
+
+// applySSOMappings applies the role and group claim mappings. Group
+// memberships are replaced only when the provider defines group mappings, so
+// manually assigned groups are otherwise preserved.
+func (s *Server) applySSOMappings(r *http.Request, u *store.User, d auth.Decision, created, hasGroupMappings bool) error {
+	ctx := r.Context()
+	if !created && rbac.ValidRole(d.Role) && d.Role != u.Role {
+		if u.Role == rbac.RoleAdmin {
+			if n, err := s.svc.Store.CountActiveAdmins(ctx); err == nil && n <= 1 {
+				s.log.Warn("SSO role sync would remove the last administrator; skipped", "user", u.Username)
+				d.Role = u.Role
+			}
+		}
+		if d.Role != u.Role {
+			s.audit(r, "user.role_synced", u.Username, u.Role+" -> "+d.Role)
+			u.Role = d.Role
+			if err := s.svc.Store.UpdateUser(ctx, u); err != nil {
+				return err
+			}
+		}
+	}
+	var ids []string
+	for _, name := range d.GroupNames {
+		name, ok := core.CleanText(name, 128)
+		if !ok || name == "" {
+			continue
+		}
+		g, err := s.svc.Store.GetGroupByName(ctx, name)
+		if errors.Is(err, store.ErrNotFound) {
+			g = &store.Group{Name: name, ClientQuota: -1, Description: "Created from SSO group mapping"}
+			if err = s.svc.Store.CreateGroup(ctx, g); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+		ids = append(ids, g.ID)
+	}
+	if hasGroupMappings {
+		return s.svc.Store.SetUserGroups(ctx, u.ID, ids)
+	}
+	return nil
+}
+
+func (s *Server) uniqueUsername(r *http.Request, id *auth.Identity) (string, error) {
+	base := strings.ToLower(id.Username)
+	if base == "" {
+		base, _, _ = strings.Cut(id.Email, "@")
+	}
+	var b strings.Builder
+	for _, c := range base {
+		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-' {
+			b.WriteRune(c)
+		}
+	}
+	base = strings.TrimLeft(b.String(), "._-")
+	if len(base) < 2 {
+		base = "user"
+	}
+	if len(base) > 48 {
+		base = base[:48]
+	}
+	for i := 0; i < 1000; i++ {
+		cand := base
+		if i > 0 {
+			cand = fmt.Sprintf("%s%d", base, i+1)
+		}
+		if _, err := s.svc.Store.GetUserByUsername(r.Context(), cand); errors.Is(err, store.ErrNotFound) {
+			return cand, nil
+		}
+	}
+	return "", errors.New("could not allocate a username")
+}
+
+func truncateStr(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}

@@ -1,0 +1,163 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+)
+
+// migrations are applied in order. Each entry is a list of statements written
+// in portable SQL: VARCHAR(n), TEXT, BIGINT and BOOLEAN only, every column
+// NOT NULL, and no reserved words (MySQL reserves "groups", "key", ...).
+var migrations = [][]string{
+	// 1: initial schema
+	{
+		`CREATE TABLE app_users (
+			id VARCHAR(64) NOT NULL PRIMARY KEY,
+			username VARCHAR(128) NOT NULL UNIQUE,
+			email VARCHAR(255) NOT NULL,
+			display_name VARCHAR(255) NOT NULL,
+			password_hash TEXT NOT NULL,
+			role VARCHAR(32) NOT NULL,
+			disabled BOOLEAN NOT NULL,
+			must_change_password BOOLEAN NOT NULL,
+			totp_secret TEXT NOT NULL,
+			totp_enabled BOOLEAN NOT NULL,
+			totp_last_step BIGINT NOT NULL,
+			language VARCHAR(16) NOT NULL,
+			client_quota BIGINT NOT NULL,
+			failed_logins BIGINT NOT NULL,
+			locked_until BIGINT NOT NULL,
+			last_login_at BIGINT NOT NULL,
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL
+		)`,
+		`CREATE TABLE app_groups (
+			id VARCHAR(64) NOT NULL PRIMARY KEY,
+			name VARCHAR(128) NOT NULL UNIQUE,
+			description TEXT NOT NULL,
+			client_quota BIGINT NOT NULL,
+			created_at BIGINT NOT NULL
+		)`,
+		`CREATE TABLE group_members (
+			user_id VARCHAR(64) NOT NULL,
+			group_id VARCHAR(64) NOT NULL,
+			PRIMARY KEY (user_id, group_id)
+		)`,
+		`CREATE INDEX idx_group_members_group ON group_members (group_id)`,
+		`CREATE TABLE sso_identities (
+			provider VARCHAR(64) NOT NULL,
+			subject VARCHAR(255) NOT NULL,
+			user_id VARCHAR(64) NOT NULL,
+			email VARCHAR(255) NOT NULL,
+			created_at BIGINT NOT NULL,
+			PRIMARY KEY (provider, subject)
+		)`,
+		`CREATE INDEX idx_sso_user ON sso_identities (user_id)`,
+		`CREATE TABLE recovery_codes (
+			user_id VARCHAR(64) NOT NULL,
+			code_hash VARCHAR(128) NOT NULL,
+			used_at BIGINT NOT NULL,
+			PRIMARY KEY (user_id, code_hash)
+		)`,
+		`CREATE TABLE sessions (
+			id_hash VARCHAR(128) NOT NULL PRIMARY KEY,
+			user_id VARCHAR(64) NOT NULL,
+			mfa_pending BOOLEAN NOT NULL,
+			created_at BIGINT NOT NULL,
+			last_seen BIGINT NOT NULL,
+			expires_at BIGINT NOT NULL,
+			ip VARCHAR(64) NOT NULL,
+			user_agent VARCHAR(512) NOT NULL
+		)`,
+		`CREATE INDEX idx_sessions_user ON sessions (user_id)`,
+		`CREATE TABLE clients (
+			id VARCHAR(64) NOT NULL PRIMARY KEY,
+			name VARCHAR(255) NOT NULL,
+			email VARCHAR(255) NOT NULL,
+			notes TEXT NOT NULL,
+			enabled BOOLEAN NOT NULL,
+			public_key VARCHAR(64) NOT NULL UNIQUE,
+			private_key TEXT NOT NULL,
+			preshared_key TEXT NOT NULL,
+			addresses TEXT NOT NULL,
+			allowed_ips TEXT NOT NULL,
+			routed_ips TEXT NOT NULL,
+			dns TEXT NOT NULL,
+			mtu BIGINT NOT NULL,
+			keepalive BIGINT NOT NULL,
+			filter_enabled BOOLEAN NOT NULL,
+			filter_rules TEXT NOT NULL,
+			group_id VARCHAR(64) NOT NULL,
+			owner_id VARCHAR(64) NOT NULL,
+			expires_at BIGINT NOT NULL,
+			created_by VARCHAR(64) NOT NULL,
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX idx_clients_group ON clients (group_id)`,
+		`CREATE INDEX idx_clients_owner ON clients (owner_id)`,
+		`CREATE TABLE one_time_links (
+			token_hash VARCHAR(128) NOT NULL PRIMARY KEY,
+			client_id VARCHAR(64) NOT NULL,
+			created_by VARCHAR(64) NOT NULL,
+			created_at BIGINT NOT NULL,
+			expires_at BIGINT NOT NULL,
+			used_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX idx_otl_client ON one_time_links (client_id)`,
+		`CREATE TABLE audit_log (
+			id VARCHAR(64) NOT NULL PRIMARY KEY,
+			at BIGINT NOT NULL,
+			actor_id VARCHAR(64) NOT NULL,
+			actor VARCHAR(255) NOT NULL,
+			action VARCHAR(64) NOT NULL,
+			target VARCHAR(255) NOT NULL,
+			details TEXT NOT NULL,
+			ip VARCHAR(64) NOT NULL
+		)`,
+		`CREATE INDEX idx_audit_at ON audit_log (at)`,
+		`CREATE TABLE app_settings (
+			name VARCHAR(128) NOT NULL PRIMARY KEY,
+			val TEXT NOT NULL
+		)`,
+	},
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT NOT NULL PRIMARY KEY)`); err != nil {
+		return fmt.Errorf("store: create schema_migrations: %w", err)
+	}
+	var current int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&current); err != nil {
+		return fmt.Errorf("store: read schema version: %w", err)
+	}
+	if current > int64(len(migrations)) {
+		return fmt.Errorf("store: database schema version %d is newer than this binary supports (%d)", current, len(migrations))
+	}
+	for v := current + 1; v <= int64(len(migrations)); v++ {
+		stmts := migrations[v-1]
+		err := s.tx(ctx, func(tx *sql.Tx) error {
+			for _, stmt := range stmts {
+				if _, err := tx.ExecContext(ctx, s.adapt(stmt)); err != nil {
+					return fmt.Errorf("migration %d: %w\n%s", v, err, stmt)
+				}
+			}
+			_, err := s.exec(ctx, tx, `INSERT INTO schema_migrations (version) VALUES (?)`, v)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("store: %w", err)
+		}
+	}
+	return nil
+}
+
+// adapt applies the few per-dialect tweaks the DDL needs.
+func (s *Store) adapt(stmt string) string {
+	if s.d == dialectMySQL && strings.HasPrefix(strings.TrimSpace(stmt), "CREATE TABLE") {
+		return stmt + " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+	}
+	return stmt
+}

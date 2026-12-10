@@ -1,0 +1,340 @@
+package web
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/netip"
+	"runtime/debug"
+	"strings"
+	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+)
+
+type ctxKey struct{}
+
+// reqCtx carries per-request state.
+type reqCtx struct {
+	ip       string
+	csrf     string
+	session  *store.Session
+	rawToken string
+	user     *store.User
+	subject  rbac.Subject
+	settings *core.Settings
+	lang     string
+}
+
+func getRC(r *http.Request) *reqCtx {
+	rc, _ := r.Context().Value(ctxKey{}).(*reqCtx)
+	if rc == nil {
+		rc = &reqCtx{}
+	}
+	return rc
+}
+
+const maxBodyBytes = 1 << 20
+
+func (s *Server) cookieName(base string) string {
+	if s.cfg.SecureCookies() {
+		return "__Host-" + base
+	}
+	return base
+}
+
+// requestContext resolves the client IP, CSRF token and session.
+func (s *Server) requestContext(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := &reqCtx{ip: s.clientIP(r)}
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+
+		// CSRF token (double-submit cookie, SameSite=Strict, HttpOnly).
+		if c, err := r.Cookie(s.cookieName("wgsui_csrf")); err == nil && len(c.Value) == 43 {
+			rc.csrf = c.Value
+		} else {
+			rc.csrf = secure.RandomToken(32)
+			http.SetCookie(w, &http.Cookie{
+				Name: s.cookieName("wgsui_csrf"), Value: rc.csrf, Path: "/",
+				HttpOnly: true, Secure: s.cfg.SecureCookies(), SameSite: http.SameSiteStrictMode,
+			})
+		}
+		s.loadSession(w, r, rc)
+		ctx := context.WithValue(r.Context(), ctxKey{}, rc)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (s *Server) loadSession(w http.ResponseWriter, r *http.Request, rc *reqCtx) {
+	c, err := r.Cookie(s.cookieName("wgsui_session"))
+	if err != nil || len(c.Value) != 43 {
+		return
+	}
+	ctx := r.Context()
+	hash := secure.HashToken(c.Value)
+	sess, err := s.svc.Store.GetSession(ctx, hash)
+	if err != nil {
+		s.clearSessionCookie(w)
+		return
+	}
+	now := time.Now()
+	if now.Unix() >= sess.ExpiresAt || now.Sub(time.Unix(sess.LastSeen, 0)) > s.cfg.Session.IdleTimeout {
+		_ = s.svc.Store.DeleteSession(ctx, hash)
+		s.clearSessionCookie(w)
+		return
+	}
+	u, err := s.svc.Store.GetUser(ctx, sess.UserID)
+	if err != nil || u.Disabled {
+		_ = s.svc.Store.DeleteSession(ctx, hash)
+		s.clearSessionCookie(w)
+		return
+	}
+	if now.Unix()-sess.LastSeen >= 60 {
+		_ = s.svc.Store.TouchSession(ctx, hash, now.Unix())
+	}
+	groups, err := s.svc.Store.UserGroupIDs(ctx, u.ID)
+	if err != nil {
+		return
+	}
+	rc.session, rc.rawToken, rc.user = sess, c.Value, u
+	rc.subject = rbac.Subject{UserID: u.ID, Role: u.Role, GroupIDs: groups}
+}
+
+func (s *Server) clearSessionCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name: s.cookieName("wgsui_session"), Value: "", Path: "/", MaxAge: -1,
+		HttpOnly: true, Secure: s.cfg.SecureCookies(), SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// startSession creates a new session (always a fresh token, preventing
+// fixation) and sets the cookie. Any session in the request is destroyed.
+func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.User, mfaPending bool) error {
+	rc := getRC(r)
+	if rc.session != nil {
+		_ = s.svc.Store.DeleteSession(r.Context(), rc.session.IDHash)
+	}
+	token := secure.RandomToken(32)
+	now := time.Now()
+	exp := now.Add(s.cfg.Session.AbsoluteTimeout)
+	if mfaPending {
+		exp = now.Add(5 * time.Minute)
+	}
+	sess := &store.Session{
+		IDHash: secure.HashToken(token), UserID: u.ID, MFAPending: mfaPending,
+		CreatedAt: now.Unix(), LastSeen: now.Unix(), ExpiresAt: exp.Unix(),
+		IP: rc.ip, UserAgent: r.UserAgent(),
+	}
+	if err := s.svc.Store.CreateSession(r.Context(), sess); err != nil {
+		return err
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: s.cookieName("wgsui_session"), Value: token, Path: "/",
+		HttpOnly: true, Secure: s.cfg.SecureCookies(), SameSite: http.SameSiteLaxMode,
+	})
+	rc.session, rc.rawToken, rc.user = sess, token, u
+	return nil
+}
+
+// clientIP returns the client address, honouring X-Forwarded-For only from
+// configured trusted proxies.
+func (s *Server) clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	addr = addr.Unmap()
+	trusted := s.cfg.TrustedProxyPrefixes()
+	isTrusted := func(a netip.Addr) bool {
+		for _, p := range trusted {
+			if p.Contains(a) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(trusted) == 0 || !isTrusted(addr) {
+		return addr.String()
+	}
+	// Walk X-Forwarded-For from the right, skipping trusted proxies.
+	xff := r.Header.Values("X-Forwarded-For")
+	parts := strings.Split(strings.Join(xff, ","), ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		a, err := netip.ParseAddr(strings.TrimSpace(parts[i]))
+		if err != nil {
+			break
+		}
+		a = a.Unmap()
+		if !isTrusted(a) {
+			return a.String()
+		}
+		addr = a
+	}
+	return addr.String()
+}
+
+// securityHeaders sets strict browser security headers on every response.
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		img := "'self' data:"
+		if s.gravatarEnabled(r) {
+			img += " https://www.gravatar.com"
+		}
+		h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src "+img+
+			"; connect-src 'self'; font-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		if s.cfg.SecureCookies() {
+			h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+		}
+		if !strings.HasPrefix(r.URL.Path, "/static/") {
+			h.Set("Cache-Control", "no-store")
+			h.Set("Pragma", "no-cache")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) gravatarEnabled(r *http.Request) bool {
+	st := s.settings(r)
+	return st != nil && st.Gravatar
+}
+
+// settings returns cached runtime settings for the request.
+func (s *Server) settings(r *http.Request) *core.Settings {
+	rc := getRC(r)
+	if rc.settings == nil {
+		st, err := s.svc.Settings(r.Context())
+		if err != nil {
+			return nil
+		}
+		rc.settings = &st
+	}
+	return rc.settings
+}
+
+// csrfMiddleware validates the CSRF token on state-changing requests.
+func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+			next.ServeHTTP(w, r)
+			return
+		}
+		rc := getRC(r)
+		token := r.Header.Get("X-CSRF-Token")
+		if token == "" {
+			token = r.PostFormValue("csrf_token")
+		}
+		c, err := r.Cookie(s.cookieName("wgsui_csrf"))
+		if err != nil || token == "" || !secure.Equal(token, c.Value) || !secure.Equal(token, rc.csrf) {
+			s.log.Warn("CSRF validation failed", "path", r.URL.Path, "ip", rc.ip)
+			s.errorPage(w, r, http.StatusForbidden, "error.csrf")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) recoverer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if v := recover(); v != nil {
+				if err, ok := v.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+					panic(v)
+				}
+				s.log.Error("panic", "value", v, "stack", string(debug.Stack()))
+				http.Error(w, "internal error", http.StatusInternalServerError)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// gatePaths are reachable while a user must change their password or
+// enrol in 2FA.
+var gatePaths = []string{"/profile/password", "/profile/2fa", "/profile/2fa/enable", "/logout"}
+
+// authed requires a fully authenticated session and enforces the password
+// change and mandatory 2FA gates.
+func (s *Server) authed(h http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := getRC(r)
+		if rc.user == nil || rc.session == nil {
+			if r.Header.Get("HX-Request") == "true" {
+				w.Header().Set("HX-Redirect", "/login")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			next := r.URL.RequestURI()
+			if r.Method != http.MethodGet {
+				next = "/"
+			}
+			http.Redirect(w, r, "/login?next="+urlQueryEscape(next), http.StatusSeeOther)
+			return
+		}
+		if rc.session.MFAPending {
+			http.Redirect(w, r, "/login/2fa", http.StatusSeeOther)
+			return
+		}
+		if !containsStr(gatePaths, r.URL.Path) {
+			if rc.user.MustChangePassword && rc.user.PasswordHash != "" {
+				http.Redirect(w, r, "/profile/password", http.StatusSeeOther)
+				return
+			}
+			if st := s.settings(r); st != nil && st.Requires2FA(rc.user.Role) && !rc.user.TOTPEnabled {
+				http.Redirect(w, r, "/profile/2fa", http.StatusSeeOther)
+				return
+			}
+		}
+		h(w, r)
+	})
+}
+
+// perm requires the role permission p (object scoping happens in handlers).
+func (s *Server) perm(p rbac.Permission, h http.HandlerFunc) http.Handler {
+	return s.authed(func(w http.ResponseWriter, r *http.Request) {
+		if !getRC(r).subject.Can(p) {
+			s.forbidden(w, r)
+			return
+		}
+		h(w, r)
+	})
+}
+
+// safeNext returns next if it is a local absolute path, otherwise "/".
+func safeNext(next string) string {
+	if next == "" || !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") || strings.HasPrefix(next, "/\\") ||
+		strings.ContainsAny(next, "\r\n\t") || len(next) > 512 {
+		return "/"
+	}
+	return next
+}
+
+// redirect issues a 303 redirect (htmx aware).
+func redirect(w http.ResponseWriter, r *http.Request, to string) {
+	if r.Header.Get("HX-Request") == "true" {
+		w.Header().Set("HX-Redirect", to)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.Redirect(w, r, to, http.StatusSeeOther)
+}
+
+func (s *Server) audit(r *http.Request, action, target, details string) {
+	rc := getRC(r)
+	s.svc.Audit(r.Context(), rc.user, rc.ip, action, target, details)
+}

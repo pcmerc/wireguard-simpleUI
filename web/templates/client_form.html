@@ -1,0 +1,92 @@
+{{define "content"}}
+{{$f := .Data}}
+<form method="post" action="{{if $f.IsNew}}/clients{{else}}/clients/{{$f.ID}}{{end}}" class="form form-wide">
+  {{template "csrf" .}}
+  <input type="hidden" name="tz_offset" value="0" data-tz-offset>
+  {{if and $f.IsNew (ge $f.Quota 0)}}
+  <div class="alert alert-info">{{.T "client.quota_info" $f.Used $f.Quota}}</div>
+  {{end}}
+
+  <section class="card">
+    <h2>{{.T "client.section_general"}}</h2>
+    <div class="grid-2">
+      <label class="field"><span>{{.T "client.name"}} *</span>
+        <input type="text" name="name" value="{{$f.In.Name}}" required maxlength="64" autofocus></label>
+      <label class="field"><span>{{.T "client.email"}}</span>
+        <input type="email" name="email" value="{{$f.In.Email}}" maxlength="254" placeholder="{{.T "client.email_hint"}}"></label>
+    </div>
+    <label class="field"><span>{{.T "client.notes"}}</span>
+      <textarea name="notes" rows="2" maxlength="1000">{{$f.In.Notes}}</textarea></label>
+  </section>
+
+  {{if $f.IsNew}}
+  <section class="card">
+    <h2>{{.T "client.section_keys"}}</h2>
+    <div class="radio-cards" data-key-mode>
+      <label class="radio-card"><input type="radio" name="key_mode" value="generate" {{if ne $f.KeyMode "device"}}checked{{end}}>
+        <span><b>{{.T "client.key_generate"}}</b><small>{{.T "client.key_generate_hint"}}</small></span></label>
+      <label class="radio-card"><input type="radio" name="key_mode" value="device" {{if eq $f.KeyMode "device"}}checked{{end}}>
+        <span><b>{{.T "client.key_device"}}</b><small>{{.T "client.key_device_hint"}}</small></span></label>
+    </div>
+    <label class="field" data-show-when="device"><span>{{.T "client.public_key"}}</span>
+      <input type="text" name="public_key" value="{{$f.PublicKey}}" maxlength="44" pattern="[A-Za-z0-9+\/]{42}[AEIMQUYcgkosw048]=" spellcheck="false" class="mono"></label>
+    <label class="check"><input type="checkbox" name="psk" {{if $f.PSK}}checked{{end}}> {{.T "client.psk_enable"}}</label>
+  </section>
+  {{end}}
+
+  {{if $f.CanState}}
+  <section class="card">
+    <h2>{{.T "client.section_access"}}</h2>
+    <label class="check"><input type="checkbox" name="enabled" {{if $f.In.Enabled}}checked{{end}}> {{.T "client.enabled"}}</label>
+    <div class="grid-3">
+      <label class="field"><span>{{.T "client.expires"}}</span>
+        <input type="datetime-local" name="expires_at" value="{{$f.ExpiresLocal}}" data-utc="{{if $f.In.ExpiresAt}}{{.ISO $f.In.ExpiresAt}}{{end}}">
+        <small>{{.T "client.expires_hint"}}</small></label>
+      <label class="field"><span>{{.T "client.group"}}</span>
+        <select name="group_id">
+          {{if eq .Role "admin"}}<option value="">{{.T "client.no_group"}}</option>{{end}}
+          {{range $f.Groups}}<option value="{{.ID}}" {{if eq .ID $f.In.GroupID}}selected{{end}}>{{.Name}}</option>{{end}}
+        </select></label>
+      <label class="field"><span>{{.T "client.owner"}}</span>
+        <select name="owner_id">
+          <option value="">{{.T "client.no_owner"}}</option>
+          {{range $f.Users}}<option value="{{.ID}}" {{if eq .ID $f.In.OwnerID}}selected{{end}}>{{.Username}}{{if .DisplayName}} ({{.DisplayName}}){{end}}</option>{{end}}
+        </select></label>
+    </div>
+  </section>
+  {{end}}
+
+  {{if $f.CanNetwork}}
+  <details class="card" {{if not $f.IsNew}}open{{end}}>
+    <summary><h2>{{.T "client.section_network"}}</h2></summary>
+    <div class="grid-2">
+      <label class="field"><span>{{.T "client.addresses"}}</span>
+        <input type="text" name="addresses" value="{{join $f.In.Addresses ", "}}" class="mono" placeholder="{{.T "client.auto"}}">
+        <small>{{.T "client.addresses_hint"}}</small></label>
+      <label class="field"><span>{{.T "client.allowed_ips"}}</span>
+        <input type="text" name="allowed_ips" value="{{join $f.In.AllowedIPs ", "}}" class="mono" placeholder="{{join $f.Settings.AllowedIPs ", "}}">
+        <small>{{.T "client.allowed_ips_hint"}}</small></label>
+      <label class="field"><span>{{.T "client.routed_ips"}}</span>
+        <input type="text" name="routed_ips" value="{{join $f.In.RoutedIPs ", "}}" class="mono" placeholder="192.168.50.0/24">
+        <small>{{.T "client.routed_ips_hint"}}</small></label>
+      <label class="field"><span>{{.T "settings.dns"}}</span>
+        <input type="text" name="dns" value="{{join $f.In.DNS ", "}}" class="mono" placeholder="{{join $f.Settings.DNS ", "}}"></label>
+      <label class="field"><span>{{.T "settings.mtu"}}</span>
+        <input type="number" name="mtu" value="{{if $f.In.MTU}}{{$f.In.MTU}}{{end}}" min="1280" max="9000" placeholder="{{$f.Settings.MTU}}"></label>
+      <label class="field"><span>{{.T "settings.keepalive"}}</span>
+        <input type="number" name="keepalive" value="{{if ge $f.In.Keepalive 0}}{{$f.In.Keepalive}}{{end}}" min="0" max="65535" placeholder="{{$f.Settings.PersistentKeepalive}}"></label>
+    </div>
+    <h3>{{.T "client.firewall"}}</h3>
+    <label class="check"><input type="checkbox" name="filter_enabled" {{if $f.In.FilterEnabled}}checked{{end}}> {{.T "client.filter_enable"}}</label>
+    <label class="field"><span>{{.T "client.filter_rules"}}</span>
+      <textarea name="filter_rules" rows="4" class="mono" placeholder="10.0.0.0/8&#10;192.168.1.10 tcp 443&#10;192.168.1.53 udp 53">{{lines $f.In.FilterRules}}</textarea>
+      <small>{{.T "client.filter_hint"}}</small></label>
+  </details>
+  {{end}}
+
+  <div class="form-actions">
+    <a class="btn" href="{{if $f.IsNew}}/clients{{else}}/clients/{{$f.ID}}{{end}}">{{.T "action.cancel"}}</a>
+    <button type="submit" class="btn btn-primary">{{if $f.IsNew}}{{.T "client.create"}}{{else}}{{.T "action.save"}}{{end}}</button>
+  </div>
+</form>
+{{end}}

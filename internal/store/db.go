@@ -1,0 +1,189 @@
+// Package store persists wireguard-simpleUI state in SQLite (default), MySQL
+// or PostgreSQL. The schema avoids dialect specific features (no NULLs, no
+// auto-increment, no upserts) so the same SQL runs on all three engines.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	_ "github.com/go-sql-driver/mysql" // MySQL driver
+	_ "github.com/jackc/pgx/v5/stdlib" // PostgreSQL driver
+	_ "modernc.org/sqlite"             // pure Go SQLite driver
+)
+
+// ErrNotFound is returned when a record does not exist.
+var ErrNotFound = errors.New("store: not found")
+
+// ErrConflict is returned when a unique constraint would be violated.
+var ErrConflict = errors.New("store: already exists")
+
+type dialect int
+
+const (
+	dialectSQLite dialect = iota
+	dialectMySQL
+	dialectPostgres
+)
+
+// Store wraps the database connection.
+type Store struct {
+	db *sql.DB
+	d  dialect
+}
+
+// Open connects to the database and runs pending migrations.
+func Open(ctx context.Context, driver, dsn, dataDir string) (*Store, error) {
+	var (
+		s   = &Store{}
+		err error
+	)
+	switch driver {
+	case "sqlite", "":
+		s.d = dialectSQLite
+		if dsn == "" {
+			if err := os.MkdirAll(dataDir, 0o700); err != nil {
+				return nil, err
+			}
+			path := filepath.Join(dataDir, "wireguard-simpleui.db")
+			// Pre-create the file with restrictive permissions.
+			if f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+				f.Close()
+			}
+			dsn = "file:" + path
+		}
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		dsn += sep + "_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_txlock=immediate"
+		s.db, err = sql.Open("sqlite", dsn)
+		if err == nil {
+			s.db.SetMaxOpenConns(4)
+		}
+	case "mysql":
+		s.d = dialectMySQL
+		s.db, err = sql.Open("mysql", dsn)
+	case "postgres":
+		s.d = dialectPostgres
+		s.db, err = sql.Open("pgx", dsn)
+	default:
+		return nil, fmt.Errorf("store: unsupported driver %q", driver)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if s.d != dialectSQLite {
+		s.db.SetMaxOpenConns(16)
+		s.db.SetConnMaxLifetime(30 * time.Minute)
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := s.db.PingContext(pingCtx); err != nil {
+		s.db.Close()
+		return nil, fmt.Errorf("store: connect: %w", err)
+	}
+	if err := s.migrate(ctx); err != nil {
+		s.db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close closes the database.
+func (s *Store) Close() error { return s.db.Close() }
+
+// Ping checks database connectivity.
+func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
+
+// rebind converts '?' placeholders to the dialect's syntax. Queries in this
+// package never contain literal question marks.
+func (s *Store) rebind(q string) string {
+	if s.d != dialectPostgres {
+		return q
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range q {
+		if r == '?' {
+			n++
+			b.WriteByte('$')
+			b.WriteString(strconv.Itoa(n))
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+type querier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func (s *Store) exec(ctx context.Context, q querier, query string, args ...any) (sql.Result, error) {
+	return q.ExecContext(ctx, s.rebind(query), args...)
+}
+
+func (s *Store) query(ctx context.Context, q querier, query string, args ...any) (*sql.Rows, error) {
+	return q.QueryContext(ctx, s.rebind(query), args...)
+}
+
+func (s *Store) queryRow(ctx context.Context, q querier, query string, args ...any) *sql.Row {
+	return q.QueryRowContext(ctx, s.rebind(query), args...)
+}
+
+// tx runs fn inside a transaction.
+func (s *Store) tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// placeholders returns "?, ?, ?" with n entries.
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Repeat("?, ", n), ", ")
+}
+
+// isUniqueViolation detects unique constraint errors across drivers.
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint") || // sqlite
+		strings.Contains(msg, "duplicate entry") || // mysql
+		strings.Contains(msg, "duplicate key") || // postgres
+		strings.Contains(msg, "sqlstate 23505")
+}
+
+func wrapErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, sql.ErrNoRows):
+		return ErrNotFound
+	case isUniqueViolation(err):
+		return ErrConflict
+	}
+	return err
+}
+
+func now() int64 { return time.Now().Unix() }

@@ -1,0 +1,23 @@
+{{define "content"}}
+<h1 class="auth-title">{{.T "otl.heading"}}</h1>
+{{if index .Data "Used"}}
+  <p class="muted">{{.T "otl.qr_once"}}</p>
+  <div class="qr-box"><img src="{{index .Data "QR"}}" alt="{{.T "client.qr"}}" width="320" height="320"></div>
+  <p class="hint">{{.T "otl.used"}}</p>
+{{else}}
+  <p>{{.T "otl.intro"}} <strong>{{index .Data "Name"}}</strong></p>
+  <p class="hint">{{.T "otl.once"}} {{.T "otl.expires"}} <time datetime="{{.ISO (index .Data "Expires")}}" data-local>{{.When (index .Data "Expires")}}</time></p>
+  <div class="stack">
+    <form method="post" action="/l/{{index .Data "Token"}}/download">
+      {{template "csrf" .}}
+      <button type="submit" class="btn btn-primary btn-block"><span class="ico ico-download"></span>{{if index .Data "Managed"}}{{.T "otl.download"}}{{else}}{{.T "otl.download_template"}}{{end}}</button>
+    </form>
+    {{if index .Data "Managed"}}
+    <form method="post" action="/l/{{index .Data "Token"}}/qr">
+      {{template "csrf" .}}
+      <button type="submit" class="btn btn-block"><span class="ico ico-qr"></span>{{.T "otl.show_qr"}}</button>
+    </form>
+    {{end}}
+  </div>
+{{end}}
+{{end}}

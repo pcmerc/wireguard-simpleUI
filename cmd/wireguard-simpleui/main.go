@@ -1,0 +1,251 @@
+// Command wireguard-simpleui runs WireGuard together with its web UI.
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/crypto/acme/autocert"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/config"
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/web"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
+)
+
+var version = "dev"
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		os.Exit(healthcheck())
+	}
+	configPath := flag.String("config", os.Getenv("WGSUI_CONFIG"), "path to the YAML configuration file (optional)")
+	showVersion := flag.Bool("version", false, "print the version and exit")
+	flag.Parse()
+	if *showVersion {
+		fmt.Println("wireguard-simpleui", version)
+		return
+	}
+	if err := run(*configPath); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+
+func newLogger(level string) *slog.Logger {
+	var l slog.Level
+	switch strings.ToLower(level) {
+	case "debug":
+		l = slog.LevelDebug
+	case "warn":
+		l = slog.LevelWarn
+	case "error":
+		l = slog.LevelError
+	default:
+		l = slog.LevelInfo
+	}
+	return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: l}))
+}
+
+func run(configPath string) error {
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return err
+	}
+	log := newLogger(cfg.LogLevel)
+	web.Version = version
+	log.Info("starting wireguard-simpleUI", "version", version, "implementation", cfg.WireGuard.Implementation, "database", cfg.Database.Driver)
+
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return fmt.Errorf("create data dir: %w", err)
+	}
+	keyPath := cfg.SecretKeyFile
+	if keyPath == "" || cfg.SecretKey != "" {
+		keyPath = filepath.Join(cfg.DataDir, "secret.key")
+	}
+	master, err := secure.LoadOrCreateMasterKey(keyPath, cfg.SecretKey)
+	if err != nil {
+		return fmt.Errorf("secret key: %w", err)
+	}
+	box, err := secure.NewBox(master)
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	st, err := store.Open(ctx, cfg.Database.Driver, cfg.Database.DSN, cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	dev, err := wg.NewDevice(cfg.WireGuard.Implementation, cfg.WireGuard.Interface, filepath.Join(cfg.DataDir, "run"), cfg.WireGuard.ManageInterface, log)
+	if err != nil {
+		return err
+	}
+	runner := firewall.Runner(firewall.ExecRunner)
+	if cfg.WireGuard.Implementation == "mock" {
+		runner = func(ctx context.Context, stdin, name string, args ...string) (string, error) {
+			log.Debug("mock firewall", "cmd", name, "args", args)
+			return "", nil
+		}
+	} else if cfg.WireGuard.EnableIPForwarding {
+		core.EnableIPForwarding(log)
+	}
+	svc := &core.Service{
+		Cfg:       cfg,
+		Store:     st,
+		Box:       box,
+		Device:    dev,
+		Collector: wg.NewCollector(dev, cfg.WireGuard.StatsInterval, time.Hour, log),
+		Firewall:  firewall.NewManager(runner, log),
+		Log:       log,
+	}
+	if err := svc.Init(ctx); err != nil {
+		return err
+	}
+	if err := svc.Sync(ctx); err != nil {
+		log.Warn("initial synchronisation failed; the UI is still available to fix the configuration", "err", err)
+	}
+
+	srv, err := web.New(svc, log)
+	if err != nil {
+		return err
+	}
+	httpSrv := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+		TLSConfig: &tls.Config{
+			MinVersion:       tls.VersionTLS12,
+			CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256},
+		},
+	}
+
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	defer bgCancel()
+	go svc.RunBackground(bgCtx)
+
+	errCh := make(chan error, 2)
+	var redirectSrv *http.Server
+	switch cfg.TLS.Mode {
+	case "acme":
+		m := &autocert.Manager{
+			Prompt:     autocert.AcceptTOS,
+			HostPolicy: autocert.HostWhitelist(cfg.TLS.ACMEDomains...),
+			Cache:      autocert.DirCache(cfg.TLS.ACMECache),
+			Email:      cfg.TLS.ACMEEmail,
+		}
+		httpSrv.TLSConfig.GetCertificate = m.GetCertificate
+		httpSrv.TLSConfig.NextProtos = append([]string{"h2", "http/1.1"}, httpSrv.TLSConfig.NextProtos...)
+		httpSrv.TLSConfig.NextProtos = append(httpSrv.TLSConfig.NextProtos, "acme-tls/1")
+		redirectSrv = newRedirectServer(cfg.TLS.HTTPRedirectListen, m.HTTPHandler(nil))
+		go func() { errCh <- serveTLS(httpSrv, "", "") }()
+	case "file":
+		if cfg.TLS.HTTPRedirectListen != "" {
+			redirectSrv = newRedirectServer(cfg.TLS.HTTPRedirectListen, http.HandlerFunc(redirectHTTPS))
+		}
+		go func() { errCh <- serveTLS(httpSrv, cfg.TLS.CertFile, cfg.TLS.KeyFile) }()
+	default:
+		go func() { errCh <- httpSrv.ListenAndServe() }()
+	}
+	if redirectSrv != nil {
+		go func() { errCh <- redirectSrv.ListenAndServe() }()
+	}
+	log.Info("web UI listening", "addr", cfg.Listen, "tls", cfg.TLS.Mode)
+
+	select {
+	case <-ctx.Done():
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	}
+	log.Info("shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_ = httpSrv.Shutdown(shutdownCtx)
+	if redirectSrv != nil {
+		_ = redirectSrv.Shutdown(shutdownCtx)
+	}
+	bgCancel()
+	svc.Shutdown(shutdownCtx)
+	return nil
+}
+
+func serveTLS(s *http.Server, cert, key string) error {
+	ln, err := net.Listen("tcp", s.Addr)
+	if err != nil {
+		return err
+	}
+	return s.ServeTLS(ln, cert, key)
+}
+
+func newRedirectServer(addr string, h http.Handler) *http.Server {
+	if addr == "" {
+		addr = ":80"
+	}
+	return &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second}
+}
+
+func redirectHTTPS(w http.ResponseWriter, r *http.Request) {
+	host, _, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host = r.Host
+	}
+	http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusMovedPermanently)
+}
+
+// healthcheck probes the local /healthz endpoint (used by Docker HEALTHCHECK
+// so the image needs no curl/wget).
+func healthcheck() int {
+	cfg, err := config.Load(os.Getenv("WGSUI_CONFIG"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	_, port, err := net.SplitHostPort(cfg.Listen)
+	if err != nil {
+		port = "5000"
+	}
+	scheme := "http"
+	client := &http.Client{Timeout: 5 * time.Second}
+	if cfg.TLS.Mode != "none" {
+		scheme = "https"
+		// Loopback probe of our own listener; the certificate is issued for
+		// the public name, so verification is skipped for 127.0.0.1 only.
+		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec
+	}
+	resp, err := client.Get(scheme + "://127.0.0.1:" + port + "/healthz")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
+}

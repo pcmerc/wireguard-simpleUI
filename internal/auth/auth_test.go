@@ -1,0 +1,150 @@
+package auth
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
+)
+
+func TestPasswordHashVerify(t *testing.T) {
+	ctx := context.Background()
+	h, err := HashPassword(ctx, "Correct-Horse-9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(h, "$argon2id$") {
+		t.Fatalf("unexpected hash format %q", h)
+	}
+	if !VerifyPassword(ctx, h, "Correct-Horse-9") {
+		t.Fatal("correct password rejected")
+	}
+	if VerifyPassword(ctx, h, "Correct-Horse-8") {
+		t.Fatal("wrong password accepted")
+	}
+	if VerifyPassword(ctx, "", "x") || VerifyPassword(ctx, "$argon2id$garbage", "x") {
+		t.Fatal("malformed hash accepted")
+	}
+	h2, _ := HashPassword(ctx, "Correct-Horse-9")
+	if h == h2 {
+		t.Fatal("salt not random")
+	}
+}
+
+func TestPasswordPolicy(t *testing.T) {
+	cases := []struct {
+		pw, user string
+		want     error
+	}{
+		{"Short1!", "", ErrPasswordTooShort},
+		{"alllowercaseletters", "", ErrPasswordWeak},
+		{"Password1234", "", ErrPasswordWeak},
+		{"aliceAlice123!", "alice", ErrPasswordUsername},
+		{"Tr0ub4dor&three", "", nil},
+		{"correct horse battery staple", "", nil}, // long passphrase
+		{"aaaaaaaaaaaaaaaaaaaaaaaa", "", ErrPasswordWeak},
+		{strings.Repeat("Ab1!", 100), "", ErrPasswordTooLong},
+	}
+	for _, c := range cases {
+		if got := CheckPasswordPolicy(c.pw, c.user); !errors.Is(got, c.want) {
+			t.Errorf("CheckPasswordPolicy(%q) = %v, want %v", c.pw, got, c.want)
+		}
+	}
+	for range 20 {
+		if err := CheckPasswordPolicy(GeneratePassword(), ""); err != nil {
+			t.Fatal("generated password violates policy:", err)
+		}
+	}
+}
+
+func TestTOTP(t *testing.T) {
+	secret := NewTOTPSecret()
+	now := time.Unix(1_700_000_000, 0)
+	code := TOTPCode(secret, now)
+	if len(code) != 6 {
+		t.Fatalf("code %q", code)
+	}
+	step, ok := ValidateTOTP(secret, code, now)
+	if !ok || step != now.Unix()/30 {
+		t.Fatalf("valid code rejected: %d %v", step, ok)
+	}
+	if _, ok := ValidateTOTP(secret, code, now.Add(30*time.Second)); !ok {
+		t.Fatal("one step of skew must be accepted")
+	}
+	if _, ok := ValidateTOTP(secret, code, now.Add(5*time.Minute)); ok {
+		t.Fatal("old code accepted")
+	}
+	if _, ok := ValidateTOTP(secret, "abcdef", now); ok {
+		t.Fatal("non-numeric code accepted")
+	}
+	if _, ok := ValidateTOTP(secret, "", now); ok {
+		t.Fatal("empty code accepted")
+	}
+	if !strings.HasPrefix(TOTPURL("wg", "alice", secret), "otpauth://totp/") {
+		t.Fatal("TOTP URL")
+	}
+}
+
+// RFC 6238 test vector (SHA-1, 8 digits truncated to 6 here).
+func TestHOTPVector(t *testing.T) {
+	if got := hotp([]byte("12345678901234567890"), 1); got != "287082" {
+		t.Fatalf("hotp = %s, want 287082", got)
+	}
+}
+
+func TestRecoveryCodes(t *testing.T) {
+	box, _ := secure.NewBox(secure.RandomBytes(secure.MasterKeySize))
+	codes := NewRecoveryCodes(10)
+	seen := map[string]bool{}
+	for _, c := range codes {
+		if seen[c] {
+			t.Fatal("duplicate recovery code")
+		}
+		seen[c] = true
+	}
+	c := codes[0]
+	a := HashRecoveryCode(box, "u1", c)
+	if a != HashRecoveryCode(box, "u1", strings.ToUpper(" "+c+" ")) {
+		t.Fatal("recovery code normalisation")
+	}
+	if a == HashRecoveryCode(box, "u2", c) {
+		t.Fatal("recovery code hash must be bound to the user")
+	}
+}
+
+func TestRateLimiter(t *testing.T) {
+	r := NewRateLimiter(3)
+	for i := range 3 {
+		if !r.Allow("ip") {
+			t.Fatalf("request %d rejected", i)
+		}
+	}
+	if r.Allow("ip") {
+		t.Fatal("burst exceeded")
+	}
+	if !r.Allow("other") {
+		t.Fatal("keys must be independent")
+	}
+}
+
+func TestLockoutDuration(t *testing.T) {
+	if LockoutDuration(4, 5) != 0 {
+		t.Fatal("below threshold")
+	}
+	if LockoutDuration(5, 5) != time.Minute || LockoutDuration(6, 5) != 2*time.Minute {
+		t.Fatal("backoff")
+	}
+	if LockoutDuration(100, 5) != time.Hour {
+		t.Fatal("cap")
+	}
+}
+
+func TestTOTPRejectsEmptySecret(t *testing.T) {
+	now := time.Now()
+	if _, ok := ValidateTOTP("", TOTPCode("", now), now); ok {
+		t.Fatal("empty secret must never validate")
+	}
+}

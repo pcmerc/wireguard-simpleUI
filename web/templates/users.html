@@ -1,0 +1,29 @@
+{{define "content"}}
+<div class="toolbar">
+  <p class="muted">{{.T "users.intro"}}</p>
+  <a class="btn btn-primary" href="/users/new"><span class="ico ico-plus"></span>{{.T "user.new"}}</a>
+</div>
+<div class="card card-flush">
+<div class="table-wrap">
+<table class="table table-hover">
+  <thead><tr><th>{{.T "user.username"}}</th><th>{{.T "user.role"}}</th><th class="hide-sm">{{.T "user.groups"}}</th><th>{{.T "user.security"}}</th><th class="hide-md">{{.T "user.last_login"}}</th></tr></thead>
+  <tbody>
+  {{range .Data}}
+  <tr>
+    <td><a class="client-cell" href="/users/{{.ID}}">{{template "avatar" (av $ .Email .Name)}}<span><b>{{.Username}}</b>{{if .DisplayName}}<small>{{.DisplayName}}</small>{{end}}</span></a></td>
+    <td><span class="badge role-{{.Role}}">{{$.T (printf "role.%s" .Role)}}</span></td>
+    <td class="hide-sm">{{range .Groups}}<span class="tag">{{.}}</span>{{else}}<span class="muted">—</span>{{end}}</td>
+    <td>
+      {{if .Disabled}}<span class="badge badge-muted">{{$.T "status.disabled"}}</span>{{end}}
+      {{if .Locked}}<span class="badge badge-warn">{{$.T "user.locked"}}</span>{{end}}
+      {{if .TOTPEnabled}}<span class="badge badge-ok">2FA</span>{{else}}<span class="badge badge-idle">{{$.T "user.no_2fa"}}</span>{{end}}
+      {{range .SSO}}<span class="tag">{{.}}</span>{{end}}
+    </td>
+    <td class="hide-md">{{$.AgoUnix .LastLoginAt}}</td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+</div>
+</div>
+{{end}}

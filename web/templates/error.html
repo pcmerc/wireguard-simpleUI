@@ -1,0 +1,7 @@
+{{define "content"}}
+<div class="empty">
+  <div class="empty-code">{{index .Data "Status"}}</div>
+  <p>{{.T (index .Data "Message")}}</p>
+  <a class="btn" href="/">{{.T "error.back"}}</a>
+</div>
+{{end}}

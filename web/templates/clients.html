@@ -1,0 +1,115 @@
+{{define "content"}}
+{{$l := .Data}}
+<div class="toolbar">
+  <form class="filters" method="get" action="/clients" hx-get="/clients" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true" hx-trigger="input delay:350ms, change, submit" hx-sync="this:replace">
+    <label class="search">
+      <span class="ico ico-search"></span>
+      <input type="search" name="q" value="{{$l.Q}}" placeholder="{{.T "clients.search"}}" aria-label="{{.T "clients.search"}}" maxlength="100">
+    </label>
+    <select name="status" aria-label="{{.T "clients.filter_status"}}">
+      <option value="">{{.T "clients.all_statuses"}}</option>
+      {{range $s := (list "connected" "offline" "enabled" "disabled" "expiring" "expired")}}<option value="{{$s}}" {{if eq $s $l.Status}}selected{{end}}>{{$.T (printf "status.%s" $s)}}</option>{{end}}
+    </select>
+    {{if $l.Groups}}
+    <select name="group" aria-label="{{.T "client.group"}}">
+      <option value="">{{.T "clients.all_groups"}}</option>
+      {{range $l.Groups}}<option value="{{.ID}}" {{if eq .ID $l.Group}}selected{{end}}>{{.Name}}</option>{{end}}
+    </select>
+    {{end}}
+    <select name="per_page" aria-label="{{.T "clients.per_page"}}">
+      {{range $n := (ints 10 25 50 100)}}<option value="{{$n}}" {{if eq $n $l.PerPage}}selected{{end}}>{{$n}} / {{$.T "clients.page"}}</option>{{end}}
+    </select>
+    <input type="hidden" name="sort" value="{{$l.Sort}}"><input type="hidden" name="dir" value="{{$l.Dir}}">
+    <noscript><button type="submit" class="btn">{{.T "action.filter"}}</button></noscript>
+  </form>
+  {{if .Can "clients:create"}}<a class="btn btn-primary" href="/clients/new"><span class="ico ico-plus"></span>{{.T "client.new"}}</a>{{end}}
+</div>
+{{template "client_table" .}}
+{{end}}
+
+{{define "client_table"}}
+{{$l := .Data}}
+{{$bulk := or (.Can "clients:state") (.Can "clients:delete")}}
+<div id="client-table">
+<form method="post" action="/clients/bulk" id="bulk-form" data-confirm-action="delete" data-confirm="{{.T "clients.bulk_delete_confirm"}}">
+  {{template "csrf" .}}
+  <input type="hidden" name="next" value="{{$l.Link}}">
+  <div class="card card-flush">
+  <div class="table-head">
+    <div class="counts">
+      <span>{{.T "clients.count" $l.Total $l.CountAll}}</span>
+      <span class="badge badge-ok"><span class="dot"></span>{{$l.CountConn}} {{.T "status.connected"}}</span>
+    </div>
+    {{if $bulk}}
+    <div class="bulk" data-bulk-bar hidden>
+      <span data-bulk-count></span>
+      {{if .Can "clients:state"}}
+      <button type="submit" name="action" value="enable" class="btn btn-sm">{{.T "action.enable"}}</button>
+      <button type="submit" name="action" value="disable" class="btn btn-sm">{{.T "action.disable"}}</button>
+      {{end}}
+      {{if .Can "clients:delete"}}<button type="submit" name="action" value="delete" class="btn btn-sm btn-danger">{{.T "action.delete"}}</button>{{end}}
+    </div>
+    {{end}}
+  </div>
+  {{if $l.Rows}}
+  <div class="table-wrap">
+  <table class="table table-hover">
+    <thead>
+      <tr>
+        {{if $bulk}}<th class="check"><input type="checkbox" data-check-all aria-label="{{.T "clients.select_all"}}"></th>{{end}}
+        <th><a class="{{$l.SortClass "name"}}" href="{{$l.SortLink "name"}}" hx-get="{{$l.SortLink "name"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.name"}}</a></th>
+        <th><a class="{{$l.SortClass "status"}}" href="{{$l.SortLink "status"}}" hx-get="{{$l.SortLink "status"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.status"}}</a></th>
+        <th><a class="{{$l.SortClass "address"}}" href="{{$l.SortLink "address"}}" hx-get="{{$l.SortLink "address"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.address"}}</a></th>
+        <th class="hide-sm"><a class="{{$l.SortClass "handshake"}}" href="{{$l.SortLink "handshake"}}" hx-get="{{$l.SortLink "handshake"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.handshake"}}</a></th>
+        <th class="num hide-sm"><a class="{{$l.SortClass "rx"}}" href="{{$l.SortLink "rx"}}" hx-get="{{$l.SortLink "rx"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.rx"}}</a></th>
+        <th class="num hide-sm"><a class="{{$l.SortClass "tx"}}" href="{{$l.SortLink "tx"}}" hx-get="{{$l.SortLink "tx"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.tx"}}</a></th>
+        <th class="hide-md"><a class="{{$l.SortClass "expires"}}" href="{{$l.SortLink "expires"}}" hx-get="{{$l.SortLink "expires"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.expires"}}</a></th>
+      </tr>
+    </thead>
+    <tbody>
+    {{range $l.Rows}}
+      <tr>
+        {{if $bulk}}<td class="check"><input type="checkbox" name="ids" value="{{.ID}}" data-check aria-label="{{.Name}}"></td>{{end}}
+        <td>
+          <a class="client-cell" href="/clients/{{.ID}}">
+            {{template "avatar" (av $ .Email .Name)}}
+            <span><b>{{.Name}}</b>{{if .Email}}<small>{{.Email}}</small>{{end}}</span>
+          </a>
+          <div class="tags">
+            {{if .GroupName}}<span class="tag">{{.GroupName}}</span>{{end}}
+            {{if not .Managed}}<span class="tag tag-info" title="{{$.T "client.device_key_hint"}}">{{$.T "client.device_key"}}</span>{{end}}
+            {{if .FilterEnabled}}<span class="tag tag-warn">{{$.T "client.filtered"}}</span>{{end}}
+          </div>
+        </td>
+        <td>{{template "status_badge" (badge $ .)}}</td>
+        <td><code>{{join .Addresses ", "}}</code></td>
+        <td class="hide-sm">{{if .HasStat}}{{$.Ago .Stat.LatestHandshake}}{{else}}—{{end}}</td>
+        <td class="num hide-sm">{{bytes .Stat.RxBytes}}</td>
+        <td class="num hide-sm">{{bytes .Stat.TxBytes}}</td>
+        <td class="hide-md">{{if .ExpiresAt}}<time class="{{if .Expired}}text-danger{{else if .Expiring}}text-warn{{end}}" datetime="{{$.ISO .ExpiresAt}}" data-local>{{$.When .ExpiresAt}}</time>{{else}}<span class="muted">{{$.T "client.never"}}</span>{{end}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{else}}
+  <div class="empty">
+    <p>{{if $l.CountAll}}{{.T "clients.no_match"}}{{else}}{{.T "clients.empty"}}{{end}}</p>
+    {{if and (not $l.CountAll) (.Can "clients:create")}}<a class="btn btn-primary" href="/clients/new">{{.T "client.new"}}</a>{{end}}
+  </div>
+  {{end}}
+  </div>
+</form>
+{{if gt $l.Pages 1}}
+<nav class="pager" aria-label="{{.T "clients.pagination"}}">
+  {{if gt $l.Page 1}}<a href="{{$l.PageLink (sub $l.Page 1)}}" hx-get="{{$l.PageLink (sub $l.Page 1)}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true" aria-label="{{.T "clients.prev"}}">‹</a>{{end}}
+  {{range $l.PageNumbers}}
+    {{if eq . 0}}<span class="gap">…</span>
+    {{else if eq . $l.Page}}<span class="current" aria-current="page">{{.}}</span>
+    {{else}}<a href="{{$l.PageLink .}}" hx-get="{{$l.PageLink .}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.}}</a>{{end}}
+  {{end}}
+  {{if lt $l.Page $l.Pages}}<a href="{{$l.PageLink (add $l.Page 1)}}" hx-get="{{$l.PageLink (add $l.Page 1)}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true" aria-label="{{.T "clients.next"}}">›</a>{{end}}
+</nav>
+{{end}}
+</div>
+{{end}}

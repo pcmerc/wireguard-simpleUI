@@ -1,0 +1,18 @@
+{{define "content"}}
+<h1 class="auth-title">{{.T "mfa.title"}}</h1>
+<p class="muted">{{.T "mfa.prompt"}}</p>
+<form method="post" action="/login/2fa" class="form" autocomplete="off">
+  {{template "csrf" .}}
+  <input type="hidden" name="next" value="{{index .Data "Next"}}">
+  <label class="field">
+    <span>{{.T "mfa.code"}}</span>
+    <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus maxlength="32" class="code-input">
+  </label>
+  <button type="submit" class="btn btn-primary btn-block">{{.T "mfa.verify"}}</button>
+  <p class="hint">{{.T "mfa.recovery_hint"}}</p>
+</form>
+<form method="post" action="/logout" class="center">
+  {{template "csrf" .}}
+  <button type="submit" class="btn btn-link">{{.T "mfa.cancel"}}</button>
+</form>
+{{end}}

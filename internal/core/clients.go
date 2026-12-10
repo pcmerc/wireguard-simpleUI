@@ -1,0 +1,509 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/mail"
+	"net/netip"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
+)
+
+func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }
+
+func aadPrivate(id string) string { return "client:" + id + ":private_key" }
+func aadPSK(id string) string     { return "client:" + id + ":preshared_key" }
+
+// ValidationError carries user-facing field errors.
+type ValidationError struct{ Errs []string }
+
+func (v *ValidationError) Error() string { return strings.Join(v.Errs, "; ") }
+
+func (v *ValidationError) add(format string, a ...any) {
+	v.Errs = append(v.Errs, fmt.Sprintf(format, a...))
+}
+
+func (v *ValidationError) err() error {
+	if len(v.Errs) == 0 {
+		return nil
+	}
+	return v
+}
+
+// CleanText validates a single line of free text: no control characters,
+// bounded length. It returns the trimmed value.
+func CleanText(s string, max int) (string, bool) {
+	s = strings.TrimSpace(s)
+	if !utf8.ValidString(s) || utf8.RuneCountInString(s) > max {
+		return s, false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return s, false
+		}
+	}
+	return s, true
+}
+
+// CleanMultiline validates multi-line free text.
+func CleanMultiline(s string, max int) (string, bool) {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))
+	if !utf8.ValidString(s) || utf8.RuneCountInString(s) > max {
+		return s, false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return s, false
+		}
+	}
+	return s, true
+}
+
+// ValidEmail reports whether s is a plain email address.
+func ValidEmail(s string) bool {
+	if s == "" || len(s) > 254 {
+		return false
+	}
+	a, err := mail.ParseAddress(s)
+	return err == nil && a.Address == s && a.Name == ""
+}
+
+// ClientInput is the validated user input for creating or updating a client.
+// Fields the caller is not authorized to change must be filled from the
+// existing record by the caller (the web layer enforces RBAC).
+type ClientInput struct {
+	Name          string
+	Email         string
+	Notes         string
+	Enabled       bool
+	Addresses     []string // empty: allocate automatically
+	AllowedIPs    []string // empty: server default
+	RoutedIPs     []string
+	DNS           []string // empty: server default
+	MTU           int64
+	Keepalive     int64 // -1: server default
+	FilterEnabled bool
+	FilterRules   []string
+	GroupID       string
+	OwnerID       string
+	ExpiresAt     int64
+
+	// Creation only
+	PublicKey    string // device-held key; empty generates a key pair
+	PresharedKey bool
+}
+
+// normalize validates fields that do not depend on other clients.
+func (in *ClientInput) normalize(v *ValidationError) {
+	var ok bool
+	if in.Name, ok = CleanText(in.Name, 64); !ok || in.Name == "" {
+		v.add("name is required (max 64 characters, no control characters)")
+	}
+	in.Email = strings.ToLower(strings.TrimSpace(in.Email))
+	if in.Email != "" && !ValidEmail(in.Email) {
+		v.add("email address is invalid")
+	}
+	if in.Notes, ok = CleanMultiline(in.Notes, 1000); !ok {
+		v.add("notes are too long (max 1000 characters)")
+	}
+	clean := func(list []string, what string) []string {
+		var out []string
+		for _, s := range list {
+			if s = strings.TrimSpace(s); s != "" {
+				out = append(out, s)
+			}
+		}
+		if len(out) > 64 {
+			v.add("too many %s entries", what)
+		}
+		return out
+	}
+	in.Addresses = clean(in.Addresses, "address")
+	in.AllowedIPs = clean(in.AllowedIPs, "allowed IPs")
+	in.RoutedIPs = clean(in.RoutedIPs, "routed network")
+	in.DNS = clean(in.DNS, "DNS")
+	in.FilterRules = clean(in.FilterRules, "firewall rule")
+
+	if ps, err := wg.ParsePrefixes(in.AllowedIPs); err != nil {
+		v.add("allowed IPs: %v", err)
+	} else {
+		in.AllowedIPs = wg.MaskedStrings(ps)
+	}
+	if ps, err := wg.ParsePrefixes(in.RoutedIPs); err != nil {
+		v.add("routed networks: %v", err)
+	} else {
+		in.RoutedIPs = wg.MaskedStrings(ps)
+	}
+	for _, d := range in.DNS {
+		if !wg.ValidDNS(d) {
+			v.add("invalid DNS entry %q", d)
+		}
+	}
+	if in.MTU != 0 && (in.MTU < 1280 || in.MTU > 9000) {
+		v.add("MTU must be empty or between 1280 and 9000")
+	}
+	if in.Keepalive < -1 || in.Keepalive > 65535 {
+		v.add("persistent keepalive must be between 0 and 65535")
+	}
+	var rules []string
+	for _, r := range in.FilterRules {
+		rule, err := firewall.ParseRule(r)
+		if err != nil {
+			v.add("%v", err)
+			continue
+		}
+		rules = append(rules, rule.String())
+	}
+	in.FilterRules = rules
+	if in.ExpiresAt < 0 {
+		in.ExpiresAt = 0
+	}
+}
+
+// checkNetwork validates addresses and routed networks against the server
+// networks and every other client. excludeID is the client being updated.
+func (svc *Service) checkNetwork(ctx context.Context, s *Settings, in *ClientInput, excludeID string, v *ValidationError) {
+	nets := s.ServerNetworks()
+	clients, err := svc.Store.ListClients(ctx, storeAll)
+	if err != nil {
+		v.add("internal error")
+		return
+	}
+	used := map[netip.Addr]bool{}
+	for _, n := range nets {
+		used[n.Addr()] = true
+	}
+	var otherRouted []netip.Prefix
+	for _, c := range clients {
+		if c.ID == excludeID {
+			continue
+		}
+		ps, _ := wg.ParsePrefixes(c.Addresses)
+		for _, p := range ps {
+			used[p.Addr()] = true
+		}
+		rs, _ := wg.ParsePrefixes(c.RoutedIPs)
+		otherRouted = append(otherRouted, append(rs, ps...)...)
+	}
+
+	if len(in.Addresses) == 0 {
+		ps, err := wg.Allocate(nets, used)
+		if err != nil {
+			v.add("%v", err)
+			return
+		}
+		in.Addresses = wg.Strings(ps)
+	} else {
+		ps, err := wg.ParsePrefixes(in.Addresses)
+		if err != nil {
+			v.add("addresses: %v", err)
+			return
+		}
+		fams := map[bool]bool{}
+		for _, p := range ps {
+			if p.Bits() != p.Addr().BitLen() {
+				v.add("client address %s must be a single host (/32 or /128); use routed networks for subnets", p)
+				continue
+			}
+			if !wg.ContainedIn(p, nets) {
+				v.add("address %s is outside the server networks", p)
+			}
+			if used[p.Addr()] {
+				v.add("address %s is already in use", p.Addr())
+			}
+			if fams[p.Addr().Is4()] {
+				v.add("only one address per IP family is allowed")
+			}
+			fams[p.Addr().Is4()] = true
+		}
+		in.Addresses = wg.Strings(ps)
+	}
+	routed, _ := wg.ParsePrefixes(in.RoutedIPs)
+	for _, r := range routed {
+		for _, n := range nets {
+			if r.Masked().Overlaps(n.Masked()) {
+				v.add("routed network %s overlaps the VPN network %s", r, n.Masked())
+			}
+		}
+	}
+	if a, b, ok := wg.Overlaps(routed, otherRouted); ok {
+		v.add("routed network %s overlaps %s used by another client", a, b)
+	}
+}
+
+// CreateClient validates input and creates a client. It returns the client
+// and, for generated key pairs, nothing secret (keys are stored sealed).
+func (svc *Service) CreateClient(ctx context.Context, in ClientInput, createdBy string) (*store.Client, error) {
+	v := &ValidationError{}
+	in.normalize(v)
+	s, err := svc.Settings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c := &store.Client{ID: secure.RandomID()}
+	in.PublicKey = strings.TrimSpace(in.PublicKey)
+	if in.PublicKey != "" {
+		if !wg.ValidKey(in.PublicKey) {
+			v.add("public key is not a valid WireGuard key")
+		}
+		c.PublicKey = in.PublicKey
+	} else {
+		kp, err := wg.GenerateKeyPair()
+		if err != nil {
+			return nil, err
+		}
+		c.PublicKey = kp.Public
+		if c.PrivateKey, err = svc.Box.SealString(kp.Private, aadPrivate(c.ID)); err != nil {
+			return nil, err
+		}
+	}
+	if c.PublicKey == mustServerPub(ctx, svc) {
+		v.add("public key must differ from the server key")
+	}
+	if in.PresharedKey {
+		if c.PresharedKey, err = svc.Box.SealString(wg.GeneratePresharedKey(), aadPSK(c.ID)); err != nil {
+			return nil, err
+		}
+	}
+	svc.syncMu.Lock() // serialize allocation with other writers
+	svc.checkNetwork(ctx, &s, &in, "", v)
+	if err := v.err(); err != nil {
+		svc.syncMu.Unlock()
+		return nil, err
+	}
+	apply(c, &in)
+	c.CreatedBy = createdBy
+	err = svc.Store.CreateClient(ctx, c)
+	svc.syncMu.Unlock()
+	if errors.Is(err, store.ErrConflict) {
+		return nil, &ValidationError{Errs: []string{"this public key is already registered"}}
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = svc.Sync(ctx)
+	return c, nil
+}
+
+func mustServerPub(ctx context.Context, svc *Service) string {
+	k, _ := svc.ServerPublicKey(ctx)
+	return k
+}
+
+func apply(c *store.Client, in *ClientInput) {
+	c.Name, c.Email, c.Notes, c.Enabled = in.Name, in.Email, in.Notes, in.Enabled
+	c.Addresses, c.AllowedIPs, c.RoutedIPs, c.DNS = in.Addresses, in.AllowedIPs, in.RoutedIPs, in.DNS
+	c.MTU, c.Keepalive = in.MTU, in.Keepalive
+	c.FilterEnabled, c.FilterRules = in.FilterEnabled, in.FilterRules
+	c.GroupID, c.OwnerID, c.ExpiresAt = in.GroupID, in.OwnerID, in.ExpiresAt
+}
+
+// InputFromClient returns the editable fields of an existing client.
+func InputFromClient(c *store.Client) ClientInput {
+	return ClientInput{
+		Name: c.Name, Email: c.Email, Notes: c.Notes, Enabled: c.Enabled,
+		Addresses: c.Addresses, AllowedIPs: c.AllowedIPs, RoutedIPs: c.RoutedIPs, DNS: c.DNS,
+		MTU: c.MTU, Keepalive: c.Keepalive, FilterEnabled: c.FilterEnabled, FilterRules: c.FilterRules,
+		GroupID: c.GroupID, OwnerID: c.OwnerID, ExpiresAt: c.ExpiresAt,
+	}
+}
+
+// UpdateClient validates input and updates the client.
+func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in ClientInput) error {
+	v := &ValidationError{}
+	in.normalize(v)
+	s, err := svc.Settings(ctx)
+	if err != nil {
+		return err
+	}
+	svc.syncMu.Lock()
+	svc.checkNetwork(ctx, &s, &in, c.ID, v)
+	if err := v.err(); err != nil {
+		svc.syncMu.Unlock()
+		return err
+	}
+	apply(c, &in)
+	// Re-enabling an expired client requires moving the expiry forward.
+	if c.Enabled && c.Expired(time.Now()) {
+		svc.syncMu.Unlock()
+		return &ValidationError{Errs: []string{"the expiry date is in the past; change it to enable the client"}}
+	}
+	err = svc.Store.UpdateClient(ctx, c)
+	svc.syncMu.Unlock()
+	if err != nil {
+		return err
+	}
+	_ = svc.Sync(ctx)
+	return nil
+}
+
+// SetClientsEnabled enables or disables clients and re-syncs once.
+func (svc *Service) SetClientsEnabled(ctx context.Context, clients []*store.Client, enabled bool) error {
+	t := time.Now()
+	for _, c := range clients {
+		if enabled && c.Expired(t) {
+			continue // must extend expiry first
+		}
+		if err := svc.Store.SetClientEnabled(ctx, c.ID, enabled); err != nil {
+			return err
+		}
+	}
+	return svc.Sync(ctx)
+}
+
+// DeleteClients removes clients and re-syncs once.
+func (svc *Service) DeleteClients(ctx context.Context, clients []*store.Client) error {
+	for _, c := range clients {
+		if err := svc.Store.DeleteClient(ctx, c.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+	}
+	return svc.Sync(ctx)
+}
+
+// RotateKeys generates a new managed key pair (or registers a new device
+// public key when newPublic is set). Existing one-time links are revoked.
+func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic string) error {
+	newPublic = strings.TrimSpace(newPublic)
+	if newPublic != "" {
+		if !wg.ValidKey(newPublic) {
+			return &ValidationError{Errs: []string{"public key is not a valid WireGuard key"}}
+		}
+		c.PublicKey, c.PrivateKey = newPublic, ""
+	} else {
+		kp, err := wg.GenerateKeyPair()
+		if err != nil {
+			return err
+		}
+		sealed, err := svc.Box.SealString(kp.Private, aadPrivate(c.ID))
+		if err != nil {
+			return err
+		}
+		c.PublicKey, c.PrivateKey = kp.Public, sealed
+	}
+	if err := svc.Store.UpdateClient(ctx, c); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return &ValidationError{Errs: []string{"this public key is already registered"}}
+		}
+		return err
+	}
+	_ = svc.Store.RevokeOneTimeLinks(ctx, c.ID)
+	return svc.Sync(ctx)
+}
+
+// SetPresharedKey adds/rotates (enable=true) or removes the PSK.
+func (svc *Service) SetPresharedKey(ctx context.Context, c *store.Client, enable bool) error {
+	if enable {
+		sealed, err := svc.Box.SealString(wg.GeneratePresharedKey(), aadPSK(c.ID))
+		if err != nil {
+			return err
+		}
+		c.PresharedKey = sealed
+	} else {
+		c.PresharedKey = ""
+	}
+	if err := svc.Store.UpdateClient(ctx, c); err != nil {
+		return err
+	}
+	_ = svc.Store.RevokeOneTimeLinks(ctx, c.ID)
+	return svc.Sync(ctx)
+}
+
+// ClientConfig renders the wg-quick configuration of c. When the private key
+// is device-held a template with a placeholder is returned.
+func (svc *Service) ClientConfig(ctx context.Context, c *store.Client) (string, error) {
+	s, err := svc.Settings(ctx)
+	if err != nil {
+		return "", err
+	}
+	pub, err := svc.ServerPublicKey(ctx)
+	if err != nil {
+		return "", err
+	}
+	cc := wg.ClientConfig{
+		ServerPublicKey:     pub,
+		Endpoint:            wg.FormatEndpoint(s.Endpoint, s.ListenPort),
+		MTU:                 s.MTU,
+		DNS:                 s.DNS,
+		PersistentKeepalive: s.PersistentKeepalive,
+	}
+	if c.PrivateKey != "" {
+		if cc.PrivateKey, err = svc.Box.OpenString(c.PrivateKey, aadPrivate(c.ID)); err != nil {
+			return "", err
+		}
+	}
+	if c.PresharedKey != "" {
+		if cc.PresharedKey, err = svc.Box.OpenString(c.PresharedKey, aadPSK(c.ID)); err != nil {
+			return "", err
+		}
+	}
+	if cc.Addresses, err = wg.ParsePrefixes(c.Addresses); err != nil {
+		return "", err
+	}
+	allowed := c.AllowedIPs
+	if len(allowed) == 0 {
+		allowed = s.AllowedIPs
+	}
+	if cc.AllowedIPs, err = wg.ParsePrefixes(allowed); err != nil {
+		return "", err
+	}
+	if len(c.DNS) > 0 {
+		cc.DNS = c.DNS
+	}
+	if c.MTU > 0 {
+		cc.MTU = int(c.MTU)
+	}
+	if c.Keepalive >= 0 {
+		cc.PersistentKeepalive = int(c.Keepalive)
+	}
+	if svc.Cfg.WireGuard.Implementation == "amneziawg" && s.Amnezia.Enabled() {
+		a := s.Amnezia
+		cc.Amnezia = &a
+	}
+	return cc.Render(), nil
+}
+
+// ConfigFilename returns a safe download filename for a client.
+func ConfigFilename(c *store.Client) string {
+	var b strings.Builder
+	for _, r := range c.Name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		case r == ' ' || r == '.':
+			b.WriteRune('_')
+		}
+		if b.Len() >= 15 { // wg-quick interface names are limited to 15 chars
+			break
+		}
+	}
+	name := b.String()
+	if name == "" {
+		name = "wg-client"
+	}
+	return name + ".conf"
+}
+
+// CreateOneTimeLink creates a single-use download link and returns the raw
+// token (shown once).
+func (svc *Service) CreateOneTimeLink(ctx context.Context, c *store.Client, createdBy string) (string, time.Time, error) {
+	s, err := svc.Settings(ctx)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	token := secure.RandomToken(32)
+	exp := time.Now().Add(time.Duration(s.OneTimeLinkHours) * time.Hour)
+	err = svc.Store.CreateOneTimeLink(ctx, &store.OneTimeLink{
+		TokenHash: secure.HashToken(token), ClientID: c.ID, CreatedBy: createdBy, ExpiresAt: exp.Unix(),
+	})
+	return token, exp, err
+}

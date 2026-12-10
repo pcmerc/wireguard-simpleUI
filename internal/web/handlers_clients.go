@@ -1,0 +1,961 @@
+package web
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/url"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	qrcode "github.com/skip2/go-qrcode"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
+)
+
+// clientRow is a client with runtime state for display.
+type clientRow struct {
+	*store.Client
+	Stat      wg.PeerStat
+	HasStat   bool
+	Connected bool
+	Expired   bool
+	Expiring  bool // within 7 days
+	GroupName string
+	OwnerName string
+}
+
+type clientList struct {
+	Rows                         []clientRow
+	Total, Page, Pages, PerPage  int
+	Q, Status, Group, Sort, Dir  string
+	Groups                       []*store.Group
+	CountAll, CountOn, CountConn int
+	values                       url.Values
+}
+
+// Link returns the list URL with the given parameters replaced.
+func (l *clientList) Link(kv ...string) string {
+	v := url.Values{}
+	for k, vs := range l.values {
+		v[k] = vs
+	}
+	for i := 0; i+1 < len(kv); i += 2 {
+		if kv[i+1] == "" {
+			v.Del(kv[i])
+		} else {
+			v.Set(kv[i], kv[i+1])
+		}
+	}
+	if v.Get("page") == "1" {
+		v.Del("page")
+	}
+	if len(v) == 0 {
+		return "/clients"
+	}
+	return "/clients?" + v.Encode()
+}
+
+// SortLink toggles direction for the active column.
+func (l *clientList) SortLink(col string) string {
+	dir := "asc"
+	if l.Sort == col && l.Dir == "asc" {
+		dir = "desc"
+	}
+	return l.Link("sort", col, "dir", dir, "page", "")
+}
+
+// SortClass returns the CSS class for a column header.
+func (l *clientList) SortClass(col string) string {
+	if l.Sort != col {
+		return "sortable"
+	}
+	return "sortable sorted-" + l.Dir
+}
+
+// PageLink links to page n.
+func (l *clientList) PageLink(n int) string { return l.Link("page", strconv.Itoa(n)) }
+
+// PageNumbers returns a compact list of page numbers (0 = ellipsis).
+func (l *clientList) PageNumbers() []int {
+	var out []int
+	for i := 1; i <= l.Pages; i++ {
+		if i == 1 || i == l.Pages || (i >= l.Page-2 && i <= l.Page+2) {
+			out = append(out, i)
+		} else if len(out) > 0 && out[len(out)-1] != 0 {
+			out = append(out, 0)
+		}
+	}
+	return out
+}
+
+func (s *Server) nameMaps(r *http.Request) (map[string]string, map[string]string, []*store.Group) {
+	ctx := r.Context()
+	groups, _ := s.svc.Store.ListGroups(ctx)
+	gm := map[string]string{}
+	for _, g := range groups {
+		gm[g.ID] = g.Name
+	}
+	um := map[string]string{}
+	if users, err := s.svc.Store.ListUsers(ctx); err == nil {
+		for _, u := range users {
+			um[u.ID] = u.Username
+		}
+	}
+	return gm, um, groups
+}
+
+func (s *Server) rows(r *http.Request, clients []*store.Client) []clientRow {
+	gm, um, _ := s.nameMaps(r)
+	stats := s.svc.Collector.All()
+	now := time.Now()
+	out := make([]clientRow, 0, len(clients))
+	for _, c := range clients {
+		row := clientRow{Client: c, GroupName: gm[c.GroupID], OwnerName: um[c.OwnerID]}
+		row.Stat, row.HasStat = stats[c.PublicKey]
+		row.Connected = row.HasStat && c.Enabled && wg.IsConnected(row.Stat, now)
+		row.Expired = c.Expired(now)
+		row.Expiring = !row.Expired && c.ExpiresAt > 0 && time.Unix(c.ExpiresAt, 0).Sub(now) < 7*24*time.Hour
+		out = append(out, row)
+	}
+	return out
+}
+
+func (s *Server) buildClientList(r *http.Request) (*clientList, error) {
+	rc := getRC(r)
+	q := r.URL.Query()
+	l := &clientList{
+		Q:      strings.TrimSpace(q.Get("q")),
+		Status: q.Get("status"),
+		Group:  q.Get("group"),
+		Sort:   q.Get("sort"),
+		Dir:    q.Get("dir"),
+		values: url.Values{},
+	}
+	if len(l.Q) > 100 {
+		l.Q = l.Q[:100]
+	}
+	if !slices.Contains([]string{"enabled", "disabled", "connected", "offline", "expired", "expiring"}, l.Status) {
+		l.Status = ""
+	}
+	if !slices.Contains([]string{"name", "address", "status", "rx", "tx", "handshake", "created", "expires"}, l.Sort) {
+		l.Sort = "name"
+	}
+	if l.Dir != "desc" {
+		l.Dir = "asc"
+	}
+	l.PerPage, _ = strconv.Atoi(q.Get("per_page"))
+	if !slices.Contains([]int{10, 25, 50, 100}, l.PerPage) {
+		l.PerPage = 25
+	}
+	for k, v := range map[string]string{"q": l.Q, "status": l.Status, "group": l.Group, "sort": l.Sort, "dir": l.Dir} {
+		if v != "" && !(k == "sort" && v == "name") && !(k == "dir" && v == "asc") {
+			l.values.Set(k, v)
+		}
+	}
+	if l.PerPage != 25 {
+		l.values.Set("per_page", strconv.Itoa(l.PerPage))
+	}
+
+	clients, err := s.svc.Store.ListClients(r.Context(), rc.subject.Scope())
+	if err != nil {
+		return nil, err
+	}
+	all := s.rows(r, clients)
+	_, _, groups := s.nameMaps(r)
+	for _, g := range groups {
+		if rc.subject.IsAdmin() || rc.subject.InGroup(g.ID) {
+			l.Groups = append(l.Groups, g)
+		}
+	}
+	l.CountAll = len(all)
+	needle := strings.ToLower(l.Q)
+	var rows []clientRow
+	for _, row := range all {
+		if row.Enabled {
+			l.CountOn++
+		}
+		if row.Connected {
+			l.CountConn++
+		}
+		if needle != "" && !matches(row, needle) {
+			continue
+		}
+		if l.Group != "" && row.GroupID != l.Group {
+			continue
+		}
+		switch l.Status {
+		case "enabled":
+			if !row.Enabled {
+				continue
+			}
+		case "disabled":
+			if row.Enabled {
+				continue
+			}
+		case "connected":
+			if !row.Connected {
+				continue
+			}
+		case "offline":
+			if row.Connected {
+				continue
+			}
+		case "expired":
+			if !row.Expired {
+				continue
+			}
+		case "expiring":
+			if !row.Expiring {
+				continue
+			}
+		}
+		rows = append(rows, row)
+	}
+	sortRows(rows, l.Sort, l.Dir == "desc")
+	l.Total = len(rows)
+	l.Pages = max(1, int(math.Ceil(float64(l.Total)/float64(l.PerPage))))
+	l.Page, _ = strconv.Atoi(q.Get("page"))
+	l.Page = min(max(l.Page, 1), l.Pages)
+	start := (l.Page - 1) * l.PerPage
+	end := min(start+l.PerPage, l.Total)
+	if start < end {
+		l.Rows = rows[start:end]
+	}
+	return l, nil
+}
+
+func matches(row clientRow, needle string) bool {
+	hay := []string{row.Name, row.Email, row.Notes, row.PublicKey, row.GroupName, row.OwnerName, row.Stat.Endpoint}
+	hay = append(hay, row.Addresses...)
+	hay = append(hay, row.RoutedIPs...)
+	for _, h := range hay {
+		if strings.Contains(strings.ToLower(h), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func sortRows(rows []clientRow, by string, desc bool) {
+	less := func(a, b clientRow) bool {
+		switch by {
+		case "address":
+			return firstAddr(a) < firstAddr(b)
+		case "status":
+			return statusRank(a) < statusRank(b)
+		case "rx":
+			return a.Stat.RxBytes < b.Stat.RxBytes
+		case "tx":
+			return a.Stat.TxBytes < b.Stat.TxBytes
+		case "handshake":
+			return a.Stat.LatestHandshake.Before(b.Stat.LatestHandshake)
+		case "created":
+			return a.CreatedAt < b.CreatedAt
+		case "expires":
+			ea, eb := a.ExpiresAt, b.ExpiresAt
+			if ea == 0 {
+				ea = math.MaxInt64
+			}
+			if eb == 0 {
+				eb = math.MaxInt64
+			}
+			return ea < eb
+		}
+		return strings.ToLower(a.Name) < strings.ToLower(b.Name)
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		if desc {
+			return less(rows[j], rows[i])
+		}
+		return less(rows[i], rows[j])
+	})
+}
+
+func firstAddr(r clientRow) string {
+	for _, a := range r.Addresses {
+		if p, err := wg.ParsePrefix(a); err == nil && p.Addr().Is4() {
+			return fmt.Sprintf("%08x", p.Addr().As4())
+		}
+	}
+	if len(r.Addresses) > 0 {
+		return "z" + r.Addresses[0]
+	}
+	return "zz"
+}
+
+func statusRank(r clientRow) int {
+	switch {
+	case r.Connected:
+		return 0
+	case r.Enabled && !r.Expired:
+		return 1
+	case r.Expired:
+		return 2
+	}
+	return 3
+}
+
+func (s *Server) handleClients(w http.ResponseWriter, r *http.Request) {
+	l, err := s.buildClientList(r)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	p := &Page{Title: "clients.title", Active: "clients", Data: l}
+	if r.Header.Get("HX-Request") == "true" && r.Header.Get("HX-Target") == "client-table" {
+		p.Partial = "client_table"
+	}
+	s.render(w, r, http.StatusOK, "clients", p)
+}
+
+// loadClient fetches a client and enforces object scope. On failure it
+// writes a 404 (never revealing that an out-of-scope client exists).
+func (s *Server) loadClient(w http.ResponseWriter, r *http.Request, perm rbac.Permission) (*store.Client, bool) {
+	c, err := s.svc.Store.GetClient(r.Context(), r.PathValue("id"))
+	if err != nil || !getRC(r).subject.CanOnClient(perm, c) {
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.serverError(w, r, err)
+			return nil, false
+		}
+		if err == nil && getRC(r).subject.CanSeeClient(c) {
+			s.forbidden(w, r)
+			return nil, false
+		}
+		s.notFound(w, r)
+		return nil, false
+	}
+	return c, true
+}
+
+type clientDetail struct {
+	Row        clientRow
+	OTLCount   int
+	NewLink    string
+	NewLinkExp int64
+	CanEdit    bool
+	CanDelete  bool
+	CanSecrets bool
+	CanState   bool
+	CanNetwork bool
+	Settings   core.Settings
+	ServerKey  string
+	Amnezia    bool
+}
+
+func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *store.Client, status int, p *Page) {
+	rc := getRC(r)
+	st, err := s.svc.Settings(r.Context())
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	d, _ := p.Data.(*clientDetail)
+	if d == nil {
+		d = &clientDetail{}
+	}
+	d.Row = s.rows(r, []*store.Client{c})[0]
+	d.OTLCount, _ = s.svc.Store.CountActiveOneTimeLinks(r.Context(), c.ID, time.Now().Unix())
+	d.CanEdit = rc.subject.CanOnClient(rbac.ClientsEdit, c)
+	d.CanDelete = rc.subject.CanOnClient(rbac.ClientsDelete, c)
+	d.CanSecrets = rc.subject.CanOnClient(rbac.ClientsSecrets, c)
+	d.CanState = rc.subject.CanOnClient(rbac.ClientsState, c)
+	d.CanNetwork = rc.subject.CanOnClient(rbac.ClientsNetwork, c)
+	d.Settings = st
+	d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
+	d.Amnezia = s.cfg.WireGuard.Implementation == "amneziawg"
+	p.Title, p.Active, p.Data = "client.title", "clients", d
+	s.render(w, r, status, "client_detail", p)
+}
+
+func (s *Server) handleClientDetail(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.loadClient(w, r, rbac.ClientsView)
+	if !ok {
+		return
+	}
+	s.clientDetailPage(w, r, c, http.StatusOK, &Page{})
+}
+
+// ---- create / edit ----
+
+type clientForm struct {
+	IsNew      bool
+	ID         string
+	In         core.ClientInput
+	Expires    string // RFC 3339 (UTC) for the datetime picker
+	KeyMode    string
+	PublicKey  string
+	PSK        bool
+	Groups     []*store.Group
+	Users      []*store.User
+	CanState   bool
+	CanNetwork bool
+	Settings   core.Settings
+	Quota      int64
+	Used       int64
+}
+
+// ExpiresLocal returns the UTC value for <input type=datetime-local>.
+func (f *clientForm) ExpiresLocal() string {
+	if f.In.ExpiresAt == 0 {
+		return ""
+	}
+	return time.Unix(f.In.ExpiresAt, 0).UTC().Format("2006-01-02T15:04")
+}
+
+func (s *Server) formOptions(r *http.Request, f *clientForm) {
+	rc := getRC(r)
+	ctx := r.Context()
+	f.CanState = rc.subject.Can(rbac.ClientsState)
+	f.CanNetwork = rc.subject.Can(rbac.ClientsNetwork)
+	f.Settings, _ = s.svc.Settings(ctx)
+	if !f.CanState {
+		return
+	}
+	groups, _ := s.svc.Store.ListGroups(ctx)
+	for _, g := range groups {
+		if rc.subject.CanAssignGroup(g.ID) {
+			f.Groups = append(f.Groups, g)
+		}
+	}
+	users, _ := s.svc.Store.ListUsers(ctx)
+	for _, u := range users {
+		ug, _ := s.svc.Store.UserGroupIDs(ctx, u.ID)
+		if rc.subject.CanAssignOwner(u.ID, ug) {
+			f.Users = append(f.Users, u)
+		}
+	}
+}
+
+func (s *Server) quota(r *http.Request) (limit, used int64) {
+	rc := getRC(r)
+	if rc.subject.Role != rbac.RoleUser {
+		return -1, 0
+	}
+	ctx := r.Context()
+	var gq []int64
+	for _, id := range rc.subject.GroupIDs {
+		if g, err := s.svc.Store.GetGroup(ctx, id); err == nil {
+			gq = append(gq, g.ClientQuota)
+		}
+	}
+	st := s.settings(r)
+	def := int64(3)
+	if st != nil {
+		def = st.DefaultUserQuota
+	}
+	limit = rbac.EffectiveQuota(rc.user.ClientQuota, gq, def)
+	used, _ = s.svc.Store.CountClientsOwnedBy(ctx, rc.user.ID)
+	return limit, used
+}
+
+func (s *Server) handleClientNew(w http.ResponseWriter, r *http.Request) {
+	rc := getRC(r)
+	f := &clientForm{IsNew: true, KeyMode: "generate", PSK: true, In: core.ClientInput{Enabled: true, Keepalive: -1}}
+	s.formOptions(r, f)
+	if rc.subject.Role == rbac.RoleOperator && len(f.Groups) > 0 {
+		f.In.GroupID = f.Groups[0].ID
+	}
+	f.Quota, f.Used = s.quota(r)
+	s.render(w, r, http.StatusOK, "client_form", &Page{Title: "client.new", Active: "clients", Data: f})
+}
+
+func splitList(v string) []string {
+	return strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' || r == ';' })
+}
+
+func splitLines(v string) []string {
+	var out []string
+	for _, l := range strings.Split(v, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// parseExpiry reads the datetime-local value plus the browser's timezone
+// offset (minutes, as reported by Date#getTimezoneOffset).
+func parseExpiry(r *http.Request) (int64, error) {
+	v := strings.TrimSpace(r.PostFormValue("expires_at"))
+	if v == "" {
+		return 0, nil
+	}
+	t, err := time.Parse("2006-01-02T15:04", v)
+	if err != nil {
+		return 0, errors.New("expiry date is invalid")
+	}
+	off, _ := strconv.Atoi(r.PostFormValue("tz_offset"))
+	if off < -840 || off > 840 {
+		off = 0
+	}
+	return t.Add(time.Duration(off) * time.Minute).Unix(), nil
+}
+
+// applyForm overlays permitted form fields onto in.
+func (s *Server) applyForm(r *http.Request, in *core.ClientInput, errs *[]string) {
+	rc := getRC(r)
+	in.Name = r.PostFormValue("name")
+	in.Email = r.PostFormValue("email")
+	in.Notes = r.PostFormValue("notes")
+	if rc.subject.Can(rbac.ClientsState) {
+		in.Enabled = r.PostFormValue("enabled") == "on"
+		exp, err := parseExpiry(r)
+		if err != nil {
+			*errs = append(*errs, err.Error())
+		}
+		in.ExpiresAt = exp
+		in.GroupID = r.PostFormValue("group_id")
+		in.OwnerID = r.PostFormValue("owner_id")
+	}
+	if rc.subject.Can(rbac.ClientsNetwork) {
+		in.Addresses = splitList(r.PostFormValue("addresses"))
+		in.AllowedIPs = splitList(r.PostFormValue("allowed_ips"))
+		in.RoutedIPs = splitList(r.PostFormValue("routed_ips"))
+		in.DNS = splitList(r.PostFormValue("dns"))
+		in.MTU = 0
+		if v := strings.TrimSpace(r.PostFormValue("mtu")); v != "" {
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				*errs = append(*errs, "MTU must be a number")
+			}
+			in.MTU = n
+		}
+		in.Keepalive = -1
+		if v := strings.TrimSpace(r.PostFormValue("keepalive")); v != "" {
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				*errs = append(*errs, "keepalive must be a number")
+			}
+			in.Keepalive = n
+		}
+		in.FilterEnabled = r.PostFormValue("filter_enabled") == "on"
+		in.FilterRules = splitLines(r.PostFormValue("filter_rules"))
+	}
+}
+
+// authorizeAssignment checks group and owner changes against RBAC.
+func (s *Server) authorizeAssignment(r *http.Request, in *core.ClientInput, old *store.Client, errs *[]string) {
+	rc := getRC(r)
+	ctx := r.Context()
+	if old == nil || in.GroupID != old.GroupID {
+		if in.GroupID != "" {
+			if _, err := s.svc.Store.GetGroup(ctx, in.GroupID); err != nil {
+				*errs = append(*errs, "group does not exist")
+				return
+			}
+		}
+		if !rc.subject.CanAssignGroup(in.GroupID) {
+			*errs = append(*errs, "you may only assign clients to your own groups")
+		}
+	}
+	if old == nil || in.OwnerID != old.OwnerID {
+		if in.OwnerID != "" {
+			if _, err := s.svc.Store.GetUser(ctx, in.OwnerID); err != nil {
+				*errs = append(*errs, "owner does not exist")
+				return
+			}
+		}
+		og, _ := s.svc.Store.UserGroupIDs(ctx, in.OwnerID)
+		if !rc.subject.CanAssignOwner(in.OwnerID, og) {
+			*errs = append(*errs, "you may not assign this owner")
+		}
+	}
+}
+
+func (s *Server) handleClientCreate(w http.ResponseWriter, r *http.Request) {
+	rc := getRC(r)
+	ctx := r.Context()
+	var errs []string
+	in := core.ClientInput{Enabled: true, Keepalive: -1}
+	s.applyForm(r, &in, &errs)
+	keyMode := r.PostFormValue("key_mode")
+	if keyMode == "device" {
+		in.PublicKey = r.PostFormValue("public_key")
+		if strings.TrimSpace(in.PublicKey) == "" {
+			errs = append(errs, "a public key is required when the device holds its private key")
+		}
+	} else {
+		keyMode = "generate"
+	}
+	in.PresharedKey = r.PostFormValue("psk") == "on"
+
+	switch rc.subject.Role {
+	case rbac.RoleUser:
+		// Self-service: always owned by the user, enabled, no expiry.
+		in.OwnerID, in.GroupID, in.Enabled, in.ExpiresAt = rc.user.ID, "", true, 0
+		if limit, used := s.quota(r); limit >= 0 && used >= limit {
+			errs = append(errs, s.i18n.T(s.i18n.Resolve(rc.user.Language, r), "client.quota_reached", limit))
+		}
+	case rbac.RoleOperator:
+		if in.GroupID == "" {
+			errs = append(errs, "operators must assign clients to one of their groups")
+		}
+		s.authorizeAssignment(r, &in, nil, &errs)
+	default:
+		s.authorizeAssignment(r, &in, nil, &errs)
+	}
+
+	var c *store.Client
+	if len(errs) == 0 {
+		var err error
+		c, err = s.svc.CreateClient(ctx, in, rc.user.ID)
+		var ve *core.ValidationError
+		if errors.As(err, &ve) {
+			errs = append(errs, ve.Errs...)
+		} else if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+	}
+	if len(errs) > 0 {
+		f := &clientForm{IsNew: true, In: in, KeyMode: keyMode, PublicKey: in.PublicKey, PSK: in.PresharedKey}
+		s.formOptions(r, f)
+		f.Quota, f.Used = s.quota(r)
+		s.render(w, r, http.StatusUnprocessableEntity, "client_form", &Page{Title: "client.new", Active: "clients", Data: f, Errors: errs})
+		return
+	}
+	s.audit(r, "client.created", c.Name, fmt.Sprintf("id=%s managed_key=%t psk=%t", c.ID, c.Managed(), c.HasPSK()))
+	redirect(w, r, "/clients/"+c.ID+"?flash=flash.client_created")
+}
+
+func (s *Server) handleClientEdit(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.loadClient(w, r, rbac.ClientsEdit)
+	if !ok {
+		return
+	}
+	f := &clientForm{ID: c.ID, In: core.InputFromClient(c)}
+	s.formOptions(r, f)
+	s.render(w, r, http.StatusOK, "client_form", &Page{Title: "client.edit", Active: "clients", Data: f})
+}
+
+func (s *Server) handleClientUpdate(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.loadClient(w, r, rbac.ClientsEdit)
+	if !ok {
+		return
+	}
+	var errs []string
+	in := core.InputFromClient(c)
+	s.applyForm(r, &in, &errs)
+	if getRC(r).subject.Can(rbac.ClientsState) {
+		s.authorizeAssignment(r, &in, c, &errs)
+	}
+	before := core.InputFromClient(c)
+	if len(errs) == 0 {
+		err := s.svc.UpdateClient(r.Context(), c, in)
+		var ve *core.ValidationError
+		if errors.As(err, &ve) {
+			errs = append(errs, ve.Errs...)
+		} else if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+	}
+	if len(errs) > 0 {
+		f := &clientForm{ID: c.ID, In: in}
+		s.formOptions(r, f)
+		s.render(w, r, http.StatusUnprocessableEntity, "client_form", &Page{Title: "client.edit", Active: "clients", Data: f, Errors: errs})
+		return
+	}
+	s.audit(r, "client.updated", c.Name, diffInputs(before, core.InputFromClient(c)))
+	redirect(w, r, "/clients/"+c.ID+"?flash=flash.client_updated")
+}
+
+func diffInputs(a, b core.ClientInput) string {
+	ja, _ := json.Marshal(a)
+	jb, _ := json.Marshal(b)
+	var ma, mb map[string]any
+	_ = json.Unmarshal(ja, &ma)
+	_ = json.Unmarshal(jb, &mb)
+	var changed []string
+	for k, v := range mb {
+		if fmt.Sprint(ma[k]) != fmt.Sprint(v) && k != "Notes" {
+			changed = append(changed, fmt.Sprintf("%s=%v", k, v))
+		}
+	}
+	sort.Strings(changed)
+	if len(changed) == 0 {
+		return "no changes"
+	}
+	return strings.Join(changed, " ")
+}
+
+func (s *Server) handleClientDelete(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.loadClient(w, r, rbac.ClientsDelete)
+	if !ok {
+		return
+	}
+	if err := s.svc.DeleteClients(r.Context(), []*store.Client{c}); err != nil {
+		s.log.Error("delete client", "err", err)
+	}
+	s.audit(r, "client.deleted", c.Name, "id="+c.ID)
+	redirect(w, r, "/clients?flash=flash.client_deleted")
+}
+
+func (s *Server) setEnabled(w http.ResponseWriter, r *http.Request, enabled bool) {
+	c, ok := s.loadClient(w, r, rbac.ClientsState)
+	if !ok {
+		return
+	}
+	if enabled && c.Expired(time.Now()) {
+		redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_expired")
+		return
+	}
+	if err := s.svc.SetClientsEnabled(r.Context(), []*store.Client{c}, enabled); err != nil {
+		s.log.Error("toggle client", "err", err)
+	}
+	action := "client.disabled"
+	if enabled {
+		action = "client.enabled"
+	}
+	s.audit(r, action, c.Name, "id="+c.ID)
+	back := safeNext(r.PostFormValue("next"))
+	if back == "/" {
+		back = "/clients/" + c.ID
+	}
+	redirect(w, r, back)
+}
+
+func (s *Server) handleClientEnable(w http.ResponseWriter, r *http.Request) { s.setEnabled(w, r, true) }
+func (s *Server) handleClientDisable(w http.ResponseWriter, r *http.Request) {
+	s.setEnabled(w, r, false)
+}
+
+func (s *Server) handleClientsBulk(w http.ResponseWriter, r *http.Request) {
+	rc := getRC(r)
+	ctx := r.Context()
+	if err := r.ParseForm(); err != nil {
+		s.errorPage(w, r, http.StatusBadRequest, "error.bad_request")
+		return
+	}
+	action := r.PostFormValue("action")
+	var perm rbac.Permission
+	switch action {
+	case "enable", "disable":
+		perm = rbac.ClientsState
+	case "delete":
+		perm = rbac.ClientsDelete
+	default:
+		s.errorPage(w, r, http.StatusBadRequest, "error.bad_request")
+		return
+	}
+	if !rc.subject.Can(perm) {
+		s.forbidden(w, r)
+		return
+	}
+	ids := r.PostForm["ids"]
+	if len(ids) > 1000 {
+		ids = ids[:1000]
+	}
+	var targets []*store.Client
+	var names []string
+	for _, id := range ids {
+		c, err := s.svc.Store.GetClient(ctx, id)
+		if err != nil || !rc.subject.CanOnClient(perm, c) {
+			continue // silently skip out-of-scope ids
+		}
+		targets = append(targets, c)
+		names = append(names, c.Name)
+	}
+	back := "/clients"
+	if ref := safeNext(r.PostFormValue("next")); strings.HasPrefix(ref, "/clients") {
+		back = ref
+	}
+	if len(targets) == 0 {
+		redirect(w, r, addFlash(back, "flash.err_nothing_selected"))
+		return
+	}
+	var err error
+	switch action {
+	case "enable":
+		err = s.svc.SetClientsEnabled(ctx, targets, true)
+	case "disable":
+		err = s.svc.SetClientsEnabled(ctx, targets, false)
+	case "delete":
+		err = s.svc.DeleteClients(ctx, targets)
+	}
+	if err != nil {
+		s.log.Error("bulk action", "action", action, "err", err)
+	}
+	s.audit(r, "client.bulk_"+action, fmt.Sprintf("%d clients", len(targets)), strings.Join(names, ", "))
+	redirect(w, r, addFlash(back, "flash.bulk_done"))
+}
+
+func addFlash(u, key string) string {
+	sep := "?"
+	if strings.Contains(u, "?") {
+		sep = "&"
+	}
+	return u + sep + "flash=" + key
+}
+
+// ---- secrets ----
+
+func (s *Server) handleClientConfig(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.loadClient(w, r, rbac.ClientsSecrets)
+	if !ok {
+		return
+	}
+	text, err := s.svc.ClientConfig(r.Context(), c)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	kind := "config"
+	if !c.Managed() {
+		kind = "template"
+	}
+	if r.URL.Query().Get("view") == "1" {
+		s.audit(r, "client.config_viewed", c.Name, kind)
+		s.render(w, r, http.StatusOK, "client_detail", &Page{Partial: "config_view", Data: map[string]any{"Config": text, "Managed": c.Managed()}})
+		return
+	}
+	s.audit(r, "client.config_downloaded", c.Name, kind)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, core.ConfigFilename(c)))
+	_, _ = w.Write([]byte(text))
+}
+
+func (s *Server) handleClientQR(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.loadClient(w, r, rbac.ClientsSecrets)
+	if !ok {
+		return
+	}
+	if !c.Managed() {
+		s.errorPage(w, r, http.StatusBadRequest, "client.qr_unavailable")
+		return
+	}
+	text, err := s.svc.ClientConfig(r.Context(), c)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	png, err := qrcode.Encode(text, qrcode.Medium, 512)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	if r.URL.Query().Get("download") == "1" {
+		s.audit(r, "client.qr_downloaded", c.Name, "")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.png"`, strings.TrimSuffix(core.ConfigFilename(c), ".conf")))
+	} else {
+		s.audit(r, "client.qr_viewed", c.Name, "")
+	}
+	_, _ = w.Write(png)
+}
+
+func (s *Server) handleClientKeys(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.loadClient(w, r, rbac.ClientsSecrets)
+	if !ok {
+		return
+	}
+	newPub := ""
+	switch r.PostFormValue("action") {
+	case "generate": // new managed key pair (also converts device-held clients)
+	case "register":
+		newPub = strings.TrimSpace(r.PostFormValue("public_key"))
+		if newPub == "" {
+			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_key_invalid")
+			return
+		}
+	default:
+		s.errorPage(w, r, http.StatusBadRequest, "error.bad_request")
+		return
+	}
+	if err := s.svc.RotateKeys(r.Context(), c, newPub); err != nil {
+		var ve *core.ValidationError
+		if errors.As(err, &ve) {
+			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_key_invalid")
+			return
+		}
+		s.serverError(w, r, err)
+		return
+	}
+	s.audit(r, "client.keys_rotated", c.Name, "managed="+strconv.FormatBool(c.Managed()))
+	redirect(w, r, "/clients/"+c.ID+"?flash=flash.keys_rotated")
+}
+
+func (s *Server) handleClientPSK(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.loadClient(w, r, rbac.ClientsSecrets)
+	if !ok {
+		return
+	}
+	action := r.PostFormValue("action")
+	if action != "set" && action != "remove" {
+		s.errorPage(w, r, http.StatusBadRequest, "error.bad_request")
+		return
+	}
+	had := c.HasPSK()
+	if err := s.svc.SetPresharedKey(r.Context(), c, action == "set"); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	switch {
+	case action == "remove":
+		s.audit(r, "client.psk_removed", c.Name, "")
+	case had:
+		s.audit(r, "client.psk_rotated", c.Name, "")
+	default:
+		s.audit(r, "client.psk_added", c.Name, "")
+	}
+	redirect(w, r, "/clients/"+c.ID+"?flash=flash.psk_updated")
+}
+
+func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.loadClient(w, r, rbac.ClientsSecrets)
+	if !ok {
+		return
+	}
+	if r.PostFormValue("action") == "revoke" {
+		_ = s.svc.Store.RevokeOneTimeLinks(r.Context(), c.ID)
+		s.audit(r, "client.links_revoked", c.Name, "")
+		redirect(w, r, "/clients/"+c.ID+"?flash=flash.links_revoked")
+		return
+	}
+	token, exp, err := s.svc.CreateOneTimeLink(r.Context(), c, getRC(r).user.ID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.audit(r, "client.link_created", c.Name, "expires "+exp.UTC().Format(time.RFC3339))
+	base := s.cfg.BaseURL
+	if base == "" {
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		base = scheme + "://" + r.Host
+	}
+	s.clientDetailPage(w, r, c, http.StatusOK, &Page{Data: &clientDetail{NewLink: base + "/l/" + token, NewLinkExp: exp.Unix()}})
+}
+
+func (s *Server) handleClientStats(w http.ResponseWriter, r *http.Request) {
+	c, ok := s.loadClient(w, r, rbac.ClientsView)
+	if !ok {
+		return
+	}
+	st, has := s.svc.Collector.Stat(c.PublicKey)
+	resp := map[string]any{
+		"connected": has && c.Enabled && wg.IsConnected(st, time.Now()),
+		"rx":        st.RxBytes,
+		"tx":        st.TxBytes,
+		"samples":   s.svc.Collector.History(c.PublicKey),
+	}
+	if !st.LatestHandshake.IsZero() {
+		resp["handshake"] = st.LatestHandshake.Unix()
+	}
+	if resp["samples"] == nil {
+		resp["samples"] = []wg.Sample{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}

@@ -1,0 +1,26 @@
+{{define "content"}}
+<h1 class="auth-title">{{.T "login.heading"}}</h1>
+{{if .Data.LocalLogin}}
+<form method="post" action="/login" class="form" autocomplete="on">
+  {{template "csrf" .}}
+  <input type="hidden" name="next" value="{{.Data.Next}}">
+  <label class="field">
+    <span>{{.T "login.username"}}</span>
+    <input type="text" name="username" value="{{.Data.Username}}" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus maxlength="128">
+  </label>
+  <label class="field">
+    <span>{{.T "login.password"}}</span>
+    <input type="password" name="password" autocomplete="current-password" required maxlength="256">
+  </label>
+  <button type="submit" class="btn btn-primary btn-block">{{.T "login.submit"}}</button>
+</form>
+{{end}}
+{{if .Data.Providers}}
+  {{if .Data.LocalLogin}}<div class="divider"><span>{{.T "login.or"}}</span></div>{{end}}
+  <div class="sso-list">
+  {{range .Data.Providers}}
+    <a class="btn btn-sso btn-block sso-{{.Cfg.Type}}" href="{{$.LoginURL .Cfg.ID}}"><span class="ico ico-{{.Cfg.Type}}"></span>{{$.T "login.continue_with" .Cfg.DisplayName}}</a>
+  {{end}}
+  </div>
+{{end}}
+{{end}}

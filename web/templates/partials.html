@@ -1,0 +1,15 @@
+{{define "flash"}}
+{{if .Flash}}<div class="alert alert-{{.FlashKind}}" role="status" data-autohide>{{.T .Flash}}</div>{{end}}
+{{if .Errors}}<div class="alert alert-error" role="alert"><ul>{{range .Errors}}<li>{{$.T .}}</li>{{end}}</ul></div>{{end}}
+{{end}}
+
+{{define "avatar"}}{{$url := .P.Avatar .Email}}{{if $url}}<img class="avatar" src="{{$url}}" alt="" width="32" height="32" loading="lazy" data-initials="{{.P.Initials .Name}}" data-hue="{{.P.Hue .Name}}">{{else}}<span class="avatar avatar-{{.P.Hue .Name}}" aria-hidden="true">{{.P.Initials .Name}}</span>{{end}}{{end}}
+
+{{define "csrf"}}<input type="hidden" name="csrf_token" value="{{.CSRF}}">{{end}}
+
+{{define "status_badge"}}
+{{if .Connected}}<span class="badge badge-ok"><span class="dot"></span>{{.P.T "status.connected"}}</span>
+{{else if .Expired}}<span class="badge badge-warn">{{.P.T "status.expired"}}</span>
+{{else if not .Enabled}}<span class="badge badge-muted">{{.P.T "status.disabled"}}</span>
+{{else}}<span class="badge badge-idle"><span class="dot"></span>{{.P.T "status.offline"}}</span>{{end}}
+{{end}}

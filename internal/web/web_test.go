@@ -20,6 +20,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
@@ -51,11 +52,7 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.Open(ctx, "sqlite", "", dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
+	st := storetest.Open(t)
 	dev, err := wg.NewDevice("mock", "wg0", filepath.Join(dir, "run"), false, log)
 	if err != nil {
 		t.Fatal(err)
@@ -531,5 +528,23 @@ func TestMetricsAuth(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+e.svc.Cfg.Metrics.Token)
 	if r := a.do(req); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, "wgsui_clients") {
 		t.Fatalf("metrics: %d", r.StatusCode)
+	}
+}
+
+func TestAuditSearch(t *testing.T) {
+	e := newEnv(t)
+	b := e.login("admin")
+	b.post("/clients", url.Values{"name": {"100%_wild!card"}, "enabled": {"on"}})
+	for _, q := range []string{"100%_wild!card", "%", "_", "!", `\`, "'; DROP TABLE audit_log; --"} {
+		r := b.get("/audit?q=" + url.QueryEscape(q))
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("audit search %q: %d", q, r.StatusCode)
+		}
+	}
+	if r := b.get("/audit?q=" + url.QueryEscape("100%_wild!card")); !strings.Contains(r.Body, "100%_wild!card") {
+		t.Error("literal search did not match")
+	}
+	if r := b.get("/audit?q=" + url.QueryEscape("1000")); strings.Contains(r.Body, "100%_wild!card") {
+		t.Error("wildcards not escaped")
 	}
 }

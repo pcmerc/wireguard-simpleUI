@@ -1,0 +1,31 @@
+# Production override: store data in PostgreSQL instead of SQLite.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
+#
+# Set POSTGRES_PASSWORD in .env (generate it, e.g. `openssl rand -hex 24`).
+services:
+  wireguard-simpleui:
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      WGSUI_DB_DRIVER: postgres
+      WGSUI_DB_DSN: postgres://wgsui:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/wgsui?sslmode=disable
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: wgsui
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: wgsui
+    volumes:
+      - wgsui-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wgsui -d wgsui"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  wgsui-postgres:

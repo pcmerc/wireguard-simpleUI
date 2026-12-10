@@ -1,4 +1,4 @@
-package store
+package store_test
 
 import (
 	"context"
@@ -7,17 +7,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	. "github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
-func open(t *testing.T) *Store {
-	t.Helper()
-	s, err := Open(context.Background(), "sqlite", "", t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { s.Close() })
-	return s
-}
+func open(t *testing.T) *Store { return storetest.Open(t) }
 
 func TestUsersAndUniqueness(t *testing.T) {
 	ctx := context.Background()

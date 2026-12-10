@@ -1,0 +1,32 @@
+# Production override: store data in MySQL/MariaDB instead of SQLite.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d
+#
+# Set MYSQL_PASSWORD in .env (generate it, e.g. `openssl rand -hex 24`).
+services:
+  wireguard-simpleui:
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      WGSUI_DB_DRIVER: mysql
+      WGSUI_DB_DSN: wgsui:${MYSQL_PASSWORD:?set MYSQL_PASSWORD}@tcp(mysql:3306)/wgsui
+
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_USER: wgsui
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD}
+      MYSQL_DATABASE: wgsui
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    volumes:
+      - wgsui-mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  wgsui-mysql:

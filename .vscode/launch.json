@@ -1,0 +1,46 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Run (mock WireGuard, no root)",
+      "type": "go",
+      "request": "launch",
+      "mode": "debug",
+      "program": "${workspaceFolder}/cmd/wireguard-simpleui",
+      "env": {
+        "WGSUI_DATA_DIR": "${workspaceFolder}/dev-data",
+        "WGSUI_LISTEN": "127.0.0.1:5000",
+        "WGSUI_LOG_LEVEL": "debug",
+        "WGSUI_WG_IMPLEMENTATION": "mock",
+        "WGSUI_FIREWALL_BACKEND": "none",
+        "WGSUI_ENDPOINT": "vpn.example.test",
+        "WGSUI_ADMIN_PASSWORD": "Dev-Admin-Passw0rd!",
+        "WGSUI_METRICS_ENABLED": "true",
+        "WGSUI_METRICS_TOKEN": "dev-metrics-token-change-me"
+      }
+    },
+    {
+      "name": "Run (real WireGuard, needs root)",
+      "type": "go",
+      "request": "launch",
+      "mode": "debug",
+      "program": "${workspaceFolder}/cmd/wireguard-simpleui",
+      "asRoot": true,
+      "console": "integratedTerminal",
+      "env": {
+        "WGSUI_DATA_DIR": "${workspaceFolder}/dev-data-root",
+        "WGSUI_LISTEN": "127.0.0.1:5000",
+        "WGSUI_LOG_LEVEL": "debug",
+        "WGSUI_WG_INTERFACE": "wgsui-dev",
+        "WGSUI_FIREWALL_BACKEND": "auto"
+      }
+    },
+    {
+      "name": "Test current package",
+      "type": "go",
+      "request": "launch",
+      "mode": "test",
+      "program": "${fileDirname}"
+    }
+  ]
+}

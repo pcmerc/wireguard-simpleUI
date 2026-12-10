@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -64,5 +65,27 @@ func TestValidate(t *testing.T) {
 	}
 	if !ValidInterfaceName("wg0") || ValidInterfaceName("") || ValidInterfaceName("averyveryverylongname") || ValidInterfaceName("../x") {
 		t.Fatal("ValidInterfaceName")
+	}
+}
+
+// The shipped example must stay loadable as the configuration evolves.
+func TestExampleConfig(t *testing.T) {
+	raw, err := os.ReadFile("../../config.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	secret := filepath.Join(dir, "secret")
+	os.WriteFile(secret, []byte("example-secret-value-0123456789\n"), 0o600)
+	re := regexp.MustCompile(`/run/secrets/[A-Za-z0-9_]+`)
+	p := filepath.Join(dir, "config.yaml")
+	os.WriteFile(p, re.ReplaceAll(raw, []byte(secret)), 0o600)
+	t.Setenv("WGSUI_DATA_DIR", dir)
+	c, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Auth.Providers) != 4 || c.Auth.Providers[2].RoleMappings[0].Value != "admin" {
+		t.Fatalf("providers: %+v", c.Auth.Providers)
 	}
 }

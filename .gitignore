@@ -10,6 +10,7 @@ coverage.*
 # Local runtime data and secrets
 /data/
 /dev-data/
+/dev-data-root/
 *.key
 *.pem
 .env

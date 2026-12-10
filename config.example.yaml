@@ -1,0 +1,132 @@
+# wireguard-simpleUI example configuration.
+#
+# Copy to config.yaml and start with `wireguard-simpleui -config config.yaml`
+# (or WGSUI_CONFIG=/path/config.yaml). Every value can also be set with a
+# WGSUI_* environment variable, which takes precedence. Unknown keys are
+# rejected so typos do not go unnoticed.
+#
+# Settings that administrators change at runtime (WireGuard addresses, port,
+# DNS, firewall backend, 2FA policy, quotas, ...) live in the database and are
+# edited on the Settings page, not here.
+
+listen: ":5000"
+# Public URL of the UI. Required for SSO callbacks and one-time links; also
+# enables Secure/__Host- cookies when it starts with https://.
+base_url: "https://vpn.example.com"
+data_dir: /data
+log_level: info            # debug, info, warn, error
+
+# Reverse proxies whose X-Forwarded-For / X-Real-IP headers are trusted.
+trusted_proxies: ["127.0.0.1/32", "::1/128"]
+
+# Master key protecting private keys, preshared keys and TOTP secrets at rest
+# (AES-256-GCM). Default: generated once at <data_dir>/secret.key. Keep a
+# backup: without it the stored keys cannot be decrypted.
+# secret_key_file: /run/secrets/wgsui_secret_key
+
+tls:
+  mode: none               # none (reverse proxy), file, acme
+  # cert_file: /etc/ssl/vpn.crt
+  # key_file: /etc/ssl/vpn.key
+  # acme_domains: ["vpn.example.com"]
+  # acme_email: admin@example.com
+  # http_redirect_listen: ":80"
+
+database:
+  driver: sqlite           # sqlite, mysql, postgres
+  # dsn: postgres://wgsui:secret@db:5432/wgsui?sslmode=require
+  # dsn: wgsui:secret@tcp(db:3306)/wgsui?tls=true
+  # dsn_file: /run/secrets/wgsui_dsn
+
+session:
+  idle_timeout: 30m
+  absolute_timeout: 12h
+
+wireguard:
+  interface: wg0
+  implementation: wireguard  # wireguard, amneziawg (experimental), mock
+  manage_interface: true
+  stats_interval: 10s
+  enable_ip_forwarding: true
+
+firewall:
+  backend: auto              # auto, iptables, nftables, none (initial value)
+  # wan_interface: eth0      # restrict masquerading to this interface
+
+auth:
+  local_login: true
+  login_rate_limit: 10       # attempts per IP per minute
+  lockout_threshold: 5       # consecutive failures before a temporary lock
+
+  providers:
+    # --- Google -----------------------------------------------------------
+    # Redirect URI: https://vpn.example.com/auth/google/callback
+    - id: google
+      type: google
+      display_name: Google
+      client_id: "1234-abc.apps.googleusercontent.com"
+      # client_secret via WGSUI_OAUTH_GOOGLE_CLIENT_SECRET or:
+      client_secret_file: /run/secrets/google_client_secret
+      allowed_domains: ["example.com"]
+      auto_create: true
+      default_role: user
+
+    # --- GitHub -----------------------------------------------------------
+    # Redirect URI: https://vpn.example.com/auth/github/callback
+    - id: github
+      type: github
+      display_name: GitHub
+      client_id: "Iv1.0123456789abcdef"
+      client_secret_file: /run/secrets/github_client_secret
+      allowed_orgs: ["example-org"]
+      auto_create: true
+      default_role: viewer
+
+    # --- Authelia (generic OIDC) -------------------------------------------
+    # Redirect URI: https://vpn.example.com/auth/authelia/callback
+    - id: authelia
+      type: oidc
+      display_name: Authelia
+      issuer_url: https://auth.example.com
+      client_id: wireguard-simpleui
+      client_secret_file: /run/secrets/authelia_client_secret
+      scopes: ["openid", "email", "profile", "groups"]
+      groups_claim: groups
+      auto_create: true
+      default_role: user
+      sync_on_login: true
+      role_mappings:          # highest matching role wins
+        - { claim: vpn-admins,    value: admin }
+        - { claim: vpn-operators, value: operator }
+      group_mappings:         # claim value -> application group name
+        - { claim: engineering, value: Engineering }
+        - { claim: support,     value: Support }
+
+    # --- Authentik (generic OIDC) -------------------------------------------
+    # Issuer: https://authentik.example.com/application/o/<slug>/
+    - id: authentik
+      type: oidc
+      display_name: Authentik
+      issuer_url: https://authentik.example.com/application/o/wireguard-simpleui/
+      client_id: wireguard-simpleui
+      client_secret_file: /run/secrets/authentik_client_secret
+      groups_claim: groups
+      allowed_domains: ["example.com"]
+      auto_create: true
+      default_role: user
+      role_mappings:
+        - { claim: "authentik Admins", value: admin }
+
+metrics:
+  enabled: true
+  # Scrapers send "Authorization: Bearer <token>" (>= 20 characters).
+  token_file: /run/secrets/wgsui_metrics_token
+  allow_unauthenticated: false
+
+bootstrap:
+  # The first administrator is created on the first start only. Without a
+  # password a random one is printed once to the log; it must be changed at
+  # first sign-in.
+  admin_username: admin
+  # admin_password_file: /run/secrets/wgsui_admin_password
+  endpoint: vpn.example.com  # public host[:port] written into client configs

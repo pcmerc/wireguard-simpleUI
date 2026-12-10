@@ -93,7 +93,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.1.0` in production so upgrades happen only when
+Pin a release tag such as `0.1.1` in production so upgrades happen only when
 you change it. Each image carries an SBOM and build provenance, which you can
 inspect:
 

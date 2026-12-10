@@ -1,7 +1,8 @@
 # Production deployment of wireguard-simpleUI.
 #
 #   cp .env.example .env   # set WGSUI_ENDPOINT and friends
-#   docker compose up -d
+#   docker compose up -d --build                     # build from source, or
+#   docker compose pull && docker compose up -d --no-build   # with WGSUI_IMAGE=ghcr.io/...
 #
 # The web UI listens on 127.0.0.1:5000 by default: publish it through a TLS
 # reverse proxy (see README), or set WGSUI_TLS_MODE=acme/file and expose 443.

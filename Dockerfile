@@ -9,14 +9,16 @@ ARG GO_VERSION=1.26
 ARG ALPINE_VERSION=3.22
 
 # ---- build the application ----
-FROM golang:${GO_VERSION}-alpine AS build
+# Runs on the build host and cross-compiles, so multi-arch builds stay fast.
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download && go mod verify
 COPY . .
 ARG VERSION=dev
+ARG TARGETOS TARGETARCH TARGETVARIANT
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} GOARM=${TARGETVARIANT#v} go build -trimpath -buildvcs=false \
       -ldflags="-s -w -X main.version=${VERSION}" \
       -o /out/wireguard-simpleui ./cmd/wireguard-simpleui
 

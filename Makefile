@@ -20,7 +20,7 @@ build: ## Build the binary into ./bin
 dev: ## Run locally with simulated WireGuard (no root needed) on http://127.0.0.1:5000
 	WGSUI_DATA_DIR=$(DEV_DATA) WGSUI_LISTEN=127.0.0.1:5000 WGSUI_LOG_LEVEL=debug \
 	WGSUI_WG_IMPLEMENTATION=mock WGSUI_FIREWALL_BACKEND=none \
-	WGSUI_ENDPOINT=vpn.example.test WGSUI_ADMIN_PASSWORD='Dev-Admin-Passw0rd!' \
+	WGSUI_ENDPOINT=vpn.example.test WGSUI_ADMIN_PASSWORD='Dev-Secret-Passw0rd!' \
 	go run $(PKG)
 
 .PHONY: test

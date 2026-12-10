@@ -87,11 +87,11 @@ jobs:
           build-args: VERSION=ci-${{ github.sha }}
       - name: smoke test
         run: |
+          trap 'docker logs wgsui || true' EXIT
           docker run -d --name wgsui -p 127.0.0.1:5000:5000 \
             -e WGSUI_WG_IMPLEMENTATION=mock -e WGSUI_FIREWALL_BACKEND=none \
-            -e WGSUI_ADMIN_PASSWORD='Ci-Admin-Passw0rd!' wireguard-simpleui:ci-${{ matrix.target }}
+            -e WGSUI_ADMIN_PASSWORD='Ci-Secret-Passw0rd!' wireguard-simpleui:ci-${{ matrix.target }}
           for i in $(seq 1 30); do curl -fsS http://127.0.0.1:5000/healthz && break; sleep 1; done
           curl -fsS http://127.0.0.1:5000/login | grep -q 'wireguard-simpleUI'
           docker exec wgsui wireguard-simpleui healthcheck
           docker exec wgsui sh -c 'wg --version; iptables --version; nft --version; (awg --version 2>/dev/null || true)'
-          docker logs wgsui

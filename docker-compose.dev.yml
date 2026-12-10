@@ -2,7 +2,7 @@
 # (mock implementation with fake peers and traffic) and the firewall is off.
 #
 #   docker compose -f docker-compose.dev.yml up --build
-#   open http://localhost:5000  (admin / Dev-Admin-Passw0rd!)
+#   open http://localhost:5000  (admin / Dev-Secret-Passw0rd!)
 #
 # Source changes are picked up by rebuilding (`--build`), or run
 # `make dev` locally for a faster loop.
@@ -22,7 +22,7 @@ services:
       WGSUI_WG_IMPLEMENTATION: mock
       WGSUI_FIREWALL_BACKEND: none
       WGSUI_ENDPOINT: vpn.example.test
-      WGSUI_ADMIN_PASSWORD: Dev-Admin-Passw0rd!
+      WGSUI_ADMIN_PASSWORD: Dev-Secret-Passw0rd!
       WGSUI_METRICS_ENABLED: "true"
       WGSUI_METRICS_TOKEN: dev-metrics-token-change-me
     volumes:

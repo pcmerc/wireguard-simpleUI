@@ -14,7 +14,7 @@
         "WGSUI_WG_IMPLEMENTATION": "mock",
         "WGSUI_FIREWALL_BACKEND": "none",
         "WGSUI_ENDPOINT": "vpn.example.test",
-        "WGSUI_ADMIN_PASSWORD": "Dev-Admin-Passw0rd!",
+        "WGSUI_ADMIN_PASSWORD": "Dev-Secret-Passw0rd!",
         "WGSUI_METRICS_ENABLED": "true",
         "WGSUI_METRICS_TOKEN": "dev-metrics-token-change-me"
       }

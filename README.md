@@ -65,6 +65,24 @@ yourself. You must change it at first sign-in, and administrators must enrol in
 The UI listens on `127.0.0.1:5000`. Publish it through a TLS reverse proxy
 (see [TLS](#tls)), or use the built-in ACME mode.
 
+### Prebuilt images
+
+Instead of building locally, use the images published to GitHub Container
+Registry for `linux/amd64` and `linux/arm64`. Set `WGSUI_IMAGE` in `.env`, then
+start without building:
+
+```bash
+echo 'WGSUI_IMAGE=ghcr.io/pcmerc/wireguard-simpleui:latest' >> .env
+docker compose pull
+docker compose up -d --no-build
+```
+
+| Tag | Contents |
+| --- | --- |
+| `latest`, `X.Y.Z`, `X.Y` | Latest release, or a specific release |
+| `main`, `sha-<commit>` | Latest build of `main`, or a specific commit |
+| any tag + `-amneziawg` | The same build with AmneziaWG (experimental) |
+
 Other deployments:
 
 ```bash

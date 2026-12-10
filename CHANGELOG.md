@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- Container images published to GitHub Container Registry (`ghcr.io/pcmerc/wireguard-simpleui`) for `linux/amd64` and `linux/arm64`, including `-amneziawg` variants.
+
 ## [0.1.0] - 2026-12-10
 
 This is the first release of **wireguard-simpleUI**: an all-in-one WireGuard server with a web UI, written in Go. It supports multiple users with role-based access control (RBAC) and filters traffic with either iptables or nftables.

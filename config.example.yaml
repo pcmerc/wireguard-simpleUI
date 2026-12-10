@@ -119,7 +119,7 @@ auth:
 
 metrics:
   enabled: true
-  # Scrapers send "Authorization: Bearer <token>" (>= 20 characters).
+  # Scrapers send "Authorization: Bearer <token>" (>= 16 characters).
   token_file: /run/secrets/wgsui_metrics_token
   allow_unauthenticated: false
 

@@ -310,12 +310,13 @@ func (svc *Service) purge(ctx context.Context) {
 	}
 }
 
-// Shutdown removes firewall rules. The interface is left up so connected
-// clients survive a restart of the UI.
+// Shutdown leaves the interface and the firewall rules in place: connected
+// clients survive a restart of the UI, and per-client filtering keeps being
+// enforced while the process is down (removing the rules while the
+// interface stays up would fail open). The rules are replaced atomically on
+// the next start.
 func (svc *Service) Shutdown(ctx context.Context) {
-	if err := svc.Firewall.Cleanup(ctx); err != nil {
-		svc.Log.Warn("firewall cleanup failed", "err", err)
-	}
+	svc.Log.Info("shutting down; WireGuard interface and firewall rules are left in place")
 }
 
 // Audit records an action. actor may be nil for system actions.

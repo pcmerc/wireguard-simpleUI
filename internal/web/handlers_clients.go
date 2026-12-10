@@ -944,17 +944,18 @@ func (s *Server) handleClientStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st, has := s.svc.Collector.Stat(c.PublicKey)
+	samples := s.svc.Collector.History(c.PublicKey)
+	if samples == nil {
+		samples = []wg.Sample{} // encode as [], not null
+	}
 	resp := map[string]any{
 		"connected": has && c.Enabled && wg.IsConnected(st, time.Now()),
 		"rx":        st.RxBytes,
 		"tx":        st.TxBytes,
-		"samples":   s.svc.Collector.History(c.PublicKey),
+		"samples":   samples,
 	}
 	if !st.LatestHandshake.IsZero() {
 		resp["handshake"] = st.LatestHandshake.Unix()
-	}
-	if resp["samples"] == nil {
-		resp["samples"] = []wg.Sample{}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)

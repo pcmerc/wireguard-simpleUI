@@ -44,8 +44,12 @@
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (d) {
         if (!d) return;
+        // Show seconds when the visible window is short, so ticks differ.
+        var n = d.samples.length;
+        var span = n > 1 ? d.samples[n - 1].t - d.samples[0].t : 0;
+        var fmt = span < 15 * 60 * 1000 ? { hour: "2-digit", minute: "2-digit", second: "2-digit" } : { hour: "2-digit", minute: "2-digit" };
         chart.data.labels = d.samples.map(function (s) {
-          return new Date(s.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+          return new Date(s.t).toLocaleTimeString([], fmt);
         });
         chart.data.datasets[0].data = d.samples.map(function (s) { return s.rx; });
         chart.data.datasets[1].data = d.samples.map(function (s) { return s.tx; });

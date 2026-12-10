@@ -548,3 +548,12 @@ func TestAuditSearch(t *testing.T) {
 		t.Error("wildcards not escaped")
 	}
 }
+
+func TestClientStatsJSON(t *testing.T) {
+	e := newEnv(t)
+	c := e.client("stats", "", "")
+	r := e.login("admin").get("/clients/" + c.ID + "/stats.json")
+	if r.StatusCode != http.StatusOK || !strings.Contains(r.Body, `"samples":[]`) {
+		t.Fatalf("stats: %d %s", r.StatusCode, r.Body)
+	}
+}

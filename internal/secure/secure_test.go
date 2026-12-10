@@ -1,0 +1,104 @@
+package secure
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func newBox(t *testing.T) *Box {
+	t.Helper()
+	b, err := NewBox(RandomBytes(MasterKeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestSealOpenRoundTrip(t *testing.T) {
+	b := newBox(t)
+	ct, err := b.SealString("secret value", "client:1:private_key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(ct, "secret value") {
+		t.Fatal("ciphertext contains plaintext")
+	}
+	pt, err := b.OpenString(ct, "client:1:private_key")
+	if err != nil || pt != "secret value" {
+		t.Fatalf("open = %q, %v", pt, err)
+	}
+	ct2, _ := b.SealString("secret value", "client:1:private_key")
+	if ct == ct2 {
+		t.Fatal("nonce reuse: identical ciphertexts")
+	}
+}
+
+func TestOpenRejectsWrongAADAndTampering(t *testing.T) {
+	b := newBox(t)
+	ct, _ := b.SealString("k", "client:1:private_key")
+	if _, err := b.OpenString(ct, "client:2:private_key"); err == nil {
+		t.Fatal("ciphertext moved to another row must not decrypt")
+	}
+	raw := []byte(ct)
+	raw[len(raw)/2] ^= 1
+	if _, err := b.OpenString(string(raw), "client:1:private_key"); err == nil {
+		t.Fatal("tampered ciphertext must not decrypt")
+	}
+	other := newBox(t)
+	if _, err := other.OpenString(ct, "client:1:private_key"); err == nil {
+		t.Fatal("other key must not decrypt")
+	}
+	if v, err := b.OpenString("", "x"); err != nil || v != "" {
+		t.Fatal("empty input must decode to empty")
+	}
+	if _, err := b.OpenString("plaintext", "x"); err == nil {
+		t.Fatal("unprefixed input must fail")
+	}
+}
+
+func TestMACDomainSeparation(t *testing.T) {
+	b := newBox(t)
+	if string(b.MAC("ab", "c")) == string(b.MAC("a", "bc")) {
+		t.Fatal("MAC must separate parts")
+	}
+	if string(b.MAC("x")) != string(b.MAC("x")) {
+		t.Fatal("MAC must be deterministic")
+	}
+}
+
+func TestTokens(t *testing.T) {
+	a, c := RandomToken(32), RandomToken(32)
+	if a == c || len(a) != 43 {
+		t.Fatalf("bad tokens %q %q", a, c)
+	}
+	if HashToken(a) == a || HashToken(a) != HashToken(a) {
+		t.Fatal("HashToken")
+	}
+	if !Equal("abc", "abc") || Equal("abc", "abd") {
+		t.Fatal("Equal")
+	}
+	if len(RandomID()) != 32 {
+		t.Fatal("RandomID length")
+	}
+}
+
+func TestMasterKeyFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "sub", "secret.key")
+	k1, err := LoadOrCreateMasterKey(p, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(p)
+	if err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("key file mode = %v, %v", st.Mode(), err)
+	}
+	k2, err := LoadOrCreateMasterKey(p, "")
+	if err != nil || string(k1) != string(k2) {
+		t.Fatal("key must be stable across loads")
+	}
+	if _, err := LoadOrCreateMasterKey(p, "c2hvcnQ="); err == nil {
+		t.Fatal("short env key must be rejected")
+	}
+}

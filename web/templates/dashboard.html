@@ -1,0 +1,56 @@
+{{define "content"}}
+{{$d := .Data}}
+{{if $d.SyncErr}}<div class="alert alert-error"><b>{{.T "dashboard.sync_error"}}</b> <code>{{$d.SyncErr}}</code></div>{{end}}
+{{if $d.FirewallErr}}<div class="alert alert-error"><b>{{.T "dashboard.firewall_error"}}</b> <code>{{$d.FirewallErr}}</code></div>{{end}}
+{{template "dashboard_live" .}}
+{{if .Can "settings:manage"}}
+<section class="card">
+  <div class="card-head"><h2>{{.T "dashboard.server"}}</h2><a class="btn btn-sm" href="/settings">{{.T "nav.settings"}}</a></div>
+  <dl class="kv">
+    <dt>{{.T "dashboard.interface"}}</dt><dd><code>{{$d.Device}}</code> <span class="badge badge-muted">{{$d.Kind}}</span></dd>
+    <dt>{{.T "settings.endpoint"}}</dt><dd>{{if $d.Endpoint}}<code>{{$d.Endpoint}}</code>{{else}}<span class="text-warn">{{.T "dashboard.no_endpoint"}}</span>{{end}}</dd>
+    <dt>{{.T "settings.public_key"}}</dt><dd><code class="break">{{$d.ServerKey}}</code> <button type="button" class="btn btn-xs" data-copy="{{$d.ServerKey}}">{{.T "action.copy"}}</button></dd>
+    <dt>{{.T "settings.firewall_backend"}}</dt><dd>{{if $d.FirewallBackend}}<span class="badge">{{$d.FirewallBackend}}</span>{{else}}—{{end}}</dd>
+    <dt>{{.T "dashboard.synced"}}</dt><dd><time datetime="{{.ISO $d.SyncedAt.Unix}}" data-local>{{.WhenT $d.SyncedAt}}</time></dd>
+  </dl>
+</section>
+{{end}}
+{{end}}
+
+{{define "dashboard_live"}}
+{{$d := .Data}}
+<div id="dashboard-live" hx-get="/dashboard/live" hx-trigger="every 10s" hx-swap="outerHTML">
+<div class="stats">
+  <a class="stat" href="/clients"><span class="stat-label">{{.T "dashboard.total"}}</span><span class="stat-value">{{$d.Total}}</span></a>
+  <a class="stat" href="/clients?status=enabled"><span class="stat-label">{{.T "dashboard.enabled"}}</span><span class="stat-value">{{$d.Enabled}}</span></a>
+  <a class="stat stat-ok" href="/clients?status=connected"><span class="stat-label">{{.T "dashboard.connected"}}</span><span class="stat-value">{{$d.Connected}}</span></a>
+  <a class="stat {{if $d.Expiring}}stat-warn{{end}}" href="/clients?status=expiring"><span class="stat-label">{{.T "dashboard.expiring"}}</span><span class="stat-value">{{$d.Expiring}}</span></a>
+  <div class="stat"><span class="stat-label">{{.T "dashboard.received"}}</span><span class="stat-value sm">{{bytes $d.Rx}}</span></div>
+  <div class="stat"><span class="stat-label">{{.T "dashboard.sent"}}</span><span class="stat-value sm">{{bytes $d.Tx}}</span></div>
+</div>
+<section class="card">
+  <div class="card-head"><h2>{{.T "dashboard.live"}}</h2><span class="muted small">{{.T "dashboard.autorefresh"}}</span></div>
+  {{if $d.Live}}
+  <div class="table-wrap">
+  <table class="table">
+    <thead><tr><th>{{.T "client.name"}}</th><th>{{.T "client.address"}}</th><th>{{.T "client.endpoint"}}</th><th>{{.T "client.handshake"}}</th><th class="num">{{.T "client.rx"}}</th><th class="num">{{.T "client.tx"}}</th></tr></thead>
+    <tbody>
+    {{range $d.Live}}
+    <tr>
+      <td><a class="client-cell" href="/clients/{{.ID}}">{{template "avatar" (av $ .Email .Name)}}<span>{{.Name}}</span></a></td>
+      <td><code>{{index .Addresses 0}}</code></td>
+      <td><code class="muted">{{.Stat.Endpoint}}</code></td>
+      <td>{{$.Ago .Stat.LatestHandshake}}</td>
+      <td class="num">{{bytes .Stat.RxBytes}}</td>
+      <td class="num">{{bytes .Stat.TxBytes}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{else}}
+  <p class="empty-small">{{.T "dashboard.none_connected"}}</p>
+  {{end}}
+</section>
+</div>
+{{end}}

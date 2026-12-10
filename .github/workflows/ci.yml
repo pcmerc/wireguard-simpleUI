@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "claude/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: vet
+        run: go vet ./...
+      - name: test (SQLite)
+        run: go test -race -count=1 ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  databases:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: wgsui
+          POSTGRES_PASSWORD: wgsui
+          POSTGRES_DB: wgsui
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U wgsui" --health-interval 5s --health-timeout 5s --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_USER: wgsui
+          MYSQL_PASSWORD: wgsui
+          MYSQL_DATABASE: wgsui
+          MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: test (PostgreSQL)
+        env:
+          WGSUI_TEST_DB_DRIVER: postgres
+          WGSUI_TEST_DB_DSN: postgres://wgsui:wgsui@127.0.0.1:5432/wgsui?sslmode=disable
+        run: go test -count=1 -p 1 ./internal/store/... ./internal/web/...
+      - name: test (MySQL)
+        env:
+          WGSUI_TEST_DB_DRIVER: mysql
+          WGSUI_TEST_DB_DSN: wgsui:wgsui@tcp(127.0.0.1:3306)/wgsui
+        run: go test -count=1 -p 1 ./internal/store/... ./internal/web/...
+
+  docker:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [final, amneziawg]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: build ${{ matrix.target }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          push: false
+          load: true
+          tags: wireguard-simpleui:ci-${{ matrix.target }}
+          build-args: VERSION=ci-${{ github.sha }}
+      - name: smoke test
+        run: |
+          trap 'docker logs wgsui || true' EXIT
+          docker run -d --name wgsui -p 127.0.0.1:5000:5000 \
+            -e WGSUI_WG_IMPLEMENTATION=mock -e WGSUI_FIREWALL_BACKEND=none \
+            -e WGSUI_ADMIN_PASSWORD='Ci-Secret-Passw0rd!' wireguard-simpleui:ci-${{ matrix.target }}
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:5000/healthz && break; sleep 1; done
+          curl -fsS http://127.0.0.1:5000/login | grep -q 'wireguard-simpleUI'
+          docker exec wgsui wireguard-simpleui healthcheck
+          docker exec wgsui sh -c 'wg --version; iptables --version; nft --version; (awg --version 2>/dev/null || true)'

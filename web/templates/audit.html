@@ -1,0 +1,38 @@
+{{define "content"}}
+{{$q := index .Data "Q"}}{{$page := index .Data "Page"}}{{$pages := index .Data "Pages"}}
+<div class="toolbar">
+  <form class="filters" method="get" action="/audit">
+    <label class="search"><span class="ico ico-search"></span><input type="search" name="q" value="{{$q}}" placeholder="{{.T "audit.search"}}" maxlength="100" aria-label="{{.T "audit.search"}}"></label>
+    <button type="submit" class="btn">{{.T "action.filter"}}</button>
+  </form>
+  <span class="muted">{{.T "audit.total" (index .Data "Total")}}</span>
+</div>
+<div class="card card-flush">
+<div class="table-wrap">
+<table class="table">
+  <thead><tr><th>{{.T "audit.time"}}</th><th>{{.T "audit.actor"}}</th><th>{{.T "audit.action"}}</th><th>{{.T "audit.target"}}</th><th class="hide-md">{{.T "audit.details"}}</th><th class="hide-sm">IP</th></tr></thead>
+  <tbody>
+  {{range index .Data "Entries"}}
+  <tr>
+    <td class="nowrap"><time datetime="{{$.ISO .Time.Unix}}" data-local>{{$.When .Time.Unix}}</time></td>
+    <td>{{.Actor}}</td>
+    <td><code class="action-{{.Action}}">{{.Action}}</code></td>
+    <td>{{.Target}}</td>
+    <td class="hide-md small muted">{{.Details}}</td>
+    <td class="hide-sm"><code class="muted">{{.IP}}</code></td>
+  </tr>
+  {{else}}
+  <tr><td colspan="6" class="empty-small">{{.T "audit.empty"}}</td></tr>
+  {{end}}
+  </tbody>
+</table>
+</div>
+</div>
+{{if gt $pages 1}}
+<nav class="pager">
+  {{if gt $page 1}}<a href="/audit?q={{$q}}&amp;page={{sub $page 1}}">‹ {{.T "clients.prev"}}</a>{{end}}
+  <span class="current">{{$page}} / {{$pages}}</span>
+  {{if lt $page $pages}}<a href="/audit?q={{$q}}&amp;page={{add $page 1}}">{{.T "clients.next"}} ›</a>{{end}}
+</nav>
+{{end}}
+{{end}}

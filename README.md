@@ -1,1 +1,312 @@
 # wireguard-simpleUI
+
+An all-in-one WireGuard server and web UI written in Go, with **role-based
+access control** for teams. It ships as a single static binary (or Docker
+image) that runs the VPN interface, the firewall rules and a modern web UI.
+
+![Dashboard](docs/screenshots/dashboard.png)
+
+| Clients | Client detail | Dark mode, Japanese |
+|---|---|---|
+| ![Clients](docs/screenshots/clients.png) | ![Client](docs/screenshots/client.png) | ![Dark](docs/screenshots/clients-dark-ja.png) |
+
+## Features
+
+**Clients**
+- List, create, edit, delete, enable and disable clients.
+- Search, filter (status, group), sort and paginate; bulk enable, disable and delete.
+- Generate keys in the app, or register a device's own public key (the private key never leaves the device).
+- Download or copy the full configuration, or a template when the device holds the key.
+- QR code and PNG export when the app manages the private key.
+- Rotate key pairs; add, rotate or remove preshared keys.
+- One-time download links with expiry. Opening a link does not consume it, so link-preview bots cannot burn it.
+- Client expiry with date and time; expired clients are disabled automatically.
+- IPv4 and IPv6 dual stack, CIDR addressing with automatic allocation, site-to-site routed networks.
+- **Per-client firewall filtering**: allowed destinations by CIDR, protocol and port.
+
+**Monitoring**
+- Live dashboard of connected clients, per-client Tx/Rx charts.
+- Prometheus `/metrics` and JSON `/api/v1/metrics`, protected by a bearer token.
+
+**Users and security**
+- Users and groups with RBAC: admin, operator, viewer and self-service user roles; access scoped by group.
+- Local accounts (Argon2id), TOTP two-factor authentication with recovery codes, mandatory 2FA per role.
+- Sign-in with Google, GitHub or any OpenID Connect provider (Authelia, Authentik, Keycloak, …), with allowlists and claim-to-role/group mapping.
+- Audit log of every change.
+
+**Platform**
+- Firewall backends: **nftables**, **iptables** or **auto** (prefers nftables). Switchable at runtime.
+- Storage: SQLite (pure Go, no CGO), MySQL/MariaDB or PostgreSQL.
+- TLS: behind a reverse proxy (default), certificate files, or automatic Let's Encrypt (ACME).
+- Experimental AmneziaWG support (obfuscation parameters, `awg`/`amneziawg-go`).
+- Gravatar avatars, automatic light/dark mode, 10 languages: English, German, French, Spanish,
+  Chinese, Japanese, Russian, Portuguese, Italian, Dutch.
+- Docker configurations for production and development.
+
+## Quick start (Docker)
+
+Prerequisites: Docker with the Compose plugin, a Linux host with WireGuard
+support (kernel module, or `/dev/net/tun` for the userspace fallback), and UDP
+port 51820 reachable from the internet.
+
+```bash
+git clone https://github.com/pcmerc/wireguard-simpleUI.git
+cd wireguard-simpleUI
+cp .env.example .env    # set WGSUI_ENDPOINT (public host name or IP) and WGSUI_BASE_URL
+docker compose up -d --build
+docker compose logs wireguard-simpleui | grep -A3 "initial administrator"
+```
+
+The first start creates the `admin` account and prints a random password
+**once** to the log. Set `WGSUI_ADMIN_PASSWORD` (or `_FILE`) to choose it
+yourself. You must change it at first sign-in, and administrators must enrol in
+2FA before doing anything else (configurable in Settings).
+
+The UI listens on `127.0.0.1:5000`. Publish it through a TLS reverse proxy
+(see [TLS](#tls)), or use the built-in ACME mode.
+
+Other deployments:
+
+```bash
+# PostgreSQL or MySQL instead of SQLite (set POSTGRES_PASSWORD / MYSQL_PASSWORD in .env)
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
+docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d
+
+# AmneziaWG (experimental): build the image target that includes awg and amneziawg-go
+WGSUI_BUILD_TARGET=amneziawg WGSUI_WG_IMPLEMENTATION=amneziawg docker compose up -d --build
+```
+
+## Installing without Docker
+
+Requirements: Linux, Go 1.26+, `iproute2`, `wireguard-tools` (`wg`), and
+`nft` and/or `iptables`/`ip6tables` (`iptables-restore`). `wireguard-go` is used
+automatically when the kernel module is not available.
+
+```bash
+make build
+sudo install -m 0755 bin/wireguard-simpleui /usr/local/bin/
+sudo mkdir -p /var/lib/wireguard-simpleui && sudo chmod 700 /var/lib/wireguard-simpleui
+sudo WGSUI_DATA_DIR=/var/lib/wireguard-simpleui WGSUI_ENDPOINT=vpn.example.com \
+     WGSUI_LISTEN=127.0.0.1:5000 wireguard-simpleui
+```
+
+A minimal systemd unit:
+
+```ini
+[Unit]
+Description=wireguard-simpleUI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Environment=WGSUI_CONFIG=/etc/wireguard-simpleui/config.yaml
+ExecStart=/usr/local/bin/wireguard-simpleui
+Restart=on-failure
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/wireguard-simpleui
+StateDirectory=wireguard-simpleui
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target
+```
+
+With only `CAP_NET_ADMIN`/`CAP_NET_RAW` (instead of full root) the WireGuard
+module must already be loaded and IP forwarding enabled via sysctl
+(`net.ipv4.ip_forward=1`, `net.ipv6.conf.all.forwarding=1`).
+
+## Development
+
+Prerequisites: Go, Docker, VS Code (recommended extensions are in `.vscode/`).
+No root or kernel access is needed: the `mock` implementation simulates
+WireGuard peers and traffic.
+
+```bash
+make dev          # http://127.0.0.1:5000  admin / Dev-Secret-Passw0rd!
+make test         # unit + HTTP integration tests (SQLite, race detector)
+make test-db      # the same store/web tests against PostgreSQL and MySQL in Docker
+make lint         # gofmt + go vet
+make docker-dev   # the dev stack in Docker
+```
+
+VS Code: *Run and Debug → "Run (mock WireGuard, no root)"*, and tasks for
+build, test, lint and the dev server.
+
+## Roles and access
+
+| Permission | Admin | Operator | Viewer | User |
+|---|:-:|:-:|:-:|:-:|
+| View clients | all | own groups + owned | own groups + owned | owned only |
+| Create clients | ✓ | ✓ (into own groups) | – | ✓ (within quota) |
+| Edit name, email, notes | ✓ | ✓ | – | ✓ |
+| Download config, QR, keys, PSK, one-time links | ✓ | ✓ | – | ✓ |
+| Enable/disable, expiry, group, owner | ✓ | ✓ (own groups) | – | – |
+| Addresses, AllowedIPs, routes, DNS, **firewall rules** | ✓ | ✓ | – | – |
+| Delete clients | ✓ | ✓ | – | ✓ |
+| Users, groups, settings, audit log | ✓ | – | – | – |
+
+- **Groups** scope access. A client belongs to at most one group and may have an
+  owner. Operators and viewers see their groups' clients and clients they own.
+  Operators can only assign clients to groups they belong to.
+- **Self-service users** see only clients they own. Their limit comes from the
+  user, else the highest group limit, else the default (Settings, default 3).
+- Out-of-scope objects return *404 Not Found*, so existence is not revealed.
+- The last active administrator cannot be deleted, disabled or demoted, and
+  administrators cannot change their own role.
+
+## Configuration
+
+Configuration is read from an optional YAML file (`-config` or `WGSUI_CONFIG`;
+see [config.example.yaml](config.example.yaml)), then `WGSUI_*` environment
+variables. Every secret can also be read from a file (`*_FILE`). Settings that
+change at runtime (addresses, port, DNS, MTU, firewall backend, NAT, isolation,
+2FA policy, quotas, link lifetime, AmneziaWG) live in the database and are
+edited on the **Settings** page.
+
+| Variable | Default | Description |
+|---|---|---|
+| `WGSUI_CONFIG` | – | Path to the YAML file |
+| `WGSUI_LISTEN` | `:5000` | HTTP(S) listen address |
+| `WGSUI_BASE_URL` | – | Public URL of the UI (SSO callbacks, one-time links, secure cookies) |
+| `WGSUI_DATA_DIR` | `/data` | Database, master key, runtime files |
+| `WGSUI_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
+| `WGSUI_TRUSTED_PROXIES` | – | CIDRs allowed to set `X-Forwarded-For` |
+| `WGSUI_SECRET_KEY` / `_FILE` | generated | Base64 master key (≥ 32 bytes) for encryption at rest |
+| `WGSUI_TLS_MODE` | `none` | `none`, `file`, `acme` |
+| `WGSUI_TLS_CERT_FILE`, `WGSUI_TLS_KEY_FILE` | – | Certificate files for `file` mode |
+| `WGSUI_ACME_DOMAINS`, `WGSUI_ACME_EMAIL` | – | Let's Encrypt (comma-separated domains) |
+| `WGSUI_HTTP_REDIRECT_LISTEN` | – | e.g. `:80` for HTTP→HTTPS redirects and ACME HTTP-01 |
+| `WGSUI_DB_DRIVER` | `sqlite` | `sqlite`, `mysql`, `postgres` |
+| `WGSUI_DB_DSN` / `_FILE` | – | DSN for MySQL/PostgreSQL |
+| `WGSUI_SESSION_IDLE_TIMEOUT` | `30m` | Idle session timeout |
+| `WGSUI_SESSION_ABSOLUTE_TIMEOUT` | `12h` | Maximum session lifetime |
+| `WGSUI_WG_INTERFACE` | `wg0` | Interface name |
+| `WGSUI_WG_IMPLEMENTATION` | `wireguard` | `wireguard`, `amneziawg`, `mock` |
+| `WGSUI_WG_MANAGE_INTERFACE` | `true` | Create and address the interface |
+| `WGSUI_WG_ENABLE_IP_FORWARDING` | `true` | Enable forwarding sysctls at start |
+| `WGSUI_FIREWALL_BACKEND` | `auto` | Initial backend: `auto`, `nftables`, `iptables`, `none` |
+| `WGSUI_WAN_INTERFACE` | – | Restrict masquerading to this interface |
+| `WGSUI_LOCAL_LOGIN` | `true` | Allow username/password login |
+| `WGSUI_METRICS_ENABLED` | `false` | Enable `/metrics` and `/api/v1/metrics` |
+| `WGSUI_METRICS_TOKEN` / `_FILE` | – | Bearer token (≥ 16 characters) |
+| `WGSUI_ADMIN_USERNAME` | `admin` | First administrator (first start only) |
+| `WGSUI_ADMIN_PASSWORD` / `_FILE` | random | First administrator's password |
+| `WGSUI_ENDPOINT` | – | Public `host[:port]` for client configs (first start) |
+| `WGSUI_OAUTH_<ID>_CLIENT_ID` / `_CLIENT_SECRET` / `_CLIENT_SECRET_FILE` | – | SSO provider credentials |
+
+**Back up the data directory, including `secret.key`.** Private keys, preshared
+keys and TOTP secrets are encrypted with it; without it they cannot be recovered.
+
+## Single sign-on
+
+Providers are defined in the YAML file; the redirect URI is
+`<base_url>/auth/<id>/callback`. Examples for Google, GitHub, Authelia and
+Authentik are in [config.example.yaml](config.example.yaml).
+
+- **Allowlist**: an external user may sign in only if their *verified* email is
+  in `allowed_emails`, their domain is in `allowed_domains`, they are in one of
+  `allowed_orgs` (GitHub), or a role/group mapping matches their groups claim.
+- **Provisioning**: with `auto_create`, allowed users are created with
+  `default_role` (keep it low, e.g. `user`). An existing local account with the
+  same verified email is linked automatically.
+- **Claim mapping**: `role_mappings` maps group-claim values to roles (the
+  highest match wins); `group_mappings` maps them to application groups.
+  `sync_on_login` re-applies the mappings on every sign-in.
+- Uses Authorization Code with PKCE, `state` and `nonce`; ID tokens are
+  verified against the provider's keys.
+
+## Firewall
+
+wireguard-simpleUI manages only its own rules, so existing firewall setups
+stay intact:
+
+- **nftables**: an `inet wgsimpleui` table, replaced atomically on every change.
+- **iptables**: `WGSUI-FORWARD`, `WGSUI-INPUT` and `WGSUI-POSTROUTING` chains
+  (IPv4 and IPv6) loaded with `iptables-restore --noflush`, plus jump rules.
+- **auto**: nftables if `nft` works, else iptables, else none.
+- Rules stay in place when the service stops, so filtering is still enforced
+  while it restarts (the interface also stays up). To remove everything:
+  `ip link del wg0` and `nft delete table inet wgsimpleui` (or delete the
+  `WGSUI-*` chains and their jump rules with iptables/ip6tables).
+
+Per-client filtering: enable *Restrict this client* and list allowed
+destinations, one per line: `CIDR [tcp|udp|icmp] [port|from-to]`.
+
+```text
+10.0.0.0/8
+192.168.1.10 tcp 443
+192.168.1.0/24 udp 1000-2000
+fd00::/8 icmp
+```
+
+Everything else from that client is dropped. Rules are validated and rendered
+from typed values, so user input never reaches the shell or rule files verbatim.
+
+**Notes**
+- nftables evaluates every table's base chains: a `drop` verdict in another
+  table (for example Docker's or firewalld's forward chain) still drops traffic
+  that wireguard-simpleUI accepts. On Docker hosts, either use the iptables
+  backend or allow `wg0` traffic in those tables (e.g. Docker's
+  `DOCKER-USER` chain).
+- Alpine-based images use the nf_tables variant of `iptables`. If the host
+  still uses legacy iptables, prefer the `nftables` backend.
+- Client isolation blocks client-to-client traffic unless a per-client rule
+  explicitly allows the other client's address.
+
+## Metrics
+
+Enable with `WGSUI_METRICS_ENABLED=true` and a token; scrape with
+`Authorization: Bearer <token>`.
+
+```yaml
+scrape_configs:
+  - job_name: wireguard-simpleui
+    authorization:
+      credentials_file: /etc/prometheus/wgsui_token
+    static_configs:
+      - targets: ["vpn.example.com:5000"]
+```
+
+| Metric | Labels | Description |
+|---|---|---|
+| `wgsui_client_receive_bytes_total` | interface, client_id, client_name | Bytes received from the client |
+| `wgsui_client_transmit_bytes_total` | interface, client_id, client_name | Bytes sent to the client |
+| `wgsui_client_latest_handshake_seconds` | interface, client_id, client_name | Unix time of the last handshake |
+| `wgsui_client_connected` | interface, client_id, client_name | 1 if a handshake happened in the last 3 minutes |
+| `wgsui_client_enabled` | interface, client_id, client_name | 1 if enabled |
+| `wgsui_client_expires_at_seconds` | interface, client_id, client_name | Expiry (0 = never) |
+| `wgsui_clients` | interface, state | Clients by state |
+| `wgsui_scrape_success` | – | 1 if collection succeeded |
+
+`GET /api/v1/metrics` returns the same data as JSON. `GET /healthz` is an
+unauthenticated health check (it reports only `ok`/`unhealthy`).
+
+## TLS
+
+- **Reverse proxy (default)**: terminate TLS in Caddy, nginx or Traefik and
+  set `WGSUI_BASE_URL=https://…` and `WGSUI_TRUSTED_PROXIES`. Example Caddyfile:
+  ```caddy
+  vpn.example.com {
+      reverse_proxy 127.0.0.1:5000
+  }
+  ```
+- **Certificate files**: `WGSUI_TLS_MODE=file` with `WGSUI_TLS_CERT_FILE` and `WGSUI_TLS_KEY_FILE`.
+- **Let's Encrypt**: `WGSUI_TLS_MODE=acme`, `WGSUI_ACME_DOMAINS=vpn.example.com`,
+  `WGSUI_LISTEN=:443` and `WGSUI_HTTP_REDIRECT_LISTEN=:80`.
+
+The built-in TLS server requires TLS 1.2+ and prefers the hybrid post-quantum
+X25519MLKEM768 key exchange.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for the security model, hardening checklist and
+how to report vulnerabilities.
+
+## License
+
+MIT. Bundled third-party assets are listed in `web/static/vendor/`.

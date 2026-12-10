@@ -1,0 +1,8 @@
+{
+  "recommendations": [
+    "golang.go",
+    "ms-azuretools.vscode-containers",
+    "redhat.vscode-yaml",
+    "editorconfig.editorconfig"
+  ]
+}

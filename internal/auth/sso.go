@@ -1,0 +1,378 @@
+package auth
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/endpoints"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/config"
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
+)
+
+// Identity is the verified result of an external login.
+type Identity struct {
+	Provider      string
+	Subject       string
+	Email         string
+	EmailVerified bool
+	Name          string
+	Username      string
+	Groups        []string
+	Orgs          []string
+}
+
+// Decision is the outcome of matching an identity against a provider's
+// allowlist and mappings.
+type Decision struct {
+	Allowed    bool
+	Role       string   // role derived from mappings (or default role)
+	GroupNames []string // groups derived from mappings
+}
+
+// Provider is a configured OAuth2/OIDC provider.
+type Provider struct {
+	Cfg    config.ProviderConfig
+	oauth  oauth2.Config
+	client *http.Client
+
+	mu       sync.Mutex
+	verifier *oidc.IDTokenVerifier
+	lastErr  time.Time
+}
+
+// ErrSSO is returned for any external login failure. Details are logged, not
+// shown to the user.
+var ErrSSO = errors.New("sso: login failed")
+
+const githubAPI = "https://api.github.com"
+
+// NewProviders builds providers from configuration. Discovery for OIDC
+// providers happens lazily so an unreachable IdP does not prevent startup.
+func NewProviders(cfgs []config.ProviderConfig, baseURL string) []*Provider {
+	var out []*Provider
+	for _, c := range cfgs {
+		p := &Provider{
+			Cfg:    c,
+			client: &http.Client{Timeout: 15 * time.Second},
+			oauth: oauth2.Config{
+				ClientID:     c.ClientID,
+				ClientSecret: c.ClientSecret,
+				RedirectURL:  baseURL + "/auth/" + c.ID + "/callback",
+				Scopes:       c.Scopes,
+			},
+		}
+		switch c.Type {
+		case "github":
+			p.oauth.Endpoint = endpoints.GitHub
+			if len(p.oauth.Scopes) == 0 {
+				p.oauth.Scopes = []string{"read:user", "user:email"}
+				if len(c.AllowedOrgs) > 0 {
+					p.oauth.Scopes = append(p.oauth.Scopes, "read:org")
+				}
+			}
+		case "google":
+			p.Cfg.IssuerURL = "https://accounts.google.com"
+			if len(p.oauth.Scopes) == 0 {
+				p.oauth.Scopes = []string{oidc.ScopeOpenID, "email", "profile"}
+			}
+		case "oidc":
+			if len(p.oauth.Scopes) == 0 {
+				p.oauth.Scopes = []string{oidc.ScopeOpenID, "email", "profile", "groups"}
+			}
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func (p *Provider) isOIDC() bool { return p.Cfg.Type == "google" || p.Cfg.Type == "oidc" }
+
+func (p *Provider) ensureOIDC(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.verifier != nil {
+		return nil
+	}
+	if time.Since(p.lastErr) < 10*time.Second {
+		return fmt.Errorf("sso: provider %s discovery recently failed", p.Cfg.ID)
+	}
+	ctx = oidc.ClientContext(ctx, p.client)
+	op, err := oidc.NewProvider(ctx, p.Cfg.IssuerURL)
+	if err != nil {
+		p.lastErr = time.Now()
+		return fmt.Errorf("sso: discovery for %s: %w", p.Cfg.ID, err)
+	}
+	p.oauth.Endpoint = op.Endpoint()
+	p.verifier = op.Verifier(&oidc.Config{ClientID: p.Cfg.ClientID})
+	return nil
+}
+
+// LoginState is persisted (sealed, in a short-lived cookie) between the
+// redirect to the provider and the callback.
+type LoginState struct {
+	Provider string `json:"p"`
+	State    string `json:"s"`
+	Nonce    string `json:"n"`
+	Verifier string `json:"v"`
+	Expires  int64  `json:"e"`
+}
+
+// StateTTL bounds how long a login may take at the provider.
+const StateTTL = 10 * time.Minute
+
+// AuthURL starts a login. It returns the provider URL and the state to seal.
+func (p *Provider) AuthURL(ctx context.Context) (string, *LoginState, error) {
+	if p.isOIDC() {
+		if err := p.ensureOIDC(ctx); err != nil {
+			return "", nil, err
+		}
+	}
+	st := &LoginState{
+		Provider: p.Cfg.ID,
+		State:    secure.RandomToken(32),
+		Nonce:    secure.RandomToken(32),
+		Verifier: oauth2.GenerateVerifier(),
+		Expires:  time.Now().Add(StateTTL).Unix(),
+	}
+	opts := []oauth2.AuthCodeOption{oauth2.S256ChallengeOption(st.Verifier)}
+	if p.isOIDC() {
+		opts = append(opts, oidc.Nonce(st.Nonce))
+	}
+	if p.Cfg.Type == "google" {
+		opts = append(opts, oauth2.SetAuthURLParam("prompt", "select_account"))
+	}
+	return p.oauth.AuthCodeURL(st.State, opts...), st, nil
+}
+
+// Exchange completes a login: it validates state, exchanges the code (with
+// PKCE) and returns the verified identity.
+func (p *Provider) Exchange(ctx context.Context, st *LoginState, gotState, code string) (*Identity, error) {
+	if st == nil || st.Provider != p.Cfg.ID || time.Now().Unix() > st.Expires {
+		return nil, fmt.Errorf("%w: state expired or for another provider", ErrSSO)
+	}
+	if gotState == "" || !secure.Equal(gotState, st.State) {
+		return nil, fmt.Errorf("%w: state mismatch", ErrSSO)
+	}
+	if code == "" || len(code) > 2048 {
+		return nil, fmt.Errorf("%w: missing code", ErrSSO)
+	}
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, p.client)
+	if p.isOIDC() {
+		if err := p.ensureOIDC(ctx); err != nil {
+			return nil, err
+		}
+	}
+	tok, err := p.oauth.Exchange(ctx, code, oauth2.VerifierOption(st.Verifier))
+	if err != nil {
+		return nil, fmt.Errorf("%w: token exchange: %v", ErrSSO, err)
+	}
+	if p.isOIDC() {
+		return p.oidcIdentity(ctx, tok, st.Nonce)
+	}
+	return p.githubIdentity(ctx, tok)
+}
+
+func (p *Provider) oidcIdentity(ctx context.Context, tok *oauth2.Token, nonce string) (*Identity, error) {
+	raw, ok := tok.Extra("id_token").(string)
+	if !ok || raw == "" {
+		return nil, fmt.Errorf("%w: no id_token", ErrSSO)
+	}
+	idt, err := p.verifier.Verify(ctx, raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: id_token: %v", ErrSSO, err)
+	}
+	if !secure.Equal(idt.Nonce, nonce) {
+		return nil, fmt.Errorf("%w: nonce mismatch", ErrSSO)
+	}
+	var claims map[string]any
+	if err := idt.Claims(&claims); err != nil {
+		return nil, fmt.Errorf("%w: claims: %v", ErrSSO, err)
+	}
+	id := &Identity{Provider: p.Cfg.ID, Subject: idt.Subject}
+	id.Email, _ = claims["email"].(string)
+	id.EmailVerified = claimBool(claims["email_verified"])
+	id.Name, _ = claims["name"].(string)
+	id.Username, _ = claims["preferred_username"].(string)
+	id.Groups = claimStrings(claims[p.Cfg.GroupsClaim])
+
+	// Some IdPs (e.g. Authelia, Authentik) only release email/groups from the
+	// userinfo endpoint; merge it in when the ID token lacks them.
+	if id.Email == "" || len(id.Groups) == 0 {
+		op, err := oidc.NewProvider(oidc.ClientContext(ctx, p.client), p.Cfg.IssuerURL)
+		if err == nil {
+			if ui, err := op.UserInfo(oidc.ClientContext(ctx, p.client), oauth2.StaticTokenSource(tok)); err == nil && ui.Subject == id.Subject {
+				var uc map[string]any
+				if ui.Claims(&uc) == nil {
+					if id.Email == "" {
+						id.Email = ui.Email
+						id.EmailVerified = ui.EmailVerified
+					}
+					if len(id.Groups) == 0 {
+						id.Groups = claimStrings(uc[p.Cfg.GroupsClaim])
+					}
+				}
+			}
+		}
+	}
+	return finishIdentity(id)
+}
+
+func (p *Provider) githubIdentity(ctx context.Context, tok *oauth2.Token) (*Identity, error) {
+	client := p.oauth.Client(ctx, tok)
+	var user struct {
+		ID    int64  `json:"id"`
+		Login string `json:"login"`
+		Name  string `json:"name"`
+	}
+	if err := getJSON(ctx, client, githubAPI+"/user", &user); err != nil || user.ID == 0 {
+		return nil, fmt.Errorf("%w: github user: %v", ErrSSO, err)
+	}
+	var emails []struct {
+		Email    string `json:"email"`
+		Primary  bool   `json:"primary"`
+		Verified bool   `json:"verified"`
+	}
+	if err := getJSON(ctx, client, githubAPI+"/user/emails", &emails); err != nil {
+		return nil, fmt.Errorf("%w: github emails: %v", ErrSSO, err)
+	}
+	id := &Identity{Provider: p.Cfg.ID, Subject: fmt.Sprint(user.ID), Name: user.Name, Username: user.Login}
+	for _, e := range emails {
+		if e.Primary && e.Verified {
+			id.Email, id.EmailVerified = e.Email, true
+		}
+	}
+	if len(p.Cfg.AllowedOrgs) > 0 {
+		var orgs []struct {
+			Login string `json:"login"`
+		}
+		if err := getJSON(ctx, client, githubAPI+"/user/orgs?per_page=100", &orgs); err != nil {
+			return nil, fmt.Errorf("%w: github orgs: %v", ErrSSO, err)
+		}
+		for _, o := range orgs {
+			id.Orgs = append(id.Orgs, strings.ToLower(o.Login))
+		}
+	}
+	return finishIdentity(id)
+}
+
+func finishIdentity(id *Identity) (*Identity, error) {
+	id.Email = strings.ToLower(strings.TrimSpace(id.Email))
+	if id.Subject == "" {
+		return nil, fmt.Errorf("%w: missing subject", ErrSSO)
+	}
+	if id.Email == "" || !id.EmailVerified {
+		return nil, fmt.Errorf("%w: provider did not return a verified email address", ErrSSO)
+	}
+	return id, nil
+}
+
+// Authorize applies the provider's allowlist and claim mappings.
+func (p *Provider) Authorize(id *Identity) Decision {
+	c := p.Cfg
+	d := Decision{Role: c.DefaultRole}
+	domain := ""
+	if at := strings.LastIndexByte(id.Email, '@'); at >= 0 {
+		domain = id.Email[at+1:]
+	}
+	if slices.Contains(c.AllowedEmails, id.Email) || (domain != "" && slices.Contains(c.AllowedDomains, domain)) {
+		d.Allowed = true
+	}
+	for _, o := range c.AllowedOrgs {
+		if slices.Contains(id.Orgs, strings.ToLower(o)) {
+			d.Allowed = true
+		}
+	}
+	// Role mappings: the most privileged matching mapping wins.
+	best := ""
+	for _, m := range c.RoleMappings {
+		if slices.Contains(id.Groups, m.Claim) {
+			d.Allowed = true
+			if roleRank(m.Value) > roleRank(best) {
+				best = m.Value
+			}
+		}
+	}
+	if best != "" {
+		d.Role = best
+	}
+	for _, m := range c.GroupMappings {
+		if slices.Contains(id.Groups, m.Claim) {
+			d.Allowed = true
+			if !slices.Contains(d.GroupNames, m.Value) {
+				d.GroupNames = append(d.GroupNames, m.Value)
+			}
+		}
+	}
+	return d
+}
+
+func roleRank(r string) int {
+	switch r {
+	case "admin":
+		return 4
+	case "operator":
+		return 3
+	case "viewer":
+		return 2
+	case "user":
+		return 1
+	}
+	return 0
+}
+
+func getJSON(ctx context.Context, c *http.Client, url string, v any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("status %d", resp.StatusCode)
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(v)
+}
+
+func claimBool(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case string:
+		return t == "true"
+	}
+	return false
+}
+
+func claimStrings(v any) []string {
+	switch t := v.(type) {
+	case string:
+		if t == "" {
+			return nil
+		}
+		return []string{t}
+	case []any:
+		var out []string
+		for _, e := range t {
+			if s, ok := e.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}

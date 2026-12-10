@@ -1,0 +1,28 @@
+{{define "content"}}
+{{$counts := index .Data "ClientCounts"}}
+<div class="toolbar">
+  <p class="muted">{{.T "groups.intro"}}</p>
+  <a class="btn btn-primary" href="/groups/new"><span class="ico ico-plus"></span>{{.T "group.new"}}</a>
+</div>
+<div class="card card-flush">
+{{with index .Data "Groups"}}
+<div class="table-wrap">
+<table class="table table-hover">
+  <thead><tr><th>{{$.T "group.name"}}</th><th class="num">{{$.T "group.members"}}</th><th class="num">{{$.T "nav.clients"}}</th><th class="num">{{$.T "user.quota"}}</th></tr></thead>
+  <tbody>
+  {{range .}}
+  <tr>
+    <td><a href="/groups/{{.ID}}"><b>{{.Name}}</b></a>{{if .Description}}<br><small class="muted">{{.Description}}</small>{{end}}</td>
+    <td class="num">{{.MemberCount}}</td>
+    <td class="num">{{index $counts .ID}}</td>
+    <td class="num">{{if ge .ClientQuota 0}}{{.ClientQuota}}{{else}}—{{end}}</td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+</div>
+{{else}}
+<div class="empty"><p>{{$.T "groups.empty"}}</p></div>
+{{end}}
+</div>
+{{end}}

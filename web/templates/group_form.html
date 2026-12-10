@@ -1,0 +1,28 @@
+{{define "content"}}
+{{$f := .Data}}
+<form method="post" action="{{if $f.IsNew}}/groups{{else}}/groups/{{$f.G.ID}}{{end}}" class="form form-wide">
+  {{template "csrf" .}}
+  <section class="card">
+    <div class="grid-2">
+      <label class="field"><span>{{.T "group.name"}} *</span><input type="text" name="name" value="{{$f.G.Name}}" required maxlength="128"></label>
+      <label class="field"><span>{{.T "user.quota"}}</span><input type="number" name="client_quota" min="0" max="10000" value="{{if ge $f.G.ClientQuota 0}}{{$f.G.ClientQuota}}{{end}}" placeholder="{{.T "group.quota_none"}}"><small>{{.T "group.quota_hint"}}</small></label>
+    </div>
+    <label class="field"><span>{{.T "group.description"}}</span><input type="text" name="description" value="{{$f.G.Description}}" maxlength="500"></label>
+    <fieldset class="field"><legend>{{.T "group.members"}}</legend>
+      <div class="check-grid">{{range $f.Users}}<label class="check"><input type="checkbox" name="members" value="{{.ID}}" {{if contains $f.Members .ID}}checked{{end}}> <span>{{.Username}} <small class="muted">{{$.T (printf "role.%s" .Role)}}</small></span></label>{{end}}</div>
+      <small>{{.T "group.members_hint"}}</small></fieldset>
+  </section>
+  <div class="form-actions">
+    <a class="btn" href="/groups">{{.T "action.cancel"}}</a>
+    <button type="submit" class="btn btn-primary">{{.T "action.save"}}</button>
+  </div>
+</form>
+{{if not $f.IsNew}}
+<section class="card card-danger">
+  <div class="card-head">
+    <div><h3>{{.T "group.delete"}}</h3><p class="hint">{{.T "group.delete_hint"}}</p></div>
+    <form method="post" action="/groups/{{$f.G.ID}}/delete" data-confirm="{{.T "group.delete_confirm" $f.G.Name}}">{{template "csrf" .}}<button class="btn btn-danger" type="submit">{{.T "action.delete"}}</button></form>
+  </div>
+</section>
+{{end}}
+{{end}}

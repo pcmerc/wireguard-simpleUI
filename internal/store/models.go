@@ -1,0 +1,127 @@
+package store
+
+import "time"
+
+// User is an account that can sign in to the web UI.
+type User struct {
+	ID                 string
+	Username           string
+	Email              string
+	DisplayName        string
+	PasswordHash       string // empty for SSO-only accounts
+	Role               string
+	Disabled           bool
+	MustChangePassword bool
+	TOTPSecret         string // sealed
+	TOTPEnabled        bool
+	TOTPLastStep       int64
+	Language           string
+	ClientQuota        int64 // -1 = inherit from groups/global default
+	FailedLogins       int64
+	LockedUntil        int64
+	LastLoginAt        int64
+	CreatedAt          int64
+	UpdatedAt          int64
+}
+
+// Name returns the best human readable name.
+func (u *User) Name() string {
+	if u.DisplayName != "" {
+		return u.DisplayName
+	}
+	return u.Username
+}
+
+// Group scopes clients and users.
+type Group struct {
+	ID          string
+	Name        string
+	Description string
+	ClientQuota int64 // -1 = no group specific quota
+	CreatedAt   int64
+	MemberCount int // populated by ListGroups
+}
+
+// SSOIdentity links an external identity to a user.
+type SSOIdentity struct {
+	Provider  string
+	Subject   string
+	UserID    string
+	Email     string
+	CreatedAt int64
+}
+
+// Session is a server-side login session. The raw session token is only ever
+// known to the browser; the database stores its SHA-256 hash.
+type Session struct {
+	IDHash     string
+	UserID     string
+	MFAPending bool
+	CreatedAt  int64
+	LastSeen   int64
+	ExpiresAt  int64
+	IP         string
+	UserAgent  string
+}
+
+// Client is a WireGuard peer.
+type Client struct {
+	ID            string
+	Name          string
+	Email         string
+	Notes         string
+	Enabled       bool
+	PublicKey     string
+	PrivateKey    string // sealed; empty when the device holds its own key
+	PresharedKey  string // sealed; empty when no PSK
+	Addresses     []string
+	AllowedIPs    []string // routes pushed to the client config
+	RoutedIPs     []string // additional networks routed to the client (server side AllowedIPs)
+	DNS           []string // empty = server default
+	MTU           int64    // 0 = server default
+	Keepalive     int64    // -1 = server default, 0 = off
+	FilterEnabled bool
+	FilterRules   []string
+	GroupID       string
+	OwnerID       string
+	ExpiresAt     int64 // 0 = never
+	CreatedBy     string
+	CreatedAt     int64
+	UpdatedAt     int64
+}
+
+// Managed reports whether wireguard-simpleUI holds the private key.
+func (c *Client) Managed() bool { return c.PrivateKey != "" }
+
+// HasPSK reports whether a preshared key is configured.
+func (c *Client) HasPSK() bool { return c.PresharedKey != "" }
+
+// Expired reports whether the client has passed its expiry time.
+func (c *Client) Expired(at time.Time) bool {
+	return c.ExpiresAt > 0 && at.Unix() >= c.ExpiresAt
+}
+
+// OneTimeLink grants a single download of a client configuration.
+type OneTimeLink struct {
+	TokenHash string
+	ClientID  string
+	CreatedBy string
+	CreatedAt int64
+	ExpiresAt int64
+	UsedAt    int64
+}
+
+// AuditEntry records a security relevant action.
+type AuditEntry struct {
+	ID      string
+	At      int64 // unix nanoseconds
+	ActorID string
+	Actor   string
+	Action  string
+	Target  string
+	Details string
+	IP      string
+}
+
+// Time returns At as a time.Time.
+func (a *AuditEntry) Time() time.Time { return time.Unix(0, a.At) }

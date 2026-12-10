@@ -1,0 +1,341 @@
+// Package web implements the HTTP interface: server-rendered pages (Go
+// templates + htmx), authentication flows, metrics and one-time links.
+package web
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"path"
+	"strings"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/auth"
+	"github.com/pcmerc/wireguard-simpleui/internal/config"
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/i18n"
+	"github.com/pcmerc/wireguard-simpleui/internal/metrics"
+	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
+	assets "github.com/pcmerc/wireguard-simpleui/web"
+)
+
+// Version is set at build time.
+var Version = "dev"
+
+// Server is the HTTP application.
+type Server struct {
+	svc       *core.Service
+	cfg       *config.Config
+	log       *slog.Logger
+	i18n      *i18n.Bundle
+	pages     map[string]*template.Template
+	static    fs.FS
+	assetVer  string
+	providers map[string]*auth.Provider
+	provList  []*auth.Provider
+
+	loginIP   *auth.RateLimiter
+	loginUser *auth.RateLimiter
+	mfa       *auth.RateLimiter
+	otl       *auth.RateLimiter
+
+	metricsSrc     *metrics.Source
+	metricsHandler http.Handler
+}
+
+// New builds the server.
+func New(svc *core.Service, log *slog.Logger) (*Server, error) {
+	bundle, err := i18n.Load(assets.FS, "locales")
+	if err != nil {
+		return nil, err
+	}
+	static, err := fs.Sub(assets.FS, "static")
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{
+		svc:       svc,
+		cfg:       svc.Cfg,
+		log:       log,
+		i18n:      bundle,
+		static:    static,
+		providers: map[string]*auth.Provider{},
+		loginIP:   auth.NewRateLimiter(svc.Cfg.Auth.LoginRateLimit),
+		loginUser: auth.NewRateLimiter(svc.Cfg.Auth.LoginRateLimit),
+		mfa:       auth.NewRateLimiter(6),
+		otl:       auth.NewRateLimiter(20),
+	}
+	s.assetVer, err = hashFS(static)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range auth.NewProviders(svc.Cfg.Auth.Providers, svc.Cfg.BaseURL) {
+		s.providers[p.Cfg.ID] = p
+		s.provList = append(s.provList, p)
+	}
+	if err := s.loadTemplates(); err != nil {
+		return nil, err
+	}
+	s.metricsSrc = &metrics.Source{Store: svc.Store, Collector: svc.Collector, Interface: svc.Device.Name()}
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(&metrics.Collector{Src: s.metricsSrc})
+	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	s.metricsHandler = promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
+	return s, nil
+}
+
+func hashFS(fsys fs.FS) (string, error) {
+	h := sha256.New()
+	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			return err
+		}
+		h.Write([]byte(p))
+		h.Write(b)
+		return nil
+	})
+	return hex.EncodeToString(h.Sum(nil))[:12], err
+}
+
+func (s *Server) loadTemplates() error {
+	funcs := template.FuncMap{
+		"bytes":    humanBytes,
+		"join":     strings.Join,
+		"add":      func(a, b int) int { return a + b },
+		"sub":      func(a, b int) int { return a - b },
+		"contains": func(list []string, v string) bool { return containsStr(list, v) },
+		"roles":    func() []string { return rbac.Roles },
+		"safeURL":  func(s string) template.URL { return template.URL(s) }, // only used for data: URIs we generate
+		"lines":    func(list []string) string { return strings.Join(list, "\n") },
+		"list":     func(v ...string) []string { return v },
+		"ints":     func(v ...int) []int { return v },
+		"av": func(p *Page, email, name string) map[string]any {
+			return map[string]any{"P": p, "Email": email, "Name": name}
+		},
+		"badge": func(p *Page, r clientRow) map[string]any {
+			return map[string]any{"P": p, "Connected": r.Connected, "Expired": r.Expired, "Enabled": r.Enabled}
+		},
+		"seq": func(n int) []int {
+			out := make([]int, n)
+			for i := range out {
+				out[i] = i + 1
+			}
+			return out
+		},
+	}
+	shared := []string{"templates/layout.html", "templates/partials.html"}
+	entries, err := fs.ReadDir(assets.FS, "templates")
+	if err != nil {
+		return err
+	}
+	s.pages = map[string]*template.Template{}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || containsStr([]string{"layout.html", "partials.html"}, name) || path.Ext(name) != ".html" {
+			continue
+		}
+		t, err := template.New(name).Funcs(funcs).ParseFS(assets.FS, append(shared, "templates/"+name)...)
+		if err != nil {
+			return fmt.Errorf("web: parse %s: %w", name, err)
+		}
+		s.pages[strings.TrimSuffix(name, ".html")] = t
+	}
+	return nil
+}
+
+// Handler returns the root HTTP handler.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	s.routes(mux)
+	cop := http.NewCrossOriginProtection()
+	var h http.Handler = mux
+	h = s.csrfMiddleware(h)
+	h = cop.Handler(h)
+	h = s.securityHeaders(h)
+	h = s.requestContext(h)
+	h = s.recoverer(h)
+	return h
+}
+
+func (s *Server) routes(mux *http.ServeMux) {
+	// Static assets and health.
+	mux.Handle("GET /static/", s.staticHandler())
+	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/static/img/logo.svg", http.StatusMovedPermanently)
+	})
+
+	// Metrics (bearer token).
+	mux.HandleFunc("GET /metrics", s.handleMetrics)
+	mux.HandleFunc("GET /api/v1/metrics", s.handleMetricsJSON)
+
+	// Authentication.
+	mux.HandleFunc("GET /login", s.handleLoginPage)
+	mux.HandleFunc("POST /login", s.handleLogin)
+	mux.HandleFunc("GET /login/2fa", s.handleMFAPage)
+	mux.HandleFunc("POST /login/2fa", s.handleMFA)
+	mux.HandleFunc("POST /logout", s.handleLogout)
+	mux.HandleFunc("GET /auth/{provider}/start", s.handleSSOStart)
+	mux.HandleFunc("GET /auth/{provider}/callback", s.handleSSOCallback)
+	mux.HandleFunc("GET /lang", s.handleLang)
+
+	// One-time links (public, token protected).
+	mux.HandleFunc("GET /l/{token}", s.handleOTLPage)
+	mux.HandleFunc("POST /l/{token}/download", s.handleOTLDownload)
+	mux.HandleFunc("POST /l/{token}/qr", s.handleOTLQR)
+
+	// Dashboard.
+	mux.Handle("GET /{$}", s.perm(rbac.ClientsView, s.handleDashboard))
+	mux.Handle("GET /dashboard/live", s.perm(rbac.ClientsView, s.handleDashboardLive))
+
+	// Clients.
+	mux.Handle("GET /clients", s.perm(rbac.ClientsView, s.handleClients))
+	mux.Handle("GET /clients/new", s.perm(rbac.ClientsCreate, s.handleClientNew))
+	mux.Handle("POST /clients", s.perm(rbac.ClientsCreate, s.handleClientCreate))
+	mux.Handle("POST /clients/bulk", s.perm(rbac.ClientsView, s.handleClientsBulk))
+	mux.Handle("GET /clients/{id}", s.perm(rbac.ClientsView, s.handleClientDetail))
+	mux.Handle("GET /clients/{id}/edit", s.perm(rbac.ClientsEdit, s.handleClientEdit))
+	mux.Handle("POST /clients/{id}", s.perm(rbac.ClientsEdit, s.handleClientUpdate))
+	mux.Handle("POST /clients/{id}/delete", s.perm(rbac.ClientsDelete, s.handleClientDelete))
+	mux.Handle("POST /clients/{id}/enable", s.perm(rbac.ClientsState, s.handleClientEnable))
+	mux.Handle("POST /clients/{id}/disable", s.perm(rbac.ClientsState, s.handleClientDisable))
+	mux.Handle("GET /clients/{id}/config", s.perm(rbac.ClientsSecrets, s.handleClientConfig))
+	mux.Handle("GET /clients/{id}/qr.png", s.perm(rbac.ClientsSecrets, s.handleClientQR))
+	mux.Handle("POST /clients/{id}/keys", s.perm(rbac.ClientsSecrets, s.handleClientKeys))
+	mux.Handle("POST /clients/{id}/psk", s.perm(rbac.ClientsSecrets, s.handleClientPSK))
+	mux.Handle("POST /clients/{id}/otl", s.perm(rbac.ClientsSecrets, s.handleClientOTL))
+	mux.Handle("GET /clients/{id}/stats.json", s.perm(rbac.ClientsView, s.handleClientStats))
+
+	// Users and groups (admin).
+	mux.Handle("GET /users", s.perm(rbac.UsersManage, s.handleUsers))
+	mux.Handle("GET /users/new", s.perm(rbac.UsersManage, s.handleUserNew))
+	mux.Handle("POST /users", s.perm(rbac.UsersManage, s.handleUserCreate))
+	mux.Handle("GET /users/{id}", s.perm(rbac.UsersManage, s.handleUserEdit))
+	mux.Handle("POST /users/{id}", s.perm(rbac.UsersManage, s.handleUserUpdate))
+	mux.Handle("POST /users/{id}/action", s.perm(rbac.UsersManage, s.handleUserAction))
+	mux.Handle("GET /groups", s.perm(rbac.GroupsManage, s.handleGroups))
+	mux.Handle("GET /groups/new", s.perm(rbac.GroupsManage, s.handleGroupNew))
+	mux.Handle("POST /groups", s.perm(rbac.GroupsManage, s.handleGroupCreate))
+	mux.Handle("GET /groups/{id}", s.perm(rbac.GroupsManage, s.handleGroupEdit))
+	mux.Handle("POST /groups/{id}", s.perm(rbac.GroupsManage, s.handleGroupUpdate))
+	mux.Handle("POST /groups/{id}/delete", s.perm(rbac.GroupsManage, s.handleGroupDelete))
+
+	// Settings and audit (admin).
+	mux.Handle("GET /settings", s.perm(rbac.SettingsManage, s.handleSettings))
+	mux.Handle("POST /settings", s.perm(rbac.SettingsManage, s.handleSettingsSave))
+	mux.Handle("POST /settings/amnezia/randomize", s.perm(rbac.SettingsManage, s.handleAmneziaRandomize))
+	mux.Handle("GET /audit", s.perm(rbac.AuditView, s.handleAudit))
+
+	// Own profile (any signed-in user; reachable while gated).
+	mux.Handle("GET /profile", s.authed(s.handleProfile))
+	mux.Handle("POST /profile", s.authed(s.handleProfileSave))
+	mux.Handle("GET /profile/password", s.authed(s.handlePasswordPage))
+	mux.Handle("POST /profile/password", s.authed(s.handlePasswordChange))
+	mux.Handle("GET /profile/2fa", s.authed(s.handle2FAPage))
+	mux.Handle("POST /profile/2fa/enable", s.authed(s.handle2FAEnable))
+	mux.Handle("POST /profile/2fa/disable", s.authed(s.handle2FADisable))
+	mux.Handle("POST /profile/2fa/recovery", s.authed(s.handle2FARecovery))
+}
+
+func (s *Server) staticHandler() http.Handler {
+	fsrv := http.StripPrefix("/static/", http.FileServerFS(s.static))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/") {
+			http.NotFound(w, r) // no directory listings
+			return
+		}
+		if r.URL.Query().Get("v") != "" {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+		}
+		fsrv.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if err := s.svc.Store.Ping(r.Context()); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("unhealthy\n"))
+		return
+	}
+	_, _ = w.Write([]byte("ok\n"))
+}
+
+// render executes a page template into a buffer and writes it.
+func (s *Server) render(w http.ResponseWriter, r *http.Request, status int, name string, p *Page) {
+	t, ok := s.pages[name]
+	if !ok {
+		s.log.Error("unknown template", "name", name)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	p.init(s, r)
+	entry := "layout"
+	if p.Partial != "" {
+		entry = p.Partial
+	}
+	var buf bytes.Buffer
+	if err := t.ExecuteTemplate(&buf, entry, p); err != nil {
+		s.log.Error("render failed", "template", name, "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = buf.WriteTo(w)
+}
+
+// errorPage renders a translated error page.
+func (s *Server) errorPage(w http.ResponseWriter, r *http.Request, status int, msgKey string) {
+	p := &Page{Title: "error.title", Data: map[string]any{"Status": status, "Message": msgKey}}
+	s.render(w, r, status, "error", p)
+}
+
+func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {
+	s.errorPage(w, r, http.StatusNotFound, "error.not_found")
+}
+
+func (s *Server) forbidden(w http.ResponseWriter, r *http.Request) {
+	s.errorPage(w, r, http.StatusForbidden, "error.forbidden")
+}
+
+func (s *Server) serverError(w http.ResponseWriter, r *http.Request, err error) {
+	s.log.Error("request failed", "path", r.URL.Path, "err", err)
+	s.errorPage(w, r, http.StatusInternalServerError, "error.internal")
+}
+
+func containsStr(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func humanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}

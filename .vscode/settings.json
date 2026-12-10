@@ -1,0 +1,26 @@
+{
+  "go.useLanguageServer": true,
+  "go.lintOnSave": "package",
+  "go.vetOnSave": "package",
+  "go.testFlags": ["-race", "-count=1"],
+  "go.testEnvVars": {},
+  "gopls": {
+    "ui.semanticTokens": true,
+    "formatting.gofumpt": false
+  },
+  "[go]": {
+    "editor.formatOnSave": true,
+    "editor.codeActionsOnSave": { "source.organizeImports": "explicit" }
+  },
+  "files.associations": {
+    "*.html": "html",
+    "Dockerfile*": "dockerfile"
+  },
+  "files.exclude": {
+    "**/bin": true,
+    "**/dev-data": true
+  },
+  "yaml.schemas": {
+    "https://raw.githubusercontent.com/compose-spec/compose-spec/master/schema/compose-spec.json": "docker-compose*.yml"
+  }
+}

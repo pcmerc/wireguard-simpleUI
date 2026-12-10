@@ -1,0 +1,494 @@
+// Package config loads wireguard-simpleUI configuration from an optional YAML
+// file followed by WGSUI_* environment variable overrides.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"net/url"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Config is the static (restart-required) configuration. Runtime settings that
+// administrators can edit in the UI live in the database instead.
+type Config struct {
+	Listen         string          `yaml:"listen"`
+	BaseURL        string          `yaml:"base_url"`
+	DataDir        string          `yaml:"data_dir"`
+	LogLevel       string          `yaml:"log_level"`
+	TrustedProxies []string        `yaml:"trusted_proxies"`
+	SecretKey      string          `yaml:"secret_key"`
+	SecretKeyFile  string          `yaml:"secret_key_file"`
+	TLS            TLSConfig       `yaml:"tls"`
+	Database       DatabaseConfig  `yaml:"database"`
+	Session        SessionConfig   `yaml:"session"`
+	WireGuard      WireGuardConfig `yaml:"wireguard"`
+	Firewall       FirewallConfig  `yaml:"firewall"`
+	Auth           AuthConfig      `yaml:"auth"`
+	Metrics        MetricsConfig   `yaml:"metrics"`
+	Bootstrap      BootstrapConfig `yaml:"bootstrap"`
+
+	trustedPrefixes []netip.Prefix
+}
+
+type TLSConfig struct {
+	// Mode is one of: none (plain HTTP, typically behind a reverse proxy),
+	// file (certificate and key files) or acme (Let's Encrypt).
+	Mode        string   `yaml:"mode"`
+	CertFile    string   `yaml:"cert_file"`
+	KeyFile     string   `yaml:"key_file"`
+	ACMEDomains []string `yaml:"acme_domains"`
+	ACMEEmail   string   `yaml:"acme_email"`
+	ACMECache   string   `yaml:"acme_cache_dir"`
+	// HTTPRedirectListen, when set in acme/file mode, serves HTTP->HTTPS
+	// redirects (and ACME HTTP-01 challenges) on this address, e.g. ":80".
+	HTTPRedirectListen string `yaml:"http_redirect_listen"`
+}
+
+type DatabaseConfig struct {
+	// Driver is sqlite, mysql or postgres.
+	Driver  string `yaml:"driver"`
+	DSN     string `yaml:"dsn"`
+	DSNFile string `yaml:"dsn_file"`
+}
+
+type SessionConfig struct {
+	IdleTimeout     time.Duration `yaml:"idle_timeout"`
+	AbsoluteTimeout time.Duration `yaml:"absolute_timeout"`
+}
+
+type WireGuardConfig struct {
+	Interface string `yaml:"interface"`
+	// Implementation is wireguard, amneziawg (experimental) or mock (no
+	// kernel interaction; for development and demos).
+	Implementation string `yaml:"implementation"`
+	// ManageInterface creates and configures the network interface. Disable
+	// it if the interface is managed elsewhere (e.g. systemd-networkd).
+	ManageInterface bool          `yaml:"manage_interface"`
+	StatsInterval   time.Duration `yaml:"stats_interval"`
+	// EnableIPForwarding writes the forwarding sysctls on start.
+	EnableIPForwarding bool `yaml:"enable_ip_forwarding"`
+}
+
+type FirewallConfig struct {
+	// Backend is the initial backend: auto, iptables, nftables or none. It
+	// can be changed afterwards in the settings page.
+	Backend      string `yaml:"backend"`
+	WANInterface string `yaml:"wan_interface"`
+}
+
+type AuthConfig struct {
+	// LocalLogin enables username/password login.
+	LocalLogin bool             `yaml:"local_login"`
+	Providers  []ProviderConfig `yaml:"providers"`
+	// LoginRateLimit is the number of login attempts allowed per IP per minute.
+	LoginRateLimit int `yaml:"login_rate_limit"`
+	// LockoutThreshold is the number of consecutive failures before an
+	// account is temporarily locked.
+	LockoutThreshold int `yaml:"lockout_threshold"`
+}
+
+// ProviderConfig describes an OAuth2 / OpenID Connect login provider.
+type ProviderConfig struct {
+	// ID is used in URLs (/auth/<id>/start). Letters, digits and dashes.
+	ID               string   `yaml:"id"`
+	Type             string   `yaml:"type"` // google, github, oidc
+	DisplayName      string   `yaml:"display_name"`
+	ClientID         string   `yaml:"client_id"`
+	ClientSecret     string   `yaml:"client_secret"`
+	ClientSecretFile string   `yaml:"client_secret_file"`
+	IssuerURL        string   `yaml:"issuer_url"`
+	Scopes           []string `yaml:"scopes"`
+	// AllowedEmails and AllowedDomains form the allowlist. A user whose
+	// verified email matches either, or whose groups claim matches a
+	// role/group mapping, may sign in. Everybody else is rejected.
+	AllowedEmails  []string `yaml:"allowed_emails"`
+	AllowedDomains []string `yaml:"allowed_domains"`
+	// AllowedOrgs restricts GitHub logins to members of these organizations.
+	AllowedOrgs []string `yaml:"allowed_orgs"`
+	// AutoCreate provisions unknown (but allowlisted) users on first login
+	// with DefaultRole. When false only pre-created users may sign in.
+	AutoCreate  bool   `yaml:"auto_create"`
+	DefaultRole string `yaml:"default_role"`
+	// GroupsClaim is the OIDC claim containing group names.
+	GroupsClaim   string         `yaml:"groups_claim"`
+	RoleMappings  []ClaimMapping `yaml:"role_mappings"`
+	GroupMappings []ClaimMapping `yaml:"group_mappings"`
+	// SyncOnLogin re-applies role and group mappings on every login.
+	SyncOnLogin bool `yaml:"sync_on_login"`
+}
+
+// ClaimMapping maps a value of the groups claim to an application role or
+// group name.
+type ClaimMapping struct {
+	Claim string `yaml:"claim"`
+	Value string `yaml:"value"`
+}
+
+type MetricsConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// Token is required as "Authorization: Bearer <token>".
+	Token     string `yaml:"token"`
+	TokenFile string `yaml:"token_file"`
+	// AllowUnauthenticated exposes metrics without a token. Only use this when
+	// the listener is not reachable from untrusted networks.
+	AllowUnauthenticated bool `yaml:"allow_unauthenticated"`
+}
+
+type BootstrapConfig struct {
+	AdminUsername     string `yaml:"admin_username"`
+	AdminPassword     string `yaml:"admin_password"`
+	AdminPasswordFile string `yaml:"admin_password_file"`
+	// Endpoint seeds the public endpoint (host[:port]) on first start.
+	Endpoint string `yaml:"endpoint"`
+}
+
+// Default returns a configuration with secure defaults.
+func Default() *Config {
+	return &Config{
+		Listen:   ":5000",
+		DataDir:  "/data",
+		LogLevel: "info",
+		TLS:      TLSConfig{Mode: "none"},
+		Database: DatabaseConfig{Driver: "sqlite"},
+		Session: SessionConfig{
+			IdleTimeout:     30 * time.Minute,
+			AbsoluteTimeout: 12 * time.Hour,
+		},
+		WireGuard: WireGuardConfig{
+			Interface:          "wg0",
+			Implementation:     "wireguard",
+			ManageInterface:    true,
+			StatsInterval:      10 * time.Second,
+			EnableIPForwarding: true,
+		},
+		Firewall: FirewallConfig{Backend: "auto"},
+		Auth: AuthConfig{
+			LocalLogin:       true,
+			LoginRateLimit:   10,
+			LockoutThreshold: 5,
+		},
+		Bootstrap: BootstrapConfig{AdminUsername: "admin"},
+	}
+}
+
+// Load reads the YAML file at path (optional; "" skips it) and applies
+// environment overrides, then validates the result.
+func Load(path string) (*Config, error) {
+	c := Default()
+	if path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("config: %w", err)
+		}
+		dec := yaml.NewDecoder(strings.NewReader(string(data)))
+		dec.KnownFields(true)
+		if err := dec.Decode(c); err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("config: parse %s: %w", path, err)
+		}
+	}
+	if err := c.applyEnv(); err != nil {
+		return nil, err
+	}
+	if err := c.resolveFiles(); err != nil {
+		return nil, err
+	}
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *Config) applyEnv() error {
+	str := func(name string, dst *string) {
+		if v, ok := os.LookupEnv(name); ok {
+			*dst = v
+		}
+	}
+	var errs []error
+	boolean := func(name string, dst *bool) {
+		if v, ok := os.LookupEnv(name); ok {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("config: %s: %w", name, err))
+				return
+			}
+			*dst = b
+		}
+	}
+	dur := func(name string, dst *time.Duration) {
+		if v, ok := os.LookupEnv(name); ok {
+			d, err := time.ParseDuration(v)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("config: %s: %w", name, err))
+				return
+			}
+			*dst = d
+		}
+	}
+	list := func(name string, dst *[]string) {
+		if v, ok := os.LookupEnv(name); ok {
+			*dst = splitList(v)
+		}
+	}
+	str("WGSUI_LISTEN", &c.Listen)
+	str("WGSUI_BASE_URL", &c.BaseURL)
+	str("WGSUI_DATA_DIR", &c.DataDir)
+	str("WGSUI_LOG_LEVEL", &c.LogLevel)
+	list("WGSUI_TRUSTED_PROXIES", &c.TrustedProxies)
+	str("WGSUI_SECRET_KEY", &c.SecretKey)
+	str("WGSUI_SECRET_KEY_FILE", &c.SecretKeyFile)
+	str("WGSUI_TLS_MODE", &c.TLS.Mode)
+	str("WGSUI_TLS_CERT_FILE", &c.TLS.CertFile)
+	str("WGSUI_TLS_KEY_FILE", &c.TLS.KeyFile)
+	list("WGSUI_ACME_DOMAINS", &c.TLS.ACMEDomains)
+	str("WGSUI_ACME_EMAIL", &c.TLS.ACMEEmail)
+	str("WGSUI_ACME_CACHE_DIR", &c.TLS.ACMECache)
+	str("WGSUI_HTTP_REDIRECT_LISTEN", &c.TLS.HTTPRedirectListen)
+	str("WGSUI_DB_DRIVER", &c.Database.Driver)
+	str("WGSUI_DB_DSN", &c.Database.DSN)
+	str("WGSUI_DB_DSN_FILE", &c.Database.DSNFile)
+	dur("WGSUI_SESSION_IDLE_TIMEOUT", &c.Session.IdleTimeout)
+	dur("WGSUI_SESSION_ABSOLUTE_TIMEOUT", &c.Session.AbsoluteTimeout)
+	str("WGSUI_WG_INTERFACE", &c.WireGuard.Interface)
+	str("WGSUI_WG_IMPLEMENTATION", &c.WireGuard.Implementation)
+	boolean("WGSUI_WG_MANAGE_INTERFACE", &c.WireGuard.ManageInterface)
+	dur("WGSUI_WG_STATS_INTERVAL", &c.WireGuard.StatsInterval)
+	boolean("WGSUI_WG_ENABLE_IP_FORWARDING", &c.WireGuard.EnableIPForwarding)
+	str("WGSUI_FIREWALL_BACKEND", &c.Firewall.Backend)
+	str("WGSUI_WAN_INTERFACE", &c.Firewall.WANInterface)
+	boolean("WGSUI_LOCAL_LOGIN", &c.Auth.LocalLogin)
+	boolean("WGSUI_METRICS_ENABLED", &c.Metrics.Enabled)
+	str("WGSUI_METRICS_TOKEN", &c.Metrics.Token)
+	str("WGSUI_METRICS_TOKEN_FILE", &c.Metrics.TokenFile)
+	boolean("WGSUI_METRICS_ALLOW_UNAUTHENTICATED", &c.Metrics.AllowUnauthenticated)
+	str("WGSUI_ADMIN_USERNAME", &c.Bootstrap.AdminUsername)
+	str("WGSUI_ADMIN_PASSWORD", &c.Bootstrap.AdminPassword)
+	str("WGSUI_ADMIN_PASSWORD_FILE", &c.Bootstrap.AdminPasswordFile)
+	str("WGSUI_ENDPOINT", &c.Bootstrap.Endpoint)
+
+	// Provider secrets: WGSUI_OAUTH_<ID>_CLIENT_SECRET (ID upper-cased, dashes
+	// replaced by underscores) and WGSUI_OAUTH_<ID>_CLIENT_ID.
+	for i := range c.Auth.Providers {
+		p := &c.Auth.Providers[i]
+		key := strings.ToUpper(strings.ReplaceAll(p.ID, "-", "_"))
+		str("WGSUI_OAUTH_"+key+"_CLIENT_ID", &p.ClientID)
+		str("WGSUI_OAUTH_"+key+"_CLIENT_SECRET", &p.ClientSecret)
+		str("WGSUI_OAUTH_"+key+"_CLIENT_SECRET_FILE", &p.ClientSecretFile)
+	}
+	return errors.Join(errs...)
+}
+
+func (c *Config) resolveFiles() error {
+	read := func(path string, dst *string) error {
+		if path == "" {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("config: %w", err)
+		}
+		*dst = strings.TrimSpace(string(b))
+		return nil
+	}
+	if err := read(c.SecretKeyFile, &c.SecretKey); err != nil {
+		return err
+	}
+	if err := read(c.Database.DSNFile, &c.Database.DSN); err != nil {
+		return err
+	}
+	if err := read(c.Metrics.TokenFile, &c.Metrics.Token); err != nil {
+		return err
+	}
+	if err := read(c.Bootstrap.AdminPasswordFile, &c.Bootstrap.AdminPassword); err != nil {
+		return err
+	}
+	for i := range c.Auth.Providers {
+		if err := read(c.Auth.Providers[i].ClientSecretFile, &c.Auth.Providers[i].ClientSecret); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var (
+	ifaceRe    = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,15}$`)
+	providerRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+)
+
+// ValidInterfaceName reports whether s is a safe Linux interface name.
+func ValidInterfaceName(s string) bool { return ifaceRe.MatchString(s) && s != "." && s != ".." }
+
+// Validate checks the configuration for errors and fills derived values.
+func (c *Config) Validate() error {
+	var errs []error
+	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf("config: "+format, a...)) }
+
+	if c.BaseURL != "" {
+		u, err := url.Parse(c.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			add("base_url must be an absolute http(s) URL")
+		} else {
+			c.BaseURL = strings.TrimRight(u.String(), "/")
+		}
+	}
+	switch c.TLS.Mode {
+	case "", "none":
+		c.TLS.Mode = "none"
+	case "file":
+		if c.TLS.CertFile == "" || c.TLS.KeyFile == "" {
+			add("tls.mode=file requires cert_file and key_file")
+		}
+	case "acme":
+		if len(c.TLS.ACMEDomains) == 0 {
+			add("tls.mode=acme requires acme_domains")
+		}
+		if c.TLS.ACMECache == "" {
+			c.TLS.ACMECache = c.DataDir + "/acme"
+		}
+	default:
+		add("tls.mode must be none, file or acme")
+	}
+	switch c.Database.Driver {
+	case "sqlite", "":
+		c.Database.Driver = "sqlite"
+	case "mysql", "postgres":
+		if c.Database.DSN == "" {
+			add("database.dsn is required for %s", c.Database.Driver)
+		}
+	default:
+		add("database.driver must be sqlite, mysql or postgres")
+	}
+	if c.Session.IdleTimeout < time.Minute || c.Session.AbsoluteTimeout < c.Session.IdleTimeout {
+		add("session timeouts are invalid (idle >= 1m, absolute >= idle)")
+	}
+	if !ValidInterfaceName(c.WireGuard.Interface) {
+		add("wireguard.interface %q is not a valid interface name", c.WireGuard.Interface)
+	}
+	switch c.WireGuard.Implementation {
+	case "wireguard", "amneziawg", "mock":
+	default:
+		add("wireguard.implementation must be wireguard, amneziawg or mock")
+	}
+	if c.WireGuard.StatsInterval < time.Second {
+		c.WireGuard.StatsInterval = 10 * time.Second
+	}
+	switch c.Firewall.Backend {
+	case "auto", "iptables", "nftables", "none":
+	default:
+		add("firewall.backend must be auto, iptables, nftables or none")
+	}
+	if c.Firewall.WANInterface != "" && !ValidInterfaceName(c.Firewall.WANInterface) {
+		add("firewall.wan_interface is not a valid interface name")
+	}
+	if c.Auth.LoginRateLimit <= 0 {
+		c.Auth.LoginRateLimit = 10
+	}
+	if c.Auth.LockoutThreshold <= 0 {
+		c.Auth.LockoutThreshold = 5
+	}
+	seen := map[string]bool{}
+	for i := range c.Auth.Providers {
+		p := &c.Auth.Providers[i]
+		if !providerRe.MatchString(p.ID) {
+			add("auth.providers[%d].id must match %s", i, providerRe)
+		}
+		if seen[p.ID] {
+			add("auth.providers: duplicate id %q", p.ID)
+		}
+		seen[p.ID] = true
+		switch p.Type {
+		case "google", "github":
+		case "oidc":
+			if p.IssuerURL == "" {
+				add("auth.providers[%s]: issuer_url is required for oidc", p.ID)
+			} else if u, err := url.Parse(p.IssuerURL); err != nil || u.Scheme != "https" {
+				add("auth.providers[%s]: issuer_url must be an https URL", p.ID)
+			}
+		default:
+			add("auth.providers[%s]: type must be google, github or oidc", p.ID)
+		}
+		if p.ClientID == "" || p.ClientSecret == "" {
+			add("auth.providers[%s]: client_id and client_secret are required", p.ID)
+		}
+		if p.DefaultRole == "" {
+			p.DefaultRole = "user"
+		}
+		if p.GroupsClaim == "" {
+			p.GroupsClaim = "groups"
+		}
+		if p.DisplayName == "" {
+			p.DisplayName = p.ID
+		}
+		if len(p.AllowedEmails) == 0 && len(p.AllowedDomains) == 0 && len(p.RoleMappings) == 0 && len(p.GroupMappings) == 0 && len(p.AllowedOrgs) == 0 {
+			add("auth.providers[%s]: an allowlist (allowed_emails, allowed_domains, allowed_orgs or claim mappings) is required", p.ID)
+		}
+		for j := range p.AllowedEmails {
+			p.AllowedEmails[j] = strings.ToLower(strings.TrimSpace(p.AllowedEmails[j]))
+		}
+		for j := range p.AllowedDomains {
+			p.AllowedDomains[j] = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(p.AllowedDomains[j]), "@"))
+		}
+	}
+	if len(c.Auth.Providers) > 0 && c.BaseURL == "" {
+		add("base_url is required when OAuth/OIDC providers are configured")
+	}
+	if !c.Auth.LocalLogin && len(c.Auth.Providers) == 0 {
+		add("auth: local login is disabled and no providers are configured; nobody could sign in")
+	}
+	if c.Metrics.Enabled && c.Metrics.Token == "" && !c.Metrics.AllowUnauthenticated {
+		add("metrics.enabled requires metrics.token (or allow_unauthenticated: true)")
+	}
+	if c.Metrics.Token != "" && len(c.Metrics.Token) < 16 {
+		add("metrics.token must be at least 16 characters")
+	}
+	c.trustedPrefixes = nil
+	for _, s := range c.TrustedProxies {
+		p, err := parsePrefixOrAddr(s)
+		if err != nil {
+			add("trusted_proxies: %q: %v", s, err)
+			continue
+		}
+		c.trustedPrefixes = append(c.trustedPrefixes, p)
+	}
+	return errors.Join(errs...)
+}
+
+// TrustedProxyPrefixes returns parsed trusted proxy networks.
+func (c *Config) TrustedProxyPrefixes() []netip.Prefix { return c.trustedPrefixes }
+
+// SecureCookies reports whether cookies should carry the Secure attribute.
+func (c *Config) SecureCookies() bool {
+	return c.TLS.Mode != "none" || strings.HasPrefix(c.BaseURL, "https://")
+}
+
+func parsePrefixOrAddr(s string) (netip.Prefix, error) {
+	s = strings.TrimSpace(s)
+	if strings.Contains(s, "/") {
+		p, err := netip.ParsePrefix(s)
+		return p.Masked(), err
+	}
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	return netip.PrefixFrom(a.Unmap(), a.Unmap().BitLen()), nil
+}
+
+func splitList(v string) []string {
+	var out []string
+	for _, s := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' }) {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}

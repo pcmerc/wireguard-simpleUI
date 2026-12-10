@@ -1,0 +1,59 @@
+# Development environment: no kernel access needed. WireGuard is simulated
+# (mock implementation with fake peers and traffic) and the firewall is off.
+#
+#   docker compose -f docker-compose.dev.yml up --build
+#   open http://localhost:5000  (admin / Dev-Secret-Passw0rd!)
+#
+# Source changes are picked up by rebuilding (`--build`), or run
+# `make dev` locally for a faster loop.
+name: wireguard-simpleui-dev
+
+services:
+  app:
+    build:
+      context: .
+      target: final
+      args:
+        VERSION: dev
+    ports:
+      - "127.0.0.1:5000:5000"
+    environment:
+      WGSUI_LOG_LEVEL: debug
+      WGSUI_WG_IMPLEMENTATION: mock
+      WGSUI_FIREWALL_BACKEND: none
+      WGSUI_ENDPOINT: vpn.example.test
+      WGSUI_ADMIN_PASSWORD: Dev-Secret-Passw0rd!
+      WGSUI_METRICS_ENABLED: "true"
+      WGSUI_METRICS_TOKEN: dev-metrics-token-change-me
+    volumes:
+      - dev-data:/data
+    develop:
+      watch:
+        - action: rebuild
+          path: .
+          ignore: [".git/", "bin/", "dev-data/"]
+
+  # Optional databases for testing the MySQL and PostgreSQL drivers:
+  #   docker compose -f docker-compose.dev.yml --profile postgres up --build
+  # and set WGSUI_DB_DRIVER/WGSUI_DB_DSN on the app (see README).
+  postgres:
+    image: postgres:17-alpine
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_USER: wgsui
+      POSTGRES_PASSWORD: wgsui-dev
+      POSTGRES_DB: wgsui
+    ports: ["127.0.0.1:5432:5432"]
+
+  mysql:
+    image: mysql:8.4
+    profiles: ["mysql"]
+    environment:
+      MYSQL_USER: wgsui
+      MYSQL_PASSWORD: wgsui-dev
+      MYSQL_DATABASE: wgsui
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    ports: ["127.0.0.1:3306:3306"]
+
+volumes:
+  dev-data:

@@ -1,0 +1,11 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    { "label": "build", "type": "shell", "command": "make build", "group": { "kind": "build", "isDefault": true }, "problemMatcher": ["$go"] },
+    { "label": "test", "type": "shell", "command": "make test", "group": { "kind": "test", "isDefault": true }, "problemMatcher": ["$go"] },
+    { "label": "test against PostgreSQL and MySQL", "type": "shell", "command": "make test-db", "group": "test", "problemMatcher": ["$go"] },
+    { "label": "lint", "type": "shell", "command": "make lint", "problemMatcher": ["$go"] },
+    { "label": "dev server (mock)", "type": "shell", "command": "make dev", "isBackground": true, "problemMatcher": [] },
+    { "label": "docker: dev stack", "type": "shell", "command": "make docker-dev", "isBackground": true, "problemMatcher": [] }
+  ]
+}

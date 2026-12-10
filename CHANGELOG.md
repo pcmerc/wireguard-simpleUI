@@ -6,8 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-10
+
 ### Added
-- Container images published to GitHub Container Registry (`ghcr.io/pcmerc/wireguard-simpleui`) for `linux/amd64` and `linux/arm64`, including `-amneziawg` variants.
+- Container images published to GitHub Container Registry (`ghcr.io/pcmerc/wireguard-simpleui`) for `linux/amd64` and `linux/arm64`, including `-amneziawg` variants. Each release publishes `X.Y.Z`, `X.Y` and `latest`; images carry an SBOM and build provenance.
+- README instructions for running the prebuilt images: quick start without cloning, image tags, upgrading, external databases and AmneziaWG.
+
+### Changed
+- The Docker build cross-compiles the Go binary on the build host, so multi-arch images build faster.
+
+### Note
+- v0.1.0 has no published container images; use 0.1.1 or later.
 
 ## [0.1.0] - 2026-12-10
 
@@ -52,5 +61,6 @@ See the [README](README.md) for the Docker quick start, installing without Docke
 - AmneziaWG support is experimental. It has been built and smoke-tested in CI but not tested against a real peer.
 - This is a 0.x release, so configuration and database schema may still change.
 
-[Unreleased]: https://github.com/pcmerc/wireguard-simpleUI/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/pcmerc/wireguard-simpleUI/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/pcmerc/wireguard-simpleUI/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.1.0

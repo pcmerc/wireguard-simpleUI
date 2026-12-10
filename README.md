@@ -1,8 +1,18 @@
 # wireguard-simpleUI
 
+[![Release](https://img.shields.io/github/v/release/pcmerc/wireguard-simpleUI?sort=semver)](https://github.com/pcmerc/wireguard-simpleUI/releases/latest)
+[![CI](https://github.com/pcmerc/wireguard-simpleUI/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pcmerc/wireguard-simpleUI/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
+
+**Latest release: [v0.1.1](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.1.1)**, the first
+release with prebuilt container images for `linux/amd64` and `linux/arm64`
+(`ghcr.io/pcmerc/wireguard-simpleui:0.1.1`). See the [changelog](CHANGELOG.md)
+for what's new. This is a 0.x release, so configuration and the database schema
+may still change.
 
 ![Dashboard](docs/screenshots/dashboard.png)
 
@@ -94,7 +104,8 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
 Pin a release tag such as `0.1.1` in production so upgrades happen only when
-you change it. Each image carries an SBOM and build provenance, which you can
+you change it. v0.1.0 has no published images; 0.1.1 is the first release on
+the registry. Each image carries an SBOM and build provenance, which you can
 inspect:
 
 ```bash
@@ -382,6 +393,12 @@ X25519MLKEM768 key exchange.
 
 See [SECURITY.md](SECURITY.md) for the security model, hardening checklist and
 how to report vulnerabilities.
+
+## Releases
+
+Releases are listed on the [releases page](https://github.com/pcmerc/wireguard-simpleUI/releases)
+and in the [changelog](CHANGELOG.md). Pushing a `vX.Y.Z` tag publishes the
+`X.Y.Z`, `X.Y` and `latest` images (and their `-amneziawg` variants).
 
 ## License
 

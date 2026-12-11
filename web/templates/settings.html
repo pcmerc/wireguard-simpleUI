@@ -67,7 +67,6 @@
       <label class="field"><span>{{.T "settings.audit_retention"}}</span><input type="number" name="audit_retention_days" value="{{$s.AuditRetentionDays}}" min="1" max="3650"></label>
     </div>
     <label class="check"><input type="checkbox" name="gravatar" {{if $s.Gravatar}}checked{{end}}> {{.T "settings.gravatar"}}</label>
-    <p class="hint">{{.T "settings.sso_hint" $d.ProvidersConfig}}</p>
   </section>
 
   <div class="form-actions">
@@ -120,4 +119,38 @@
     </div>
   </section>
 </form>
+
+<div class="form form-wide form-after">
+<section class="card" id="sso">
+  <h2>{{.T "settings.sso"}}</h2>
+  <p class="hint">{{.T "settings.sso_intro"}}</p>
+  <dl class="kv">
+    <dt>{{.T "settings.sso_local_login"}}</dt><dd>{{if $d.LocalLogin}}<span class="badge badge-ok">{{.T "status.enabled"}}</span>{{else}}<span class="badge badge-muted">{{.T "status.disabled"}}</span>{{end}}</dd>
+  </dl>
+  {{if $d.Providers}}
+  <div class="table-wrap">
+  <table class="table">
+    <thead><tr><th>{{.T "settings.sso_provider"}}</th><th>{{.T "settings.sso_redirect_uri"}}</th><th>{{.T "settings.sso_new_users"}}</th><th>{{.T "settings.sso_allowed"}}</th></tr></thead>
+    <tbody>
+    {{range $d.Providers}}
+    <tr>
+      <td><b>{{.Name}}</b> <span class="badge badge-muted">{{.Type}}</span><br><code>{{.ID}}</code>{{if .Issuer}}<br><small class="muted break">{{.Issuer}}</small>{{end}}</td>
+      <td><code class="break">{{if .RedirectURI}}{{.RedirectURI}}{{else}}—{{end}}</code></td>
+      <td>{{if .AutoCreate}}{{$.T "settings.sso_auto_create"}} <span class="badge role-{{.DefaultRole}}">{{$.T (printf "role.%s" .DefaultRole)}}</span>{{else}}{{$.T "settings.sso_existing_only"}}{{end}}{{if .SyncOnLogin}}<br><small class="muted">{{$.T "settings.sso_sync"}}</small>{{end}}</td>
+      <td>
+        {{range .Domains}}<span class="tag">{{.}}</span>{{end}}
+        {{range .Orgs}}<span class="tag">{{.}}</span>{{end}}
+        {{if .Emails}}<span class="tag">{{$.T "settings.sso_emails" .Emails}}</span>{{end}}
+        {{if .Mappings}}<span class="tag">{{$.T "settings.sso_mappings" .Mappings}}</span>{{end}}
+      </td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{else}}
+  <p class="muted">{{.T "settings.sso_none"}}</p>
+  {{end}}
+</section>
+</div>
 {{end}}

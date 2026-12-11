@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
+	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/mail"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
@@ -639,15 +640,48 @@ func (s *Server) handleGroupDelete(w http.ResponseWriter, r *http.Request) {
 
 // ---- settings ----
 
+// ssoProviderView is the read-only summary of a sign-in provider shown in
+// the settings. Providers are defined only in the configuration file: they
+// decide who may sign in and with which role, so a stolen administrator
+// session must not be able to add one. Secrets are never included.
+type ssoProviderView struct {
+	ID, Name, Type, Issuer string
+	RedirectURI            string
+	AutoCreate             bool
+	DefaultRole            string
+	Emails                 int      // allowlisted addresses (count only)
+	Domains, Orgs          []string // allowlisted domains and GitHub organizations
+	Mappings               int      // role and group claim mappings
+	SyncOnLogin            bool
+}
+
+func ssoProviderViews(cfgs []config.ProviderConfig, baseURL string) []ssoProviderView {
+	out := make([]ssoProviderView, 0, len(cfgs))
+	for _, c := range cfgs {
+		v := ssoProviderView{ID: c.ID, Name: c.DisplayName, Type: c.Type, AutoCreate: c.AutoCreate,
+			DefaultRole: c.DefaultRole, Emails: len(c.AllowedEmails), Domains: c.AllowedDomains, Orgs: c.AllowedOrgs,
+			Mappings: len(c.RoleMappings) + len(c.GroupMappings), SyncOnLogin: c.SyncOnLogin}
+		if c.Type == "oidc" {
+			v.Issuer = c.IssuerURL
+		}
+		if baseURL != "" {
+			v.RedirectURI = baseURL + "/auth/" + c.ID + "/callback"
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
 type settingsData struct {
-	S               core.Settings
-	ServerKey       string
-	Implementation  string
-	ActiveFirewall  string
-	FirewallErr     string
-	Interface       string
-	Roles           []string
-	ProvidersConfig int
+	S              core.Settings
+	ServerKey      string
+	Implementation string
+	ActiveFirewall string
+	FirewallErr    string
+	Interface      string
+	Roles          []string
+	LocalLogin     bool
+	Providers      []ssoProviderView
 
 	// Email
 	Locks          core.SMTPLocks
@@ -661,7 +695,7 @@ type settingsData struct {
 
 func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request, status int, st core.Settings, errs []string, flash string) {
 	d := settingsData{S: st, Implementation: s.cfg.WireGuard.Implementation, Interface: s.svc.Device.Name(), Roles: rbac.Roles,
-		ProvidersConfig: len(s.cfg.Auth.Providers)}
+		LocalLogin: s.cfg.Auth.LocalLogin, Providers: ssoProviderViews(s.cfg.Auth.Providers, s.cfg.BaseURL)}
 	d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
 	d.Locks, d.BaseURL = s.svc.SMTPLocks(), s.cfg.BaseURL
 	d.Securities = []string{mail.SecurityStartTLS, mail.SecurityTLS, mail.SecurityNone}

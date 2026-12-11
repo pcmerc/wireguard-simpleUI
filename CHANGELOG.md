@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Settings → Single sign-on** shows the configured sign-in providers read-only: type, issuer, redirect URI, how new users are created and who is allowed in. Client secrets and individual allowlisted email addresses are never shown. Providers stay defined in the configuration file only, so an administrator session taken over by an attacker can't add a way to sign in.
+
+### Documentation
+- A complete example for setting up single sign-on with Docker: `docker-compose.yml` and `.env.example` include commented lines for mounting `config.yaml` and passing the client secret as a Docker secret.
+
 ## [0.2.3] - 2026-12-11
 
 Documentation release. No code, configuration or database changes; the images are rebuilt from the same code as 0.2.2.

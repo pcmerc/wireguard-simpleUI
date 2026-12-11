@@ -331,6 +331,52 @@ Providers are defined in the YAML file; the redirect URI is
 `<base_url>/auth/<id>/callback`. Examples for Google, GitHub, Authelia and
 Authentik are in [config.example.yaml](config.example.yaml).
 
+Providers can't be added or changed in the web UI, on purpose: a provider
+decides who may sign in and with which role, so an administrator session taken
+over by an attacker must not be able to add one. Changing them needs access to
+the server, and a restart. **Settings → Single sign-on** shows the configured
+providers read-only, with their redirect URIs and who they let in; client
+secrets are never shown.
+
+### Single sign-on with Docker
+
+Create `config.yaml` next to `docker-compose.yml`. Only the `auth` section is
+needed; everything else can stay in `.env`.
+
+```yaml
+auth:
+  local_login: true   # keep password sign-in as a way back in
+  providers:
+    - id: corp
+      type: oidc
+      display_name: Company SSO
+      issuer_url: https://sso.example.com/application/o/vpn/
+      client_id: wireguard-simpleui
+      client_secret_file: /run/secrets/wgsui_oidc_secret
+      allowed_domains: ["example.com"]
+      auto_create: true
+      default_role: user
+```
+
+Store the client secret in a file, then enable the commented lines in
+`docker-compose.yml` (the `config.yaml` volume, `secrets: [wgsui_oidc_secret]`
+on the service and the `wgsui_oidc_secret` entry under `secrets:`), and add to
+`.env`:
+
+```bash
+WGSUI_CONFIG=/etc/wireguard-simpleui/config.yaml
+```
+
+```bash
+mkdir -p secrets && printf '%s' 'the-client-secret' > secrets/oidc_client_secret && chmod 600 secrets/oidc_client_secret
+docker compose up -d --no-build
+```
+
+Register `<WGSUI_BASE_URL>/auth/corp/callback` as the redirect URI with the
+provider (`WGSUI_BASE_URL` is required for SSO). After changing `config.yaml`,
+restart with `docker compose restart`. If the file is invalid the service
+doesn't start, and `docker compose logs` says why.
+
 - **Allowlist**: an external user may sign in only if their *verified* email is
   in `allowed_emails`, their domain is in `allowed_domains`, they are in one of
   `allowed_orgs` (GitHub), or a role/group mapping matches their groups claim.

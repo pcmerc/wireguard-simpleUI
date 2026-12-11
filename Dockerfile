@@ -10,7 +10,7 @@
 
 # ---- build the application ----
 # Runs on the build host and cross-compiles, so multi-arch builds stay fast.
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:7092ef53ed1c692a612acc4547cd4f7779deff8936f5e12bd0da12e61fc06b95 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine@sha256:cf2fc05a29c7c40e7e14c6528ed5ca016d2b82daa1104c8004d9679589c7ed4d AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download && go mod verify
@@ -40,7 +40,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 ENTRYPOINT ["/usr/local/bin/wireguard-simpleui"]
 
 # ---- AmneziaWG userspace implementation and tools (experimental) ----
-FROM golang:1.26-alpine@sha256:7092ef53ed1c692a612acc4547cd4f7779deff8936f5e12bd0da12e61fc06b95 AS awg-build
+FROM golang:1.27-alpine@sha256:cf2fc05a29c7c40e7e14c6528ed5ca016d2b82daa1104c8004d9679589c7ed4d AS awg-build
 RUN apk add --no-cache git make gcc musl-dev linux-headers bash
 # Release tags can be moved, so each clone is checked against the commit the
 # tag pointed to when it was pinned.

@@ -30,6 +30,9 @@ type Identity struct {
 	Username      string
 	Groups        []string
 	Orgs          []string
+	// HostedDomain is Google's "hd" claim: the Google Workspace domain that
+	// manages the account. It is empty for personal Google accounts.
+	HostedDomain string
 }
 
 // Decision is the outcome of matching an identity against a provider's
@@ -170,6 +173,10 @@ func (p *Provider) AuthURL(ctx context.Context, reauth bool) (string, *LoginStat
 	case p.Cfg.Type == "google":
 		opts = append(opts, oauth2.SetAuthURLParam("prompt", "select_account"))
 	}
+	if p.Cfg.Type == "google" && len(p.Cfg.AllowedDomains) == 1 {
+		// Only a hint for Google's account chooser; Authorize enforces it.
+		opts = append(opts, oauth2.SetAuthURLParam("hd", p.Cfg.AllowedDomains[0]))
+	}
 	return p.oauth.AuthCodeURL(st.State, opts...), st, nil
 }
 
@@ -227,6 +234,9 @@ func (p *Provider) oidcIdentity(ctx context.Context, tok *oauth2.Token, st *Logi
 	id.Name, _ = claims["name"].(string)
 	id.Username, _ = claims["preferred_username"].(string)
 	id.Groups = claimStrings(claims[p.Cfg.GroupsClaim])
+	if hd, ok := claims["hd"].(string); ok {
+		id.HostedDomain = strings.ToLower(strings.TrimSpace(hd))
+	}
 
 	// Some IdPs (e.g. Authelia, Authentik) only release email/groups from the
 	// userinfo endpoint; merge it in when the ID token lacks them.
@@ -307,7 +317,14 @@ func (p *Provider) Authorize(id *Identity) Decision {
 	if at := strings.LastIndexByte(id.Email, '@'); at >= 0 {
 		domain = id.Email[at+1:]
 	}
-	if slices.Contains(c.AllowedEmails, id.Email) || (domain != "" && slices.Contains(c.AllowedDomains, domain)) {
+	domainOK := domain != "" && slices.Contains(c.AllowedDomains, domain)
+	if c.Type == "google" && domainOK {
+		// Anyone can create a personal Google account for an address they
+		// receive mail at. Only accounts managed by an allowed Google
+		// Workspace domain ("hd" claim) match by domain.
+		domainOK = id.HostedDomain != "" && slices.Contains(c.AllowedDomains, id.HostedDomain)
+	}
+	if slices.Contains(c.AllowedEmails, id.Email) || domainOK {
 		d.Allowed = true
 	}
 	for _, o := range c.AllowedOrgs {

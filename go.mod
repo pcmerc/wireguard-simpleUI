@@ -1,6 +1,6 @@
 module github.com/pcmerc/wireguard-simpleui
 
-go 1.26.12
+go 1.27.5
 
 require (
 	github.com/coreos/go-oidc/v3 v3.22.0

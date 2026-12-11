@@ -426,7 +426,9 @@ func (s *Server) metricsAuthorized(w http.ResponseWriter, r *http.Request) bool 
 	}
 	h := r.Header.Get("Authorization")
 	token, ok := strings.CutPrefix(h, "Bearer ")
-	if !ok || !secure.Equal(token, s.cfg.Metrics.Token) {
+	// An empty configured token never matches (config validation also
+	// refuses one unless allow_unauthenticated is set).
+	if !ok || s.cfg.Metrics.Token == "" || !secure.Equal(token, s.cfg.Metrics.Token) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="metrics"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return false

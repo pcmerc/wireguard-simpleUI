@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-11
+
 ### Added
 - **Email (SMTP) support**, configured on the Settings page or with `smtp:` / `WGSUI_SMTP_*`. Fields set in the config file or environment are locked in the UI.
   - **User invitations**: new users choose their own password through a single-use link; administrators can also resend an invitation or send a reset link.
@@ -20,6 +22,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Invitation and reset tokens are single-use, stored hashed and expire. Links are built only from `base_url`.
 - The reset form does not reveal whether an account exists (same response and timing), and it is rate-limited per IP and per identifier.
 - Changing the email settings or your own email address requires re-authentication. The previous address is notified of an address change.
+
+### Upgrade notes
+- A database migration adds two tables (account tokens and sent notifications); it runs automatically on start. Back up the data directory (or database) first.
+- Email stays off until an SMTP server is configured. Emails with links also need `WGSUI_BASE_URL`.
 
 ## [0.1.1] - 2026-12-10
 
@@ -76,6 +82,7 @@ See the [README](README.md) for the Docker quick start, installing without Docke
 - AmneziaWG support is experimental. It has been built and smoke-tested in CI but not tested against a real peer.
 - This is a 0.x release, so configuration and database schema may still change.
 
-[Unreleased]: https://github.com/pcmerc/wireguard-simpleUI/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/pcmerc/wireguard-simpleUI/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/pcmerc/wireguard-simpleUI/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/pcmerc/wireguard-simpleUI/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.1.0

@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Documentation
+- README, `.env.example` and `docker-compose.yml` explain that a floating tag such as `latest` must be refreshed with `docker compose pull`, that `WGSUI_IMAGE` needs the full `ghcr.io/...` name, and how to check which image is running.
+
 ## [0.2.2] - 2026-12-11
 
 Bug-fix release. No configuration or database changes.

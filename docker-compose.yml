@@ -10,6 +10,10 @@ name: wireguard-simpleui
 
 services:
   wireguard-simpleui:
+    # Set WGSUI_IMAGE in .env to a published image (ghcr.io/pcmerc/...). The
+    # default is the name of a local build, which is never pulled. Docker
+    # doesn't refresh a tag it already has: run `docker compose pull` to get a
+    # new release behind a floating tag such as `latest`.
     image: ${WGSUI_IMAGE:-wireguard-simpleui:latest}
     build:
       context: .

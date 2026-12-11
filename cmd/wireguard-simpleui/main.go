@@ -283,7 +283,7 @@ func restrictDataPermissions(log *slog.Logger, dataDir, keyPath string) {
 	}
 	if rel, err := filepath.Rel(dataDir, keyPath); err != nil || strings.HasPrefix(rel, "..") {
 		if loose, _ := secure.RestrictPermissions(keyPath, false); loose {
-			log.Warn("the secret key file is readable by group or others", "path", keyPath)
+			log.Warn("the secret key file is readable by group or others")
 		}
 	}
 }

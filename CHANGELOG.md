@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-11
+
+Security hardening from a follow-up audit. No configuration or database changes.
+
+### Security
+- **Recent sign-in needs real proof.** Sensitive actions now count only a password, an authenticator code, or an OIDC sign-in the provider was asked to repeat. A new session from an ordinary SSO sign-in no longer counts, since the provider may complete it silently. GitHub, which can't be made to re-authenticate, is offered on *Confirm it's you* only to accounts without a password or 2FA.
+- **Enrolling 2FA** needs a recent sign-in, so a stolen session can't add its own authenticator and then pass identity confirmations with it.
+- **Account changes**: creating any user, and changing or confirming another user's email address, now need a recent sign-in (previously only changes involving administrators did).
+- **Release images** are published only from commits that passed CI on `main`. Pushing a `v*` tag by hand no longer publishes images, and a manual run of the release workflow builds `main` only.
+
+### Upgrade notes
+- After upgrading, users are asked to confirm their identity the first time they take a sensitive action in a session that started before the upgrade.
+
 ## [0.3.0] - 2026-12-11
 
 Adds a read-only view of the single sign-on providers to the settings and a Docker example for setting up SSO. No configuration or database changes.

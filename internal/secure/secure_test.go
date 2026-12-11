@@ -102,3 +102,32 @@ func TestMasterKeyFile(t *testing.T) {
 		t.Fatal("short env key must be rejected")
 	}
 }
+
+func TestRestrictPermissions(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "secret.key")
+	if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if loose, err := RestrictPermissions(p, false); err != nil || !loose {
+		t.Fatalf("loose=%t err=%v", loose, err)
+	}
+	if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o644 {
+		t.Fatal("changed without fix")
+	}
+	if loose, err := RestrictPermissions(p, true); err != nil || !loose {
+		t.Fatalf("fix: loose=%t err=%v", loose, err)
+	}
+	if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v", fi.Mode().Perm())
+	}
+	if loose, _ := RestrictPermissions(p, true); loose {
+		t.Fatal("still loose")
+	}
+	if loose, err := RestrictPermissions(filepath.Join(dir, "missing"), true); loose || err != nil {
+		t.Fatal("missing path")
+	}
+}

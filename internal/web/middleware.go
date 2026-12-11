@@ -142,6 +142,22 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.U
 
 // clientIP returns the client address, honouring X-Forwarded-For only from
 // configured trusted proxies.
+// mfaAttemptsPerHour bounds second-factor guesses per account: with a
+// 6-digit code and a window of three codes, this keeps the chance of
+// guessing below 0.1% per day.
+const mfaAttemptsPerHour = 10
+
+// ipKey is the rate-limiting key for a client address: IPv6 clients are
+// limited per /64, since one host commonly holds a whole /64.
+func ipKey(ip string) string {
+	a, err := netip.ParseAddr(ip)
+	if err != nil || a.Unmap().Is4() {
+		return ip
+	}
+	p, _ := a.WithZone("").Prefix(64)
+	return p.String()
+}
+
 func (s *Server) clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

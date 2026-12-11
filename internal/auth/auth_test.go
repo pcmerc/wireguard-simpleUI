@@ -163,3 +163,15 @@ func TestRateLimiterPer(t *testing.T) {
 		t.Fatal("keys are independent")
 	}
 }
+
+func TestFreshAuthTime(t *testing.T) {
+	start := time.Now().Unix()
+	for v, want := range map[any]bool{float64(start): true, float64(start - 30): true, float64(start - 600): false, "x": false} {
+		if got := freshAuthTime(v, start); got != want {
+			t.Errorf("freshAuthTime(%v) = %t", v, got)
+		}
+	}
+	if freshAuthTime(nil, start) {
+		t.Error("missing auth_time accepted")
+	}
+}

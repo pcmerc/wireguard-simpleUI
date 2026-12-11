@@ -76,7 +76,7 @@ func DefaultSettings(cfg *config.Config) Settings {
 		NAT:                 true,
 		OneTimeLinkHours:    24,
 		DefaultUserQuota:    3,
-		Gravatar:            true,
+		Gravatar:            false,
 		Require2FARoles:     []string{rbac.RoleAdmin},
 		AuditRetentionDays:  365,
 

@@ -219,6 +219,9 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	u := &store.User{}
 	groups, errs := s.parseUserForm(r, u)
+	if u.Role == rbac.RoleAdmin && !s.requireRecentAuth(w, r, "/users/new") {
+		return
+	}
 	invite := r.PostFormValue("send_invite") == "on"
 	password := r.PostFormValue("password")
 	generated := false
@@ -327,6 +330,11 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	before := *u
 	updated := *u
 	groups, errs := s.parseUserForm(r, &updated)
+	// Changes to administrator accounts, and making someone an
+	// administrator, need a recent sign-in.
+	if (before.Role == rbac.RoleAdmin || updated.Role == rbac.RoleAdmin) && !s.requireRecentAuth(w, r, "/users/"+u.ID) {
+		return
+	}
 	if s.wouldRemoveLastAdmin(r, u, updated.Role, updated.Disabled) {
 		errs = append(errs, "user.err_last_admin")
 	}
@@ -369,6 +377,14 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	self := u.ID == getRC(r).user.ID
+	switch r.PostFormValue("action") {
+	case "reset_password", "reset_2fa", "send_link", "unlink_sso", "delete":
+		// Actions that hand over or remove someone's access need a recent
+		// sign-in.
+		if !s.requireRecentAuth(w, r, "/users/"+u.ID) {
+			return
+		}
+	}
 	switch r.PostFormValue("action") {
 	case "reset_password":
 		pw := auth.GeneratePassword()
@@ -681,6 +697,10 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
+	// Settings decide 2FA policy, firewalling and what clients connect to.
+	if !s.requireRecentAuth(w, r, "/settings") {
+		return
+	}
 	st, err := s.svc.Settings(r.Context())
 	if err != nil {
 		s.serverError(w, r, err)

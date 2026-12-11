@@ -5,12 +5,12 @@
 #   docker build -t wireguard-simpleui .                       # WireGuard
 #   docker build --target amneziawg -t wireguard-simpleui:awg . # + AmneziaWG (experimental)
 #
-ARG GO_VERSION=1.26
-ARG ALPINE_VERSION=3.22
+# Base images are pinned by digest (Dependabot keeps them current), so a
+# rebuild cannot silently pick up a different image.
 
 # ---- build the application ----
 # Runs on the build host and cross-compiles, so multi-arch builds stay fast.
-FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:7092ef53ed1c692a612acc4547cd4f7779deff8936f5e12bd0da12e61fc06b95 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download && go mod verify
@@ -23,7 +23,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
       -o /out/wireguard-simpleui ./cmd/wireguard-simpleui
 
 # ---- runtime base ----
-FROM alpine:${ALPINE_VERSION} AS runtime
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS runtime
 RUN apk add --no-cache \
       ca-certificates tzdata \
       iproute2 wireguard-tools-wg wireguard-go \
@@ -40,14 +40,20 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 ENTRYPOINT ["/usr/local/bin/wireguard-simpleui"]
 
 # ---- AmneziaWG userspace implementation and tools (experimental) ----
-FROM golang:${GO_VERSION}-alpine AS awg-build
+FROM golang:1.26-alpine@sha256:7092ef53ed1c692a612acc4547cd4f7779deff8936f5e12bd0da12e61fc06b95 AS awg-build
 RUN apk add --no-cache git make gcc musl-dev linux-headers bash
+# Release tags can be moved, so each clone is checked against the commit the
+# tag pointed to when it was pinned.
 ARG AWG_GO_REF=v3.1.20261116
+ARG AWG_GO_COMMIT=08fe3d33bbb116be09a6183d02609311b8b0c9e8
 ARG AWG_TOOLS_REF=v3.1.20260812
+ARG AWG_TOOLS_COMMIT=ee0f0a9aa34ff0a0da4b3433b9512781cfe02843
 WORKDIR /build
 RUN git clone --depth 1 --branch "${AWG_GO_REF}" https://github.com/amnezia-vpn/amneziawg-go.git \
+ && test "$(git -C amneziawg-go rev-parse HEAD)" = "${AWG_GO_COMMIT}" \
  && cd amneziawg-go && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/amneziawg-go .
 RUN git clone --depth 1 --branch "${AWG_TOOLS_REF}" https://github.com/amnezia-vpn/amneziawg-tools.git \
+ && test "$(git -C amneziawg-tools rev-parse HEAD)" = "${AWG_TOOLS_COMMIT}" \
  && make -C amneziawg-tools/src -j"$(nproc)" \
  && if [ -x amneziawg-tools/src/awg ]; then bin=awg; else bin=wg; fi \
  && install -m 0755 "amneziawg-tools/src/${bin}" /out/awg

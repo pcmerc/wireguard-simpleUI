@@ -200,3 +200,25 @@ func decodeKey(s string) ([]byte, error) {
 	}
 	return nil, errors.New("secure: secret key is not valid base64")
 }
+
+// RestrictPermissions makes sure path (a file or directory holding secrets)
+// is not accessible to group or others. With fix it removes those bits and
+// reports changed; otherwise it only reports whether they are set. A missing
+// path is not an error.
+func RestrictPermissions(path string, fix bool) (loose bool, err error) {
+	fi, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	mode := fi.Mode().Perm()
+	if mode&0o077 == 0 {
+		return false, nil
+	}
+	if fix {
+		return true, os.Chmod(path, mode&^0o077)
+	}
+	return true, nil
+}

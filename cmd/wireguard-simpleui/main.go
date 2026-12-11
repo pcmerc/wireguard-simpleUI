@@ -66,6 +66,9 @@ func newLogger(level string) *slog.Logger {
 }
 
 func run(configPath string) error {
+	// Files created from here on (database, WAL, keys, runtime config) are
+	// private to the service account.
+	syscall.Umask(0o077)
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return err
@@ -84,6 +87,12 @@ func run(configPath string) error {
 	master, err := secure.LoadOrCreateMasterKey(keyPath, cfg.SecretKey)
 	if err != nil {
 		return fmt.Errorf("secret key: %w", err)
+	}
+	restrictDataPermissions(log, cfg.DataDir, keyPath)
+	for _, p := range cfg.TrustedProxyPrefixes() {
+		if (p.Addr().Is4() && p.Bits() < 24) || (!p.Addr().Is4() && p.Bits() < 64) {
+			log.Warn("broad trusted proxy range: anyone in it can set their client address with X-Forwarded-For; trust only the proxy's own address", "range", p)
+		}
 	}
 	box, err := secure.NewBox(master)
 	if err != nil {
@@ -255,4 +264,26 @@ func healthcheck() int {
 		return 1
 	}
 	return 0
+}
+
+// restrictDataPermissions removes group and other access from the data
+// directory and the secrets in it (left over from older versions or created
+// by hand), and warns about a key file elsewhere that others can read.
+func restrictDataPermissions(log *slog.Logger, dataDir, keyPath string) {
+	paths := []string{dataDir, filepath.Join(dataDir, "secret.key")}
+	if db, _ := filepath.Glob(filepath.Join(dataDir, "wireguard-simpleui.db*")); len(db) > 0 {
+		paths = append(paths, db...)
+	}
+	for _, p := range paths {
+		if loose, err := secure.RestrictPermissions(p, true); err != nil {
+			log.Warn("cannot restrict permissions", "path", p, "err", err)
+		} else if loose {
+			log.Warn("removed group and other access", "path", p)
+		}
+	}
+	if rel, err := filepath.Rel(dataDir, keyPath); err != nil || strings.HasPrefix(rel, "..") {
+		if loose, _ := secure.RestrictPermissions(keyPath, false); loose {
+			log.Warn("the secret key file is readable by group or others", "path", keyPath)
+		}
+	}
 }

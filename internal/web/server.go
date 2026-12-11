@@ -46,6 +46,7 @@ type Server struct {
 	loginIP   *auth.RateLimiter
 	loginUser *auth.RateLimiter
 	mfa       *auth.RateLimiter
+	mfaUser   *auth.RateLimiter // second-factor and re-authentication attempts per account
 	otl       *auth.RateLimiter
 
 	resetIP    *auth.RateLimiter // forgot-password requests per IP
@@ -54,6 +55,9 @@ type Server struct {
 	mailSend   *auth.RateLimiter // emails triggered by a signed-in user
 	linkDaily  *auth.RateLimiter // client link emails per user, per day
 	linkGlobal *auth.RateLimiter // client link emails of all users, per day
+
+	stepUp stepUps          // recent identity confirmations per session
+	now    func() time.Time // clock (replaced in tests)
 
 	metricsSrc     *metrics.Source
 	metricsHandler http.Handler
@@ -83,6 +87,7 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 		loginIP:   auth.NewRateLimiter(svc.Cfg.Auth.LoginRateLimit),
 		loginUser: auth.NewRateLimiter(svc.Cfg.Auth.LoginRateLimit),
 		mfa:       auth.NewRateLimiter(6),
+		mfaUser:   auth.NewRateLimiterPer(mfaAttemptsPerHour, time.Hour),
 		otl:       auth.NewRateLimiter(20),
 
 		resetIP:    auth.NewRateLimiter(5),
@@ -91,6 +96,7 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 		mailSend:   auth.NewRateLimiter(10),
 		linkDaily:  auth.NewRateLimiterPer(linkEmailsPerDay, 24*time.Hour),
 		linkGlobal: auth.NewRateLimiterPer(linkEmailsPerDayAll, 24*time.Hour),
+		now:        time.Now,
 	}
 	s.assetVer, err = hashFS(static)
 	if err != nil {
@@ -272,6 +278,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("POST /profile/2fa/enable", s.authed(s.handle2FAEnable))
 	mux.Handle("POST /profile/2fa/disable", s.authed(s.handle2FADisable))
 	mux.Handle("POST /profile/2fa/recovery", s.authed(s.handle2FARecovery))
+	mux.Handle("GET /reauth", s.authed(s.handleReauthPage))
+	mux.Handle("POST /reauth", s.authed(s.handleReauth))
 }
 
 func (s *Server) staticHandler() http.Handler {

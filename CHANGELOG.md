@@ -6,8 +6,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
+Security hardening from the audit, plus automated releases. Read the upgrade notes before upgrading.
+
+### Security
+- **Filtered clients and the server itself**: per-client filters now also apply to traffic addressed to the VPN server (the web UI, SSH and other host services), not only to forwarded traffic. DNS to a server tunnel address that the client uses as its resolver stays allowed.
+- **Recent sign-in for sensitive actions** (step-up authentication). These actions now need a sign-in or identity confirmation within the last 10 minutes:
+  - creating or changing administrator accounts;
+  - resetting a user's password or 2FA, sending account links, unlinking SSO, and deleting users;
+  - saving settings.
+
+  Otherwise a *Confirm it's you* page asks for the password, an authenticator code, or a fresh SSO sign-in. OIDC providers are asked to authenticate the user again (`prompt=login`, `max_age=0`), and the token's `auth_time` is checked.
+- **SSO-only accounts** can set a first local password, change their email address or save email settings only after a recent sign-in. A stolen session can no longer add a lasting password.
+- **Rate limits**:
+  - Second-factor and re-authentication attempts are limited to 10 per hour per account.
+  - Per-address limits treat an IPv6 /64 as one client.
+  - Rate limiters no longer forget a key before its limit has fully refilled.
+  - A broad `trusted_proxies` range is warned about at startup, and `.env.example` no longer trusts all Docker networks.
+- **Files at rest**: the service runs with umask `077`. At startup it removes group and other access from the data directory, the master key and the SQLite files (including `-wal`/`-shm`).
+- **Container**: `docker-compose.yml` no longer grants `SYS_MODULE` or mounts `/lib/modules`; load the WireGuard module on the host if your kernel needs it.
+- **Supply chain**:
+  - GitHub Actions are pinned to commit SHAs, base images to digests, and govulncheck to a version.
+  - AmneziaWG sources are checked against pinned commits.
+  - Dependabot keeps all of these current.
+
 ### Changed
 - Releases are automated: when CI passes on `main` and `CHANGELOG.md` names a version that has no tag yet, the release workflow tags the tested commit, creates the GitHub release from the changelog section and publishes the images.
+- Gravatar is off by default for new installations (it sends hashes of email addresses to gravatar.com). Existing installations keep their setting.
+
+### Upgrade notes
+- Filtered clients that need a service on the VPN server (other than DNS on its tunnel address) need a rule for it, e.g. `10.8.0.1 tcp 443`.
+- If you start from `docker-compose.yml` on a kernel without built-in WireGuard (before 5.6), run `modprobe wireguard` on the host, or the userspace implementation is used.
+- If you relied on `WGSUI_TRUSTED_PROXIES=172.16.0.0/12` from `.env.example`, replace it with your proxy's address (see `.env.example`).
 
 ## [0.1.3] - 2026-12-11
 

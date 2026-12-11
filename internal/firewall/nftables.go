@@ -58,28 +58,19 @@ func RenderNFTables(s *Spec) string {
 	if s.OpenListenPort && s.ListenPort > 0 {
 		w(2, "udp dport %d accept comment \"wgsui-listen\"", s.ListenPort)
 	}
+	// Filtered clients reach the server itself only as their rules allow
+	// (plus DNS on server addresses they use as resolvers).
+	if s.hasFiltered() {
+		w(2, "iifname %s ct state related,established accept", iface)
+	}
+	nftClientRules(w, s, iface)
 	w(1, "}")
 
 	w(1, "chain forward {")
 	w(2, "type filter hook forward priority filter - 5; policy accept;")
 	w(2, "oifname %s ct state related,established accept", iface)
 	w(2, "iifname %s ct state related,established accept", iface)
-	for _, c := range s.Clients {
-		if !c.Filter {
-			continue
-		}
-		for _, src := range c.Sources {
-			fam, icmp := "ip", "icmp"
-			if src.Addr().Is6() {
-				fam, icmp = "ip6", "ipv6-icmp"
-			}
-			for _, r := range rulesFor(c.Allow, src.Addr().Is6()) {
-				w(2, "iifname %s %s saddr %s %s daddr %s%s accept comment \"wgsui-%s\"",
-					iface, fam, src.Masked(), fam, r.Dest.Masked(), nftMatch(r, icmp), c.ID)
-			}
-			w(2, "iifname %s %s saddr %s drop comment \"wgsui-%s\"", iface, fam, src.Masked(), c.ID)
-		}
-	}
+	nftClientRules(w, s, iface)
 	if s.ClientIsolation {
 		w(2, "iifname %s oifname %s drop", iface, iface)
 	}
@@ -104,6 +95,26 @@ func RenderNFTables(s *Spec) string {
 	w(1, "}")
 	w(0, "}")
 	return b.String()
+}
+
+// nftClientRules writes the per-client allow rules followed by a drop.
+func nftClientRules(w func(int, string, ...any), s *Spec, iface string) {
+	for _, c := range s.Clients {
+		if !c.Filter {
+			continue
+		}
+		for _, src := range c.Sources {
+			fam, icmp := "ip", "icmp"
+			if src.Addr().Is6() {
+				fam, icmp = "ip6", "ipv6-icmp"
+			}
+			for _, r := range append(rulesFor(c.Allow, src.Addr().Is6()), c.dnsRules(src.Addr().Is6())...) {
+				w(2, "iifname %s %s saddr %s %s daddr %s%s accept comment \"wgsui-%s\"",
+					iface, fam, src.Masked(), fam, r.Dest.Masked(), nftMatch(r, icmp), c.ID)
+			}
+			w(2, "iifname %s %s saddr %s drop comment \"wgsui-%s\"", iface, fam, src.Masked(), c.ID)
+		}
+	}
 }
 
 func nftMatch(r Rule, icmp string) string {

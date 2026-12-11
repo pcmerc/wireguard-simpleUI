@@ -249,6 +249,11 @@ func (svc *Service) sync(ctx context.Context) error {
 		peerIDs = append(peerIDs, c.ID)
 		fc := firewall.Client{ID: c.ID, Sources: peer.AllowedIPs, Filter: c.FilterEnabled}
 		if c.FilterEnabled {
+			dns := c.DNS
+			if len(dns) == 0 {
+				dns = s.DNS
+			}
+			fc.HostDNS = hostResolvers(dns, nets)
 			for _, r := range c.FilterRules {
 				rule, err := firewall.ParseRule(r)
 				if err == nil {
@@ -297,6 +302,25 @@ func safePeers(peers []wg.ServerPeer, ids []string, want, applied *firewall.Spec
 		c := wantByID[ids[i]]
 		if old, ok := active[c.ID]; (ok && old.Equal(c)) || (!c.Filter && !want.ClientIsolation) {
 			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// hostResolvers returns the DNS entries that are addresses of the server
+// itself on the tunnel, which a filtered client must still reach.
+func hostResolvers(dns []string, nets []netip.Prefix) []netip.Addr {
+	var out []netip.Addr
+	for _, d := range dns {
+		a, err := netip.ParseAddr(d)
+		if err != nil {
+			continue
+		}
+		for _, n := range nets {
+			if n.Addr() == a {
+				out = append(out, a)
+				break
+			}
 		}
 	}
 	return out

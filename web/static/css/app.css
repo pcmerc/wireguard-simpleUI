@@ -244,6 +244,7 @@ a.stat:hover { border-color: var(--accent); color: var(--text); transform: trans
 .form { display: flex; flex-direction: column; gap: 14px; }
 .form-wide { max-width: 980px; }
 .form-wide .card { margin-bottom: 0; }
+.form + .form-after { margin-top: 18px; }
 .form-narrow { max-width: 480px; }
 .field { display: flex; flex-direction: column; gap: 6px; margin: 0 0 12px; border: 0; padding: 0; min-width: 0; }
 .form .field:last-child { margin-bottom: 0; }

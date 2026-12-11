@@ -469,7 +469,7 @@ func (svc *Service) ClientConfig(ctx context.Context, c *store.Client) (string, 
 		a := s.Amnezia
 		cc.Amnezia = &a
 	}
-	return cc.Render(), nil
+	return cc.Render()
 }
 
 // ConfigFilename returns a safe download filename for a client.

@@ -41,8 +41,9 @@ func (b *IPTables) Apply(ctx context.Context, s *Spec) error {
 		script := RenderIPTables(s, f.v6)
 		if _, err := b.run(ctx, script, f.restore, "-w", "--noflush"); err != nil {
 			if f.v6 {
-				// IPv6 may be disabled on the host; only fail if IPv6 is in use.
-				if _, v6 := split(s.Networks); len(v6) == 0 {
+				// IPv6 may be disabled on the host; only fail if IPv6 is in
+				// use by the server or by any client (routed networks).
+				if !s.usesIPv6() {
 					continue
 				}
 			}

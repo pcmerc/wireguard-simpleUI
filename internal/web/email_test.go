@@ -465,3 +465,44 @@ func TestEmailPagesRender(t *testing.T) {
 		}
 	}
 }
+
+// Self-service users must not be able to make the server mail arbitrary
+// recipients: they may only email links to their own confirmed address.
+func TestUserCanOnlyEmailLinksToOwnConfirmedAddress(t *testing.T) {
+	e := newEnv(t)
+	rec := e.enableMail()
+	ctx := context.Background()
+	alice := e.user("alice", rbac.RoleUser)
+	c := e.client("phone", "", alice.ID)
+	c.Email = "victim@example.test"
+	if err := e.svc.Store.UpdateClient(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	b := e.login("alice")
+	r := b.post("/clients/"+c.ID+"/otl", url.Values{"action": {"email"}})
+	if !strings.Contains(r.Header.Get("Location"), "flash.err_link_own_email") {
+		t.Fatalf("user emailed another address: %d %s", r.StatusCode, r.Header.Get("Location"))
+	}
+	if strings.Contains(b.get("/clients/"+c.ID).Body, `value="email"`) {
+		t.Fatal("email button shown for a foreign address")
+	}
+	// Own but unconfirmed address: still refused.
+	alice.Email = "victim@example.test"
+	if err := e.svc.Store.UpdateUser(ctx, alice); err != nil {
+		t.Fatal(err)
+	}
+	if r := b.post("/clients/"+c.ID+"/otl", url.Values{"action": {"email"}}); !strings.Contains(r.Header.Get("Location"), "flash.err_link_own_email") {
+		t.Fatalf("unconfirmed own address: %s", r.Header.Get("Location"))
+	}
+	// Own confirmed address: allowed.
+	alice.EmailVerified = true
+	if err := e.svc.Store.UpdateUser(ctx, alice); err != nil {
+		t.Fatal(err)
+	}
+	if r := b.post("/clients/"+c.ID+"/otl", url.Values{"action": {"email"}}); !strings.Contains(r.Header.Get("Location"), "flash.link_emailed") {
+		t.Fatalf("own confirmed address: %s", r.Header.Get("Location"))
+	}
+	if m := waitMail(t, rec, 1)[0]; m.To != "victim@example.test" {
+		t.Fatalf("sent to %s", m.To)
+	}
+}

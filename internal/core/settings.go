@@ -98,14 +98,8 @@ func (s *Settings) Validate() error {
 	var errs []error
 	add := func(f string, a ...any) { errs = append(errs, fmt.Errorf(f, a...)) }
 	s.Endpoint = strings.TrimSpace(s.Endpoint)
-	if s.Endpoint != "" {
-		host := s.Endpoint
-		if h, _, err := splitHostPortLoose(s.Endpoint); err == nil {
-			host = h
-		}
-		if _, err := netip.ParseAddr(strings.Trim(host, "[]")); err != nil && !wg.ValidHostname(host) {
-			add("endpoint must be a hostname or IP address")
-		}
+	if s.Endpoint != "" && !wg.ValidEndpoint(s.Endpoint) {
+		add("endpoint must be a hostname or IP address, optionally with :port (IPv6 in brackets)")
 	}
 	if s.ListenPort < 1 || s.ListenPort > 65535 {
 		add("listen port must be between 1 and 65535")
@@ -158,6 +152,9 @@ func (s *Settings) Validate() error {
 	case firewall.BackendAuto, firewall.BackendIPTables, firewall.BackendNFTables, firewall.BackendNone:
 	default:
 		add("firewall backend must be auto, iptables, nftables or none")
+	}
+	if s.FirewallBackend == firewall.BackendNone && s.ClientIsolation {
+		add("client isolation needs a firewall backend; choose auto, iptables or nftables")
 	}
 	if s.WANInterface != "" && !config.ValidInterfaceName(s.WANInterface) {
 		add("invalid WAN interface name")
@@ -233,21 +230,4 @@ func (svc *Service) SaveSettings(ctx context.Context, s Settings) error {
 		return err
 	}
 	return svc.Sync(ctx)
-}
-
-func splitHostPortLoose(s string) (string, string, error) {
-	if strings.HasPrefix(s, "[") {
-		end := strings.Index(s, "]")
-		if end < 0 {
-			return "", "", errors.New("bad host")
-		}
-		host := s[1:end]
-		rest := strings.TrimPrefix(s[end+1:], ":")
-		return host, rest, nil
-	}
-	if strings.Count(s, ":") == 1 {
-		h, p, _ := strings.Cut(s, ":")
-		return h, p, nil
-	}
-	return s, "", nil
 }

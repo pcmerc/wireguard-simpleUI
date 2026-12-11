@@ -29,6 +29,7 @@ const testPassword = "Test-Passw0rd-123"
 type env struct {
 	t      *testing.T
 	svc    *core.Service
+	srv    *Server
 	ts     *httptest.Server
 	users  map[string]*store.User
 	groups map[string]*store.Group
@@ -84,7 +85,7 @@ func newEnv(t *testing.T) *env {
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 
-	e := &env{t: t, svc: svc, ts: ts, users: map[string]*store.User{}, groups: map[string]*store.Group{}}
+	e := &env{t: t, svc: svc, srv: srv, ts: ts, users: map[string]*store.User{}, groups: map[string]*store.Group{}}
 	admin, err := st.GetUserByUsername(ctx, "admin")
 	if err != nil {
 		t.Fatal(err)

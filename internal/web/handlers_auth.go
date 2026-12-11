@@ -311,12 +311,17 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 	}
 	created := false
 	if u == nil {
-		// Link a pre-created account with the same verified email address.
+		// Link a pre-created account with the same email address, but only
+		// if an administrator confirmed that address: users can type any
+		// address into their profile, and linking on it would hand the
+		// identity (and its mapped role) to whoever typed it.
 		matches, err := s.svc.Store.FindUsersByEmail(ctx, id.Email)
 		if err != nil {
 			return nil, err
 		}
 		switch {
+		case len(matches) == 1 && !matches[0].EmailVerified:
+			return nil, errors.New("account " + matches[0].Username + " has an unconfirmed email address; an administrator must confirm it before single sign-on can be linked")
 		case len(matches) == 1:
 			u = matches[0]
 		case len(matches) > 1:
@@ -330,7 +335,7 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 				return nil, err
 			}
 			name, _ := core.CleanText(id.Name, 128)
-			u = &store.User{Username: username, Email: id.Email, DisplayName: name, Role: d.Role, ClientQuota: -1}
+			u = &store.User{Username: username, Email: id.Email, EmailVerified: true, DisplayName: name, Role: d.Role, ClientQuota: -1}
 			if err := s.svc.Store.CreateUser(ctx, u); err != nil {
 				return nil, err
 			}
@@ -341,6 +346,10 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 		}
 		if err := s.svc.Store.LinkSSOIdentity(ctx, &store.SSOIdentity{Provider: p.Cfg.ID, Subject: id.Subject, UserID: u.ID, Email: id.Email}); err != nil {
 			return nil, err
+		}
+		if !created {
+			s.audit(r, "user.sso_linked", u.Username, fmt.Sprintf("sso %s, subject %s", p.Cfg.ID, id.Subject))
+			s.svc.NotifySecurity(ctx, u, "", core.NoticeSSOLinked, getRC(r).ip, p.Cfg.DisplayName)
 		}
 	}
 	if created || p.Cfg.SyncOnLogin {

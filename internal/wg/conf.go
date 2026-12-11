@@ -1,6 +1,7 @@
 package wg
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -123,8 +124,14 @@ type ClientConfig struct {
 // PrivateKeyPlaceholder is written into templates for device-held keys.
 const PrivateKeyPlaceholder = "<insert this device's private key>"
 
-// Render produces the wg-quick configuration text.
-func (c ClientConfig) Render() string {
+// Render produces the wg-quick configuration text. wg-quick runs PreUp and
+// PostUp lines as root on the client device, so every free-form value is
+// checked again here: a value that could start a new line or section is
+// refused instead of being written.
+func (c ClientConfig) Render() (string, error) {
+	if err := c.check(); err != nil {
+		return "", err
+	}
 	var b strings.Builder
 	b.WriteString("[Interface]\n")
 	pk := c.PrivateKey
@@ -158,28 +165,93 @@ func (c ClientConfig) Render() string {
 	if c.PersistentKeepalive > 0 {
 		fmt.Fprintf(&b, "PersistentKeepalive = %d\n", c.PersistentKeepalive)
 	}
-	return b.String()
+	return b.String(), nil
 }
 
-// FormatEndpoint joins a host and port, bracketing IPv6 literals.
+// ErrUnsafeConfig is returned when a value would change the structure of a
+// rendered configuration file.
+var ErrUnsafeConfig = errors.New("wg: configuration value is not allowed")
+
+func (c ClientConfig) check() error {
+	if c.PrivateKey != "" && !ValidKey(c.PrivateKey) {
+		return ErrInvalidKey
+	}
+	if !ValidKey(c.ServerPublicKey) || (c.PresharedKey != "" && !ValidKey(c.PresharedKey)) {
+		return ErrInvalidKey
+	}
+	for _, d := range c.DNS {
+		if !ValidDNS(d) {
+			return fmt.Errorf("%w: DNS %q", ErrUnsafeConfig, d)
+		}
+	}
+	if c.Endpoint != "" && !ValidEndpoint(c.Endpoint) {
+		return fmt.Errorf("%w: endpoint %q", ErrUnsafeConfig, c.Endpoint)
+	}
+	return nil
+}
+
+// FormatEndpoint joins a host and port, bracketing IPv6 literals. host may
+// already carry a port, which then wins over port.
 func FormatEndpoint(host string, port int) string {
 	host = strings.TrimSpace(host)
 	if host == "" {
 		return ""
 	}
-	// host may already contain a port
-	if h, p, err := net.SplitHostPort(host); err == nil {
-		if _, err := strconv.Atoi(p); err == nil {
-			return net.JoinHostPort(h, p)
-		}
+	if h, p, ok := splitEndpoint(host); ok && p != "" {
+		return net.JoinHostPort(h, p)
 	}
 	return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))
 }
 
-// ValidDNS reports whether s is an IP address or a DNS search domain.
+// ValidEndpoint reports whether s is a hostname, an IPv4 address or a
+// bracketed IPv6 address, optionally followed by :port. IPv6 zones are
+// refused: they may contain any character, including line breaks.
+func ValidEndpoint(s string) bool {
+	h, p, ok := splitEndpoint(s)
+	if !ok {
+		return false
+	}
+	if p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != p {
+			return false
+		}
+	}
+	if a, err := netip.ParseAddr(h); err == nil {
+		return a.Zone() == ""
+	}
+	return !strings.HasPrefix(s, "[") && ValidHostname(h)
+}
+
+// splitEndpoint splits "host", "host:port", "[v6]" or "[v6]:port". An
+// unbracketed value with more than one colon is taken as a bare IPv6 address.
+func splitEndpoint(s string) (host, port string, ok bool) {
+	if strings.HasPrefix(s, "[") {
+		end := strings.IndexByte(s, ']')
+		if end < 0 {
+			return "", "", false
+		}
+		host, rest := s[1:end], s[end+1:]
+		if rest == "" {
+			return host, "", true
+		}
+		if !strings.HasPrefix(rest, ":") || rest == ":" {
+			return "", "", false
+		}
+		return host, rest[1:], true
+	}
+	if strings.Count(s, ":") == 1 {
+		h, p, _ := strings.Cut(s, ":")
+		return h, p, p != ""
+	}
+	return s, "", true
+}
+
+// ValidDNS reports whether s is an IP address (without an IPv6 zone) or a
+// DNS search domain.
 func ValidDNS(s string) bool {
-	if _, err := netip.ParseAddr(s); err == nil {
-		return true
+	if a, err := netip.ParseAddr(s); err == nil {
+		return a.Zone() == ""
 	}
 	return ValidHostname(s)
 }

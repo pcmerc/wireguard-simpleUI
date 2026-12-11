@@ -8,10 +8,10 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.1.2](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.1.2)**, which adds
-email (SMTP) for user invitations, password resets, one-time client links,
-security notices and expiry warnings. Prebuilt container images for
-`linux/amd64` and `linux/arm64` are at `ghcr.io/pcmerc/wireguard-simpleui:0.1.2`. See the [changelog](CHANGELOG.md)
+**Latest release: [v0.1.3](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.1.3)**, a
+security release; all users of earlier versions should upgrade. Prebuilt
+container images for `linux/amd64` and `linux/arm64` are at
+`ghcr.io/pcmerc/wireguard-simpleui:0.1.3`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -111,7 +111,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.1.2` in production so upgrades happen only when
+Pin a release tag such as `0.1.3` in production so upgrades happen only when
 you change it. v0.1.0 has no published images; 0.1.1 is the first release on
 the registry. Each image carries an SBOM and build provenance, which you can
 inspect:
@@ -314,7 +314,9 @@ Authentik are in [config.example.yaml](config.example.yaml).
   `allowed_orgs` (GitHub), or a role/group mapping matches their groups claim.
 - **Provisioning**: with `auto_create`, allowed users are created with
   `default_role` (keep it low, e.g. `user`). An existing local account with the
-  same verified email is linked automatically.
+  same email is linked automatically, but only if an administrator confirmed
+  that address (*Email address confirmed* on the user's page). Addresses users
+  enter themselves are never used for linking. Email addresses are unique.
 - **Claim mapping**: `role_mappings` maps group-claim values to roles (the
   highest match wins); `group_mappings` maps them to application groups.
   `sync_on_login` re-applies the mappings on every sign-in.
@@ -333,7 +335,9 @@ wireguard-simpleUI can send email over SMTP for:
   single-use link that is valid for 30 minutes.
 - **Client links**: *Email link to client* on a client's page sends a one-time
   download link to the client's email address. The configuration and its
-  private key are never attached to the email.
+  private key are never attached to the email. Users with the *user* role can
+  send links only to their own confirmed address. At most 50 link emails per
+  user and 500 in total are sent per day.
 - **Security notices**: password changed or reset, 2FA enabled, disabled or
   reset, email address changed (sent to the previous address), and account
   lockouts.
@@ -368,6 +372,12 @@ stay intact:
 - **iptables**: `WGSUI-FORWARD`, `WGSUI-INPUT` and `WGSUI-POSTROUTING` chains
   (IPv4 and IPv6) loaded with `iptables-restore --noflush`, plus jump rules.
 - **auto**: nftables if `nft` works, else iptables, else none.
+- **Fail closed**: rules are applied before WireGuard peers. If they cannot be
+  applied, clients whose rules are not already active are disconnected, and
+  the error is shown on the dashboard. A backend switch removes the old rules
+  only after the new ones are in place. Per-client filtering and client
+  isolation need a backend: with `none`, the affected clients are not
+  connected.
 - Rules stay in place when the service stops, so filtering is still enforced
   while it restarts (the interface also stays up). To remove everything:
   `ip link del wg0` and `nft delete table inet wgsimpleui` (or delete the

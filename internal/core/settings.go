@@ -132,7 +132,9 @@ func (s *Settings) Validate() error {
 		}
 		s.Addresses = wg.Strings(nets)
 	}
-	for _, d := range s.DNS {
+	for i, d := range s.DNS {
+		d = strings.TrimSpace(d)
+		s.DNS[i] = d
 		if !wg.ValidDNS(d) {
 			add("invalid DNS entry %q", d)
 		}

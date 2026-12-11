@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-11
+
+A bug fix for the WireGuard settings. No configuration or database changes.
+
+### Fixed
+- **WireGuard settings lists**: saving *Server addresses*, *Allowed IPs* or *DNS servers* with a space after a comma (as the page shows them, e.g. `1.1.1.1, 2606:4700:4700::1111`) kept the space. DNS servers after the first were refused as invalid, and the form shown with the error gained another space after each comma on every save. Entries are now trimmed.
+
 ## [0.3.5] - 2026-12-11
 
 Extends the Google domain check from 0.3.4. No configuration or database changes.

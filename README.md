@@ -109,14 +109,17 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 
 | Tag | Contents |
 | --- | --- |
-| `latest` | The latest release |
+| `latest` | The latest release (see the note below) |
 | `X.Y.Z`, `X.Y` | A specific release, or the latest patch of a minor release |
 | `main` | The latest build of the `main` branch (unreleased; not for production) |
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
 Pin a release tag such as `0.2.2` in production so upgrades happen only when
-you change it. v0.1.0 has no published images; 0.1.1 is the first release on
+you change it. A floating tag such as `latest` or `0.2` moves on the registry
+with each release, but Docker keeps using the copy it already downloaded:
+`docker compose up` doesn't check for a newer one, so run `docker compose pull`
+to update it (see [Upgrading](#upgrading)). v0.1.0 has no published images; 0.1.1 is the first release on
 the registry. Each image carries an SBOM and build provenance, which you can
 inspect:
 
@@ -133,6 +136,21 @@ Change `WGSUI_IMAGE` in `.env` if you pin a version, then:
 docker compose pull
 docker compose up -d --no-build
 ```
+
+Run `docker compose pull` with a floating tag such as `latest` too: without it,
+Docker keeps running the copy it already has. The version in the page footer
+shows which release is running. If it is older than expected, check which image
+compose uses:
+
+```bash
+docker compose config | grep image:
+```
+
+It must start with `ghcr.io/pcmerc/`. Without `WGSUI_IMAGE` in `.env`, compose
+uses `wireguard-simpleui:latest`, the name of an image built locally from
+source, which `docker compose pull` doesn't update; a local build without a
+version argument shows `dev`. Always start with `--no-build` when you use a
+published image, so compose never builds one in its place.
 
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; back it up before upgrading.

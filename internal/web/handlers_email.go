@@ -44,7 +44,7 @@ func (s *Server) handleForgot(w http.ResponseWriter, r *http.Request) {
 	if len(ident) > 254 {
 		ident = ident[:254]
 	}
-	if !s.resetIP.Allow(rc.ip) || !s.resetIdent.Allow(ident) {
+	if !s.resetIP.Allow(ipKey(rc.ip)) || !s.resetIdent.Allow(ident) {
 		s.render(w, r, http.StatusTooManyRequests, "forgot", &Page{Title: "forgot.title", Errors: []string{"login.err_rate_limited"}, Data: map[string]any{}})
 		return
 	}
@@ -84,7 +84,7 @@ func (s *Server) processResetRequest(ctx context.Context, ident, lang, ip string
 
 func (s *Server) loadAccountToken(w http.ResponseWriter, r *http.Request) (*store.AccountToken, *store.User, bool) {
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
-	if !s.accountIP.Allow(getRC(r).ip) {
+	if !s.accountIP.Allow(ipKey(getRC(r).ip)) {
 		s.errorPage(w, r, http.StatusTooManyRequests, "error.rate_limited")
 		return nil, nil, false
 	}
@@ -187,6 +187,9 @@ func (s *Server) handleSMTPSave(w http.ResponseWriter, r *http.Request) {
 	if (rc.user.PasswordHash != "" || rc.user.TOTPEnabled) && !s.reauth(r, rc.user) {
 		s.audit(r, "settings.smtp_failed", "smtp", "re-authentication failed")
 		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, []string{"settings.err_reauth"}, "")
+		return
+	}
+	if rc.user.PasswordHash == "" && !rc.user.TOTPEnabled && !s.requireRecentAuth(w, r, "/settings") {
 		return
 	}
 	port := 0

@@ -58,7 +58,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if len(username) > 128 {
 		username = username[:128]
 	}
-	if !s.loginIP.Allow(rc.ip) || !s.loginUser.Allow(username) {
+	if !s.loginIP.Allow(ipKey(rc.ip)) || !s.loginUser.Allow(username) {
 		s.audit(r, "login.rate_limited", username, "")
 		s.loginPage(w, r, http.StatusTooManyRequests, username, "login.err_rate_limited")
 		return
@@ -137,7 +137,9 @@ func (s *Server) handleMFA(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, status, "login_2fa", &Page{Title: "mfa.title", Errors: []string{key},
 			Data: map[string]any{"Next": safeNext(r.PostFormValue("next"))}})
 	}
-	if !s.mfa.Allow(rc.session.IDHash) || !s.mfa.Allow("ip:"+rc.ip) {
+	// Per session, per network and per account: an attacker who knows the
+	// password cannot spread code guesses over many sessions or addresses.
+	if !s.mfa.Allow(rc.session.IDHash) || !s.mfa.Allow("ip:"+ipKey(rc.ip)) || !s.mfaUser.Allow(u.ID) {
 		// Too many attempts: kill the half-authenticated session.
 		_ = s.svc.Store.DeleteSession(ctx, rc.session.IDHash)
 		s.clearSessionCookie(w)
@@ -209,11 +211,11 @@ func (s *Server) handleSSOStart(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
-	if !s.loginIP.Allow(getRC(r).ip) {
+	if !s.loginIP.Allow(ipKey(getRC(r).ip)) {
 		http.Redirect(w, r, "/login?error=login.err_rate_limited", http.StatusSeeOther)
 		return
 	}
-	u, st, err := p.AuthURL(r.Context())
+	u, st, err := p.AuthURL(r.Context(), r.URL.Query().Get("reauth") == "1")
 	if err != nil {
 		s.log.Error("SSO start failed", "provider", p.Cfg.ID, "err", err)
 		http.Redirect(w, r, "/login?error=login.err_sso", http.StatusSeeOther)

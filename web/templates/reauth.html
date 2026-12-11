@@ -1,0 +1,31 @@
+{{define "content"}}
+{{$d := .Data}}
+<div class="page-head"><h1>{{.T "reauth.title"}}</h1></div>
+<section class="card form-narrow">
+  <p class="muted">{{.T "reauth.prompt"}}</p>
+  {{if or $d.Password $d.TOTP}}
+  <form method="post" action="/reauth" class="form" autocomplete="off">
+    {{template "csrf" .}}
+    <input type="hidden" name="next" value="{{$d.Next}}">
+    {{if $d.TOTP}}
+    <label class="field"><span>{{.T "mfa.code"}}</span>
+      <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="32" class="code-input" autofocus></label>
+    {{end}}
+    {{if $d.Password}}
+    <label class="field"><span>{{if $d.TOTP}}{{.T "mfa.or_password"}}{{else}}{{.T "login.password"}}{{end}}</span>
+      <input type="password" name="password" autocomplete="current-password" maxlength="1024" {{if not $d.TOTP}}autofocus{{end}}></label>
+    {{end}}
+    <button type="submit" class="btn btn-primary">{{.T "reauth.confirm"}}</button>
+  </form>
+  {{end}}
+  {{if $d.Providers}}
+  {{if or $d.Password $d.TOTP}}<div class="divider"><span>{{.T "login.or"}}</span></div>{{end}}
+  <div class="sso-list">
+  {{range $d.Providers}}
+    <a class="btn btn-sso btn-block sso-{{.Cfg.Type}}" href="/auth/{{.Cfg.ID}}/start?reauth=1&amp;next={{$d.Next}}"><span class="ico ico-{{.Cfg.Type}}"></span>{{$.T "reauth.sso" .Cfg.DisplayName}}</a>
+  {{end}}
+  </div>
+  {{end}}
+  {{if not (or $d.Password $d.TOTP $d.Providers)}}<p>{{.T "reauth.sign_in_again"}}</p>{{end}}
+</section>
+{{end}}

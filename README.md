@@ -57,7 +57,7 @@ may still change.
 - Storage: SQLite (pure Go, no CGO), MySQL/MariaDB or PostgreSQL.
 - TLS: behind a reverse proxy (default), certificate files, or automatic Let's Encrypt (ACME).
 - Experimental AmneziaWG support (obfuscation parameters, `awg`/`amneziawg-go`).
-- Gravatar avatars, automatic light/dark mode, 10 languages: English, German, French, Spanish,
+- Optional Gravatar avatars, automatic light/dark mode, 10 languages: English, German, French, Spanish,
   Chinese, Japanese, Russian, Portuguese, Italian, Dutch.
 - Docker configurations for production and development.
 
@@ -65,7 +65,10 @@ may still change.
 
 Prerequisites: Docker with the Compose plugin, a Linux host with WireGuard
 support (kernel module, or `/dev/net/tun` for the userspace fallback), and UDP
-port 51820 reachable from the internet.
+port 51820 reachable from the internet. The container cannot load kernel
+modules. On kernels before 5.6, or for the AmneziaWG kernel module, load the
+module on the host (`sudo modprobe wireguard`, and add it to
+`/etc/modules-load.d/` so it loads at boot).
 
 Prebuilt images are published to GitHub Container Registry for `linux/amd64`
 and `linux/arm64`, so you don't need to clone the repository or install Go.
@@ -393,8 +396,12 @@ destinations, one per line: `CIDR [tcp|udp|icmp] [port|from-to]`.
 fd00::/8 icmp
 ```
 
-Everything else from that client is dropped. Rules are validated and rendered
-from typed values, so user input never reaches the shell or rule files verbatim.
+Everything else from that client is dropped, including traffic to the VPN
+server itself (web UI, SSH and other services on the host). DNS to a server
+tunnel address that the client uses as its resolver stays allowed; other
+services on the server need a rule (for example `10.8.0.1 tcp 443`). Rules are
+validated and rendered from typed values, so user input never reaches the
+shell or rule files verbatim.
 
 **Notes**
 - nftables evaluates every table's base chains: a `drop` verdict in another
@@ -438,7 +445,10 @@ unauthenticated health check (it reports only `ok`/`unhealthy`).
 ## TLS
 
 - **Reverse proxy (default)**: terminate TLS in Caddy, nginx or Traefik and
-  set `WGSUI_BASE_URL=https://…` and `WGSUI_TRUSTED_PROXIES`. Example Caddyfile:
+  set `WGSUI_BASE_URL=https://…` and `WGSUI_TRUSTED_PROXIES` to the proxy's
+  own address (for a proxy on the Docker host, the gateway of the compose
+  network, as a `/32`). Anyone in a trusted range can set their client address
+  freely, so don't trust whole networks. Example Caddyfile:
   ```caddy
   vpn.example.com {
       reverse_proxy 127.0.0.1:5000

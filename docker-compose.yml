@@ -36,11 +36,14 @@ services:
       - "${WGSUI_UI_BIND:-127.0.0.1}:${WGSUI_UI_PORT:-5000}:5000/tcp"
     volumes:
       - wgsui-data:/data
-      - /lib/modules:/lib/modules:ro
+    # The container cannot load kernel modules: that would give anyone who
+    # compromised it control of the host kernel. Modern kernels (5.6+) have
+    # WireGuard built in; otherwise run `modprobe wireguard` on the host (and
+    # add it to /etc/modules-load.d). Without the module, the userspace
+    # implementation is used through /dev/net/tun.
     cap_add:
       - NET_ADMIN
-      - NET_RAW
-      - SYS_MODULE    # load the wireguard kernel module if needed; remove if preloaded
+      - NET_RAW       # iptables needs raw sockets
     cap_drop:
       - ALL
     security_opt:

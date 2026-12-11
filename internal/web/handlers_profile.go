@@ -71,9 +71,16 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 	}
 	// Changing the address that receives password reset links requires
 	// re-authentication, so a hijacked session cannot take over the account.
-	if len(errs) == 0 && !strings.EqualFold(u.Email, rc.user.Email) && (rc.user.PasswordHash != "" || rc.user.TOTPEnabled) && !s.reauth(r, rc.user) {
-		s.audit(r, "profile.email_change_failed", u.Username, "re-authentication failed")
-		errs = append(errs, "profile.err_reauth_email")
+	if len(errs) == 0 && !strings.EqualFold(u.Email, rc.user.Email) {
+		if rc.user.PasswordHash != "" || rc.user.TOTPEnabled {
+			if !s.reauth(r, rc.user) {
+				s.audit(r, "profile.email_change_failed", u.Username, "re-authentication failed")
+				errs = append(errs, "profile.err_reauth_email")
+			}
+		} else if !s.requireRecentAuth(w, r, "/profile") {
+			// SSO-only accounts confirm by signing in again.
+			return
+		}
 	}
 	if len(errs) > 0 {
 		s.profilePage(w, r, http.StatusUnprocessableEntity, errs)
@@ -106,8 +113,12 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 		fail("login.err_rate_limited")
 		return
 	}
-	// Accounts without a password (SSO only) may set one; everybody else
-	// must prove knowledge of the current password.
+	// Accounts without a password (SSO only) may set one after a recent
+	// sign-in, so a stolen session cannot add a lasting credential; everybody
+	// else must prove knowledge of the current password.
+	if u.PasswordHash == "" && !s.requireRecentAuth(w, r, "/profile/password") {
+		return
+	}
 	if u.PasswordHash != "" && !auth.VerifyPassword(ctx, u.PasswordHash, current) {
 		s.audit(r, "password.change_failed", u.Username, "wrong current password")
 		fail("password.err_current")
@@ -248,7 +259,7 @@ func (s *Server) newRecoveryCodes(r *http.Request, userID string) ([]string, err
 // verifySecondFactorOrPassword re-authenticates a sensitive change.
 func (s *Server) reauth(r *http.Request, u *store.User) bool {
 	ctx := r.Context()
-	if !s.mfa.Allow("reauth:" + u.ID) {
+	if !s.mfa.Allow("reauth:"+u.ID) || !s.mfaUser.Allow(u.ID) {
 		return false
 	}
 	if pw := r.PostFormValue("password"); pw != "" && u.PasswordHash != "" {
@@ -308,7 +319,7 @@ func (s *Server) handle2FARecovery(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) loadOTL(w http.ResponseWriter, r *http.Request) (*store.OneTimeLink, *store.Client, bool) {
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
-	if !s.otl.Allow(getRC(r).ip) {
+	if !s.otl.Allow(ipKey(getRC(r).ip)) {
 		s.errorPage(w, r, http.StatusTooManyRequests, "error.rate_limited")
 		return nil, nil, false
 	}

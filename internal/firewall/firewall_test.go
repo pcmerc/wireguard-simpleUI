@@ -243,3 +243,35 @@ func TestIPTablesIPv6FailureWithIPv6Clients(t *testing.T) {
 		t.Fatalf("IPv4-only spec: %v", err)
 	}
 }
+
+// Filtered clients must not reach services on the server itself beyond
+// their rules; DNS on a server address they use as resolver stays open.
+func TestFilteredClientsRestrictedOnInput(t *testing.T) {
+	s := spec(t)
+	s.Clients[0].HostDNS = []netip.Addr{netip.MustParseAddr("10.8.0.1"), netip.MustParseAddr("fd42::1")}
+
+	v4 := RenderIPTables(s, false)
+	mustContain(t, v4,
+		"-A WGSUI-INPUT -i wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+		"-A WGSUI-INPUT -i wg0 -s 10.8.0.2/32 -d 192.168.1.0/24 -p tcp --dport 80:443 -m comment --comment wgsui-abc123 -j ACCEPT",
+		"-A WGSUI-INPUT -i wg0 -s 10.8.0.2/32 -d 10.8.0.1/32 -p udp --dport 53 -m comment --comment wgsui-abc123 -j ACCEPT",
+		"-A WGSUI-INPUT -i wg0 -s 10.8.0.2/32 -d 10.8.0.1/32 -p tcp --dport 53 -m comment --comment wgsui-abc123 -j ACCEPT",
+		"-A WGSUI-INPUT -i wg0 -s 10.8.0.2/32 -m comment --comment wgsui-abc123 -j DROP")
+	order(t, v4, "-A WGSUI-INPUT -p udp --dport 51820", "WGSUI-INPUT -i wg0 -m conntrack", "WGSUI-INPUT -i wg0 -s 10.8.0.2/32 -m comment --comment wgsui-abc123 -j DROP", "*nat")
+	mustNotContain(t, v4, "WGSUI-INPUT -i wg0 -s 10.8.0.3") // unfiltered client
+	mustContain(t, RenderIPTables(s, true), "-A WGSUI-INPUT -i wg0 -s fd42::2/128 -d fd42::1/128 -p udp --dport 53")
+
+	nft := RenderNFTables(s)
+	input := nft[:strings.Index(nft, "chain forward")]
+	mustContain(t, input,
+		`iifname "wg0" ct state related,established accept`,
+		`iifname "wg0" ip saddr 10.8.0.2/32 ip daddr 10.8.0.1/32 udp dport 53 accept comment "wgsui-abc123"`,
+		`iifname "wg0" ip saddr 10.8.0.2/32 drop comment "wgsui-abc123"`,
+		`iifname "wg0" ip6 saddr fd42::2/128 drop comment "wgsui-abc123"`)
+
+	// No filtered client: the input chain is unchanged.
+	s.Clients[0].Filter = false
+	if strings.Contains(RenderIPTables(s, false), "WGSUI-INPUT -i wg0") {
+		t.Fatal("input rules without filtered clients")
+	}
+}

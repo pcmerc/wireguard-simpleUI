@@ -105,27 +105,17 @@ func RenderIPTables(s *Spec, v6 bool) string {
 	if s.OpenListenPort && s.ListenPort > 0 {
 		w("-A %s -p udp --dport %d -m comment --comment wgsui-listen -j ACCEPT", chainInput, s.ListenPort)
 	}
+	// Filtered clients reach the server itself only as their rules allow
+	// (plus DNS on server addresses they use as resolvers).
+	if s.hasFiltered() {
+		w("-A %s -i %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", chainInput, iface)
+	}
+	iptClientRules(w, s, chainInput, v6, icmp)
 	// Return traffic for established flows.
 	w("-A %s -o %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", chainForward, iface)
 	w("-A %s -i %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", chainForward, iface)
 	// Per-client filtering: allowed destinations, then drop.
-	for _, c := range s.Clients {
-		if !c.Filter {
-			continue
-		}
-		src4, src6 := split(c.Sources)
-		srcs := src4
-		if v6 {
-			srcs = src6
-		}
-		for _, src := range srcs {
-			for _, r := range rulesFor(c.Allow, v6) {
-				w("-A %s -i %s -s %s -d %s%s -m comment --comment wgsui-%s -j ACCEPT",
-					chainForward, iface, src, r.Dest.Masked(), iptMatch(r, icmp), c.ID)
-			}
-			w("-A %s -i %s -s %s -m comment --comment wgsui-%s -j DROP", chainForward, iface, src, c.ID)
-		}
-	}
+	iptClientRules(w, s, chainForward, v6, icmp)
 	if s.ClientIsolation {
 		w("-A %s -i %s -o %s -j DROP", chainForward, iface, iface)
 	}
@@ -145,6 +135,28 @@ func RenderIPTables(s *Spec, v6 bool) string {
 	}
 	w("COMMIT")
 	return b.String()
+}
+
+// iptClientRules writes the per-client allow rules followed by a drop.
+func iptClientRules(w func(string, ...any), s *Spec, chain string, v6 bool, icmp string) {
+	iface := s.Interface
+	for _, c := range s.Clients {
+		if !c.Filter {
+			continue
+		}
+		src4, src6 := split(c.Sources)
+		srcs := src4
+		if v6 {
+			srcs = src6
+		}
+		for _, src := range srcs {
+			for _, r := range append(rulesFor(c.Allow, v6), c.dnsRules(v6)...) {
+				w("-A %s -i %s -s %s -d %s%s -m comment --comment wgsui-%s -j ACCEPT",
+					chain, iface, src, r.Dest.Masked(), iptMatch(r, icmp), c.ID)
+			}
+			w("-A %s -i %s -s %s -m comment --comment wgsui-%s -j DROP", chain, iface, src, c.ID)
+		}
+	}
 }
 
 func iptMatch(r Rule, icmp string) string {

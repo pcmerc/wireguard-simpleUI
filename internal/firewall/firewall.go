@@ -126,11 +126,15 @@ type Client struct {
 	Sources []netip.Prefix // client tunnel addresses and routed networks
 	Filter  bool           // restrict to Allow
 	Allow   []Rule
+	// HostDNS are server addresses the client uses as DNS resolvers; a
+	// filtered client may always reach them on port 53.
+	HostDNS []netip.Addr
 }
 
 // Equal reports whether c and o produce the same rules.
 func (c Client) Equal(o Client) bool {
-	return c.ID == o.ID && c.Filter == o.Filter && slices.Equal(c.Sources, o.Sources) && slices.Equal(c.Allow, o.Allow)
+	return c.ID == o.ID && c.Filter == o.Filter && slices.Equal(c.Sources, o.Sources) &&
+		slices.Equal(c.Allow, o.Allow) && slices.Equal(c.HostDNS, o.HostDNS)
 }
 
 // Spec is the complete desired firewall state.
@@ -153,6 +157,25 @@ var (
 // NeedsFiltering reports whether s relies on a firewall to restrict clients.
 func (s *Spec) NeedsFiltering() bool {
 	return s.ClientIsolation || slices.ContainsFunc(s.Clients, func(c Client) bool { return c.Filter })
+}
+
+// hasFiltered reports whether any client is filtered.
+func (s *Spec) hasFiltered() bool {
+	return slices.ContainsFunc(s.Clients, func(c Client) bool { return c.Filter })
+}
+
+// dnsRules returns DNS (udp and tcp port 53) rules for the client's
+// resolvers on the server, for one address family.
+func (c Client) dnsRules(v6 bool) []Rule {
+	var out []Rule
+	for _, a := range c.HostDNS {
+		if !a.IsValid() || a.Zone() != "" || a.Is6() != v6 {
+			continue
+		}
+		p := netip.PrefixFrom(a, a.BitLen())
+		out = append(out, Rule{Dest: p, Proto: "udp", PortFrom: 53, PortTo: 53}, Rule{Dest: p, Proto: "tcp", PortFrom: 53, PortTo: 53})
+	}
+	return out
 }
 
 // usesIPv6 reports whether any server network or client source is IPv6.

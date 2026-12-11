@@ -126,13 +126,21 @@ type LoginState struct {
 	Nonce    string `json:"n"`
 	Verifier string `json:"v"`
 	Expires  int64  `json:"e"`
+	// Reauth asks an OIDC provider to authenticate the user again rather
+	// than reuse its session; Started is when the request was made.
+	Reauth  bool  `json:"r,omitempty"`
+	Started int64 `json:"t,omitempty"`
 }
 
 // StateTTL bounds how long a login may take at the provider.
 const StateTTL = 10 * time.Minute
 
 // AuthURL starts a login. It returns the provider URL and the state to seal.
-func (p *Provider) AuthURL(ctx context.Context) (string, *LoginState, error) {
+//
+// With reauth, OIDC providers are asked to authenticate the user again
+// (prompt=login, max_age=0), and Exchange checks that they did. GitHub has no
+// such option, so it only confirms the user's GitHub session.
+func (p *Provider) AuthURL(ctx context.Context, reauth bool) (string, *LoginState, error) {
 	if p.isOIDC() {
 		if err := p.ensureOIDC(ctx); err != nil {
 			return "", nil, err
@@ -144,12 +152,17 @@ func (p *Provider) AuthURL(ctx context.Context) (string, *LoginState, error) {
 		Nonce:    secure.RandomToken(32),
 		Verifier: oauth2.GenerateVerifier(),
 		Expires:  time.Now().Add(StateTTL).Unix(),
+		Reauth:   reauth && p.isOIDC(),
+		Started:  time.Now().Unix(),
 	}
 	opts := []oauth2.AuthCodeOption{oauth2.S256ChallengeOption(st.Verifier)}
 	if p.isOIDC() {
 		opts = append(opts, oidc.Nonce(st.Nonce))
 	}
-	if p.Cfg.Type == "google" {
+	switch {
+	case st.Reauth:
+		opts = append(opts, oauth2.SetAuthURLParam("prompt", "login"), oauth2.SetAuthURLParam("max_age", "0"))
+	case p.Cfg.Type == "google":
 		opts = append(opts, oauth2.SetAuthURLParam("prompt", "select_account"))
 	}
 	return p.oauth.AuthCodeURL(st.State, opts...), st, nil
@@ -178,12 +191,13 @@ func (p *Provider) Exchange(ctx context.Context, st *LoginState, gotState, code 
 		return nil, fmt.Errorf("%w: token exchange: %v", ErrSSO, err)
 	}
 	if p.isOIDC() {
-		return p.oidcIdentity(ctx, tok, st.Nonce)
+		return p.oidcIdentity(ctx, tok, st)
 	}
 	return p.githubIdentity(ctx, tok)
 }
 
-func (p *Provider) oidcIdentity(ctx context.Context, tok *oauth2.Token, nonce string) (*Identity, error) {
+func (p *Provider) oidcIdentity(ctx context.Context, tok *oauth2.Token, st *LoginState) (*Identity, error) {
+	nonce := st.Nonce
 	raw, ok := tok.Extra("id_token").(string)
 	if !ok || raw == "" {
 		return nil, fmt.Errorf("%w: no id_token", ErrSSO)
@@ -198,6 +212,9 @@ func (p *Provider) oidcIdentity(ctx context.Context, tok *oauth2.Token, nonce st
 	var claims map[string]any
 	if err := idt.Claims(&claims); err != nil {
 		return nil, fmt.Errorf("%w: claims: %v", ErrSSO, err)
+	}
+	if st.Reauth && !freshAuthTime(claims["auth_time"], st.Started) {
+		return nil, fmt.Errorf("%w: provider did not authenticate the user again", ErrSSO)
 	}
 	id := &Identity{Provider: p.Cfg.ID, Subject: idt.Subject}
 	id.Email, _ = claims["email"].(string)
@@ -375,4 +392,19 @@ func claimStrings(v any) []string {
 		return out
 	}
 	return nil
+}
+
+// freshAuthTime reports whether the auth_time claim is no earlier than the
+// start of the request (with a minute of clock skew).
+func freshAuthTime(v any, started int64) bool {
+	var t int64
+	switch n := v.(type) {
+	case float64:
+		t = int64(n)
+	case json.Number:
+		t, _ = n.Int64()
+	default:
+		return false
+	}
+	return t >= started-60
 }

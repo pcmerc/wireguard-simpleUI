@@ -18,6 +18,9 @@ private keys, so the web UI is treated as a high-value target.
 - Policy: at least 12 characters from three character classes, or a passphrase
   of 20+ characters; common passwords and passwords containing the username are
   rejected.
+- Second-factor and re-authentication attempts are also limited per account
+  (10 per hour), so guesses cannot be spread over sessions or addresses.
+  Per-address limits treat an IPv6 /64 as one client.
 - Failed logins are rate-limited per IP and per username, and accounts lock
   with exponential backoff (1 minute up to 1 hour). Login errors are generic,
   and unknown usernames take as long as known ones (no user enumeration).
@@ -41,6 +44,12 @@ private keys, so the web UI is treated as a high-value target.
 - Idle (30 min) and absolute (12 h) timeouts. The session ID is rotated at
   login and after 2FA. Password changes, role changes and account disabling
   end the user's other sessions.
+- **Step-up authentication**: changes to administrator accounts, password
+  and 2FA resets, account links, SSO unlinking, user deletion and settings
+  need a sign-in or identity confirmation within the last 10 minutes
+  (password, authenticator code, or a fresh SSO sign-in; OIDC providers are
+  asked to re-authenticate and `auth_time` is checked). SSO-only accounts need
+  the same before setting a first password or changing their email address.
 
 ### Authorization
 - Every route checks a permission from a fixed role matrix, and every client
@@ -116,6 +125,11 @@ private keys, so the web UI is treated as a high-value target.
   could not be applied is not connected. Switching backends keeps the old
   rules until the new ones are in place, and filtering or isolation without
   a firewall backend is refused rather than ignored.
+- Per-client filters apply to traffic addressed to the server itself as well
+  as to forwarded traffic.
+- The service runs with umask 077 and removes group and other access from the
+  data directory, master key and database files at startup. The container
+  has only `NET_ADMIN` and `NET_RAW` and cannot load kernel modules.
 - Values written into client configurations (endpoint, DNS, keys) are
   validated again when rendered, so no value can add lines or sections to a
   `wg-quick` file.
@@ -137,3 +151,4 @@ target and a description (never secrets).
 - [ ] Prefer device-held keys for high-value clients.
 - [ ] Review the audit log regularly; adjust retention in Settings.
 - [ ] Keep the image up to date (`make vuln` runs `govulncheck`).
+- [ ] Don't log full request paths at the reverse proxy, or redact `/l/…` and `/account/…`: they carry single-use tokens.

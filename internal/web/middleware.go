@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -331,13 +332,31 @@ func (s *Server) perm(p rbac.Permission, h http.HandlerFunc) http.Handler {
 	})
 }
 
-// safeNext returns next if it is a local absolute path, otherwise "/".
+// safeNext returns next if it is a path on this site, otherwise "/".
 func safeNext(next string) string {
-	if next == "" || !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") || strings.HasPrefix(next, "/\\") ||
-		strings.ContainsAny(next, "\r\n\t") || len(next) > 512 {
-		return "/"
+	if isLocalURL(next) {
+		return next
 	}
-	return next
+	return "/"
+}
+
+// isLocalURL reports whether next is a path on this site.
+//
+// Browsers treat a backslash like a slash, and http.Redirect cleans the path
+// ("/a/../\x" becomes "/\x", which browsers read as "//x", another site).
+// So backslashes and control characters are refused wherever they appear,
+// not only at the start.
+func isLocalURL(next string) bool {
+	if next == "" || len(next) > 512 || next[0] != '/' || strings.HasPrefix(next, "//") || strings.HasPrefix(next, "/\\") {
+		return false
+	}
+	for i := 0; i < len(next); i++ {
+		if c := next[i]; c == '\\' || c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	u, err := url.Parse(next)
+	return err == nil && u.Scheme == "" && u.Host == "" && u.User == nil
 }
 
 // redirect issues a 303 redirect (htmx aware).

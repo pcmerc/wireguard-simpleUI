@@ -73,7 +73,8 @@ private keys, so the web UI is treated as a high-value target.
   `frame-ancestors 'none'`, `nosniff`, `Referrer-Policy: no-referrer`, COOP/CORP,
   HSTS over HTTPS, and `Cache-Control: no-store` on dynamic pages.
 - Output is escaped by Go's `html/template`. Redirect targets are restricted
-  to local paths (no open redirects).
+  to local paths, with no backslashes or control characters anywhere (no open
+  redirects).
 - `X-Forwarded-For` is honoured only from configured trusted proxies.
 
 ### Secrets at rest

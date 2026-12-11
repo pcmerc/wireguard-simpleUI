@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Sign-in page**: the logo, the name and the "Sign in" heading are centered on the login page, and the logo and name on the error page shown to signed-out visitors (invalid links, pages not found).
+
 ## [0.4.1] - 2026-12-11
 
 Fixes for the CSV user import from 0.4.0. No configuration or database changes.

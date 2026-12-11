@@ -66,7 +66,7 @@
 </div>
 {{else}}
 <div class="auth-shell">
-  <div class="auth-card">
+  <div class="auth-card{{if .AuthCentered}} auth-centered{{end}}">
     <div class="auth-brand"><img src="/static/img/logo.svg?v={{.Ver}}" alt="" width="40" height="40"><span>wireguard-<b>simpleUI</b></span></div>
     {{template "flash" .}}
     {{template "content" .}}

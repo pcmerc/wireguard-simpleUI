@@ -336,7 +336,7 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, status int, name
 
 // errorPage renders a translated error page.
 func (s *Server) errorPage(w http.ResponseWriter, r *http.Request, status int, msgKey string) {
-	p := &Page{Title: "error.title", Data: map[string]any{"Status": status, "Message": msgKey}}
+	p := &Page{Title: "error.title", AuthCentered: true, Data: map[string]any{"Status": status, "Message": msgKey}}
 	s.render(w, r, status, "error", p)
 }
 

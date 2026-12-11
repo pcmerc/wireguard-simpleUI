@@ -23,6 +23,8 @@ type Page struct {
 	Errors    []string
 	Data      any
 	Partial   string // render only this template (htmx)
+	// AuthCentered centers the brand and heading on the sign-in card.
+	AuthCentered bool
 
 	s   *Server
 	r   *http.Request

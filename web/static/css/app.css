@@ -114,6 +114,8 @@ p { margin: 0 0 .8em; }
 .auth-brand { display: flex; align-items: center; gap: 12px; font-size: 18px; margin-bottom: 22px; }
 .auth-brand b { color: var(--accent); }
 .auth-title { font-size: 20px; margin-bottom: 14px; }
+.auth-centered .auth-brand { justify-content: center; }
+.auth-centered .auth-title { text-align: center; }
 .auth-link { margin-top: 12px; text-align: center; font-size: 14px; }
 .auth-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: center; max-width: 520px; }
 .lang-list { display: flex; flex-wrap: wrap; gap: 4px 10px; justify-content: center; font-size: 12px; }

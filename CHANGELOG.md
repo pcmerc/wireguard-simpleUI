@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-11
+
+A security fix for an open redirect. No configuration or database changes; all users should upgrade.
+
+### Security
+- **Open redirect**: the `next` parameter, used after signing in, changing the language or confirming your identity, accepted a path with a backslash after the first character. `http.Redirect` could clean it into a path that starts with a backslash, which browsers follow to another site. A link on the server's own address, including the language switch that needs no sign-in, could therefore send people to an attacker's page. `next` now refuses backslashes and control characters anywhere in the value.
+
 ## [0.3.2] - 2026-12-11
 
 A small security fix. No configuration or database changes.

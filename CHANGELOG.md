@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-11
+
+Adds a CSV import for users. No configuration or database changes.
+
+### Added
+- **Import users from CSV** (*Users → Import users*, administrators only): upload or paste up to 500 users with `username`, and optionally `email`, `display_name`, `role`, `groups` and `client` columns. Comma and semicolon separated files from spreadsheets are accepted.
+  - Users either get an emailed invitation to choose their password, or sign in with single sign-on. The file never contains passwords.
+  - Optionally creates one client per user, owned by that user, and emails each user a one-time link to its configuration.
+  - Every row is checked before anything is created; if any row has a problem, the errors are listed by line and nothing is imported.
+  - Administrators can't be imported. Importing needs a recent sign-in, and each created user, invitation, client and emailed link is recorded in the audit log. Emailed links count toward the existing daily limit for client links.
+
 ## [0.3.6] - 2026-12-11
 
 A bug fix for the WireGuard settings. No configuration or database changes.

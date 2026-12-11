@@ -1,0 +1,78 @@
+{{define "content"}}
+{{$f := .Data}}
+{{if $f.Results}}
+<div class="alert alert-success" role="status">{{.T "import.done" $f.Created (len $f.Results)}}</div>
+<div class="card card-flush">
+<div class="table-wrap">
+<table class="table">
+  <thead><tr><th>{{.T "import.line"}}</th><th>{{.T "user.username"}}</th><th>{{.T "user.role"}}</th><th class="hide-sm">{{.T "user.groups"}}</th><th>{{.T "import.result"}}</th></tr></thead>
+  <tbody>
+  {{range $f.Results}}
+  <tr>
+    <td>{{.Line}}</td>
+    <td>{{if .User.ID}}<a href="/users/{{.User.ID}}"><b>{{.User.Username}}</b></a>{{else}}<b>{{.User.Username}}</b>{{end}}{{if .User.Email}}<small class="muted"> {{.User.Email}}</small>{{end}}</td>
+    <td><span class="badge role-{{.User.Role}}">{{$.T (printf "role.%s" .User.Role)}}</span></td>
+    <td class="hide-sm">{{range .GroupNames}}<span class="tag">{{.}}</span>{{else}}<span class="muted">—</span>{{end}}</td>
+    <td>
+      {{if .User.ID}}<span class="badge badge-ok">{{$.T "import.created"}}</span>{{end}}
+      {{if .Invited}}<span class="badge badge-ok">{{$.T "import.invited"}}</span>{{end}}
+      {{if .ClientID}}<a class="badge badge-ok" href="/clients/{{.ClientID}}">{{$.T "import.client_created" .ClientName}}</a>{{end}}
+      {{if .LinkEmailed}}<span class="badge badge-ok">{{$.T "import.link_emailed"}}</span>{{end}}
+      {{range .Notes}}<div class="hint">{{.}}</div>{{end}}
+    </td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+</div>
+</div>
+<div class="form-actions">
+  <a class="btn" href="/users/import">{{.T "import.again"}}</a>
+  <a class="btn btn-primary" href="/users">{{.T "import.to_users"}}</a>
+</div>
+{{else}}
+<form method="post" action="/users/import" enctype="multipart/form-data" class="form form-wide" autocomplete="off">
+  {{template "csrf" .}}
+  <section class="card">
+    <h2>{{.T "import.file"}}</h2>
+    <p class="hint">{{.T "import.intro" $f.MaxRows}}</p>
+    <pre class="code">{{range $i, $c := $f.Columns}}{{if $i}},{{end}}{{$c}}{{end}}
+alice,alice@example.com,Alice Example,user,Engineering,alice-laptop
+bob,bob@example.com,,operator,Engineering|Support,</pre>
+    <ul class="hint">
+      <li>{{.T "import.col_username"}}</li>
+      <li>{{.T "import.col_role"}}</li>
+      <li>{{.T "import.col_groups"}}</li>
+      <li>{{.T "import.col_client"}}</li>
+    </ul>
+    <label class="field"><span>{{.T "import.upload"}}</span><input type="file" name="file" accept=".csv,text/csv,text/plain"></label>
+    <label class="field"><span>{{.T "import.paste"}}</span><textarea name="csv" rows="8" class="mono" spellcheck="false">{{$f.CSV}}</textarea><small>{{.T "import.paste_hint"}}</small></label>
+  </section>
+
+  <section class="card">
+    <h2>{{.T "import.access"}}</h2>
+    {{if or $f.MailReady $f.SSO}}
+    <label class="check"><input type="radio" name="access" value="invite" {{if eq $f.Access "invite"}}checked{{end}} {{if not $f.MailReady}}disabled{{end}}> {{.T "import.access_invite"}}</label>
+    {{if not $f.MailReady}}<p class="hint">{{.T "user.invite_unavailable"}}</p>{{end}}
+    <label class="check"><input type="radio" name="access" value="sso" {{if eq $f.Access "sso"}}checked{{end}} {{if not $f.SSO}}disabled{{end}}> {{.T "import.access_sso"}}</label>
+    {{if not $f.SSO}}<p class="hint">{{.T "import.sso_unavailable"}}</p>{{end}}
+    {{else}}
+    <p class="hint">{{.T "import.unavailable"}}</p>
+    {{end}}
+    <label class="check"><input type="checkbox" name="email_verified" {{if $f.EmailVerified}}checked{{end}}> {{.T "user.email_verified"}}</label>
+  </section>
+
+  <section class="card">
+    <h2>{{.T "import.clients"}}</h2>
+    <label class="check"><input type="checkbox" name="create_client" {{if $f.CreateClient}}checked{{end}}> {{.T "import.create_client"}}</label>
+    <label class="check"><input type="checkbox" name="client_link" {{if $f.ClientLink}}checked{{end}} {{if not $f.MailReady}}disabled{{end}}> {{.T "import.client_link"}}</label>
+    <p class="hint">{{.T "import.client_link_hint"}}</p>
+  </section>
+
+  <div class="form-actions">
+    <a class="btn" href="/users">{{.T "action.cancel"}}</a>
+    <button type="submit" class="btn btn-primary" {{if not (or $f.MailReady $f.SSO)}}disabled{{end}}>{{.T "import.submit"}}</button>
+  </div>
+</form>
+{{end}}
+{{end}}

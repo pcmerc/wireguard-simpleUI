@@ -1,0 +1,378 @@
+package web
+
+import (
+	"bytes"
+	"encoding/csv"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+)
+
+// Limits of one import.
+const (
+	importMaxBytes = 256 << 10
+	importMaxRows  = 500
+)
+
+// Import access modes: how imported users get in.
+const (
+	importInvite = "invite" // emailed invitation to set a password
+	importSSO    = "sso"    // no password; single sign-on only
+)
+
+// importColumns are the CSV columns, in the order of the template.
+var importColumns = []string{"username", "email", "display_name", "role", "groups", "client"}
+
+type importForm struct {
+	MailReady     bool
+	SSO           bool
+	Access        string
+	EmailVerified bool
+	CreateClient  bool
+	ClientLink    bool
+	CSV           string
+	Columns       []string
+	MaxRows       int
+	Results       []*importRow
+	Created       int
+}
+
+type importRow struct {
+	Line        int
+	User        store.User
+	GroupIDs    []string
+	GroupNames  []string
+	ClientName  string
+	Invited     bool
+	ClientID    string
+	LinkEmailed bool
+	Notes       []string // translated warnings
+}
+
+func (s *Server) importOptions(r *http.Request, f *importForm) {
+	f.MailReady = s.svc.MailReady(r.Context())
+	f.SSO = len(s.cfg.Auth.Providers) > 0
+	f.Columns = importColumns
+	f.MaxRows = importMaxRows
+}
+
+func (s *Server) importPage(w http.ResponseWriter, r *http.Request, status int, f *importForm, errs []string) {
+	s.importOptions(r, f)
+	s.render(w, r, status, "users_import", &Page{Title: "import.title", Active: "users", Data: f, Errors: errs})
+}
+
+func (s *Server) handleUsersImport(w http.ResponseWriter, r *http.Request) {
+	// Ask for a recent sign-in before the form is filled in, not after.
+	if !s.requireRecentAuth(w, r, "/users/import") {
+		return
+	}
+	f := &importForm{EmailVerified: true}
+	s.importOptions(r, f)
+	f.Access = importSSO
+	if f.MailReady {
+		f.Access = importInvite
+	}
+	s.importPage(w, r, http.StatusOK, f, nil)
+}
+
+func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rc := getRC(r)
+	lang := s.i18n.Resolve(rc.user.Language, r)
+	tr := func(key string, args ...any) string { return s.i18n.T(lang, key, args...) }
+
+	// Every imported account is a new way in, as with a single user.
+	if !s.requireRecentAuth(w, r, "/users/import") {
+		return
+	}
+	f := &importForm{
+		Access:        r.PostFormValue("access"),
+		EmailVerified: r.PostFormValue("email_verified") == "on",
+		CreateClient:  r.PostFormValue("create_client") == "on",
+		ClientLink:    r.PostFormValue("client_link") == "on",
+		CSV:           r.PostFormValue("csv"),
+	}
+	s.importOptions(r, f)
+	if !f.CreateClient {
+		f.ClientLink = false
+	}
+
+	var errs []string
+	switch f.Access {
+	case importInvite:
+		if !f.MailReady {
+			errs = append(errs, "user.err_mail_unavailable")
+		}
+	case importSSO:
+		if !f.SSO {
+			errs = append(errs, "import.err_no_sso")
+		}
+	default:
+		errs = append(errs, "import.err_access")
+	}
+	if f.ClientLink && !f.MailReady {
+		errs = append(errs, "user.err_mail_unavailable")
+	}
+
+	data := []byte(f.CSV)
+	if file, hdr, err := r.FormFile("file"); err == nil {
+		defer file.Close()
+		if hdr.Size > importMaxBytes {
+			errs = append(errs, tr("import.err_too_large", importMaxBytes>>10))
+		} else if b, err := io.ReadAll(io.LimitReader(file, importMaxBytes+1)); err != nil || len(b) > importMaxBytes {
+			errs = append(errs, tr("import.err_too_large", importMaxBytes>>10))
+		} else if len(bytes.TrimSpace(b)) > 0 {
+			data = b
+			f.CSV = ""
+		}
+	} else if !errors.Is(err, http.ErrMissingFile) && !errors.Is(err, http.ErrNotMultipart) {
+		errs = append(errs, "import.err_read")
+	}
+	if len(data) > importMaxBytes {
+		errs = append(errs, tr("import.err_too_large", importMaxBytes>>10))
+	}
+
+	var rows []*importRow
+	if len(errs) == 0 {
+		rows, errs = s.parseImport(r, data, f, tr)
+	}
+	if len(errs) > 0 {
+		s.importPage(w, r, http.StatusUnprocessableEntity, f, errs)
+		return
+	}
+
+	// Every row is valid: create the accounts. A row can still fail if
+	// someone else takes the username or address meanwhile.
+	for _, row := range rows {
+		u := &row.User
+		if err := s.svc.Store.CreateUser(ctx, u); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				row.Notes = append(row.Notes, tr("import.note_conflict"))
+				continue
+			}
+			s.serverError(w, r, err)
+			return
+		}
+		if err := s.svc.Store.SetUserGroups(ctx, u.ID, row.GroupIDs); err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		f.Created++
+		s.audit(r, "user.created", u.Username, fmt.Sprintf("import role=%s groups=%d", u.Role, len(row.GroupIDs)))
+
+		if f.Access == importInvite {
+			if exp, err := s.svc.SendAccountLink(ctx, u, rc.user, lang); err != nil {
+				s.log.Warn("invitation not sent", "user", u.Username, "err", err)
+				row.Notes = append(row.Notes, tr("import.note_invite_failed"))
+			} else {
+				row.Invited = true
+				s.audit(r, "user.invited", u.Username, "link expires "+exp.UTC().Format(time.RFC3339))
+			}
+		}
+
+		if f.CreateClient {
+			in := core.ClientInput{Name: row.ClientName, Email: u.Email, Enabled: true, Keepalive: -1, OwnerID: u.ID}
+			c, err := s.svc.CreateClient(ctx, in, rc.user.ID)
+			var ve *core.ValidationError
+			if errors.As(err, &ve) {
+				row.Notes = append(row.Notes, tr("import.note_client_failed", strings.Join(ve.Errs, "; ")))
+				continue
+			} else if err != nil {
+				s.log.Error("import: creating client failed", "user", u.Username, "err", err)
+				row.Notes = append(row.Notes, tr("import.note_client_failed", "internal error"))
+				continue
+			}
+			row.ClientID = c.ID
+			s.audit(r, "client.created", c.Name, fmt.Sprintf("id=%s managed_key=%t psk=%t import", c.ID, c.Managed(), c.HasPSK()))
+
+			if f.ClientLink {
+				// The same daily cap as links emailed one by one protects
+				// the mail server's reputation.
+				if !s.linkGlobal.Allow("all") {
+					row.Notes = append(row.Notes, tr("import.note_link_limit"))
+					continue
+				}
+				exp, err := s.svc.SendClientLink(ctx, c, rc.user, lang)
+				if err != nil {
+					s.log.Warn("import: client link not sent", "client", c.ID, "err", err)
+					row.Notes = append(row.Notes, tr("import.note_link_failed"))
+					continue
+				}
+				row.LinkEmailed = true
+				s.audit(r, "client.link_emailed", c.Name, "to "+c.Email+"; expires "+exp.UTC().Format(time.RFC3339))
+			}
+		}
+	}
+	s.audit(r, "users.imported", fmt.Sprintf("%d users", f.Created),
+		fmt.Sprintf("rows=%d access=%s clients=%t links=%t", len(rows), f.Access, f.CreateClient, f.ClientLink))
+	f.Results = rows
+	f.CSV = ""
+	s.importPage(w, r, http.StatusOK, f, nil)
+}
+
+// parseImport reads and validates every row. It returns translated errors,
+// one per problem, and creates nothing.
+func (s *Server) parseImport(r *http.Request, data []byte, f *importForm, tr func(string, ...any) string) ([]*importRow, []string) {
+	ctx := r.Context()
+	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")) // UTF-8 BOM from spreadsheets
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, []string{"import.err_empty"}
+	}
+	cr := csv.NewReader(bytes.NewReader(data))
+	cr.TrimLeadingSpace = true
+	// Spreadsheets in many locales export with semicolons.
+	if first, _, _ := bytes.Cut(data, []byte("\n")); !bytes.Contains(first, []byte(",")) && bytes.Contains(first, []byte(";")) {
+		cr.Comma = ';'
+	}
+
+	header, err := cr.Read()
+	if err != nil {
+		return nil, []string{tr("import.err_csv", err.Error())}
+	}
+	col := map[string]int{}
+	var errs []string
+	for i, h := range header {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if !slices.Contains(importColumns, h) {
+			errs = append(errs, tr("import.err_column", h))
+			continue
+		}
+		if _, dup := col[h]; dup {
+			errs = append(errs, tr("import.err_column_dup", h))
+		}
+		col[h] = i
+	}
+	if _, ok := col["username"]; !ok {
+		errs = append(errs, "import.err_no_username")
+	}
+	if len(errs) > 0 {
+		return nil, errs
+	}
+	get := func(rec []string, name string) string {
+		if i, ok := col[name]; ok && i < len(rec) {
+			return strings.TrimSpace(rec[i])
+		}
+		return ""
+	}
+
+	groups, err := s.svc.Store.ListGroups(ctx)
+	if err != nil {
+		return nil, []string{"error.internal"}
+	}
+	var rows []*importRow
+	usernames, emails := map[string]int{}, map[string]int{}
+	for {
+		rec, err := cr.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			errs = append(errs, tr("import.err_csv", err.Error()))
+			if len(errs) > 50 {
+				break
+			}
+			continue
+		}
+		line, _ := cr.FieldPos(0)
+		if strings.TrimSpace(strings.Join(rec, "")) == "" {
+			continue
+		}
+		if len(rows) == importMaxRows {
+			errs = append(errs, tr("import.err_too_many", importMaxRows))
+			break
+		}
+		row := &importRow{Line: line}
+		bad := func(key string, args ...any) {
+			errs = append(errs, tr("import.err_line", line, tr(key, args...)))
+		}
+		u := &row.User
+		u.Username = core.NormalizeUsername(get(rec, "username"))
+		if !core.ValidUsername(u.Username) {
+			bad("import.err_username")
+		} else if prev, dup := usernames[u.Username]; dup {
+			bad("import.err_username_dup", prev)
+		} else if _, err := s.svc.Store.GetUserByUsername(ctx, u.Username); err == nil {
+			bad("import.err_username_taken", u.Username)
+		}
+		usernames[u.Username] = line
+
+		var ok bool
+		if u.DisplayName, ok = core.CleanText(get(rec, "display_name"), 128); !ok {
+			bad("import.err_display_name")
+		}
+		u.Email = strings.ToLower(get(rec, "email"))
+		switch {
+		case u.Email == "":
+			if f.Access == importInvite || f.ClientLink {
+				bad("import.err_email_required")
+			}
+		case !core.ValidEmail(u.Email):
+			bad("import.err_email")
+		default:
+			if prev, dup := emails[u.Email]; dup {
+				bad("import.err_email_dup", prev)
+			} else if inUse, err := s.svc.Store.EmailInUse(ctx, u.Email, ""); err != nil || inUse {
+				bad("user.err_email_in_use")
+			}
+			emails[u.Email] = line
+		}
+		// Only an address an administrator confirms may link SSO identities.
+		u.EmailVerified = u.Email != "" && f.EmailVerified
+
+		u.Role = strings.ToLower(get(rec, "role"))
+		if u.Role == "" {
+			u.Role = rbac.RoleUser
+		}
+		switch {
+		case u.Role == rbac.RoleAdmin:
+			bad("import.err_admin")
+		case !rbac.ValidRole(u.Role):
+			bad("import.err_role", u.Role)
+		}
+
+		for _, name := range strings.Split(get(rec, "groups"), "|") {
+			if name = strings.TrimSpace(name); name == "" {
+				continue
+			}
+			i := slices.IndexFunc(groups, func(g *store.Group) bool { return strings.EqualFold(g.Name, name) })
+			if i < 0 {
+				bad("import.err_group", name)
+				continue
+			}
+			if !slices.Contains(row.GroupIDs, groups[i].ID) {
+				row.GroupIDs = append(row.GroupIDs, groups[i].ID)
+				row.GroupNames = append(row.GroupNames, groups[i].Name)
+			}
+		}
+
+		if f.CreateClient {
+			name := get(rec, "client")
+			if name == "" {
+				name = u.Username
+			}
+			if row.ClientName, ok = core.CleanText(name, 64); !ok || row.ClientName == "" {
+				bad("import.err_client")
+			}
+		}
+		u.ClientQuota = -1
+		rows = append(rows, row)
+		if len(errs) > 50 {
+			break
+		}
+	}
+	if len(errs) == 0 && len(rows) == 0 {
+		errs = append(errs, "import.err_empty")
+	}
+	if len(errs) > 50 {
+		errs = append(errs[:50], "import.err_more")
+	}
+	return rows, errs
+}

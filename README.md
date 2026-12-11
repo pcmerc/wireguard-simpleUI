@@ -8,11 +8,12 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.3.6](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.3.6)**, which
-fixes saving lists with spaces (such as DNS servers) in the WireGuard settings. Upgrading from 0.1.x?
+**Latest release: [v0.4.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.4.0)**, which
+adds a [CSV import of users](#importing-users) with an optional first client
+per user. Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.3.6`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.4.0`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -42,6 +43,7 @@ may still change.
 
 **Users and security**
 - Users and groups with RBAC: admin, operator, viewer and self-service user roles; access scoped by group.
+- CSV import of users, with email invitations or single sign-on, and an optional first client per user.
 - Local accounts (Argon2id), TOTP two-factor authentication with recovery codes, mandatory 2FA per role.
 - Sign-in with Google, GitHub or any OpenID Connect provider (Authelia, Authentik, Keycloak, …), with allowlists and claim-to-role/group mapping.
 - Audit log of every change.
@@ -115,7 +117,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.3.6` in production so upgrades happen only when
+Pin a release tag such as `0.4.0` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -275,6 +277,35 @@ build, test, lint and the dev server.
 - Out-of-scope objects return *404 Not Found*, so existence is not revealed.
 - The last active administrator cannot be deleted, disabled or demoted, and
   administrators cannot change their own role.
+
+### Importing users
+
+Administrators can create many users at once on **Users → Import users**, by
+uploading or pasting a CSV file (up to 500 users, 256 KiB). The first row names
+the columns; only `username` is required:
+
+```csv
+username,email,display_name,role,groups,client
+alice,alice@example.com,Alice Example,user,Engineering,alice-laptop
+bob,bob@example.com,,operator,Engineering|Support,
+```
+
+- **Columns**: `role` is `user` (default), `viewer` or `operator`;
+  administrators can't be imported and are created one by one. `groups` lists
+  existing group names separated by `|`. `client` names the user's first client
+  (default: the username). Commas or semicolons can separate the columns, as
+  spreadsheets export them.
+- **Sign-in**: each user either gets an emailed invitation to choose a password
+  (needs email and an address on every row), or no password and signs in with
+  single sign-on (needs a provider). Passwords are never part of the file.
+- **Clients**: optionally create one client per user, owned by that user, and
+  email each user a one-time link to its configuration. Emailed links count
+  toward the daily limit for client links.
+- **All or nothing**: every row is checked first (usernames and addresses not in
+  use or repeated, valid roles and groups). If any row has a problem, the page
+  lists them by line and creates nothing.
+- Importing needs a recent sign-in, like creating a single user, and each
+  created user, invitation, client and emailed link is in the audit log.
 
 ## Configuration
 

@@ -1,7 +1,10 @@
 {{define "content"}}
 <div class="toolbar">
   <p class="muted">{{.T "users.intro"}}</p>
-  <a class="btn btn-primary" href="/users/new"><span class="ico ico-plus"></span>{{.T "user.new"}}</a>
+  <div class="toolbar-actions">
+    <a class="btn" href="/users/import">{{.T "import.title"}}</a>
+    <a class="btn btn-primary" href="/users/new"><span class="ico ico-plus"></span>{{.T "user.new"}}</a>
+  </div>
 </div>
 <div class="card card-flush">
 <div class="table-wrap">

@@ -99,8 +99,10 @@ private keys, so the web UI is treated as a high-value target.
 - Changing the email settings requires re-authentication, because they decide
   where password reset links go. Changing your own email address also requires
   re-authentication, and the previous address is notified.
-- Links in emails are built only from the configured `base_url`, never from
-  the request's `Host` header (no reset-link poisoning).
+- Links in emails, and one-time links shown in the UI, are built only from the
+  configured `base_url`, never from the request's `Host` header (no reset-link
+  poisoning). Without `base_url`, the UI shows the link's path and the browser
+  completes it with the address it is using.
 - Invitation and reset links carry 256-bit random tokens stored as SHA-256
   hashes. They are single-use, expire (invitations after 72 hours by default,
   resets after 30 minutes), and issuing a new link invalidates the user's

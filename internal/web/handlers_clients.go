@@ -341,16 +341,19 @@ type clientDetail struct {
 	OTLCount   int
 	NewLink    string
 	NewLinkExp int64
-	CanEdit    bool
-	CanDelete  bool
-	CanSecrets bool
-	CanState   bool
-	CanNetwork bool
-	Settings   core.Settings
-	ServerKey  string
-	Amnezia    bool
-	MailReady  bool
-	CanEmail   bool
+	// NewLinkIsPath marks NewLink as a path that the browser completes with
+	// its own origin (no base_url configured).
+	NewLinkIsPath bool
+	CanEdit       bool
+	CanDelete     bool
+	CanSecrets    bool
+	CanState      bool
+	CanNetwork    bool
+	Settings      core.Settings
+	ServerKey     string
+	Amnezia       bool
+	MailReady     bool
+	CanEmail      bool
 }
 
 // Daily caps on one-time link emails, so the server cannot be used to send
@@ -977,15 +980,11 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "client.link_created", c.Name, "expires "+exp.UTC().Format(time.RFC3339))
-	base := s.cfg.BaseURL
-	if base == "" {
-		scheme := "http"
-		if r.TLS != nil {
-			scheme = "https"
-		}
-		base = scheme + "://" + r.Host
-	}
-	s.clientDetailPage(w, r, c, http.StatusOK, &Page{Data: &clientDetail{NewLink: base + "/l/" + token, NewLinkExp: exp.Unix()}})
+	// The link is built from base_url, never from the request's Host header.
+	// Without base_url the page shows the path and the browser adds its own
+	// origin (app.js), so a forged Host header can't redirect the link.
+	d := &clientDetail{NewLink: s.cfg.BaseURL + "/l/" + token, NewLinkExp: exp.Unix(), NewLinkIsPath: s.cfg.BaseURL == ""}
+	s.clientDetailPage(w, r, c, http.StatusOK, &Page{Data: d})
 }
 
 func (s *Server) handleClientStats(w http.ResponseWriter, r *http.Request) {

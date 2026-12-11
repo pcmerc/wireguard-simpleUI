@@ -347,7 +347,7 @@ func safeNext(next string) string {
 // So backslashes and control characters are refused wherever they appear,
 // not only at the start.
 func isLocalURL(next string) bool {
-	if next == "" || len(next) > 512 || next[0] != '/' || strings.HasPrefix(next, "//") {
+	if next == "" || len(next) > 512 || next[0] != '/' || strings.HasPrefix(next, "//") || strings.HasPrefix(next, "/\\") {
 		return false
 	}
 	for i := 0; i < len(next); i++ {

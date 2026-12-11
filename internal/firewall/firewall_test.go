@@ -2,7 +2,9 @@ package firewall
 
 import (
 	"context"
+	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -165,5 +167,79 @@ func order(t *testing.T, s string, subs ...string) {
 			return
 		}
 		last = i
+	}
+}
+
+// failing runs commands like recorder but fails every command whose name is
+// in fail.
+type failing struct {
+	recorder
+	fail map[string]bool
+}
+
+func (f *failing) run(ctx context.Context, stdin, name string, args ...string) (string, error) {
+	f.recorder.run(ctx, stdin, name, args...)
+	if f.fail[name] {
+		return "", errors.New(name + " failed")
+	}
+	return "", nil
+}
+
+func TestManagerSwitchKeepsOldRulesOnFailure(t *testing.T) {
+	ctx := context.Background()
+	f := &failing{fail: map[string]bool{}}
+	m := NewManager(f.run, nil)
+	if err := m.Apply(ctx, BackendIPTables, spec(t)); err != nil {
+		t.Fatal(err)
+	}
+	f.calls, f.fail["nft"] = nil, true
+	if err := m.Apply(ctx, BackendNFTables, spec(t)); err == nil {
+		t.Fatal("failed apply reported success")
+	}
+	for _, c := range f.calls {
+		if strings.Contains(c, " -D ") || strings.Contains(c, " -F ") || strings.Contains(c, " -X ") {
+			t.Fatalf("old backend cleaned up before the new one applied: %s", c)
+		}
+	}
+	if name, err := m.Status(); name != BackendIPTables || err == nil {
+		t.Fatalf("status %q, %v", name, err)
+	}
+	// Once the new backend applies, the old one is removed.
+	f.calls, f.fail["nft"] = nil, false
+	if err := m.Apply(ctx, BackendNFTables, spec(t)); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(f.calls, func(c string) bool { return strings.Contains(c, "-X "+chainForward) }) {
+		t.Fatalf("old iptables chains not removed: %v", f.calls)
+	}
+	if name, _ := m.Status(); name != BackendNFTables {
+		t.Fatalf("status %q", name)
+	}
+}
+
+func TestManagerNoneRefusesFiltering(t *testing.T) {
+	m := NewManager((&recorder{}).run, nil)
+	if err := m.Apply(context.Background(), BackendNone, spec(t)); !errors.Is(err, ErrNoBackend) {
+		t.Fatalf("got %v, want ErrNoBackend", err)
+	}
+	s := spec(t)
+	s.ClientIsolation = false
+	s.Clients[0].Filter = false
+	if err := m.Apply(context.Background(), BackendNone, s); err != nil {
+		t.Fatalf("unfiltered spec: %v", err)
+	}
+}
+
+func TestIPTablesIPv6FailureWithIPv6Clients(t *testing.T) {
+	f := &failing{fail: map[string]bool{"ip6tables-restore": true}}
+	s := spec(t)
+	s.Networks = s.Networks[:1] // server is IPv4 only...
+	b := &IPTables{run: f.run}
+	if err := b.Apply(context.Background(), s); err == nil {
+		t.Fatal("ip6tables failure ignored although a client has IPv6 sources")
+	}
+	s.Clients[0].Sources = s.Clients[0].Sources[:1] // ...and so are the clients
+	if err := b.Apply(context.Background(), s); err != nil {
+		t.Fatalf("IPv4-only spec: %v", err)
 	}
 }

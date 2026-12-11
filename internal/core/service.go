@@ -47,11 +47,14 @@ type Service struct {
 	caPool *x509.CertPool
 	caErr  error
 
-	syncMu   sync.Mutex
-	lastUp   string
-	statusMu sync.RWMutex
-	wgErr    error
-	syncedAt time.Time
+	syncMu sync.Mutex
+	lastUp string
+	// fwApplied is the last firewall spec that was applied successfully
+	// (guarded by syncMu).
+	fwApplied *firewall.Spec
+	statusMu  sync.RWMutex
+	wgErr     error
+	syncedAt  time.Time
 }
 
 const (
@@ -222,6 +225,7 @@ func (svc *Service) sync(ctx context.Context) error {
 		OpenListenPort:  s.OpenListenPort,
 	}
 	nowT := time.Now()
+	var peerIDs []string // client ID of each devCfg.Peers entry
 	for _, c := range clients {
 		if !c.Enabled || c.Expired(nowT) {
 			continue
@@ -242,6 +246,7 @@ func (svc *Service) sync(ctx context.Context) error {
 			peer.PresharedKey = psk
 		}
 		devCfg.Peers = append(devCfg.Peers, peer)
+		peerIDs = append(peerIDs, c.ID)
 		fc := firewall.Client{ID: c.ID, Sources: peer.AllowedIPs, Filter: c.FilterEnabled}
 		if c.FilterEnabled {
 			for _, r := range c.FilterRules {
@@ -253,13 +258,48 @@ func (svc *Service) sync(ctx context.Context) error {
 		}
 		spec.Clients = append(spec.Clients, fc)
 	}
+	// The firewall goes first and fails closed: a peer only goes live once
+	// the rules that restrict it are in place. If the firewall cannot be
+	// applied, peers whose rules are not already active are left out, so
+	// they are disconnected rather than unrestricted.
+	fwErr := svc.Firewall.Apply(ctx, s.FirewallBackend, spec)
+	if fwErr == nil {
+		svc.fwApplied = spec
+	} else {
+		devCfg.Peers = safePeers(devCfg.Peers, peerIDs, spec, svc.fwApplied)
+	}
 	if err := svc.Device.Sync(ctx, devCfg); err != nil {
 		return fmt.Errorf("apply WireGuard configuration: %w", err)
 	}
-	if err := svc.Firewall.Apply(ctx, s.FirewallBackend, spec); err != nil {
-		return fmt.Errorf("apply firewall: %w", err)
+	if fwErr != nil {
+		return fmt.Errorf("apply firewall (clients whose rules are not active were disconnected): %w", fwErr)
 	}
 	return nil
+}
+
+// safePeers returns the peers that are safe to keep while the firewall spec
+// want could not be applied: those whose rules are identical in the last
+// applied spec (still active), and unfiltered peers when isolation is off,
+// which need no rule at all.
+func safePeers(peers []wg.ServerPeer, ids []string, want, applied *firewall.Spec) []wg.ServerPeer {
+	active := map[string]firewall.Client{}
+	if applied != nil && (applied.ClientIsolation || !want.ClientIsolation) {
+		for _, c := range applied.Clients {
+			active[c.ID] = c
+		}
+	}
+	wantByID := map[string]firewall.Client{}
+	for _, c := range want.Clients {
+		wantByID[c.ID] = c
+	}
+	var out []wg.ServerPeer
+	for i, p := range peers {
+		c := wantByID[ids[i]]
+		if old, ok := active[c.ID]; (ok && old.Equal(c)) || (!c.Filter && !want.ClientIsolation) {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func maskAll(ps []netip.Prefix) []netip.Prefix {

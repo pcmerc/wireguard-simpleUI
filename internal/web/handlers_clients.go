@@ -350,6 +350,28 @@ type clientDetail struct {
 	ServerKey  string
 	Amnezia    bool
 	MailReady  bool
+	CanEmail   bool
+}
+
+// Daily caps on one-time link emails, so the server cannot be used to send
+// bulk mail through the organisation's sender.
+const (
+	linkEmailsPerDay    = 50
+	linkEmailsPerDayAll = 500
+)
+
+// canEmailClient reports whether the signed-in user may email c's one-time
+// link to c's address. Operators and administrators may; self-service users
+// may only send to their own confirmed address, so they cannot make the
+// server mail arbitrary recipients.
+func (s *Server) canEmailClient(rc *reqCtx, c *store.Client) bool {
+	if c.Email == "" {
+		return false
+	}
+	if rc.subject.CanOnClient(rbac.ClientsState, c) {
+		return true
+	}
+	return rc.user.EmailVerified && strings.EqualFold(c.Email, rc.user.Email)
 }
 
 func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *store.Client, status int, p *Page) {
@@ -374,6 +396,7 @@ func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *sto
 	d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
 	d.Amnezia = s.cfg.WireGuard.Implementation == "amneziawg"
 	d.MailReady = s.svc.MailReady(r.Context())
+	d.CanEmail = s.canEmailClient(rc, c)
 	p.Title, p.Active, p.Data = "client.title", "clients", d
 	s.render(w, r, status, "client_detail", p)
 }
@@ -929,7 +952,12 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_link_disabled")
 			return
 		}
-		if !s.mailSend.Allow("u:" + rc.user.ID) {
+		if !s.canEmailClient(rc, c) {
+			s.audit(r, "client.link_email_denied", c.Name, "recipient is not the user's confirmed address")
+			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_link_own_email")
+			return
+		}
+		if !s.mailSend.Allow("u:"+rc.user.ID) || !s.linkDaily.Allow(rc.user.ID) || !s.linkGlobal.Allow("all") {
 			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_rate_limited")
 			return
 		}

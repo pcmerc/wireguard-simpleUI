@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -127,6 +128,11 @@ type Client struct {
 	Allow   []Rule
 }
 
+// Equal reports whether c and o produce the same rules.
+func (c Client) Equal(o Client) bool {
+	return c.ID == o.ID && c.Filter == o.Filter && slices.Equal(c.Sources, o.Sources) && slices.Equal(c.Allow, o.Allow)
+}
+
 // Spec is the complete desired firewall state.
 type Spec struct {
 	Interface       string
@@ -143,6 +149,24 @@ var (
 	ifaceRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,15}$`)
 	idRe    = regexp.MustCompile(`^[a-f0-9]{1,64}$`)
 )
+
+// NeedsFiltering reports whether s relies on a firewall to restrict clients.
+func (s *Spec) NeedsFiltering() bool {
+	return s.ClientIsolation || slices.ContainsFunc(s.Clients, func(c Client) bool { return c.Filter })
+}
+
+// usesIPv6 reports whether any server network or client source is IPv6.
+func (s *Spec) usesIPv6() bool {
+	if _, v6 := split(s.Networks); len(v6) > 0 {
+		return true
+	}
+	for _, c := range s.Clients {
+		if _, v6 := split(c.Sources); len(v6) > 0 {
+			return true
+		}
+	}
+	return false
+}
 
 // Validate ensures every value is safe to place in a rule set.
 func (s *Spec) Validate() error {
@@ -250,8 +274,14 @@ func NewManager(run Runner, log *slog.Logger) *Manager {
 	return &Manager{run: run, log: log}
 }
 
+// ErrNoBackend is returned when the spec needs filtering (per-client rules
+// or client isolation) but no firewall backend is active.
+var ErrNoBackend = errors.New("firewall: client filtering or isolation is enabled but no firewall backend is active")
+
 // Apply programs s using the backend named by setting (auto/iptables/
-// nftables/none), cleaning up the previous backend when it changes.
+// nftables/none). It fails closed: when the backend changes, the new one is
+// applied first and the previous one is cleaned up only after that
+// succeeded, so a failed switch leaves the previous rules in place.
 func (m *Manager) Apply(ctx context.Context, setting string, s *Spec) error {
 	if err := s.Validate(); err != nil {
 		return err
@@ -262,22 +292,33 @@ func (m *Manager) Apply(ctx context.Context, setting string, s *Spec) error {
 	if name == BackendAuto || name == "" {
 		name = Detect(ctx, m.run)
 	}
-	if m.backend == nil || m.backend.Name() != name || m.iface != s.Interface {
+	b := m.backend
+	if b == nil || b.Name() != name {
+		nb, err := New(name, m.run)
+		if err != nil {
+			m.lastErr = err
+			return err
+		}
+		b = nb
+	}
+	if b.Name() == BackendNone && s.NeedsFiltering() {
+		m.lastErr = ErrNoBackend
+		return m.lastErr
+	}
+	if err := b.Apply(ctx, s); err != nil {
+		m.lastErr = err
+		return err
+	}
+	if m.backend == nil || m.backend.Name() != b.Name() {
 		if m.backend != nil {
 			if err := m.backend.Cleanup(ctx, m.iface); err != nil {
 				m.log.Warn("cleaning up previous firewall backend failed", "backend", m.backend.Name(), "err", err)
 			}
 		}
-		b, err := New(name, m.run)
-		if err != nil {
-			return err
-		}
-		m.backend = b
 		m.log.Info("firewall backend selected", "setting", setting, "backend", name)
 	}
-	m.setting, m.iface = setting, s.Interface
-	m.lastErr = m.backend.Apply(ctx, s)
-	return m.lastErr
+	m.backend, m.setting, m.iface, m.lastErr = b, setting, s.Interface, nil
+	return nil
 }
 
 // Cleanup removes all rules created by the active backend.

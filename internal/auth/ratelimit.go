@@ -22,9 +22,14 @@ type bucket struct {
 
 // NewRateLimiter allows `perMinute` events per minute with an equal burst.
 func NewRateLimiter(perMinute int) *RateLimiter {
+	return NewRateLimiterPer(perMinute, time.Minute)
+}
+
+// NewRateLimiterPer allows n events per period with an equal burst.
+func NewRateLimiterPer(n int, period time.Duration) *RateLimiter {
 	return &RateLimiter{
-		rate:    float64(perMinute) / 60,
-		burst:   float64(perMinute),
+		rate:    float64(n) / period.Seconds(),
+		burst:   float64(n),
 		buckets: map[string]*bucket{},
 		lastGC:  time.Now(),
 	}
@@ -36,8 +41,11 @@ func (r *RateLimiter) Allow(key string) bool {
 	defer r.mu.Unlock()
 	t := time.Now()
 	if t.Sub(r.lastGC) > 5*time.Minute {
+		// A bucket may only be forgotten once it would have refilled
+		// completely; otherwise forgetting it would reset the limit.
+		full := time.Duration(r.burst / r.rate * float64(time.Second))
 		for k, b := range r.buckets {
-			if t.Sub(b.last) > 10*time.Minute {
+			if idle := t.Sub(b.last); idle > 10*time.Minute && idle > full {
 				delete(r.buckets, k)
 			}
 		}

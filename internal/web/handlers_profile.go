@@ -58,6 +58,13 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 	u.Email = strings.ToLower(strings.TrimSpace(r.PostFormValue("email")))
 	if u.Email != "" && !core.ValidEmail(u.Email) {
 		errs = append(errs, "email address is invalid")
+	} else if inUse, err := s.svc.Store.EmailInUse(r.Context(), u.Email, u.ID); err != nil || inUse {
+		errs = append(errs, "user.err_email_in_use")
+	}
+	// An address the user enters is unverified: it never links SSO
+	// identities until an administrator confirms it.
+	if !strings.EqualFold(u.Email, rc.user.Email) {
+		u.EmailVerified = false
 	}
 	if l := r.PostFormValue("language"); l == "" || s.i18n.Has(l) {
 		u.Language = l

@@ -346,6 +346,7 @@ const (
 	Notice2FAReset           = "2fa_reset"
 	NoticeEmailChanged       = "email_changed"
 	NoticeLocked             = "locked"
+	NoticeSSOLinked          = "sso_linked"
 )
 
 // NotifySecurity tells u about a security relevant change of their account.

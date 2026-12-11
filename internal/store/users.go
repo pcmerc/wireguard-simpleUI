@@ -9,7 +9,7 @@ import (
 
 const userColumns = `id, username, email, display_name, password_hash, role, disabled, must_change_password,
 	totp_secret, totp_enabled, totp_last_step, language, client_quota, failed_logins, locked_until,
-	last_login_at, created_at, updated_at`
+	last_login_at, created_at, updated_at, email_verified`
 
 type scanner interface{ Scan(dest ...any) error }
 
@@ -17,7 +17,7 @@ func scanUser(r scanner) (*User, error) {
 	u := &User{}
 	err := r.Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.PasswordHash, &u.Role, &u.Disabled,
 		&u.MustChangePassword, &u.TOTPSecret, &u.TOTPEnabled, &u.TOTPLastStep, &u.Language, &u.ClientQuota,
-		&u.FailedLogins, &u.LockedUntil, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt)
+		&u.FailedLogins, &u.LockedUntil, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt, &u.EmailVerified)
 	if err != nil {
 		return nil, wrapErr(err)
 	}
@@ -45,10 +45,10 @@ func (s *Store) CreateUser(ctx context.Context, u *User) error {
 	}
 	t := now()
 	u.CreatedAt, u.UpdatedAt = t, t
-	_, err := s.exec(ctx, s.db, `INSERT INTO app_users (`+userColumns+`) VALUES (`+placeholders(18)+`)`,
+	_, err := s.exec(ctx, s.db, `INSERT INTO app_users (`+userColumns+`) VALUES (`+placeholders(19)+`)`,
 		u.ID, u.Username, u.Email, u.DisplayName, u.PasswordHash, u.Role, u.Disabled, u.MustChangePassword,
 		u.TOTPSecret, u.TOTPEnabled, u.TOTPLastStep, u.Language, u.ClientQuota, u.FailedLogins, u.LockedUntil,
-		u.LastLoginAt, u.CreatedAt, u.UpdatedAt)
+		u.LastLoginAt, u.CreatedAt, u.UpdatedAt, u.EmailVerified)
 	return wrapErr(err)
 }
 
@@ -58,11 +58,14 @@ func (s *Store) CreateUser(ctx context.Context, u *User) error {
 // back.
 func (s *Store) UpdateUser(ctx context.Context, u *User) error {
 	u.UpdatedAt = now()
-	_, err := s.exec(ctx, s.db, `UPDATE app_users SET username = ?, email = ?, display_name = ?, password_hash = ?,
-		role = ?, disabled = ?, must_change_password = ?, language = ?, client_quota = ?, updated_at = ?
-		WHERE id = ?`,
-		u.Username, u.Email, u.DisplayName, u.PasswordHash, u.Role, u.Disabled, u.MustChangePassword,
-		u.Language, u.ClientQuota, u.UpdatedAt, u.ID)
+	if u.Email == "" {
+		u.EmailVerified = false
+	}
+	_, err := s.exec(ctx, s.db, `UPDATE app_users SET username = ?, email = ?, email_verified = ?, display_name = ?,
+		password_hash = ?, role = ?, disabled = ?, must_change_password = ?, language = ?, client_quota = ?,
+		updated_at = ? WHERE id = ?`,
+		u.Username, u.Email, u.EmailVerified, u.DisplayName, u.PasswordHash, u.Role, u.Disabled,
+		u.MustChangePassword, u.Language, u.ClientQuota, u.UpdatedAt, u.ID)
 	return wrapErr(err)
 }
 
@@ -118,6 +121,17 @@ func (s *Store) FindUsersByEmail(ctx context.Context, email string) ([]*User, er
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+// EmailInUse reports whether another account (any ID but exceptID) already
+// uses the normalized email address.
+func (s *Store) EmailInUse(ctx context.Context, email, exceptID string) (bool, error) {
+	if email == "" {
+		return false, nil
+	}
+	var n int
+	err := s.queryRow(ctx, s.db, `SELECT COUNT(*) FROM app_users WHERE email = ? AND id <> ?`, email, exceptID).Scan(&n)
+	return n > 0, err
 }
 
 // ListUsers returns all users ordered by username.

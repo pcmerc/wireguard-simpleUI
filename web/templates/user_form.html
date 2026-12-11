@@ -28,6 +28,7 @@
     <div class="grid-2">
       <label class="field"><span>{{.T "user.quota"}}</span><input type="number" name="client_quota" min="0" max="10000" value="{{if ge $u.ClientQuota 0}}{{$u.ClientQuota}}{{end}}" placeholder="{{.T "user.quota_inherit"}}"><small>{{.T "user.quota_hint"}}</small></label>
     </div>
+    <label class="check"><input type="checkbox" name="email_verified" {{if or $f.IsNew $u.EmailVerified}}checked{{end}}> {{.T "user.email_verified"}}</label>
     <label class="check"><input type="checkbox" name="must_change_password" {{if $u.MustChangePassword}}checked{{end}}> {{.T "user.must_change"}}</label>
     <label class="check"><input type="checkbox" name="disabled" {{if $u.Disabled}}checked{{end}} {{if $f.Self}}disabled{{end}}> {{.T "user.disabled"}}</label>
   </section>

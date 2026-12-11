@@ -142,6 +142,14 @@ var migrations = [][]string{
 			PRIMARY KEY (kind, ref)
 		)`,
 	},
+	// 3: email verification. Accounts nobody has signed in to yet still
+	// carry the address an administrator entered, so it counts as verified;
+	// any other address may have been entered by the user.
+	{
+		`ALTER TABLE app_users ADD COLUMN email_verified BOOLEAN NOT NULL DEFAULT FALSE`,
+		`UPDATE app_users SET email_verified = TRUE WHERE last_login_at = 0 AND email <> ''`,
+		`CREATE INDEX idx_users_email ON app_users (email)`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

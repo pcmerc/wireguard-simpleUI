@@ -148,3 +148,18 @@ func TestTOTPRejectsEmptySecret(t *testing.T) {
 		t.Fatal("empty secret must never validate")
 	}
 }
+
+func TestRateLimiterPer(t *testing.T) {
+	rl := NewRateLimiterPer(3, 24*time.Hour)
+	for i := range 3 {
+		if !rl.Allow("k") {
+			t.Fatalf("event %d refused", i)
+		}
+	}
+	if rl.Allow("k") {
+		t.Fatal("daily cap exceeded")
+	}
+	if !rl.Allow("other") {
+		t.Fatal("keys are independent")
+	}
+}

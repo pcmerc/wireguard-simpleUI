@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -51,6 +52,8 @@ type Server struct {
 	resetIdent *auth.RateLimiter // forgot-password requests per username/email
 	accountIP  *auth.RateLimiter // invitation/reset link pages per IP
 	mailSend   *auth.RateLimiter // emails triggered by a signed-in user
+	linkDaily  *auth.RateLimiter // client link emails per user, per day
+	linkGlobal *auth.RateLimiter // client link emails of all users, per day
 
 	metricsSrc     *metrics.Source
 	metricsHandler http.Handler
@@ -86,6 +89,8 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 		resetIdent: auth.NewRateLimiter(3),
 		accountIP:  auth.NewRateLimiter(20),
 		mailSend:   auth.NewRateLimiter(10),
+		linkDaily:  auth.NewRateLimiterPer(linkEmailsPerDay, 24*time.Hour),
+		linkGlobal: auth.NewRateLimiterPer(linkEmailsPerDayAll, 24*time.Hour),
 	}
 	s.assetVer, err = hashFS(static)
 	if err != nil {

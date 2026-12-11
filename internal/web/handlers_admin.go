@@ -186,7 +186,11 @@ func (s *Server) parseUserForm(r *http.Request, u *store.User) (groups []string,
 	u.Email = strings.ToLower(strings.TrimSpace(r.PostFormValue("email")))
 	if u.Email != "" && !core.ValidEmail(u.Email) {
 		errs = append(errs, "email address is invalid")
+	} else if inUse, err := s.svc.Store.EmailInUse(r.Context(), u.Email, u.ID); err != nil || inUse {
+		errs = append(errs, "user.err_email_in_use")
 	}
+	// Only an address an administrator confirms may link SSO identities.
+	u.EmailVerified = u.Email != "" && r.PostFormValue("email_verified") == "on"
 	u.Role = r.PostFormValue("role")
 	if !rbac.ValidRole(u.Role) {
 		errs = append(errs, "invalid role")

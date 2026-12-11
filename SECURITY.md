@@ -28,6 +28,10 @@ private keys, so the web UI is treated as a high-value target.
 - **SSO** uses the authorization code flow with PKCE (S256), `state` and
   `nonce`, verified ID tokens, and requires a verified email. Users must match
   an allowlist (emails, domains, GitHub organizations or mapped groups).
+- An SSO identity is linked to an existing local account only if an
+  administrator confirmed that account's email address; addresses users enter
+  themselves never link. Email addresses are unique across accounts, and the
+  account is notified when an identity is linked.
 
 ### Sessions
 - 256-bit random session tokens. Only their SHA-256 hash is stored, so a
@@ -95,7 +99,8 @@ private keys, so the web UI is treated as a high-value target.
   identifier, sends at most one link per account every 5 minutes, and never
   sets a password on SSO-only accounts.
 - Client configurations and private keys are never emailed, only one-time
-  download links.
+  download links. Users with the *user* role can send them only to their own
+  confirmed address, and link emails are capped per user and per day.
 - Header values are validated against CR/LF injection, and email addresses
   are redacted in logs.
 
@@ -107,6 +112,13 @@ private keys, so the web UI is treated as a high-value target.
   directory and removed immediately after `wg syncconf`.
 - Firewall rules are applied atomically and stay in place while the service is
   stopped, so per-client filtering does not fail open during restarts.
+- Firewall rules are applied before WireGuard peers, and a peer whose rules
+  could not be applied is not connected. Switching backends keeps the old
+  rules until the new ones are in place, and filtering or isolation without
+  a firewall backend is refused rather than ignored.
+- Values written into client configurations (endpoint, DNS, keys) are
+  validated again when rendered, so no value can add lines or sections to a
+  `wg-quick` file.
 
 ### Auditing
 Every security-relevant action is written to the audit log with actor, IP,

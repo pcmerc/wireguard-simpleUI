@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-11
+
+This is a security release. All users of 0.1.0 to 0.1.2 should upgrade.
+
+### Security
+- **Client configurations**: the server endpoint and DNS settings are now validated strictly (hostname or IP address with an optional port; no IPv6 zones or control characters). The configuration renderer also refuses any value that could add lines to a client's `.conf` file. Before this, crafted settings could inject `wg-quick` directives into the configurations users download.
+- **Single sign-on linking**: an SSO identity is linked to an existing local account only if an administrator confirmed that account's email address. Addresses users enter on their profile page are unconfirmed and never used for linking. Email addresses must now be unique across accounts. The account's address is notified when an SSO identity is linked.
+- **Firewall fails closed**:
+  - Firewall rules are applied before WireGuard peers. If the rules cannot be applied, clients whose rules are not already active are disconnected instead of being left unrestricted.
+  - Switching firewall backends removes the previous backend's rules only after the new one was applied.
+  - Per-client filtering and client isolation are refused with the `none` backend (or when `auto` finds no backend), instead of being silently ignored.
+  - An `ip6tables` failure is no longer ignored when any client uses IPv6.
+- **Client link emails**: users with the *user* role can email a one-time link only to their own confirmed address. One-time link emails are also capped at 50 per user and 500 in total per day.
+
+### Changed
+- The user form has an *Email address confirmed* checkbox, which administrators use to allow SSO linking by email.
+- Rate limiters no longer forget a key before its limit has fully refilled.
+
+### Upgrade notes
+- A database migration adds an `email_verified` column. Addresses of accounts nobody has signed in to yet are marked confirmed; all others are not. Back up the data directory (or database) first.
+- If users who already sign in locally should link SSO by email, an administrator must tick *Email address confirmed* on their user page.
+- If you use firewall backend `none` together with client isolation or per-client filtering, choose `auto`, `nftables` or `iptables`: otherwise the affected clients are disconnected after the upgrade.
+- If two accounts share an email address, give one of them a different address. Accounts are not changed automatically.
+- Users with the *user* role who emailed links to other addresses can no longer do so. An operator or administrator can send these links, or the user can copy a one-time link.
+
 ## [0.1.2] - 2026-12-11
 
 ### Added

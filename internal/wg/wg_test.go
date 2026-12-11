@@ -88,12 +88,15 @@ func TestClientConfigRender(t *testing.T) {
 	c := ClientConfig{
 		Addresses:       []netip.Prefix{netip.MustParsePrefix("10.8.0.2/32")},
 		DNS:             []string{"1.1.1.1"},
-		ServerPublicKey: "pub",
+		ServerPublicKey: GeneratePresharedKey(),
 		AllowedIPs:      []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")},
 		Endpoint:        FormatEndpoint("2001:db8::1", 51820),
 		Amnezia:         &Amnezia{Jc: 4, Jmin: 40, Jmax: 70, S1: 10, S2: 20, H1: 5, H2: 6, H3: 7, H4: 8},
 	}
-	s := c.Render()
+	s, err := c.Render()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{PrivateKeyPlaceholder, "Endpoint = [2001:db8::1]:51820", "Jc = 4", "DNS = 1.1.1.1"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("missing %q in\n%s", want, s)
@@ -148,5 +151,61 @@ func TestParseDump(t *testing.T) {
 	}
 	if !IsConnected(PeerStat{LatestHandshake: time.Now().Add(-time.Minute)}, time.Now()) || IsConnected(ps[1], time.Now()) {
 		t.Fatal("IsConnected")
+	}
+}
+
+func TestValidEndpoint(t *testing.T) {
+	good := []string{
+		"vpn.example.com", "vpn.example.com:51820", "203.0.113.7", "203.0.113.7:1",
+		"[2001:db8::1]", "[2001:db8::1]:65535", "2001:db8::1",
+	}
+	for _, s := range good {
+		if !ValidEndpoint(s) {
+			t.Errorf("ValidEndpoint(%q) = false", s)
+		}
+	}
+	bad := []string{
+		"", ":51820", "[]", "[2001:db8::1", "[2001:db8::1]x", "[2001:db8::1]:",
+		"vpn.example.com:0", "vpn.example.com:", "vpn.example.com:65536", "vpn.example.com:+80", "vpn.example.com:080",
+		"[fe80::1%eth0]:51820", "fe80::1%eth0",
+		"[fe80::1%x\n[Interface]\nPostUp = touch /tmp/pwned #]:51820",
+		"vpn.example.com\nPostUp = id", "vpn example.com", "[vpn.example.com]:51820",
+	}
+	for _, s := range bad {
+		if ValidEndpoint(s) {
+			t.Errorf("ValidEndpoint(%q) = true", s)
+		}
+	}
+}
+
+func TestValidDNSRejectsZones(t *testing.T) {
+	for _, s := range []string{"fe80::1%eth0", "fe80::1%x\nPostUp = id", "1.1.1.1\n"} {
+		if ValidDNS(s) {
+			t.Errorf("ValidDNS(%q) = true", s)
+		}
+	}
+	for _, s := range []string{"1.1.1.1", "2606:4700:4700::1111", "corp.example"} {
+		if !ValidDNS(s) {
+			t.Errorf("ValidDNS(%q) = false", s)
+		}
+	}
+}
+
+func TestClientConfigRenderRefusesUnsafeValues(t *testing.T) {
+	base := ClientConfig{ServerPublicKey: GeneratePresharedKey()}
+	cases := []ClientConfig{
+		{ServerPublicKey: base.ServerPublicKey, Endpoint: "[fe80::1%x\n[Interface]\nPostUp = id]:51820"},
+		{ServerPublicKey: base.ServerPublicKey, DNS: []string{"fe80::1%x\nPostUp = id"}},
+		{ServerPublicKey: base.ServerPublicKey, PrivateKey: "x\nPostUp = id"},
+		{ServerPublicKey: base.ServerPublicKey, PresharedKey: "x\nPostUp = id"},
+		{ServerPublicKey: "x\nPostUp = id"},
+	}
+	for i, c := range cases {
+		if out, err := c.Render(); err == nil {
+			t.Errorf("case %d rendered:\n%s", i, out)
+		}
+	}
+	if _, err := base.Render(); err != nil {
+		t.Fatalf("base config: %v", err)
 	}
 }

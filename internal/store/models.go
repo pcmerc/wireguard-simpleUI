@@ -4,9 +4,13 @@ import "time"
 
 // User is an account that can sign in to the web UI.
 type User struct {
-	ID                 string
-	Username           string
-	Email              string
+	ID       string
+	Username string
+	Email    string
+	// EmailVerified is set when an administrator or a verified SSO identity
+	// supplied the address. Addresses users enter themselves are unverified
+	// and are never used to link SSO identities.
+	EmailVerified      bool
 	DisplayName        string
 	PasswordHash       string // empty for SSO-only accounts
 	Role               string

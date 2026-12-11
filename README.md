@@ -8,11 +8,11 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.3.4](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.3.4)**, which
-tightens Google domain checks and moves to Go 1.27.5. Upgrading from 0.1.x?
+**Latest release: [v0.3.5](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.3.5)**, which
+applies the Google domain check to Google configured as a generic OIDC provider. Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.3.4`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.3.5`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -115,7 +115,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.3.4` in production so upgrades happen only when
+Pin a release tag such as `0.3.5` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -380,9 +380,10 @@ doesn't start, and `docker compose logs` says why.
 - **Allowlist**: an external user may sign in only if their *verified* email is
   in `allowed_emails`, their domain is in `allowed_domains`, they are in one of
   `allowed_orgs` (GitHub), or a role/group mapping matches their groups claim.
-  With Google, `allowed_domains` also requires the account to belong to that
-  Google Workspace domain (the `hd` claim): a personal Google account that uses
-  an address at the domain isn't enough. List such accounts in `allowed_emails`.
+  With Google (`type: google`, or `type: oidc` with Google's issuer),
+  `allowed_domains` also requires the account to belong to that Google
+  Workspace domain (the `hd` claim): a personal Google account that uses an
+  address at the domain isn't enough. List such accounts in `allowed_emails`.
 - **Provisioning**: with `auto_create`, allowed users are created with
   `default_role` (keep it low, e.g. `user`). An existing local account with the
   same email is linked automatically, but only if an administrator confirmed

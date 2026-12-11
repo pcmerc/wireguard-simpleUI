@@ -85,7 +85,7 @@ func NewProviders(cfgs []config.ProviderConfig, baseURL string) []*Provider {
 				}
 			}
 		case "google":
-			p.Cfg.IssuerURL = "https://accounts.google.com"
+			p.Cfg.IssuerURL = googleIssuer
 			if len(p.oauth.Scopes) == 0 {
 				p.oauth.Scopes = []string{oidc.ScopeOpenID, "email", "profile"}
 			}
@@ -100,6 +100,17 @@ func NewProviders(cfgs []config.ProviderConfig, baseURL string) []*Provider {
 }
 
 func (p *Provider) isOIDC() bool { return p.Cfg.Type == "google" || p.Cfg.Type == "oidc" }
+
+// isGoogle reports whether the provider signs in with Google: type google,
+// or a generic OIDC provider whose issuer is Google's.
+func (p *Provider) isGoogle() bool {
+	if p.Cfg.Type == "google" {
+		return true
+	}
+	return p.Cfg.Type == "oidc" && strings.EqualFold(strings.TrimRight(strings.TrimSpace(p.Cfg.IssuerURL), "/"), googleIssuer)
+}
+
+const googleIssuer = "https://accounts.google.com"
 
 // ForcesReauth reports whether the provider can be asked to authenticate the
 // user again and prove it (OIDC prompt=login, max_age=0 and auth_time).
@@ -173,7 +184,7 @@ func (p *Provider) AuthURL(ctx context.Context, reauth bool) (string, *LoginStat
 	case p.Cfg.Type == "google":
 		opts = append(opts, oauth2.SetAuthURLParam("prompt", "select_account"))
 	}
-	if p.Cfg.Type == "google" && len(p.Cfg.AllowedDomains) == 1 {
+	if p.isGoogle() && len(p.Cfg.AllowedDomains) == 1 {
 		// Only a hint for Google's account chooser; Authorize enforces it.
 		opts = append(opts, oauth2.SetAuthURLParam("hd", p.Cfg.AllowedDomains[0]))
 	}
@@ -318,7 +329,7 @@ func (p *Provider) Authorize(id *Identity) Decision {
 		domain = id.Email[at+1:]
 	}
 	domainOK := domain != "" && slices.Contains(c.AllowedDomains, domain)
-	if c.Type == "google" && domainOK {
+	if p.isGoogle() && domainOK {
 		// Anyone can create a personal Google account for an address they
 		// receive mail at. Only accounts managed by an allowed Google
 		// Workspace domain ("hd" claim) match by domain.

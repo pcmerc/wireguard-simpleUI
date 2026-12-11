@@ -187,23 +187,6 @@ func (svc *Service) tr(lang, key string, args ...any) string {
 	return svc.I18n.T(lang, key, args...)
 }
 
-// sanitizeEmailText makes user-controlled text safer for inclusion in plain-text emails.
-// It removes control characters and neutralizes obvious scriptable URI schemes.
-func sanitizeEmailText(s string) string {
-	s = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			if r == '\n' || r == '\t' {
-				return r
-			}
-			return -1
-		}
-		return r
-	}, s)
-	s = strings.ReplaceAll(s, "javascript:", "javascript&#58;")
-	s = strings.ReplaceAll(s, "data:", "data&#58;")
-	return s
-}
-
 // LangFor returns the language for emails to u.
 func (svc *Service) LangFor(u *store.User, fallback string) string {
 	if svc.I18n != nil {
@@ -289,17 +272,14 @@ func (svc *Service) SendAccountLink(ctx context.Context, u, by *store.User, lang
 	if !ok {
 		toName = ""
 	}
-	toName = sanitizeEmailText(toName)
 	byName, ok := CleanText(by.Name(), 128)
 	if !ok {
 		byName = ""
 	}
-	byName = sanitizeEmailText(byName)
 	username, ok := CleanText(u.Username, 64)
 	if !ok {
 		username = ""
 	}
-	username = sanitizeEmailText(username)
 
 	var m mail.Message
 	if purpose == store.TokenInvite {

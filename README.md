@@ -44,6 +44,13 @@ may still change.
 - Sign-in with Google, GitHub or any OpenID Connect provider (Authelia, Authentik, Keycloak, …), with allowlists and claim-to-role/group mapping.
 - Audit log of every change.
 
+**Email (SMTP)**
+- Invite users by email: they choose their own password through a single-use link.
+- Self-service password reset ("Forgot password?") with rate limits and no account enumeration.
+- Email a client its one-time configuration link (the configuration itself is never attached).
+- Security notices for password, 2FA and email address changes and account lockouts.
+- Warnings before a client expires.
+
 **Platform**
 - Firewall backends: **nftables**, **iptables** or **auto** (prefers nftables). Switchable at runtime.
 - Storage: SQLite (pure Go, no CGO), MySQL/MariaDB or PostgreSQL.
@@ -252,7 +259,7 @@ Configuration is read from an optional YAML file (`-config` or `WGSUI_CONFIG`;
 see [config.example.yaml](config.example.yaml)), then `WGSUI_*` environment
 variables. Every secret can also be read from a file (`*_FILE`). Settings that
 change at runtime (addresses, port, DNS, MTU, firewall backend, NAT, isolation,
-2FA policy, quotas, link lifetime, AmneziaWG) live in the database and are
+2FA policy, quotas, link lifetime, email, AmneziaWG) live in the database and are
 edited on the **Settings** page.
 
 | Variable | Default | Description |
@@ -285,6 +292,12 @@ edited on the **Settings** page.
 | `WGSUI_ADMIN_PASSWORD` / `_FILE` | random | First administrator's password |
 | `WGSUI_ENDPOINT` | – | Public `host[:port]` for client configs (first start) |
 | `WGSUI_OAUTH_<ID>_CLIENT_ID` / `_CLIENT_SECRET` / `_CLIENT_SECRET_FILE` | – | SSO provider credentials |
+| `WGSUI_SMTP_HOST` | – | SMTP server; enables email (see [Email](#email)) |
+| `WGSUI_SMTP_PORT` | by security | 587 (`starttls`), 465 (`tls`), 25 (`none`) |
+| `WGSUI_SMTP_SECURITY` | `starttls` | `starttls`, `tls`, or `none` (localhost only) |
+| `WGSUI_SMTP_USERNAME`, `WGSUI_SMTP_PASSWORD` / `_FILE` | – | SMTP credentials |
+| `WGSUI_SMTP_FROM`, `WGSUI_SMTP_FROM_NAME` | – | Sender address and name |
+| `WGSUI_SMTP_CA_FILE` | – | PEM CA bundle for a server with a private certificate |
 
 **Back up the data directory, including `secret.key`.** Private keys, preshared
 keys and TOTP secrets are encrypted with it; without it they cannot be recovered.
@@ -306,6 +319,44 @@ Authentik are in [config.example.yaml](config.example.yaml).
   `sync_on_login` re-applies the mappings on every sign-in.
 - Uses Authorization Code with PKCE, `state` and `nonce`; ID tokens are
   verified against the provider's keys.
+
+## Email
+
+wireguard-simpleUI can send email over SMTP for:
+
+- **User invitations**: when creating a user, tick *Send an invitation link*.
+  The user chooses their own password through a single-use link (valid for
+  72 hours by default); the administrator never sets or sees it. Administrators
+  can also send a new invitation or reset link from the user's page.
+- **Password reset**: *Forgot password?* on the sign-in page emails a
+  single-use link that is valid for 30 minutes.
+- **Client links**: *Email link to client* on a client's page sends a one-time
+  download link to the client's email address. The configuration and its
+  private key are never attached to the email.
+- **Security notices**: password changed or reset, 2FA enabled, disabled or
+  reset, email address changed (sent to the previous address), and account
+  lockouts.
+- **Expiry warnings**: the owner of a client (or the client's own address) is
+  warned a configurable number of days before it expires.
+
+Configure the server on **Settings → Email**, or in the YAML file or
+environment. Values set in the file or environment take precedence and are
+shown locked in the UI:
+
+```yaml
+smtp:
+  host: smtp.example.com
+  port: 587
+  security: starttls      # starttls (default) | tls | none (localhost only)
+  username: vpn@example.com
+  password_file: /run/secrets/wgsui_smtp_password
+  from: vpn@example.com
+  from_name: VPN
+```
+
+`WGSUI_BASE_URL` must be set for any email that contains a link: links are
+always built from it, never from the request's `Host` header. Use the *Send
+test email* button to check the settings; it sends to your own address.
 
 ## Firewall
 

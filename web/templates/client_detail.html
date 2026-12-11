@@ -92,6 +92,9 @@
       <p class="hint">{{.T "otl.hint"}}</p>
       <div class="btn-row">
         <form method="post" action="/clients/{{$c.ID}}/otl">{{template "csrf" .}}<button class="btn btn-sm" type="submit" {{if not $c.Enabled}}disabled{{end}}>{{.T "otl.create"}}</button></form>
+        {{if and $d.MailReady $c.Email}}
+        <form method="post" action="/clients/{{$c.ID}}/otl" data-confirm="{{.T "otl.email_confirm" $c.Email}}">{{template "csrf" .}}<input type="hidden" name="action" value="email"><button class="btn btn-sm" type="submit" {{if not $c.Enabled}}disabled{{end}}>{{.T "otl.email"}}</button></form>
+        {{end}}
         {{if $d.OTLCount}}
         <form method="post" action="/clients/{{$c.ID}}/otl">{{template "csrf" .}}<input type="hidden" name="action" value="revoke"><button class="btn btn-sm" type="submit">{{.T "otl.revoke" $d.OTLCount}}</button></form>
         {{end}}

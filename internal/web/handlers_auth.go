@@ -19,11 +19,13 @@ type loginData struct {
 	Next       string
 	LocalLogin bool
 	Providers  []*auth.Provider
+	CanReset   bool
 }
 
 func (s *Server) loginPage(w http.ResponseWriter, r *http.Request, status int, username, errKey string) {
 	p := &Page{Title: "login.title", Data: loginData{
 		Username: username, Next: safeNext(r.FormValue("next")), LocalLogin: s.cfg.Auth.LocalLogin, Providers: s.provList,
+		CanReset: s.resetAvailable(r),
 	}}
 	if errKey != "" {
 		p.Errors = []string{errKey}
@@ -86,6 +88,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 				reason += fmt.Sprintf("; locked for %s", d)
 			}
 			_ = s.svc.Store.RecordLoginFailure(ctx, u.ID, until)
+			if until > 0 {
+				// At most one lockout email per account and hour.
+				if first, _ := s.svc.Store.MarkNotified(ctx, "lockout", fmt.Sprintf("%s:%d", u.ID, time.Now().Unix()/3600)); first {
+					s.svc.NotifySecurity(ctx, u, "", core.NoticeLocked, rc.ip)
+				}
+			}
 		}
 		s.audit(r, "login.failed", username, reason)
 		// One generic message: never reveal whether the user exists, is

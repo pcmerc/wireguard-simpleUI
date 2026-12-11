@@ -1,0 +1,14 @@
+{{define "content"}}
+<h1 class="auth-title">{{if .Data.Invite}}{{.T "account.invite_heading"}}{{else}}{{.T "account.reset_heading"}}{{end}}</h1>
+<p class="hint">{{.T "account.intro" .Data.Username}}</p>
+<form method="post" action="/account/{{.Data.Token}}" class="form" autocomplete="off">
+  {{template "csrf" .}}
+  <input type="text" name="username" value="{{.Data.Username}}" autocomplete="username" hidden>
+  <label class="field"><span>{{.T "password.new"}}</span><input type="password" name="new_password" autocomplete="new-password" required minlength="12" maxlength="256" autofocus data-strength></label>
+  <div class="meter" aria-hidden="true"><span data-strength-bar></span></div>
+  <label class="field"><span>{{.T "password.confirm"}}</span><input type="password" name="confirm_password" autocomplete="new-password" required minlength="12" maxlength="256"></label>
+  <p class="hint">{{.T "password.policy"}}</p>
+  <button type="submit" class="btn btn-primary btn-block">{{.T "account.submit"}}</button>
+  <p class="hint">{{.T "otl.expires"}} <time datetime="{{.ISO .Data.Expires}}" data-local>{{.When .Data.Expires}}</time></p>
+</form>
+{{end}}

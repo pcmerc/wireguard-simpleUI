@@ -117,6 +117,24 @@ auth:
       role_mappings:
         - { claim: "authentik Admins", value: admin }
 
+smtp:
+  # Email for invitations, password resets, one-time links, security notices
+  # and expiry warnings. Fields set here (or via WGSUI_SMTP_*) are locked in
+  # the UI; leave this out to configure email on the Settings page instead.
+  # Links in emails are built from base_url, which must be set.
+  host: smtp.example.com
+  port: 587
+  # starttls (default, port 587) | tls (implicit TLS, port 465) |
+  # none (no encryption; only allowed for a server on localhost).
+  # The server certificate is always verified.
+  security: starttls
+  username: vpn@example.com
+  password_file: /run/secrets/wgsui_smtp_password
+  from: vpn@example.com
+  from_name: VPN
+  # PEM bundle for a server with a certificate from a private CA.
+  # ca_file: /etc/ssl/private-ca.pem
+
 metrics:
   enabled: true
   # Scrapers send "Authorization: Bearer <token>" (>= 16 characters).

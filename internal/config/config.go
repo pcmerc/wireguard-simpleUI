@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/mail"
 )
 
 // Config is the static (restart-required) configuration. Runtime settings that
@@ -34,6 +36,7 @@ type Config struct {
 	Firewall       FirewallConfig  `yaml:"firewall"`
 	Auth           AuthConfig      `yaml:"auth"`
 	Metrics        MetricsConfig   `yaml:"metrics"`
+	SMTP           SMTPConfig      `yaml:"smtp"`
 	Bootstrap      BootstrapConfig `yaml:"bootstrap"`
 
 	trustedPrefixes []netip.Prefix
@@ -143,6 +146,25 @@ type MetricsConfig struct {
 	AllowUnauthenticated bool `yaml:"allow_unauthenticated"`
 }
 
+// SMTPConfig configures outgoing email. Every field set here (or through
+// the matching WGSUI_SMTP_* variable) is locked in the settings page; fields
+// left empty can be set by administrators in the UI.
+type SMTPConfig struct {
+	Host         string `yaml:"host"`
+	Port         int    `yaml:"port"`
+	Username     string `yaml:"username"`
+	Password     string `yaml:"password"`
+	PasswordFile string `yaml:"password_file"`
+	From         string `yaml:"from"`
+	FromName     string `yaml:"from_name"`
+	// Security is starttls (default, port 587), tls (implicit TLS, port 465)
+	// or none (no encryption; only allowed to a loopback relay).
+	Security string `yaml:"security"`
+	// CAFile is a PEM bundle used instead of the system roots to verify the
+	// SMTP server certificate (for relays with a private CA).
+	CAFile string `yaml:"ca_file"`
+}
+
 type BootstrapConfig struct {
 	AdminUsername     string `yaml:"admin_username"`
 	AdminPassword     string `yaml:"admin_password"`
@@ -234,6 +256,16 @@ func (c *Config) applyEnv() error {
 			*dst = d
 		}
 	}
+	integer := func(name string, dst *int) {
+		if v, ok := os.LookupEnv(name); ok {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("config: %s: %w", name, err))
+				return
+			}
+			*dst = n
+		}
+	}
 	list := func(name string, dst *[]string) {
 		if v, ok := os.LookupEnv(name); ok {
 			*dst = splitList(v)
@@ -270,6 +302,15 @@ func (c *Config) applyEnv() error {
 	str("WGSUI_METRICS_TOKEN", &c.Metrics.Token)
 	str("WGSUI_METRICS_TOKEN_FILE", &c.Metrics.TokenFile)
 	boolean("WGSUI_METRICS_ALLOW_UNAUTHENTICATED", &c.Metrics.AllowUnauthenticated)
+	str("WGSUI_SMTP_HOST", &c.SMTP.Host)
+	integer("WGSUI_SMTP_PORT", &c.SMTP.Port)
+	str("WGSUI_SMTP_USERNAME", &c.SMTP.Username)
+	str("WGSUI_SMTP_PASSWORD", &c.SMTP.Password)
+	str("WGSUI_SMTP_PASSWORD_FILE", &c.SMTP.PasswordFile)
+	str("WGSUI_SMTP_FROM", &c.SMTP.From)
+	str("WGSUI_SMTP_FROM_NAME", &c.SMTP.FromName)
+	str("WGSUI_SMTP_SECURITY", &c.SMTP.Security)
+	str("WGSUI_SMTP_CA_FILE", &c.SMTP.CAFile)
 	str("WGSUI_ADMIN_USERNAME", &c.Bootstrap.AdminUsername)
 	str("WGSUI_ADMIN_PASSWORD", &c.Bootstrap.AdminPassword)
 	str("WGSUI_ADMIN_PASSWORD_FILE", &c.Bootstrap.AdminPasswordFile)
@@ -309,6 +350,9 @@ func (c *Config) resolveFiles() error {
 		return err
 	}
 	if err := read(c.Bootstrap.AdminPasswordFile, &c.Bootstrap.AdminPassword); err != nil {
+		return err
+	}
+	if err := read(c.SMTP.PasswordFile, &c.SMTP.Password); err != nil {
 		return err
 	}
 	for i := range c.Auth.Providers {
@@ -449,6 +493,28 @@ func (c *Config) Validate() error {
 	}
 	if c.Metrics.Token != "" && len(c.Metrics.Token) < 16 {
 		add("metrics.token must be at least 16 characters")
+	}
+	c.SMTP.Host = strings.TrimSpace(c.SMTP.Host)
+	c.SMTP.From = strings.TrimSpace(c.SMTP.From)
+	switch c.SMTP.Security {
+	case "", "starttls", "tls", "none":
+	default:
+		add("smtp.security must be starttls, tls or none")
+	}
+	if c.SMTP.Host != "" && !mail.ValidHost(c.SMTP.Host) {
+		add("smtp.host must be a hostname or IP address")
+	}
+	if c.SMTP.From != "" && !mail.ValidAddress(c.SMTP.From) {
+		add("smtp.from must be a plain email address")
+	}
+	if c.SMTP.Security == "none" && c.SMTP.Host != "" && !mail.IsLoopback(c.SMTP.Host) {
+		add("smtp.security none is only allowed with a loopback host; use starttls or tls")
+	}
+	if c.SMTP.Port < 0 || c.SMTP.Port > 65535 {
+		add("smtp.port must be between 1 and 65535")
+	}
+	if strings.ContainsAny(c.SMTP.Host+c.SMTP.From+c.SMTP.FromName+c.SMTP.Username+c.SMTP.Password, "\r\n") {
+		add("smtp settings must not contain line breaks")
 	}
 	c.trustedPrefixes = nil
 	for _, s := range c.TrustedProxies {

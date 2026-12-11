@@ -74,4 +74,50 @@
     <button type="submit" class="btn btn-primary">{{.T "action.save"}}</button>
   </div>
 </form>
+
+{{$m := $d.Mail}}{{$l := $d.Locks}}
+<form method="post" action="/settings/mail" class="form form-wide" id="email" autocomplete="off">
+  {{template "csrf" .}}
+  <section class="card">
+    <div class="card-head">
+      <h2>{{.T "settings.email"}}</h2>
+      {{if $d.MailConfigured}}<span class="badge badge-ok">{{.T "settings.email_on"}}</span>{{else}}<span class="badge badge-idle">{{.T "settings.email_off"}}</span>{{end}}
+    </div>
+    <p class="hint">{{.T "settings.email_hint"}}</p>
+    {{if $d.MailErr}}<div class="alert alert-error"><code>{{$d.MailErr}}</code></div>{{end}}
+    {{if and $d.MailConfigured (not $d.BaseURL)}}<div class="alert alert-warn">{{.T "settings.email_no_base_url"}}</div>{{end}}
+    {{if $l.Any}}<p class="hint">{{.T "settings.email_locked"}}</p>{{end}}
+    <div class="grid-2">
+      <label class="field"><span>{{.T "settings.smtp_host"}}</span><input type="text" name="smtp_host" value="{{$m.Host}}" maxlength="253" placeholder="smtp.example.com" class="mono" {{if $l.Host}}disabled{{end}}></label>
+      <div class="grid-2 tight">
+        <label class="field"><span>{{.T "settings.smtp_security"}}</span>
+          <select name="smtp_security" {{if $l.Security}}disabled{{end}}>
+            {{range $d.Securities}}<option value="{{.}}" {{if eq . $m.Security}}selected{{end}}>{{$.T (printf "settings.smtp_security_%s" .)}}</option>{{end}}
+          </select></label>
+        <label class="field"><span>{{.T "settings.smtp_port"}}</span><input type="number" name="smtp_port" value="{{if $m.Port}}{{$m.Port}}{{end}}" min="1" max="65535" placeholder="587" {{if $l.Port}}disabled{{end}}></label>
+      </div>
+      <label class="field"><span>{{.T "settings.smtp_username"}}</span><input type="text" name="smtp_username" value="{{$m.Username}}" maxlength="254" autocomplete="off" {{if $l.Username}}disabled{{end}}></label>
+      <label class="field"><span>{{.T "settings.smtp_password"}}</span><input type="password" name="smtp_password" maxlength="512" autocomplete="new-password" placeholder="{{if $d.PasswordSet}}{{.T "settings.smtp_password_set"}}{{end}}" {{if $l.Password}}disabled{{end}}>
+        <small>{{.T "settings.smtp_password_hint"}}</small></label>
+      <label class="field"><span>{{.T "settings.smtp_from"}}</span><input type="email" name="smtp_from" value="{{$m.From}}" maxlength="254" placeholder="vpn@example.com" {{if $l.From}}disabled{{end}}></label>
+      <label class="field"><span>{{.T "settings.smtp_from_name"}}</span><input type="text" name="smtp_from_name" value="{{$m.FromName}}" maxlength="128" placeholder="wireguard-simpleUI" {{if $l.FromName}}disabled{{end}}></label>
+    </div>
+    {{if and $d.PasswordSet (not $l.Password)}}<label class="check"><input type="checkbox" name="smtp_clear_password"> {{.T "settings.smtp_clear_password"}}</label>{{end}}
+    <div class="grid-3">
+      <label class="field"><span>{{.T "settings.invite_hours"}}</span><input type="number" name="invite_link_hours" value="{{$s.InviteLinkHours}}" min="1" max="720"></label>
+      <label class="field"><span>{{.T "settings.expiry_warning_days"}}</span><input type="number" name="expiry_warning_days" value="{{$s.ExpiryWarningDays}}" min="0" max="90"><small>{{.T "settings.expiry_warning_hint"}}</small></label>
+    </div>
+    <label class="check"><input type="checkbox" name="self_service_reset" {{if $s.SelfServiceReset}}checked{{end}}> {{.T "settings.self_service_reset"}}</label>
+    <label class="check"><input type="checkbox" name="security_notifications" {{if $s.SecurityNotifications}}checked{{end}}> {{.T "settings.security_notifications"}}</label>
+    {{if .User.PasswordHash}}
+    <label class="field"><span>{{.T "password.current"}}</span><input type="password" name="password" autocomplete="current-password" maxlength="256" required><small>{{.T "settings.email_reauth_hint"}}</small></label>
+    {{else if .User.TOTPEnabled}}
+    <label class="field"><span>{{.T "mfa.code"}}</span><input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required><small>{{.T "settings.email_reauth_hint"}}</small></label>
+    {{end}}
+    <div class="form-actions">
+      {{if $d.MailConfigured}}<button type="submit" class="btn" formaction="/settings/mail/test" formnovalidate title="{{.T "settings.email_test_hint"}}">{{.T "settings.email_test"}}</button>{{end}}
+      <button type="submit" class="btn btn-primary">{{.T "action.save"}}</button>
+    </div>
+  </section>
+</form>
 {{end}}

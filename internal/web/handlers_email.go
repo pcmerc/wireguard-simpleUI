@@ -1,0 +1,257 @@
+package web
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/auth"
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/mail"
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+)
+
+// ---- self-service password reset ----
+
+// resetAvailable reports whether "Forgot password?" is offered.
+func (s *Server) resetAvailable(r *http.Request) bool {
+	st := s.settings(r)
+	return s.cfg.Auth.LocalLogin && st != nil && st.SelfServiceReset && s.svc.MailReady(r.Context())
+}
+
+func (s *Server) handleForgotPage(w http.ResponseWriter, r *http.Request) {
+	if !s.resetAvailable(r) {
+		s.notFound(w, r)
+		return
+	}
+	s.render(w, r, http.StatusOK, "forgot", &Page{Title: "forgot.title", Data: map[string]any{}})
+}
+
+// handleForgot always answers with the same page and status, whether or not
+// an account matched, and does the lookup and sending in the background so
+// response timing reveals nothing either.
+func (s *Server) handleForgot(w http.ResponseWriter, r *http.Request) {
+	if !s.resetAvailable(r) {
+		s.notFound(w, r)
+		return
+	}
+	rc := getRC(r)
+	ident := strings.ToLower(strings.TrimSpace(r.PostFormValue("identifier")))
+	if len(ident) > 254 {
+		ident = ident[:254]
+	}
+	if !s.resetIP.Allow(rc.ip) || !s.resetIdent.Allow(ident) {
+		s.render(w, r, http.StatusTooManyRequests, "forgot", &Page{Title: "forgot.title", Errors: []string{"login.err_rate_limited"}, Data: map[string]any{}})
+		return
+	}
+	if ident != "" {
+		lang := s.i18n.Resolve("", r)
+		ip := rc.ip
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+		go func() {
+			defer cancel()
+			s.processResetRequest(ctx, ident, lang, ip)
+		}()
+	}
+	s.render(w, r, http.StatusOK, "forgot", &Page{Title: "forgot.title", Data: map[string]any{"Sent": true}})
+}
+
+func (s *Server) processResetRequest(ctx context.Context, ident, lang, ip string) {
+	var u *store.User
+	if found, err := s.svc.Store.GetUserByUsername(ctx, core.NormalizeUsername(ident)); err == nil {
+		u = found
+	} else if core.ValidEmail(ident) {
+		if matches, err := s.svc.Store.FindUsersByEmail(ctx, ident); err == nil && len(matches) == 1 {
+			u = matches[0]
+		}
+	}
+	if u == nil {
+		s.svc.Audit(ctx, nil, ip, "password.reset_requested", truncateStr(ident, 100), "no matching account")
+		return
+	}
+	detail := "email sent"
+	if !s.svc.RequestPasswordReset(ctx, u, lang) {
+		detail = "not sent (disabled, no email, SSO only, cooldown or email unavailable)"
+	}
+	s.svc.Audit(ctx, nil, ip, "password.reset_requested", u.Username, detail)
+}
+
+// ---- set password from an invitation or reset link (public) ----
+
+func (s *Server) loadAccountToken(w http.ResponseWriter, r *http.Request) (*store.AccountToken, *store.User, bool) {
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	if !s.accountIP.Allow(getRC(r).ip) {
+		s.errorPage(w, r, http.StatusTooManyRequests, "error.rate_limited")
+		return nil, nil, false
+	}
+	token := r.PathValue("token")
+	if len(token) != 43 {
+		s.errorPage(w, r, http.StatusNotFound, "account.invalid")
+		return nil, nil, false
+	}
+	t, err := s.svc.Store.GetAccountToken(r.Context(), secure.HashToken(token), time.Now().Unix())
+	if err != nil {
+		s.errorPage(w, r, http.StatusNotFound, "account.invalid")
+		return nil, nil, false
+	}
+	u, err := s.svc.Store.GetUser(r.Context(), t.UserID)
+	if err != nil || u.Disabled {
+		s.errorPage(w, r, http.StatusNotFound, "account.invalid")
+		return nil, nil, false
+	}
+	return t, u, true
+}
+
+func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, status int, t *store.AccountToken, u *store.User, errs []string) {
+	title := "account.reset_title"
+	if t.Purpose == store.TokenInvite {
+		title = "account.invite_title"
+	}
+	s.render(w, r, status, "account", &Page{Title: title, Errors: errs, Data: map[string]any{
+		"Username": u.Username, "Invite": t.Purpose == store.TokenInvite, "Expires": t.ExpiresAt, "Token": r.PathValue("token"),
+	}})
+}
+
+// handleAccountPage shows the form. Viewing does not consume the link (mail
+// scanners and link previews fetch it).
+func (s *Server) handleAccountPage(w http.ResponseWriter, r *http.Request) {
+	t, u, ok := s.loadAccountToken(w, r)
+	if !ok {
+		return
+	}
+	s.accountPage(w, r, http.StatusOK, t, u, nil)
+}
+
+func (s *Server) handleAccountSet(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	t, u, ok := s.loadAccountToken(w, r)
+	if !ok {
+		return
+	}
+	pw, confirm := r.PostFormValue("new_password"), r.PostFormValue("confirm_password")
+	if pw != confirm {
+		s.accountPage(w, r, http.StatusUnprocessableEntity, t, u, []string{"password.err_mismatch"})
+		return
+	}
+	if err := auth.CheckPasswordPolicy(pw, u.Username); err != nil {
+		s.accountPage(w, r, http.StatusUnprocessableEntity, t, u, []string{err.Error()})
+		return
+	}
+	h, err := auth.HashPassword(ctx, pw)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	// Consume first: of two concurrent submissions only one wins.
+	if used, err := s.svc.Store.ConsumeAccountToken(ctx, t.TokenHash, time.Now().Unix()); err != nil || !used {
+		s.errorPage(w, r, http.StatusGone, "account.invalid")
+		return
+	}
+	u, err = s.svc.Store.GetUser(ctx, u.ID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	u.PasswordHash, u.MustChangePassword = h, false
+	if err := s.svc.Store.UpdateUser(ctx, u); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	_ = s.svc.Store.UnlockUser(ctx, u.ID)
+	// Whoever held the old password (or a session) is signed out.
+	_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, "")
+	_ = s.svc.Store.DeleteAccountTokens(ctx, u.ID)
+	s.svc.Audit(ctx, nil, getRC(r).ip, "password.set_via_link", u.Username, t.Purpose)
+	if t.Purpose == store.TokenReset {
+		s.svc.NotifySecurity(ctx, u, "", core.NoticePasswordChanged, getRC(r).ip)
+	}
+	http.Redirect(w, r, "/login?flash=flash.password_set", http.StatusSeeOther)
+}
+
+// ---- SMTP settings ----
+
+func (s *Server) handleSMTPSave(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rc := getRC(r)
+	st, err := s.svc.Settings(ctx)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	// Mail settings decide where password reset links go: require proof of
+	// the administrator's password or second factor.
+	if (rc.user.PasswordHash != "" || rc.user.TOTPEnabled) && !s.reauth(r, rc.user) {
+		s.audit(r, "settings.smtp_failed", "smtp", "re-authentication failed")
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, []string{"settings.err_reauth"}, "")
+		return
+	}
+	port := 0
+	if v := strings.TrimSpace(r.PostFormValue("smtp_port")); v != "" {
+		if port, err = strconv.Atoi(v); err != nil {
+			s.settingsPage(w, r, http.StatusUnprocessableEntity, st, []string{"SMTP port must be a number"}, "")
+			return
+		}
+	}
+	in := core.SMTPSettings{
+		Host: r.PostFormValue("smtp_host"), Port: port, Username: r.PostFormValue("smtp_username"),
+		From: r.PostFormValue("smtp_from"), FromName: r.PostFormValue("smtp_from_name"), Security: r.PostFormValue("smtp_security"),
+	}
+	if err := s.svc.SaveSMTP(ctx, in, r.PostFormValue("smtp_password"), r.PostFormValue("smtp_clear_password") == "on"); err != nil {
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, strings.Split(err.Error(), "\n"), "")
+		return
+	}
+	// Email behaviour settings live in the same form.
+	st, _ = s.svc.Settings(ctx)
+	if n, err := strconv.Atoi(strings.TrimSpace(r.PostFormValue("invite_link_hours"))); err == nil {
+		st.InviteLinkHours = n
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(r.PostFormValue("expiry_warning_days"))); err == nil {
+		st.ExpiryWarningDays = n
+	}
+	st.SelfServiceReset = r.PostFormValue("self_service_reset") == "on"
+	st.SecurityNotifications = r.PostFormValue("security_notifications") == "on"
+	if err := st.Validate(); err != nil {
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, strings.Split(err.Error(), "\n"), "")
+		return
+	}
+	if err := s.svc.SaveSettingsRaw(ctx, st); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	mc, _ := s.svc.MailConfig(ctx)
+	s.audit(r, "settings.smtp_updated", "smtp", "host="+mc.Host+" port="+strconv.Itoa(mc.Port)+" security="+mc.Security+" from="+mc.From)
+	redirect(w, r, "/settings?flash=flash.settings_saved#email")
+}
+
+func (s *Server) handleSMTPTest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rc := getRC(r)
+	st, err := s.svc.Settings(ctx)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	if rc.user.Email == "" {
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, []string{"settings.err_test_no_email"}, "")
+		return
+	}
+	if !s.mailSend.Allow("test:" + rc.user.ID) {
+		s.settingsPage(w, r, http.StatusTooManyRequests, st, []string{"login.err_rate_limited"}, "")
+		return
+	}
+	if err := s.svc.SendTestEmail(ctx, rc.user.Email, rc.user.Name(), s.i18n.Resolve(rc.user.Language, r)); err != nil {
+		s.audit(r, "settings.smtp_test_failed", rc.user.Email, err.Error())
+		msg := err.Error()
+		if errors.Is(err, mail.ErrNotConfigured) {
+			msg = "settings.err_mail_not_configured"
+		}
+		s.settingsPage(w, r, http.StatusBadGateway, st, []string{msg}, "")
+		return
+	}
+	s.audit(r, "settings.smtp_test", rc.user.Email, "")
+	s.settingsPage(w, r, http.StatusOK, st, nil, "flash.test_email_sent")
+}

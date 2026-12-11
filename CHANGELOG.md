@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Email (SMTP) support**, configured on the Settings page or with `smtp:` / `WGSUI_SMTP_*`. Fields set in the config file or environment are locked in the UI.
+  - **User invitations**: new users choose their own password through a single-use link; administrators can also resend an invitation or send a reset link.
+  - **Self-service password reset** ("Forgot password?"), which can be turned off in Settings.
+  - **Client one-time links by email**. The configuration itself is never emailed.
+  - **Security notices** for password, 2FA and email address changes and for account lockouts.
+  - **Expiry warnings** a configurable number of days before a client expires.
+- Translations of the new texts in all 10 languages.
+
+### Security
+- SMTP requires STARTTLS or implicit TLS with certificate verification; plaintext is allowed only to localhost. The SMTP password is encrypted at rest.
+- Invitation and reset tokens are single-use, stored hashed and expire. Links are built only from `base_url`.
+- The reset form does not reveal whether an account exists (same response and timing), and it is rate-limited per IP and per identifier.
+- Changing the email settings or your own email address requires re-authentication. The previous address is notified of an address change.
+
 ## [0.1.1] - 2026-12-10
 
 ### Added

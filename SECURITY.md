@@ -73,6 +73,32 @@ private keys, so the web UI is treated as a high-value target.
 - Devices can keep their own private key (*register device key*); the server
   then never sees it.
 
+### Email
+- SMTP uses STARTTLS by default and never falls back to plaintext; implicit
+  TLS is also supported. Unencrypted delivery is allowed only to a server on
+  localhost. Certificates are always verified (TLS 1.2+), and credentials are
+  only sent over TLS or to localhost. The SMTP password is encrypted at rest
+  when set in the UI and never shown again.
+- Changing the email settings requires re-authentication, because they decide
+  where password reset links go. Changing your own email address also requires
+  re-authentication, and the previous address is notified.
+- Links in emails are built only from the configured `base_url`, never from
+  the request's `Host` header (no reset-link poisoning).
+- Invitation and reset links carry 256-bit random tokens stored as SHA-256
+  hashes. They are single-use, expire (invitations after 72 hours by default,
+  resets after 30 minutes), and issuing a new link invalidates the user's
+  older ones. Viewing a link does not consume it; setting the password does,
+  atomically. Setting a password through a link signs out all of the user's
+  sessions, and 2FA is still required at the next sign-in.
+- The *Forgot password?* form gives the same response, with the same timing,
+  whether or not an account exists. It is rate-limited per IP and per
+  identifier, sends at most one link per account every 5 minutes, and never
+  sets a password on SSO-only accounts.
+- Client configurations and private keys are never emailed, only one-time
+  download links.
+- Header values are validated against CR/LF injection, and email addresses
+  are redacted in logs.
+
 ### System interaction
 - No shell is ever invoked. `ip`, `wg`, `nft` and `iptables-restore` are run
   with argument vectors; all values (interface names, keys, CIDRs, ports,
@@ -95,6 +121,7 @@ target and a description (never secrets).
 - [ ] Use SSO allowlists and a low `default_role` for auto-provisioned users.
 - [ ] Store `WGSUI_SECRET_KEY` as a secret separate from the data volume, and back it up.
 - [ ] Use a dedicated metrics token, and scrape over TLS or a private network.
+- [ ] If you enable email, use `starttls` or `tls`, a dedicated SMTP account, and keep security notifications on.
 - [ ] Prefer device-held keys for high-value clients.
 - [ ] Review the audit log regularly; adjust retention in Settings.
 - [ ] Keep the image up to date (`make vuln` runs `govulncheck`).

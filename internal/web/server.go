@@ -47,15 +47,24 @@ type Server struct {
 	mfa       *auth.RateLimiter
 	otl       *auth.RateLimiter
 
+	resetIP    *auth.RateLimiter // forgot-password requests per IP
+	resetIdent *auth.RateLimiter // forgot-password requests per username/email
+	accountIP  *auth.RateLimiter // invitation/reset link pages per IP
+	mailSend   *auth.RateLimiter // emails triggered by a signed-in user
+
 	metricsSrc     *metrics.Source
 	metricsHandler http.Handler
 }
 
 // New builds the server.
 func New(svc *core.Service, log *slog.Logger) (*Server, error) {
-	bundle, err := i18n.Load(assets.FS, "locales")
-	if err != nil {
-		return nil, err
+	bundle := svc.I18n
+	if bundle == nil {
+		var err error
+		if bundle, err = i18n.Load(assets.FS, "locales"); err != nil {
+			return nil, err
+		}
+		svc.I18n = bundle
 	}
 	static, err := fs.Sub(assets.FS, "static")
 	if err != nil {
@@ -72,6 +81,11 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 		loginUser: auth.NewRateLimiter(svc.Cfg.Auth.LoginRateLimit),
 		mfa:       auth.NewRateLimiter(6),
 		otl:       auth.NewRateLimiter(20),
+
+		resetIP:    auth.NewRateLimiter(5),
+		resetIdent: auth.NewRateLimiter(3),
+		accountIP:  auth.NewRateLimiter(20),
+		mailSend:   auth.NewRateLimiter(10),
 	}
 	s.assetVer, err = hashFS(static)
 	if err != nil {
@@ -190,6 +204,10 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /auth/{provider}/start", s.handleSSOStart)
 	mux.HandleFunc("GET /auth/{provider}/callback", s.handleSSOCallback)
 	mux.HandleFunc("GET /lang", s.handleLang)
+	mux.HandleFunc("GET /login/forgot", s.handleForgotPage)
+	mux.HandleFunc("POST /login/forgot", s.handleForgot)
+	mux.HandleFunc("GET /account/{token}", s.handleAccountPage)
+	mux.HandleFunc("POST /account/{token}", s.handleAccountSet)
 
 	// One-time links (public, token protected).
 	mux.HandleFunc("GET /l/{token}", s.handleOTLPage)
@@ -236,6 +254,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("GET /settings", s.perm(rbac.SettingsManage, s.handleSettings))
 	mux.Handle("POST /settings", s.perm(rbac.SettingsManage, s.handleSettingsSave))
 	mux.Handle("POST /settings/amnezia/randomize", s.perm(rbac.SettingsManage, s.handleAmneziaRandomize))
+	mux.Handle("POST /settings/mail", s.perm(rbac.SettingsManage, s.handleSMTPSave))
+	mux.Handle("POST /settings/mail/test", s.perm(rbac.SettingsManage, s.handleSMTPTest))
 	mux.Handle("GET /audit", s.perm(rbac.AuditView, s.handleAudit))
 
 	// Own profile (any signed-in user; reachable while gated).

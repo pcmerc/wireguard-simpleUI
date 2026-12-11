@@ -12,6 +12,7 @@ import (
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/mail"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -143,10 +144,13 @@ type userForm struct {
 	Self           bool
 	Locked         bool
 	QuotaInherited bool
+	MailReady      bool
+	Invite         bool // "send invitation" checked on the new-user form
 }
 
 func (s *Server) userFormPage(w http.ResponseWriter, r *http.Request, status int, f *userForm, errs []string, flash string) {
 	f.Groups, _ = s.svc.Store.ListGroups(r.Context())
+	f.MailReady = s.svc.MailReady(r.Context())
 	if !f.IsNew {
 		f.SSO, _ = s.svc.Store.ListSSOIdentities(r.Context(), f.U.ID)
 		f.Recovery, _ = s.svc.Store.CountRecoveryCodes(r.Context(), f.U.ID)
@@ -165,7 +169,8 @@ func (s *Server) userFormPage(w http.ResponseWriter, r *http.Request, status int
 }
 
 func (s *Server) handleUserNew(w http.ResponseWriter, r *http.Request) {
-	s.userFormPage(w, r, http.StatusOK, &userForm{IsNew: true, U: &store.User{Role: rbac.RoleUser, ClientQuota: -1, MustChangePassword: true}}, nil, "")
+	invite := s.svc.MailReady(r.Context())
+	s.userFormPage(w, r, http.StatusOK, &userForm{IsNew: true, Invite: invite, U: &store.User{Role: rbac.RoleUser, ClientQuota: -1, MustChangePassword: !invite}}, nil, "")
 }
 
 // parseUserForm reads common user fields into u.
@@ -210,16 +215,28 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	u := &store.User{}
 	groups, errs := s.parseUserForm(r, u)
+	invite := r.PostFormValue("send_invite") == "on"
 	password := r.PostFormValue("password")
 	generated := false
-	if password == "" && r.PostFormValue("generate_password") == "on" {
+	if invite {
+		// The user chooses their own password through the emailed link;
+		// the administrator never sees or sets it.
+		password = ""
+		u.MustChangePassword = false
+		if u.Email == "" {
+			errs = append(errs, "user.err_invite_email")
+		}
+		if !s.svc.MailReady(ctx) {
+			errs = append(errs, "user.err_mail_unavailable")
+		}
+	} else if password == "" && r.PostFormValue("generate_password") == "on" {
 		password, generated = auth.GeneratePassword(), true
 	}
 	if password != "" {
 		if err := auth.CheckPasswordPolicy(password, u.Username); err != nil {
 			errs = append(errs, err.Error())
 		}
-	} else if len(s.cfg.Auth.Providers) == 0 {
+	} else if !invite && len(s.cfg.Auth.Providers) == 0 {
 		errs = append(errs, "password.required")
 	}
 	if len(errs) == 0 {
@@ -243,7 +260,7 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(errs) > 0 {
-		s.userFormPage(w, r, http.StatusUnprocessableEntity, &userForm{IsNew: true, U: u, GroupIDs: groups}, errs, "")
+		s.userFormPage(w, r, http.StatusUnprocessableEntity, &userForm{IsNew: true, Invite: invite, U: u, GroupIDs: groups}, errs, "")
 		return
 	}
 	s.audit(r, "user.created", u.Username, fmt.Sprintf("role=%s groups=%d", u.Role, len(groups)))
@@ -251,7 +268,18 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 	if generated {
 		f.NewPassword = password // shown once
 	}
-	s.userFormPage(w, r, http.StatusOK, f, nil, "flash.user_created")
+	flash := "flash.user_created"
+	if invite {
+		rc := getRC(r)
+		if exp, err := s.svc.SendAccountLink(ctx, u, rc.user, s.i18n.Resolve(rc.user.Language, r)); err != nil {
+			s.log.Warn("invitation not sent", "user", u.Username, "err", err)
+			flash = "flash.err_invite_not_sent"
+		} else {
+			s.audit(r, "user.invited", u.Username, "link expires "+exp.UTC().Format(time.RFC3339))
+			flash = "flash.invite_sent"
+		}
+	}
+	s.userFormPage(w, r, http.StatusOK, f, nil, flash)
 }
 
 func (s *Server) loadUser(w http.ResponseWriter, r *http.Request) (*store.User, bool) {
@@ -321,6 +349,11 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	if before.Role != updated.Role || (!before.Disabled && updated.Disabled) {
 		_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, "")
 	}
+	if !strings.EqualFold(before.Email, updated.Email) {
+		// A pending link must not keep working for the old address.
+		_ = s.svc.Store.DeleteAccountTokens(ctx, u.ID)
+		s.notifyEmailChange(r, &before, &updated)
+	}
 	s.audit(r, "user.updated", updated.Username, fmt.Sprintf("role=%s disabled=%t groups=%d", updated.Role, updated.Disabled, len(groups)))
 	redirect(w, r, "/users/"+u.ID+"?flash=flash.user_updated")
 }
@@ -349,7 +382,11 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		if !self {
 			_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, "")
 		}
+		_ = s.svc.Store.DeleteAccountTokens(ctx, u.ID)
 		s.audit(r, "user.password_reset", u.Username, "")
+		if !self {
+			s.svc.NotifySecurity(ctx, u, "", core.NoticePasswordResetAdmin, getRC(r).ip)
+		}
 		ids, _ := s.svc.Store.UserGroupIDs(ctx, u.ID)
 		s.userFormPage(w, r, http.StatusOK, &userForm{U: u, GroupIDs: ids, NewPassword: pw}, nil, "flash.password_reset")
 		return
@@ -360,7 +397,28 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 			_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, "")
 		}
 		s.audit(r, "user.2fa_reset", u.Username, "")
+		if !self {
+			s.svc.NotifySecurity(ctx, u, "", core.Notice2FAReset, getRC(r).ip)
+		}
 		redirect(w, r, "/users/"+u.ID+"?flash=flash.2fa_reset")
+	case "send_link":
+		rc := getRC(r)
+		if !s.mailSend.Allow("u:" + rc.user.ID) {
+			redirect(w, r, "/users/"+u.ID+"?flash=flash.err_rate_limited")
+			return
+		}
+		exp, err := s.svc.SendAccountLink(ctx, u, rc.user, s.i18n.Resolve(rc.user.Language, r))
+		if err != nil {
+			s.log.Warn("account link not sent", "user", u.Username, "err", err)
+			redirect(w, r, "/users/"+u.ID+"?flash=flash.err_invite_not_sent")
+			return
+		}
+		kind := "invitation"
+		if u.PasswordHash != "" {
+			kind = "password reset link"
+		}
+		s.audit(r, "user.link_sent", u.Username, kind+"; expires "+exp.UTC().Format(time.RFC3339))
+		redirect(w, r, "/users/"+u.ID+"?flash=flash.invite_sent")
 	case "unlock":
 		_ = s.svc.Store.UnlockUser(ctx, u.ID)
 		s.audit(r, "user.unlocked", u.Username, "")
@@ -570,12 +628,33 @@ type settingsData struct {
 	Interface       string
 	Roles           []string
 	ProvidersConfig int
+
+	// Email
+	Locks          core.SMTPLocks
+	Mail           mail.Config // effective configuration (password removed)
+	MailErr        string
+	MailConfigured bool
+	PasswordSet    bool
+	BaseURL        string
+	Securities     []string
 }
 
 func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request, status int, st core.Settings, errs []string, flash string) {
 	d := settingsData{S: st, Implementation: s.cfg.WireGuard.Implementation, Interface: s.svc.Device.Name(), Roles: rbac.Roles,
 		ProvidersConfig: len(s.cfg.Auth.Providers)}
 	d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
+	d.Locks, d.BaseURL = s.svc.SMTPLocks(), s.cfg.BaseURL
+	d.Securities = []string{mail.SecurityStartTLS, mail.SecurityTLS, mail.SecurityNone}
+	if mc, err := s.svc.MailConfig(r.Context()); err != nil {
+		d.MailErr = err.Error()
+		// Show what is stored so it can be fixed.
+		d.Mail = mail.Config{Host: st.SMTP.Host, Port: st.SMTP.Port, Username: st.SMTP.Username, From: st.SMTP.From,
+			FromName: st.SMTP.FromName, Security: st.SMTP.Security}
+	} else {
+		d.PasswordSet = mc.Password != ""
+		mc.Password = ""
+		d.Mail, d.MailConfigured = mc, mc.Enabled()
+	}
 	var fwErr error
 	d.ActiveFirewall, fwErr = s.svc.Firewall.Status()
 	if fwErr != nil {

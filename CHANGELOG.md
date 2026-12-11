@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
+Security hardening from the audit, plus automated releases. Read the upgrade notes before upgrading.
+
 ### Security
 - **Filtered clients and the server itself**: per-client filters now also apply to traffic addressed to the VPN server (the web UI, SSH and other host services), not only to forwarded traffic. DNS to a server tunnel address that the client uses as its resolver stays allowed.
 - **Recent sign-in for sensitive actions** (step-up authentication). These actions now need a sign-in or identity confirmation within the last 10 minutes:

@@ -267,28 +267,14 @@ func (svc *Service) SendAccountLink(ctx context.Context, u, by *store.User, lang
 	}
 	lang = svc.LangFor(u, lang)
 	link := svc.Cfg.BaseURL + "/account/" + token
-
-	toName, ok := CleanText(u.Name(), 128)
-	if !ok {
-		toName = ""
-	}
-	byName, ok := CleanText(by.Name(), 128)
-	if !ok {
-		byName = ""
-	}
-	username, ok := CleanText(u.Username, 64)
-	if !ok {
-		username = ""
-	}
-
 	var m mail.Message
 	if purpose == store.TokenInvite {
-		m = svc.compose(lang, u.Email, toName, svc.tr(lang, "mail.invite.subject"),
-			svc.tr(lang, "mail.invite.body", byName, svc.Cfg.BaseURL, username),
+		m = svc.compose(lang, u.Email, u.Name(), svc.tr(lang, "mail.invite.subject"),
+			svc.tr(lang, "mail.invite.body", by.Name(), svc.Cfg.BaseURL, u.Username),
 			svc.tr(lang, "mail.link_valid", mailTime(exp)), link, svc.tr(lang, "mail.link_once"))
 	} else {
-		m = svc.compose(lang, u.Email, toName, svc.tr(lang, "mail.reset.subject"),
-			svc.tr(lang, "mail.reset.body_admin", byName, username),
+		m = svc.compose(lang, u.Email, u.Name(), svc.tr(lang, "mail.reset.subject"),
+			svc.tr(lang, "mail.reset.body_admin", by.Name(), u.Username),
 			svc.tr(lang, "mail.link_valid", mailTime(exp)), link, svc.tr(lang, "mail.link_once"))
 	}
 	return exp, svc.enqueue(ctx, m)

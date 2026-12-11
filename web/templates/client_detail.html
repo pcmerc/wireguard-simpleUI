@@ -31,7 +31,7 @@
 <div class="alert alert-success">
   <p><b>{{.T "otl.created"}}</b> {{.T "otl.created_hint"}}</p>
   <div class="copy-row">
-    <input type="text" readonly value="{{$d.NewLink}}" id="otl-link" class="mono">
+    <input type="text" readonly value="{{$d.NewLink}}" id="otl-link" class="mono"{{if $d.NewLinkIsPath}} data-origin-link{{end}}>
     <button type="button" class="btn btn-sm" data-copy-target="#otl-link">{{.T "action.copy"}}</button>
   </div>
   <small>{{.T "otl.expires"}} <time datetime="{{.ISO $d.NewLinkExp}}" data-local>{{.When $d.NewLinkExp}}</time></small>

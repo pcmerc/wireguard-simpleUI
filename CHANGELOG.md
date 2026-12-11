@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- **One-time links in the UI** are no longer built from the request's `Host` header when `base_url` isn't set. The page shows the link's path, and the browser completes it with the address it is using. With `base_url` set, nothing changes.
+
 ## [0.3.1] - 2026-12-11
 
 Security hardening from a follow-up audit. No configuration or database changes.

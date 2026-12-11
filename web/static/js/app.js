@@ -176,6 +176,13 @@
       var pad = function (n) { return String(n).padStart(2, "0"); };
       inp.value = d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + "T" + pad(d.getHours()) + ":" + pad(d.getMinutes());
     });
+    // Links rendered as a path (no base_url configured): complete them with
+    // the address the browser is using, never one taken from the request.
+    root.querySelectorAll("input[data-origin-link]").forEach(function (inp) {
+      var v = inp.value;
+      if (v.charAt(0) === "/" && v.charAt(1) !== "/") inp.value = location.origin + v;
+      inp.removeAttribute("data-origin-link");
+    });
     root.querySelectorAll("[data-tz-offset]").forEach(function (i) {
       i.value = String(new Date().getTimezoneOffset());
     });

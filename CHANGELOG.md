@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-11
+
+Security hardening from a follow-up audit, and Go 1.27.5. No database changes. If you use Google sign-in with `allowed_domains`, read the upgrade note.
+
+### Security
+- **Google sign-in**: `allowed_domains` now also requires the account's Google Workspace domain (the `hd` claim) to be in the list. Before, a personal Google account that used an address at an allowed domain, verified by Google, was let in. When a single domain is allowed, the sign-in page also asks Google for accounts of that domain. Other OIDC providers are unchanged.
+- **HTTP to HTTPS redirect**: with an `https://` `base_url`, the redirect from port 80 goes to the host in `base_url`, not to the host the request named.
+- **Metrics**: `/metrics` refuses every request if the configured token is empty, instead of relying on the configuration check alone.
+- **Go 1.27.5**: builds and images use Go 1.27.5, which fixes GO-2026-7038 in the standard library's `encoding/json`. The app's code doesn't reach the affected function, but the binary contained it.
+
+### Upgrade notes
+- People who sign in with a personal Google account (not Google Workspace) through an allowed domain are now refused. Add their addresses to `allowed_emails`.
+- Building from source needs Go 1.27.5 or later.
+
 ## [0.3.3] - 2026-12-11
 
 A security fix for an open redirect. No configuration or database changes; all users should upgrade.

@@ -67,6 +67,9 @@ auth:
       client_id: "1234-abc.apps.googleusercontent.com"
       # client_secret via WGSUI_OAUTH_GOOGLE_CLIENT_SECRET or:
       client_secret_file: /run/secrets/google_client_secret
+      # Google Workspace domains: matched against the account's Workspace
+      # domain (the "hd" claim), so personal Google accounts that use an
+      # address at this domain are refused. List those in allowed_emails.
       allowed_domains: ["example.com"]
       auto_create: true
       default_role: user

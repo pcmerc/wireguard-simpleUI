@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -177,11 +178,11 @@ func run(configPath string) error {
 		httpSrv.TLSConfig.GetCertificate = m.GetCertificate
 		httpSrv.TLSConfig.NextProtos = append([]string{"h2", "http/1.1"}, httpSrv.TLSConfig.NextProtos...)
 		httpSrv.TLSConfig.NextProtos = append(httpSrv.TLSConfig.NextProtos, "acme-tls/1")
-		redirectSrv = newRedirectServer(cfg.TLS.HTTPRedirectListen, m.HTTPHandler(nil))
+		redirectSrv = newRedirectServer(cfg.TLS.HTTPRedirectListen, m.HTTPHandler(redirectHTTPS(cfg.BaseURL)))
 		go func() { errCh <- serveTLS(httpSrv, "", "") }()
 	case "file":
 		if cfg.TLS.HTTPRedirectListen != "" {
-			redirectSrv = newRedirectServer(cfg.TLS.HTTPRedirectListen, http.HandlerFunc(redirectHTTPS))
+			redirectSrv = newRedirectServer(cfg.TLS.HTTPRedirectListen, redirectHTTPS(cfg.BaseURL))
 		}
 		go func() { errCh <- serveTLS(httpSrv, cfg.TLS.CertFile, cfg.TLS.KeyFile) }()
 	default:
@@ -226,12 +227,24 @@ func newRedirectServer(addr string, h http.Handler) *http.Server {
 	return &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second}
 }
 
-func redirectHTTPS(w http.ResponseWriter, r *http.Request) {
-	host, _, err := net.SplitHostPort(r.Host)
-	if err != nil {
-		host = r.Host
+// redirectHTTPS sends plain HTTP requests to HTTPS. With an https base_url
+// it redirects to that host rather than to the request's Host header.
+func redirectHTTPS(baseURL string) http.Handler {
+	target := ""
+	if u, err := url.Parse(baseURL); err == nil && u.Scheme == "https" && u.Host != "" {
+		target = "https://" + u.Host
 	}
-	http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusMovedPermanently)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		to := target
+		if to == "" {
+			host, _, err := net.SplitHostPort(r.Host)
+			if err != nil {
+				host = r.Host
+			}
+			to = "https://" + host
+		}
+		http.Redirect(w, r, to+r.URL.RequestURI(), http.StatusMovedPermanently)
+	})
 }
 
 // healthcheck probes the local /healthz endpoint (used by Docker HEALTHCHECK

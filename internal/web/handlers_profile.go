@@ -186,6 +186,12 @@ func (s *Server) handle2FAPage(w http.ResponseWriter, r *http.Request) {
 		d.Required = st.Requires2FA(u.Role)
 	}
 	if !u.TOTPEnabled {
+		// Enrolling a second factor needs a recent sign-in: with a stolen
+		// session alone, an attacker could otherwise add their own
+		// authenticator and use it to pass every identity confirmation.
+		if !s.requireRecentAuth(w, r, "/profile/2fa") {
+			return
+		}
 		// Start (or restart) enrolment with a fresh secret stored sealed
 		// but not yet active.
 		secret := auth.NewTOTPSecret()
@@ -219,6 +225,9 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 	}
 	if u.TOTPEnabled {
 		redirect(w, r, "/profile/2fa")
+		return
+	}
+	if !s.requireRecentAuth(w, r, "/profile/2fa") {
 		return
 	}
 	if !s.mfa.Allow("enrol:" + u.ID) {

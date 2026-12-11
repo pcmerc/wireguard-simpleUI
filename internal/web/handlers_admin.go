@@ -220,7 +220,9 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	u := &store.User{}
 	groups, errs := s.parseUserForm(r, u)
-	if u.Role == rbac.RoleAdmin && !s.requireRecentAuth(w, r, "/users/new") {
+	// Every new account is a new way in (an invitation can go to any
+	// address), so creating one needs a recent sign-in.
+	if !s.requireRecentAuth(w, r, "/users/new") {
 		return
 	}
 	invite := r.PostFormValue("send_invite") == "on"
@@ -331,9 +333,11 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	before := *u
 	updated := *u
 	groups, errs := s.parseUserForm(r, &updated)
-	// Changes to administrator accounts, and making someone an
-	// administrator, need a recent sign-in.
-	if (before.Role == rbac.RoleAdmin || updated.Role == rbac.RoleAdmin) && !s.requireRecentAuth(w, r, "/users/"+u.ID) {
+	// Changes to administrator accounts, making someone an administrator,
+	// and changing where an account's password resets go (or which SSO
+	// identity it links to) need a recent sign-in.
+	emailChanged := !strings.EqualFold(before.Email, updated.Email) || before.EmailVerified != updated.EmailVerified
+	if (before.Role == rbac.RoleAdmin || updated.Role == rbac.RoleAdmin || emailChanged) && !s.requireRecentAuth(w, r, "/users/"+u.ID) {
 		return
 	}
 	if s.wouldRemoveLastAdmin(r, u, updated.Role, updated.Disabled) {

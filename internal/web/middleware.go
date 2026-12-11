@@ -281,8 +281,8 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 }
 
 // gatePaths are reachable while a user must change their password or
-// enrol in 2FA.
-var gatePaths = []string{"/profile/password", "/profile/2fa", "/profile/2fa/enable", "/logout"}
+// enrol in 2FA (enrolment may first ask them to confirm their identity).
+var gatePaths = []string{"/profile/password", "/profile/2fa", "/profile/2fa/enable", "/reauth", "/logout"}
 
 // authed requires a fully authenticated session and enforces the password
 // change and mandatory 2FA gates.

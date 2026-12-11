@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
+Adds a read-only view of the single sign-on providers to the settings and a Docker example for setting up SSO. No configuration or database changes.
+
 ### Added
 - **Settings → Single sign-on** shows the configured sign-in providers read-only: type, issuer, redirect URI, how new users are created and who is allowed in. Client secrets and individual allowlisted email addresses are never shown. Providers stay defined in the configuration file only, so an administrator session taken over by an attacker can't add a way to sign in.
 

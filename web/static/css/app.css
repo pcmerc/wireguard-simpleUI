@@ -176,6 +176,7 @@ a.stat:hover { border-color: var(--accent); color: var(--text); transform: trans
 /* ---------- toolbar / filters ---------- */
 .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
 .toolbar p { margin: 0; }
+.toolbar-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; flex: 1; }
 .search { position: relative; display: flex; align-items: center; flex: 1; min-width: 200px; max-width: 380px; }
 .search .ico { position: absolute; left: 11px; color: var(--text-3); pointer-events: none; }

@@ -250,6 +250,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	// Users and groups (admin).
 	mux.Handle("GET /users", s.perm(rbac.UsersManage, s.handleUsers))
 	mux.Handle("GET /users/new", s.perm(rbac.UsersManage, s.handleUserNew))
+	mux.Handle("GET /users/import", s.perm(rbac.UsersManage, s.handleUsersImport))
+	mux.Handle("POST /users/import", s.perm(rbac.UsersManage, s.handleUsersImportPost))
 	mux.Handle("POST /users", s.perm(rbac.UsersManage, s.handleUserCreate))
 	mux.Handle("GET /users/{id}", s.perm(rbac.UsersManage, s.handleUserEdit))
 	mux.Handle("POST /users/{id}", s.perm(rbac.UsersManage, s.handleUserUpdate))

@@ -412,12 +412,33 @@ func (svc *Service) Audit(ctx context.Context, actor *store.User, ip, action, ta
 	svc.Log.Info("audit", "actor", e.Actor, "action", action, "target", target, "ip", ip)
 }
 
-// EnableIPForwarding writes the forwarding sysctls (best effort).
-func EnableIPForwarding(log *slog.Logger) {
-	for _, p := range []string{"/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding"} {
-		if err := os.WriteFile(filepath.Clean(p), []byte("1\n"), 0o644); err != nil {
-			log.Warn("could not enable IP forwarding; set it on the host or via docker sysctls", "path", p, "err", err)
+// forwardingSysctls are the sysctls that must be 1 for clients to reach
+// anything beyond the server.
+var forwardingSysctls = []string{"/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding"}
+
+// EnableIPForwarding makes sure IP forwarding is on (best effort). A sysctl
+// that is already 1, for example set by Docker's `sysctls` or on the host, is
+// left alone: in a container /proc/sys is read-only, so writing it would fail
+// even though nothing needs to change.
+func EnableIPForwarding(log *slog.Logger) { enableForwarding(log, forwardingSysctls) }
+
+func enableForwarding(log *slog.Logger, paths []string) {
+	for _, p := range paths {
+		p = filepath.Clean(p)
+		cur, err := os.ReadFile(p)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			log.Debug("forwarding sysctl not present (protocol disabled?)", "path", p)
+			continue
+		case err == nil && strings.TrimSpace(string(cur)) == "1":
+			log.Debug("IP forwarding already enabled", "path", p)
+			continue
 		}
+		if err := os.WriteFile(p, []byte("1\n"), 0o644); err != nil {
+			log.Warn("IP forwarding is off and could not be enabled; clients can only reach the server. Set it on the host or via docker sysctls", "path", p, "err", err)
+			continue
+		}
+		log.Info("enabled IP forwarding", "path", p)
 	}
 }
 

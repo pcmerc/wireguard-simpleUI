@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- Docker: no more "could not enable IP forwarding … read-only file system" warnings at startup. Forwarding sysctls that are already enabled (as `docker-compose.yml` does with `sysctls`) are no longer rewritten; a warning now appears only when forwarding is actually off and can't be turned on.
+
 ## [0.2.1] - 2026-12-11
 
 Maintenance release with updated base images and build tooling. No configuration or database changes.

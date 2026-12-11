@@ -8,10 +8,11 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.2.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.2.0)**, which
-hardens filtering, sign-in and the container (see the upgrade notes). Prebuilt
+**Latest release: [v0.2.1](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.2.1)**, a
+maintenance release that moves the images to Alpine 3.25. Upgrading from 0.1.x?
+Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.2.0`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.2.1`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -114,7 +115,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.2.0` in production so upgrades happen only when
+Pin a release tag such as `0.2.1` in production so upgrades happen only when
 you change it. v0.1.0 has no published images; 0.1.1 is the first release on
 the registry. Each image carries an SBOM and build provenance, which you can
 inspect:

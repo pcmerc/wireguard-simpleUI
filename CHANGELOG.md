@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-11
+
+Maintenance release with updated base images and build tooling. No configuration or database changes.
+
+### Changed
+- The container runtime image is now based on Alpine 3.25 (was 3.22), which brings current packages and a longer security support window.
+- The GitHub Actions used for CI and releases were updated to their current major versions, still pinned to commit SHAs.
+
 ## [0.2.0] - 2026-12-11
 
 Security hardening from the audit, plus automated releases. Read the upgrade notes before upgrading.

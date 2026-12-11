@@ -1,16 +1,25 @@
-name: Publish images
+name: Release and publish images
 
-# Builds the container images and pushes them to GitHub Container Registry:
+# Releases are driven by CHANGELOG.md. When CI passes on a push to main and
+# the newest version in the changelog ("## [X.Y.Z] - YYYY-MM-DD") has no tag
+# yet, this workflow tags the tested commit vX.Y.Z, creates the GitHub
+# release from that changelog section and publishes the images.
+#
+# Images go to GitHub Container Registry:
 #   ghcr.io/pcmerc/wireguard-simpleui            (WireGuard)
 #   ghcr.io/pcmerc/wireguard-simpleui:*-amneziawg (AmneziaWG, experimental)
 #
-# Tags: a push to main publishes `main` and `sha-<short>`; a `v*` tag publishes
-# `X.Y.Z`, `X.Y` and `latest`. The AmneziaWG image gets the same tags with an
-# `-amneziawg` suffix.
+# Image tags: every green push to main publishes `main` and `sha-<short>`; a
+# release also publishes `X.Y.Z`, `X.Y` and `latest`. A `v*` tag pushed by
+# hand publishes the release tags too. The AmneziaWG image gets the same tags
+# with an `-amneziawg` suffix.
 
 on:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches: ["main"]
+  push:
     tags: ["v*"]
   workflow_dispatch:
 
@@ -18,11 +27,82 @@ permissions:
   contents: read
 
 concurrency:
-  group: publish-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
+  release:
+    # Only commits that passed CI after being pushed to main of this
+    # repository (never a fork or a pull request run).
+    if: >-
+      github.event_name != 'workflow_run' || (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the tag and the release
+    outputs:
+      sha: ${{ steps.release.outputs.sha }}
+      version: ${{ steps.release.outputs.version }}
+      main: ${{ steps.release.outputs.main }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Tag and release
+        id: release
+        env:
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "sha=$SHA" >>"$GITHUB_OUTPUT"
+          case "$EVENT" in
+          push) # a v* tag pushed by hand
+            v=${GITHUB_REF_NAME#v}
+            [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag $GITHUB_REF_NAME is not vX.Y.Z"; exit 1; }
+            echo "version=$v" >>"$GITHUB_OUTPUT"
+            exit 0 ;;
+          workflow_dispatch)
+            exit 0 ;;
+          esac
+          echo "main=true" >>"$GITHUB_OUTPUT"
+
+          v=$(.github/scripts/changelog-release.sh "$RUNNER_TEMP/notes.md")
+          tag="v$v"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            if [[ $(git rev-list -n 1 "$tag") != "$SHA" ]]; then
+              echo "$tag already exists on another commit; nothing to release."
+              exit 0
+            fi
+            # A re-run for the commit this version was released from:
+            # finish the release and publish its images again.
+            gh release view "$tag" >/dev/null 2>&1 ||
+              gh release create "$tag" --verify-tag --title "$tag" --notes-file "$RUNNER_TEMP/notes.md"
+            echo "version=$v" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          latest=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' | sort -V | tail -n 1)
+          if [[ -n $latest && $(printf '%s\n%s\n' "$latest" "$tag" | sort -V | tail -n 1) != "$tag" ]]; then
+            echo "::warning::CHANGELOG version $tag is older than $latest; not releasing."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "$tag" "$SHA"
+          git push origin "refs/tags/$tag"
+          gh release create "$tag" --verify-tag --title "$tag" --notes-file "$RUNNER_TEMP/notes.md"
+          echo "version=$v" >>"$GITHUB_OUTPUT"
+          echo "Released $tag at $SHA" >>"$GITHUB_STEP_SUMMARY"
+
   publish:
+    needs: release
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -37,6 +117,8 @@ jobs:
             suffix: "-amneziawg"
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.sha }}
 
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
@@ -48,6 +130,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Short commit
+        id: short
+        env:
+          SHA: ${{ needs.release.outputs.sha }}
+        run: echo "sha=${SHA:0:7}" >>"$GITHUB_OUTPUT"
+
       - name: Image metadata
         id: meta
         uses: docker/metadata-action@v5
@@ -57,14 +145,15 @@ jobs:
             latest=false
             suffix=${{ matrix.suffix }},onlatest=true
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-            type=ref,event=branch
-            type=sha,prefix=sha-
+            type=semver,pattern={{version}},value=v${{ needs.release.outputs.version }},enable=${{ needs.release.outputs.version != '' }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.release.outputs.version }},enable=${{ needs.release.outputs.version != '' }}
+            type=raw,value=latest,enable=${{ needs.release.outputs.version != '' }}
+            type=raw,value=main,enable=${{ needs.release.outputs.main == 'true' }}
+            type=raw,value=sha-${{ steps.short.outputs.sha }}
           labels: |
             org.opencontainers.image.title=wireguard-simpleUI${{ matrix.suffix }}
             org.opencontainers.image.description=All-in-one WireGuard server and web UI with RBAC, SSO and iptables/nftables
+            org.opencontainers.image.revision=${{ needs.release.outputs.sha }}
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -75,7 +164,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          build-args: VERSION=${{ steps.meta.outputs.version }}
+          build-args: VERSION=${{ needs.release.outputs.version || format('sha-{0}', steps.short.outputs.sha) }}
           provenance: true
           sbom: true
           cache-from: type=gha,scope=${{ matrix.target }}

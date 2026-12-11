@@ -28,6 +28,11 @@ wireguard-simpleUI is an all-in-one WireGuard server and web UI written in Go. T
 - `make lint`: gofmt and go vet.
 - `make vuln`: govulncheck.
 
+## Releases
+
+- A release is a merged PR that adds `## [X.Y.Z] - YYYY-MM-DD` to `CHANGELOG.md` (keep `## [Unreleased]` above it). `.github/workflows/release.yml` tags the commit, creates the GitHub release from that section and publishes the images once CI passes on `main`; don't push tags by hand.
+- Update the version references in `README.md` and `.env.example` in the same PR.
+
 ## Conventions
 
 - Security is the top priority. Keep the CSP free of inline scripts, check RBAC scope on every object access (return 404 when out of scope), and encrypt secrets at rest.

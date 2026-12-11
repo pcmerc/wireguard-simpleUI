@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- Releases are automated: when CI passes on `main` and `CHANGELOG.md` names a version that has no tag yet, the release workflow tags the tested commit, creates the GitHub release from the changelog section and publishes the images.
+
 ## [0.1.3] - 2026-12-11
 
 This is a security release. All users of 0.1.0 to 0.1.2 should upgrade.

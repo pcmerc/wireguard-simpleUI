@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-11
+
+Extends the Google domain check from 0.3.4. No configuration or database changes.
+
+### Security
+- **Google as a generic OIDC provider**: the `hd` (Google Workspace domain) check for `allowed_domains` now also applies to a provider of `type: oidc` whose `issuer_url` is `https://accounts.google.com`, not only to `type: google`. Before, such a setup let in a personal Google account that used an address at an allowed domain.
+
+### Upgrade notes
+- If you configured Google as `type: oidc`, people who sign in with a personal Google account through an allowed domain are now refused. Add their addresses to `allowed_emails`.
+
 ## [0.3.4] - 2026-12-11
 
 Security hardening from a follow-up audit, and Go 1.27.5. No database changes. If you use Google sign-in with `allowed_domains`, read the upgrade note.

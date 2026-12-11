@@ -112,6 +112,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login/2fa?next="+urlQueryEscape(next), http.StatusSeeOther)
 		return
 	}
+	s.markRecentAuth(r)
 	s.audit(r, "login.success", username, "password")
 	http.Redirect(w, r, next, http.StatusSeeOther)
 }
@@ -171,6 +172,7 @@ func (s *Server) handleMFA(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
+	s.markRecentAuth(r)
 	s.audit(r, "login.success", u.Username, "second factor: "+method)
 	http.Redirect(w, r, safeNext(r.PostFormValue("next")), http.StatusSeeOther)
 }
@@ -201,6 +203,9 @@ func (s *Server) handleLang(w http.ResponseWriter, r *http.Request) {
 type ssoCookie struct {
 	auth.LoginState
 	Next string `json:"x"`
+	// StepUp is set when the sign-in confirms the user's identity for a
+	// sensitive action ("Confirm it's you").
+	StepUp bool `json:"su,omitempty"`
 }
 
 const ssoAAD = "sso:state"
@@ -215,13 +220,14 @@ func (s *Server) handleSSOStart(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login?error=login.err_rate_limited", http.StatusSeeOther)
 		return
 	}
-	u, st, err := p.AuthURL(r.Context(), r.URL.Query().Get("reauth") == "1")
+	stepUp := r.URL.Query().Get("reauth") == "1"
+	u, st, err := p.AuthURL(r.Context(), stepUp)
 	if err != nil {
 		s.log.Error("SSO start failed", "provider", p.Cfg.ID, "err", err)
 		http.Redirect(w, r, "/login?error=login.err_sso", http.StatusSeeOther)
 		return
 	}
-	raw, _ := json.Marshal(ssoCookie{LoginState: *st, Next: safeNext(r.URL.Query().Get("next"))})
+	raw, _ := json.Marshal(ssoCookie{LoginState: *st, Next: safeNext(r.URL.Query().Get("next")), StepUp: stepUp})
 	sealed, err := s.svc.Box.Seal(raw, ssoAAD)
 	if err != nil {
 		s.serverError(w, r, err)
@@ -295,6 +301,13 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	if u.TOTPEnabled {
 		http.Redirect(w, r, "/login/2fa?next="+urlQueryEscape(st.Next), http.StatusSeeOther)
 		return
+	}
+	// A confirmation counts only when the provider was made to authenticate
+	// the user again (checked in Exchange), or when GitHub is all the account
+	// has. An ordinary SSO sign-in may have been silent.
+	if st.StepUp && ssoProvesIdentity(p, u) {
+		s.markRecentAuth(r)
+		s.audit(r, "reauth.success", u.Username, "sso: "+p.Cfg.ID)
 	}
 	s.audit(r, "login.success", u.Username, "sso: "+p.Cfg.ID)
 	http.Redirect(w, r, safeNext(st.Next), http.StatusSeeOther)

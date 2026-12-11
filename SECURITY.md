@@ -44,12 +44,16 @@ private keys, so the web UI is treated as a high-value target.
 - Idle (30 min) and absolute (12 h) timeouts. The session ID is rotated at
   login and after 2FA. Password changes, role changes and account disabling
   end the user's other sessions.
-- **Step-up authentication**: changes to administrator accounts, password
+- **Step-up authentication**: creating users, changes to administrator
+  accounts, changing or confirming another user's email address, password
   and 2FA resets, account links, SSO unlinking, user deletion and settings
-  need a sign-in or identity confirmation within the last 10 minutes
-  (password, authenticator code, or a fresh SSO sign-in; OIDC providers are
-  asked to re-authenticate and `auth_time` is checked). SSO-only accounts need
-  the same before setting a first password or changing their email address.
+  need proof of identity within the last 10 minutes. So do enrolling a second
+  factor, and, for SSO-only accounts, setting a first password or changing
+  their email address. Proof is a password, an authenticator code, or an OIDC
+  sign-in that the provider was asked to repeat (`prompt=login`, `max_age=0`;
+  `auth_time` is checked). An ordinary SSO sign-in doesn't count, because the
+  provider may complete it silently. GitHub can't be made to re-authenticate,
+  so it counts only for accounts that have neither a password nor 2FA.
 
 ### Authorization
 - Every route checks a permission from a fixed role matrix, and every client

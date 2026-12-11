@@ -10,17 +10,18 @@ name: Release and publish images
 #   ghcr.io/pcmerc/wireguard-simpleui:*-amneziawg (AmneziaWG, experimental)
 #
 # Image tags: every green push to main publishes `main` and `sha-<short>`; a
-# release also publishes `X.Y.Z`, `X.Y` and `latest`. A `v*` tag pushed by
-# hand publishes the release tags too. The AmneziaWG image gets the same tags
-# with an `-amneziawg` suffix.
+# release also publishes `X.Y.Z`, `X.Y` and `latest`. The AmneziaWG image gets
+# the same tags with an `-amneziawg` suffix.
+#
+# Images are only published from commits that passed CI on main: a tag pushed
+# by hand does not trigger this workflow. To retry a failed publish, re-run
+# the failed jobs of the workflow run.
 
 on:
   workflow_run:
     workflows: ["CI"]
     types: [completed]
     branches: ["main"]
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -33,9 +34,10 @@ concurrency:
 jobs:
   release:
     # Only commits that passed CI after being pushed to main of this
-    # repository (never a fork or a pull request run).
+    # repository (never a fork or a pull request run). A manual run builds
+    # main only.
     if: >-
-      github.event_name != 'workflow_run' || (
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (
         github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&
         github.event.workflow_run.head_branch == 'main' &&
@@ -62,15 +64,9 @@ jobs:
         run: |
           set -euo pipefail
           echo "sha=$SHA" >>"$GITHUB_OUTPUT"
-          case "$EVENT" in
-          push) # a v* tag pushed by hand
-            v=${GITHUB_REF_NAME#v}
-            [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag $GITHUB_REF_NAME is not vX.Y.Z"; exit 1; }
-            echo "version=$v" >>"$GITHUB_OUTPUT"
-            exit 0 ;;
-          workflow_dispatch)
-            exit 0 ;;
-          esac
+          if [[ $EVENT == workflow_dispatch ]]; then
+            exit 0 # rebuild main's sha- image only; releases come from CI runs
+          fi
           echo "main=true" >>"$GITHUB_OUTPUT"
 
           v=$(.github/scripts/changelog-release.sh "$RUNNER_TEMP/notes.md")

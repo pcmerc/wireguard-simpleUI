@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
 )
 
 // reauthWindow is how long a sign-in or a confirmation counts as recent for
@@ -39,18 +40,34 @@ func (st *stepUps) get(session string) time.Time {
 	return st.at[session]
 }
 
-// recentAuth reports whether the signed-in user authenticated (signed in or
-// confirmed their identity) within reauthWindow.
+// recentAuth reports whether the signed-in user proved their identity within
+// reauthWindow. A new session alone does not count: an SSO sign-in may have
+// been completed silently by the provider's existing browser session. Only
+// the checks that call markRecentAuth count: a password, a second factor, an
+// OIDC sign-in that the provider was made to repeat, or, for accounts with
+// nothing stronger, a GitHub sign-in.
 func (s *Server) recentAuth(r *http.Request) bool {
 	rc := getRC(r)
 	if rc.session == nil || rc.user == nil {
 		return false
 	}
-	now := s.now()
-	if now.Sub(time.Unix(rc.session.CreatedAt, 0)) < reauthWindow {
-		return true
+	return s.now().Sub(s.stepUp.get(rc.session.IDHash)) < reauthWindow
+}
+
+// markRecentAuth records that the current session's user just proved their
+// identity.
+func (s *Server) markRecentAuth(r *http.Request) {
+	if rc := getRC(r); rc.session != nil {
+		s.stepUp.mark(rc.session.IDHash, s.now())
 	}
-	return now.Sub(s.stepUp.get(rc.session.IDHash)) < reauthWindow
+}
+
+// ssoProvesIdentity reports whether a sign-in with p counts as proof of
+// identity for u: OIDC providers are made to authenticate again; GitHub only
+// counts for accounts without a password or second factor, which have no
+// stronger way to confirm.
+func ssoProvesIdentity(p *auth.Provider, u *store.User) bool {
+	return p.ForcesReauth() || (u.PasswordHash == "" && !u.TOTPEnabled)
 }
 
 // requireRecentAuth lets a sensitive action proceed only after a recent
@@ -77,7 +94,7 @@ func (s *Server) reauthData(r *http.Request) *reauthPage {
 	d := &reauthPage{Next: safeNext(r.FormValue("next")), Password: rc.user.PasswordHash != "", TOTP: rc.user.TOTPEnabled}
 	if ids, err := s.svc.Store.ListSSOIdentities(r.Context(), rc.user.ID); err == nil {
 		for _, id := range ids {
-			if p, ok := s.providers[id.Provider]; ok {
+			if p, ok := s.providers[id.Provider]; ok && ssoProvesIdentity(p, rc.user) {
 				d.Providers = append(d.Providers, p)
 			}
 		}
@@ -97,7 +114,7 @@ func (s *Server) handleReauth(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, http.StatusUnprocessableEntity, "reauth", &Page{Title: "reauth.title", Data: d, Errors: []string{"flash.err_reauth"}})
 		return
 	}
-	s.stepUp.mark(rc.session.IDHash, s.now())
+	s.markRecentAuth(r)
 	s.audit(r, "reauth.success", rc.user.Username, "")
 	redirect(w, r, d.Next+flashSep(d.Next)+"flash=flash.reauth_done")
 }

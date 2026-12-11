@@ -98,6 +98,11 @@ func NewProviders(cfgs []config.ProviderConfig, baseURL string) []*Provider {
 
 func (p *Provider) isOIDC() bool { return p.Cfg.Type == "google" || p.Cfg.Type == "oidc" }
 
+// ForcesReauth reports whether the provider can be asked to authenticate the
+// user again and prove it (OIDC prompt=login, max_age=0 and auth_time).
+// GitHub cannot: signing in there only confirms the browser's GitHub session.
+func (p *Provider) ForcesReauth() bool { return p.isOIDC() }
+
 func (p *Provider) ensureOIDC(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()

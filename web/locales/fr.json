@@ -238,6 +238,7 @@
   "import.err_email_required": "une adresse e-mail est requise pour les invitations et les liens par e-mail",
   "import.err_empty": "Il n'y a aucun utilisateur à importer.",
   "import.err_group": "groupe inconnu %q",
+  "import.err_group_ambiguous": "le nom de groupe %q correspond à plusieurs groupes qui ne diffèrent que par la casse ; écrivez-le exactement",
   "import.err_line": "Ligne %d : %s",
   "import.err_more": "Les autres erreurs ne sont pas affichées. Corrigez celles-ci et réessayez.",
   "import.err_no_sso": "Aucun fournisseur d'authentification unique n'est configuré.",

@@ -151,9 +151,15 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 
 	// Every row is valid: create the accounts. A row can still fail if
 	// someone else takes the username or address meanwhile.
+	//
+	// Clients are applied to the interface and firewall once, after the
+	// loop (and before their links are emailed), not once per client.
+	var links []*importRow
+	clients := map[*importRow]*store.Client{}
 	for _, row := range rows {
 		u := &row.User
 		if err := s.svc.Store.CreateUser(ctx, u); err != nil {
+			u.ID = "" // CreateUser assigns the ID before inserting
 			if errors.Is(err, store.ErrConflict) {
 				row.Notes = append(row.Notes, tr("import.note_conflict"))
 				continue
@@ -180,7 +186,7 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 
 		if f.CreateClient {
 			in := core.ClientInput{Name: row.ClientName, Email: u.Email, Enabled: true, Keepalive: -1, OwnerID: u.ID}
-			c, err := s.svc.CreateClient(ctx, in, rc.user.ID)
+			c, err := s.svc.CreateClientNoSync(ctx, in, rc.user.ID)
 			var ve *core.ValidationError
 			if errors.As(err, &ve) {
 				row.Notes = append(row.Notes, tr("import.note_client_failed", strings.Join(ve.Errs, "; ")))
@@ -191,25 +197,34 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			row.ClientID = c.ID
+			clients[row] = c
 			s.audit(r, "client.created", c.Name, fmt.Sprintf("id=%s managed_key=%t psk=%t import", c.ID, c.Managed(), c.HasPSK()))
-
 			if f.ClientLink {
-				// The same daily cap as links emailed one by one protects
-				// the mail server's reputation.
-				if !s.linkGlobal.Allow("all") {
-					row.Notes = append(row.Notes, tr("import.note_link_limit"))
-					continue
-				}
-				exp, err := s.svc.SendClientLink(ctx, c, rc.user, lang)
-				if err != nil {
-					s.log.Warn("import: client link not sent", "client", c.ID, "err", err)
-					row.Notes = append(row.Notes, tr("import.note_link_failed"))
-					continue
-				}
-				row.LinkEmailed = true
-				s.audit(r, "client.link_emailed", c.Name, "to "+c.Email+"; expires "+exp.UTC().Format(time.RFC3339))
+				links = append(links, row)
 			}
 		}
+	}
+	if len(clients) > 0 {
+		if err := s.svc.Sync(ctx); err != nil {
+			s.log.Error("import: applying clients failed", "err", err)
+		}
+	}
+	for _, row := range links {
+		c := clients[row]
+		// The same daily cap as links emailed one by one protects the
+		// mail server's reputation.
+		if !s.linkGlobal.Allow("all") {
+			row.Notes = append(row.Notes, tr("import.note_link_limit"))
+			continue
+		}
+		exp, err := s.svc.SendClientLink(ctx, c, rc.user, lang)
+		if err != nil {
+			s.log.Warn("import: client link not sent", "client", c.ID, "err", err)
+			row.Notes = append(row.Notes, tr("import.note_link_failed"))
+			continue
+		}
+		row.LinkEmailed = true
+		s.audit(r, "client.link_emailed", c.Name, "to "+c.Email+"; expires "+exp.UTC().Format(time.RFC3339))
 	}
 	s.audit(r, "users.imported", fmt.Sprintf("%d users", f.Created),
 		fmt.Sprintf("rows=%d access=%s clients=%t links=%t", len(rows), f.Access, f.CreateClient, f.ClientLink))
@@ -342,7 +357,25 @@ func (s *Server) parseImport(r *http.Request, data []byte, f *importForm, tr fun
 			if name = strings.TrimSpace(name); name == "" {
 				continue
 			}
-			i := slices.IndexFunc(groups, func(g *store.Group) bool { return strings.EqualFold(g.Name, name) })
+			// An exact name wins. Otherwise the name may differ only in
+			// case, but must then match exactly one group: SQLite and
+			// PostgreSQL allow names that differ only in case.
+			i := slices.IndexFunc(groups, func(g *store.Group) bool { return g.Name == name })
+			if i < 0 {
+				for j, g := range groups {
+					if strings.EqualFold(g.Name, name) {
+						if i >= 0 {
+							i = -2
+							break
+						}
+						i = j
+					}
+				}
+			}
+			if i == -2 {
+				bad("import.err_group_ambiguous", name)
+				continue
+			}
 			if i < 0 {
 				bad("import.err_group", name)
 				continue

@@ -238,6 +238,7 @@
   "import.err_email_required": "für Einladungen und per E-Mail gesendete Links ist eine E-Mail-Adresse erforderlich",
   "import.err_empty": "Es gibt keine Benutzer zum Importieren.",
   "import.err_group": "unbekannte Gruppe %q",
+  "import.err_group_ambiguous": "der Gruppenname %q passt zu mehreren Gruppen, die sich nur in Groß-/Kleinschreibung unterscheiden; schreiben Sie ihn exakt",
   "import.err_line": "Zeile %d: %s",
   "import.err_more": "Weitere Fehler werden nicht angezeigt. Beheben Sie diese und versuchen Sie es erneut.",
   "import.err_no_sso": "Es ist kein Single-Sign-On-Anbieter konfiguriert.",

@@ -496,8 +496,17 @@ func (s *Server) handleClientNew(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, http.StatusOK, "client_form", &Page{Title: "client.new", Active: "clients", Data: f})
 }
 
+// splitList splits a comma, semicolon or newline separated list and trims
+// each entry. Forms show lists joined with ", ", so the space after each
+// separator must not be kept.
 func splitList(v string) []string {
-	return strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' || r == ';' })
+	var out []string
+	for _, f := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' || r == ';' }) {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 func splitLines(v string) []string {

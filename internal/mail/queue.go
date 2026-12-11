@@ -1,0 +1,162 @@
+package mail
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+)
+
+// Resolver returns the current SMTP configuration. It is called for every
+// delivery attempt so settings changes apply without a restart.
+type Resolver func(ctx context.Context) (Config, error)
+
+// Mailer queues messages and delivers them in the background, so request
+// handlers never block on (or reveal timing of) SMTP.
+type Mailer struct {
+	resolve Resolver
+	sender  Sender
+	log     *slog.Logger
+	queue   chan Message
+	retries []time.Duration
+}
+
+// NewMailer returns a mailer with a bounded queue.
+func NewMailer(resolve Resolver, sender Sender, log *slog.Logger) *Mailer {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	return &Mailer{
+		resolve: resolve, sender: sender, log: log,
+		queue:   make(chan Message, 256),
+		retries: []time.Duration{10 * time.Second, time.Minute, 5 * time.Minute},
+	}
+}
+
+// Configured reports whether email can be sent.
+func (m *Mailer) Configured(ctx context.Context) bool {
+	cfg, err := m.resolve(ctx)
+	return err == nil && cfg.Enabled()
+}
+
+// Enqueue schedules msg for delivery. It never blocks; it returns false when
+// email is not configured or the queue is full.
+func (m *Mailer) Enqueue(ctx context.Context, msg Message) bool {
+	if !m.Configured(ctx) {
+		return false
+	}
+	select {
+	case m.queue <- msg:
+		return true
+	default:
+		m.log.Warn("mail queue full; message dropped", "to", redact(msg.To))
+		return false
+	}
+}
+
+// SendNow delivers msg synchronously (used for the test email).
+func (m *Mailer) SendNow(ctx context.Context, msg Message) error {
+	cfg, err := m.resolve(ctx)
+	if err != nil {
+		return err
+	}
+	if !cfg.Enabled() {
+		return ErrNotConfigured
+	}
+	return m.sender.Send(ctx, cfg, msg)
+}
+
+// Run delivers queued messages until ctx is cancelled.
+func (m *Mailer) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg := <-m.queue:
+			if err := m.deliver(ctx, msg); err != nil {
+				// Retry in the background without blocking the queue.
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					m.retry(ctx, msg)
+				}()
+			}
+		}
+	}
+}
+
+func (m *Mailer) retry(ctx context.Context, msg Message) {
+	for _, d := range m.retries {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(d):
+		}
+		if m.deliver(ctx, msg) == nil {
+			return
+		}
+	}
+	m.log.Error("giving up delivering email", "to", redact(msg.To), "subject", msg.Subject)
+}
+
+func (m *Mailer) deliver(ctx context.Context, msg Message) error {
+	cfg, err := m.resolve(ctx)
+	if err == nil && !cfg.Enabled() {
+		err = ErrNotConfigured
+	}
+	if err == nil {
+		err = m.sender.Send(ctx, cfg, msg)
+	}
+	if err != nil {
+		m.log.Warn("sending email failed", "to", redact(msg.To), "err", err)
+		return err
+	}
+	m.log.Info("email sent", "to", redact(msg.To), "subject", msg.Subject)
+	return nil
+}
+
+// redact hides most of the local part of an address in logs.
+func redact(addr string) string {
+	local, domain, ok := cutLast(addr, "@")
+	if !ok || local == "" {
+		return "***"
+	}
+	return local[:1] + "***@" + domain
+}
+
+func cutLast(s, sep string) (string, string, bool) {
+	for i := len(s) - len(sep); i >= 0; i-- {
+		if s[i:i+len(sep)] == sep {
+			return s[:i], s[i+len(sep):], true
+		}
+	}
+	return s, "", false
+}
+
+// Recorder is a Sender that records messages instead of sending them. It is
+// intended for tests and the mock development mode.
+type Recorder struct {
+	mu   sync.Mutex
+	msgs []Message
+	Err  error
+}
+
+// Send records m.
+func (r *Recorder) Send(_ context.Context, _ Config, m Message) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.Err != nil {
+		return r.Err
+	}
+	r.msgs = append(r.msgs, m)
+	return nil
+}
+
+// Messages returns a copy of the recorded messages.
+func (r *Recorder) Messages() []Message {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]Message(nil), r.msgs...)
+}

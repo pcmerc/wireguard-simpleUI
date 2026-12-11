@@ -34,6 +34,12 @@
   {{if $f.IsNew}}
   <section class="card">
     <h2>{{.T "login.password"}}</h2>
+    {{if $f.MailReady}}
+    <label class="check"><input type="checkbox" name="send_invite" {{if $f.Invite}}checked{{end}}> {{.T "user.send_invite"}}</label>
+    <p class="hint">{{.T "user.send_invite_hint"}}</p>
+    {{else}}
+    <p class="hint">{{.T "user.invite_unavailable"}}</p>
+    {{end}}
     <label class="field"><span>{{.T "user.initial_password"}}</span><input type="password" name="password" autocomplete="new-password" maxlength="256"><small>{{.T "password.policy"}}</small></label>
     <label class="check"><input type="checkbox" name="generate_password"> {{.T "user.generate_password"}}</label>
   </section>
@@ -55,6 +61,9 @@
     {{if $f.Locked}}<dt>{{.T "user.locked"}}</dt><dd class="text-warn">{{.T "user.locked_until"}} <time datetime="{{.ISO $u.LockedUntil}}" data-local>{{.When $u.LockedUntil}}</time></dd>{{end}}
   </dl>
   <div class="btn-row">
+    {{if and $f.MailReady $u.Email (not $u.Disabled)}}
+    <form method="post" action="/users/{{$u.ID}}/action" data-confirm="{{.T "user.send_link_confirm" $u.Email}}">{{template "csrf" .}}<input type="hidden" name="action" value="send_link"><button class="btn btn-sm" type="submit">{{if $u.PasswordHash}}{{.T "user.send_reset"}}{{else}}{{.T "user.send_invite_again"}}{{end}}</button></form>
+    {{end}}
     <form method="post" action="/users/{{$u.ID}}/action" data-confirm="{{.T "user.reset_password_confirm"}}">{{template "csrf" .}}<input type="hidden" name="action" value="reset_password"><button class="btn btn-sm" type="submit">{{.T "user.reset_password"}}</button></form>
     {{if $u.TOTPEnabled}}<form method="post" action="/users/{{$u.ID}}/action" data-confirm="{{.T "user.reset_2fa_confirm"}}">{{template "csrf" .}}<input type="hidden" name="action" value="reset_2fa"><button class="btn btn-sm" type="submit">{{.T "user.reset_2fa"}}</button></form>{{end}}
     {{if $f.Locked}}<form method="post" action="/users/{{$u.ID}}/action">{{template "csrf" .}}<input type="hidden" name="action" value="unlock"><button class="btn btn-sm" type="submit">{{.T "user.unlock"}}</button></form>{{end}}

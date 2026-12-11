@@ -123,6 +123,25 @@ var migrations = [][]string{
 			val TEXT NOT NULL
 		)`,
 	},
+	// 2: email invitations, password resets and notification bookkeeping
+	{
+		`CREATE TABLE account_tokens (
+			token_hash VARCHAR(128) NOT NULL PRIMARY KEY,
+			user_id VARCHAR(64) NOT NULL,
+			purpose VARCHAR(16) NOT NULL,
+			created_by VARCHAR(64) NOT NULL,
+			created_at BIGINT NOT NULL,
+			expires_at BIGINT NOT NULL,
+			used_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX idx_account_tokens_user ON account_tokens (user_id)`,
+		`CREATE TABLE notifications_sent (
+			kind VARCHAR(32) NOT NULL,
+			ref VARCHAR(160) NOT NULL,
+			sent_at BIGINT NOT NULL,
+			PRIMARY KEY (kind, ref)
+		)`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

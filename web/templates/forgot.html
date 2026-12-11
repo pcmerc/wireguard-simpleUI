@@ -1,0 +1,18 @@
+{{define "content"}}
+<h1 class="auth-title">{{.T "forgot.heading"}}</h1>
+{{if .Data.Sent}}
+<div class="alert alert-info"><p>{{.T "forgot.sent"}}</p></div>
+<p class="auth-link"><a href="/login">{{.T "forgot.back"}}</a></p>
+{{else}}
+<p class="hint">{{.T "forgot.intro"}}</p>
+<form method="post" action="/login/forgot" class="form" autocomplete="on">
+  {{template "csrf" .}}
+  <label class="field">
+    <span>{{.T "forgot.identifier"}}</span>
+    <input type="text" name="identifier" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus maxlength="254">
+  </label>
+  <button type="submit" class="btn btn-primary btn-block">{{.T "forgot.submit"}}</button>
+  <p class="auth-link"><a href="/login">{{.T "forgot.back"}}</a></p>
+</form>
+{{end}}
+{{end}}

@@ -111,6 +111,24 @@ type OneTimeLink struct {
 	UsedAt    int64
 }
 
+// Account token purposes.
+const (
+	TokenInvite = "invite" // set the first password of a new account
+	TokenReset  = "reset"  // reset a forgotten password
+)
+
+// AccountToken is a single-use link that lets a user set their password.
+// Only the SHA-256 hash of the token is stored.
+type AccountToken struct {
+	TokenHash string
+	UserID    string
+	Purpose   string
+	CreatedBy string // empty for self-service requests
+	CreatedAt int64
+	ExpiresAt int64
+	UsedAt    int64
+}
+
 // AuditEntry records a security relevant action.
 type AuditEntry struct {
 	ID      string

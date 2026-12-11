@@ -349,6 +349,7 @@ type clientDetail struct {
 	Settings   core.Settings
 	ServerKey  string
 	Amnezia    bool
+	MailReady  bool
 }
 
 func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *store.Client, status int, p *Page) {
@@ -372,6 +373,7 @@ func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *sto
 	d.Settings = st
 	d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
 	d.Amnezia = s.cfg.WireGuard.Implementation == "amneziawg"
+	d.MailReady = s.svc.MailReady(r.Context())
 	p.Title, p.Active, p.Data = "client.title", "clients", d
 	s.render(w, r, status, "client_detail", p)
 }
@@ -919,6 +921,26 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 		_ = s.svc.Store.RevokeOneTimeLinks(r.Context(), c.ID)
 		s.audit(r, "client.links_revoked", c.Name, "")
 		redirect(w, r, "/clients/"+c.ID+"?flash=flash.links_revoked")
+		return
+	}
+	if r.PostFormValue("action") == "email" {
+		rc := getRC(r)
+		if !c.Enabled || c.Expired(time.Now()) {
+			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_link_disabled")
+			return
+		}
+		if !s.mailSend.Allow("u:" + rc.user.ID) {
+			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_rate_limited")
+			return
+		}
+		exp, err := s.svc.SendClientLink(r.Context(), c, rc.user, s.i18n.Resolve(rc.user.Language, r))
+		if err != nil {
+			s.log.Warn("one-time link email not sent", "client", c.ID, "err", err)
+			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_link_not_sent")
+			return
+		}
+		s.audit(r, "client.link_emailed", c.Name, "to "+c.Email+"; expires "+exp.UTC().Format(time.RFC3339))
+		redirect(w, r, "/clients/"+c.ID+"?flash=flash.link_emailed")
 		return
 	}
 	token, exp, err := s.svc.CreateOneTimeLink(r.Context(), c, getRC(r).user.ID)

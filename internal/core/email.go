@@ -1,0 +1,430 @@
+package core
+
+import (
+	"context"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/i18n"
+	"github.com/pcmerc/wireguard-simpleui/internal/mail"
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+)
+
+// ErrMailUnavailable is returned when an email cannot be sent because SMTP
+// or the public base URL (needed for links) is not configured.
+var ErrMailUnavailable = errors.New("email is not available: configure SMTP and base_url")
+
+// ResetLinkTTL is the lifetime of a self-service password reset link.
+const ResetLinkTTL = 30 * time.Minute
+
+// ResetCooldown is the minimum time between two self-service reset emails
+// for the same account (prevents mail bombing).
+const ResetCooldown = 5 * time.Minute
+
+const aadSMTPPassword = "settings:smtp_password"
+
+// SMTPLocks reports which SMTP fields are set in the configuration file (or
+// environment) and therefore cannot be changed in the UI.
+type SMTPLocks struct {
+	Host, Port, Username, Password, From, FromName, Security bool
+}
+
+// Any reports whether any field is locked.
+func (l SMTPLocks) Any() bool {
+	return l.Host || l.Port || l.Username || l.Password || l.From || l.FromName || l.Security
+}
+
+// SMTPLocks returns the locked SMTP fields.
+func (svc *Service) SMTPLocks() SMTPLocks {
+	c := svc.Cfg.SMTP
+	return SMTPLocks{
+		Host: c.Host != "", Port: c.Port != 0, Username: c.Username != "", Password: c.Password != "",
+		From: c.From != "", FromName: c.FromName != "", Security: c.Security != "",
+	}
+}
+
+// MailConfig returns the effective SMTP configuration: values from the
+// configuration file win over values saved in the UI.
+func (svc *Service) MailConfig(ctx context.Context) (mail.Config, error) {
+	st, err := svc.Settings(ctx)
+	if err != nil {
+		return mail.Config{}, err
+	}
+	return svc.mailConfigFrom(st)
+}
+
+func (svc *Service) mailConfigFrom(st Settings) (mail.Config, error) {
+	c, u := svc.Cfg.SMTP, st.SMTP
+	pick := func(a, b string) string {
+		if a != "" {
+			return a
+		}
+		return b
+	}
+	mc := mail.Config{
+		Host: pick(c.Host, u.Host), Username: pick(c.Username, u.Username),
+		From: pick(c.From, u.From), FromName: pick(c.FromName, u.FromName), Security: pick(c.Security, u.Security),
+		Port: c.Port,
+	}
+	if mc.Port == 0 {
+		mc.Port = u.Port
+	}
+	switch {
+	case c.Password != "":
+		mc.Password = c.Password
+	case u.Password != "":
+		pw, err := svc.Box.OpenString(u.Password, aadSMTPPassword)
+		if err != nil {
+			return mail.Config{}, fmt.Errorf("core: cannot decrypt the SMTP password: %w", err)
+		}
+		mc.Password = pw
+	}
+	pool, err := svc.smtpRootCAs()
+	if err != nil {
+		return mail.Config{}, err
+	}
+	mc.RootCAs = pool
+	if err := mc.Validate(); err != nil {
+		return mail.Config{}, err
+	}
+	return mc, nil
+}
+
+func (svc *Service) smtpRootCAs() (*x509.CertPool, error) {
+	svc.caOnce.Do(func() {
+		if svc.Cfg.SMTP.CAFile == "" {
+			return
+		}
+		pem, err := os.ReadFile(svc.Cfg.SMTP.CAFile)
+		if err != nil {
+			svc.caErr = fmt.Errorf("core: smtp.ca_file: %w", err)
+			return
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			svc.caErr = errors.New("core: smtp.ca_file contains no PEM certificates")
+			return
+		}
+		svc.caPool = pool
+	})
+	return svc.caPool, svc.caErr
+}
+
+// SaveSMTP stores the UI-editable SMTP settings. Locked fields keep their
+// stored value. The password is replaced only when newPassword is not empty,
+// and removed when clearPassword is set. The resulting effective
+// configuration must be valid.
+func (svc *Service) SaveSMTP(ctx context.Context, in SMTPSettings, newPassword string, clearPassword bool) error {
+	st, err := svc.Settings(ctx)
+	if err != nil {
+		return err
+	}
+	l := svc.SMTPLocks()
+	cur := st.SMTP
+	keep := func(locked bool, dst *string, v string) {
+		if !locked {
+			*dst = strings.TrimSpace(v)
+		}
+	}
+	keep(l.Host, &cur.Host, in.Host)
+	keep(l.Username, &cur.Username, in.Username)
+	keep(l.From, &cur.From, in.From)
+	keep(l.FromName, &cur.FromName, in.FromName)
+	keep(l.Security, &cur.Security, in.Security)
+	if !l.Port {
+		cur.Port = in.Port
+	}
+	if !l.Password {
+		switch {
+		case newPassword != "":
+			if strings.ContainsAny(newPassword, "\r\n") || len(newPassword) > 512 {
+				return errors.New("SMTP password is invalid")
+			}
+			sealed, err := svc.Box.SealString(newPassword, aadSMTPPassword)
+			if err != nil {
+				return err
+			}
+			cur.Password = sealed
+		case clearPassword:
+			cur.Password = ""
+		}
+	}
+	name, ok := CleanText(cur.FromName, 128)
+	if !ok {
+		return errors.New("SMTP sender name is invalid")
+	}
+	cur.FromName = name
+	st.SMTP = cur
+	if _, err := svc.mailConfigFrom(st); err != nil {
+		return err
+	}
+	return svc.SaveSettingsRaw(ctx, st)
+}
+
+// MailConfigured reports whether SMTP is configured.
+func (svc *Service) MailConfigured(ctx context.Context) bool {
+	return svc.Mailer != nil && svc.Mailer.Configured(ctx)
+}
+
+// MailReady reports whether emails containing links can be sent. Links are
+// only ever built from the configured base_url, never from the request's
+// Host header, which an attacker controls (password reset poisoning).
+func (svc *Service) MailReady(ctx context.Context) bool {
+	return svc.Cfg.BaseURL != "" && svc.MailConfigured(ctx)
+}
+
+// ---- message composition ----
+
+func (svc *Service) tr(lang, key string, args ...any) string {
+	if svc.I18n == nil {
+		return key
+	}
+	return svc.I18n.T(lang, key, args...)
+}
+
+// LangFor returns the language for emails to u.
+func (svc *Service) LangFor(u *store.User, fallback string) string {
+	if svc.I18n != nil {
+		if u != nil && svc.I18n.Has(u.Language) {
+			return u.Language
+		}
+		if svc.I18n.Has(fallback) {
+			return fallback
+		}
+	}
+	return i18n.Fallback
+}
+
+func mailTime(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") }
+
+func (svc *Service) compose(lang, to, toName, subject string, paragraphs ...string) mail.Message {
+	var b strings.Builder
+	if toName != "" {
+		b.WriteString(svc.tr(lang, "mail.greeting", toName))
+		b.WriteString("\n\n")
+	}
+	b.WriteString(strings.Join(paragraphs, "\n\n"))
+	b.WriteString("\n\n-- \nwireguard-simpleUI")
+	if svc.Cfg.BaseURL != "" {
+		b.WriteString("\n" + svc.Cfg.BaseURL)
+	}
+	b.WriteString("\n")
+	return mail.Message{To: to, ToName: toName, Subject: subject, Body: b.String()}
+}
+
+func (svc *Service) enqueue(ctx context.Context, m mail.Message) error {
+	if svc.Mailer == nil || !svc.Mailer.Enqueue(ctx, m) {
+		return ErrMailUnavailable
+	}
+	return nil
+}
+
+// SendTestEmail synchronously sends a test message to `to`.
+func (svc *Service) SendTestEmail(ctx context.Context, to, toName, lang string) error {
+	if svc.Mailer == nil {
+		return ErrMailUnavailable
+	}
+	m := svc.compose(lang, to, toName, svc.tr(lang, "mail.test.subject"), svc.tr(lang, "mail.test.body"))
+	return svc.Mailer.SendNow(ctx, m)
+}
+
+// ---- account links ----
+
+// IssueAccountToken creates a single-use token that lets u set a password.
+// Any earlier unused token of u stops working.
+func (svc *Service) IssueAccountToken(ctx context.Context, u *store.User, purpose, createdBy string, ttl time.Duration) (string, time.Time, error) {
+	token := secure.RandomToken(32)
+	exp := time.Now().Add(ttl)
+	err := svc.Store.CreateAccountToken(ctx, &store.AccountToken{
+		TokenHash: secure.HashToken(token), UserID: u.ID, Purpose: purpose, CreatedBy: createdBy, ExpiresAt: exp.Unix(),
+	})
+	return token, exp, err
+}
+
+// SendAccountLink emails u a link to set their password: an invitation when
+// the account has no password yet, otherwise an administrator initiated
+// reset. by is the administrator sending it.
+func (svc *Service) SendAccountLink(ctx context.Context, u, by *store.User, lang string) (time.Time, error) {
+	if !svc.MailReady(ctx) || u.Email == "" || u.Disabled {
+		return time.Time{}, ErrMailUnavailable
+	}
+	st, err := svc.Settings(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	purpose := store.TokenInvite
+	if u.PasswordHash != "" {
+		purpose = store.TokenReset
+	}
+	token, exp, err := svc.IssueAccountToken(ctx, u, purpose, by.ID, time.Duration(st.InviteLinkHours)*time.Hour)
+	if err != nil {
+		return time.Time{}, err
+	}
+	lang = svc.LangFor(u, lang)
+	link := svc.Cfg.BaseURL + "/account/" + token
+	var m mail.Message
+	if purpose == store.TokenInvite {
+		m = svc.compose(lang, u.Email, u.Name(), svc.tr(lang, "mail.invite.subject"),
+			svc.tr(lang, "mail.invite.body", by.Name(), svc.Cfg.BaseURL, u.Username),
+			svc.tr(lang, "mail.link_valid", mailTime(exp)), link, svc.tr(lang, "mail.link_once"))
+	} else {
+		m = svc.compose(lang, u.Email, u.Name(), svc.tr(lang, "mail.reset.subject"),
+			svc.tr(lang, "mail.reset.body_admin", by.Name(), u.Username),
+			svc.tr(lang, "mail.link_valid", mailTime(exp)), link, svc.tr(lang, "mail.link_once"))
+	}
+	return exp, svc.enqueue(ctx, m)
+}
+
+// RequestPasswordReset handles a self-service reset request for u. It
+// silently does nothing when a reset is not possible, so the caller can
+// always show the same response. It reports whether an email was queued.
+func (svc *Service) RequestPasswordReset(ctx context.Context, u *store.User, lang string) bool {
+	st, err := svc.Settings(ctx)
+	if err != nil || !st.SelfServiceReset || !svc.MailReady(ctx) {
+		return false
+	}
+	// SSO-only accounts never had a password; resetting must not add one.
+	if u.Disabled || u.Email == "" || u.PasswordHash == "" {
+		return false
+	}
+	if last, err := svc.Store.LatestAccountToken(ctx, u.ID); err != nil || time.Since(time.Unix(last, 0)) < ResetCooldown {
+		return false
+	}
+	token, exp, err := svc.IssueAccountToken(ctx, u, store.TokenReset, "", ResetLinkTTL)
+	if err != nil {
+		svc.Log.Error("creating password reset token failed", "err", err)
+		return false
+	}
+	lang = svc.LangFor(u, lang)
+	m := svc.compose(lang, u.Email, u.Name(), svc.tr(lang, "mail.reset.subject"),
+		svc.tr(lang, "mail.reset.body", u.Username),
+		svc.tr(lang, "mail.link_valid", mailTime(exp)), svc.Cfg.BaseURL+"/account/"+token,
+		svc.tr(lang, "mail.link_once"), svc.tr(lang, "mail.reset.ignore"))
+	return svc.enqueue(ctx, m) == nil
+}
+
+// SendClientLink creates a one-time configuration link for c and emails it
+// to the client's address. The configuration itself is never emailed.
+func (svc *Service) SendClientLink(ctx context.Context, c *store.Client, by *store.User, lang string) (time.Time, error) {
+	if !svc.MailReady(ctx) || c.Email == "" {
+		return time.Time{}, ErrMailUnavailable
+	}
+	token, exp, err := svc.CreateOneTimeLink(ctx, c, by.ID)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if c.OwnerID != "" {
+		if owner, err := svc.Store.GetUser(ctx, c.OwnerID); err == nil && strings.EqualFold(owner.Email, c.Email) {
+			lang = svc.LangFor(owner, lang)
+		}
+	}
+	m := svc.compose(lang, c.Email, "", svc.tr(lang, "mail.link.subject", c.Name),
+		svc.tr(lang, "mail.link.body", by.Name(), c.Name),
+		svc.tr(lang, "mail.link_valid", mailTime(exp)), svc.Cfg.BaseURL+"/l/"+token,
+		svc.tr(lang, "mail.link.import"))
+	if err := svc.enqueue(ctx, m); err != nil {
+		// Do not leave a working link behind that nobody received.
+		_ = svc.Store.RevokeOneTimeLinks(ctx, c.ID)
+		return time.Time{}, err
+	}
+	return exp, nil
+}
+
+// ---- security notifications ----
+
+// Security notification events (translation keys mail.security.<event>).
+const (
+	NoticePasswordChanged    = "password_changed"
+	NoticePasswordResetAdmin = "password_reset_admin"
+	Notice2FAEnabled         = "2fa_enabled"
+	Notice2FADisabled        = "2fa_disabled"
+	Notice2FAReset           = "2fa_reset"
+	NoticeEmailChanged       = "email_changed"
+	NoticeLocked             = "locked"
+)
+
+// NotifySecurity tells u about a security relevant change of their account.
+// to overrides the recipient (used to warn the previous address when the
+// email address changes). It is best effort and never blocks.
+func (svc *Service) NotifySecurity(ctx context.Context, u *store.User, to, event, ip string, args ...any) {
+	if to == "" {
+		to = u.Email
+	}
+	if to == "" || !svc.MailConfigured(ctx) {
+		return
+	}
+	st, err := svc.Settings(ctx)
+	if err != nil || !st.SecurityNotifications {
+		return
+	}
+	if ip == "" {
+		ip = "-"
+	}
+	lang := svc.LangFor(u, "")
+	m := svc.compose(lang, to, u.Name(), svc.tr(lang, "mail.security.subject"),
+		svc.tr(lang, "mail.security."+event, args...),
+		svc.tr(lang, "mail.security.details", u.Username, mailTime(time.Now()), ip),
+		svc.tr(lang, "mail.security.not_you"))
+	if err := svc.enqueue(ctx, m); err != nil {
+		svc.Log.Warn("security notification not sent", "event", event, "err", err)
+	}
+}
+
+// MaskEmail shortens the local part of an address ("a***@example.com").
+func MaskEmail(addr string) string {
+	i := strings.LastIndex(addr, "@")
+	if i < 1 {
+		return "***"
+	}
+	return addr[:1] + "***" + addr[i:]
+}
+
+// ---- expiry warnings ----
+
+// expiryWarnings emails the owner (or, without an owner, the client
+// address) of every client that expires within the warning window. Each
+// expiry date is announced once.
+func (svc *Service) expiryWarnings(ctx context.Context) {
+	if !svc.MailConfigured(ctx) {
+		return
+	}
+	st, err := svc.Settings(ctx)
+	if err != nil || st.ExpiryWarningDays <= 0 {
+		return
+	}
+	clients, err := svc.Store.ListClients(ctx, storeAll)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	horizon := now.Add(time.Duration(st.ExpiryWarningDays) * 24 * time.Hour).Unix()
+	for _, c := range clients {
+		if !c.Enabled || c.ExpiresAt == 0 || c.ExpiresAt <= now.Unix() || c.ExpiresAt > horizon {
+			continue
+		}
+		to, name, lang := c.Email, "", i18n.Fallback
+		if c.OwnerID != "" {
+			if owner, err := svc.Store.GetUser(ctx, c.OwnerID); err == nil && !owner.Disabled && owner.Email != "" {
+				to, name, lang = owner.Email, owner.Name(), svc.LangFor(owner, "")
+			}
+		}
+		if to == "" {
+			continue
+		}
+		first, err := svc.Store.MarkNotified(ctx, "expiry", fmt.Sprintf("%s:%d", c.ID, c.ExpiresAt))
+		if err != nil || !first {
+			continue
+		}
+		exp := time.Unix(c.ExpiresAt, 0)
+		m := svc.compose(lang, to, name, svc.tr(lang, "mail.expiry.subject", c.Name),
+			svc.tr(lang, "mail.expiry.body", c.Name, mailTime(exp)), svc.tr(lang, "mail.expiry.extend"))
+		if err := svc.enqueue(ctx, m); err != nil {
+			svc.Log.Warn("expiry warning not sent", "client", c.ID, "err", err)
+		}
+	}
+}

@@ -5,6 +5,7 @@ package core
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,6 +19,8 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
+	"github.com/pcmerc/wireguard-simpleui/internal/i18n"
+	"github.com/pcmerc/wireguard-simpleui/internal/mail"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -35,6 +38,14 @@ type Service struct {
 	Collector *wg.Collector
 	Firewall  *firewall.Manager
 	Log       *slog.Logger
+	// Mailer sends email; nil disables email entirely.
+	Mailer *mail.Mailer
+	// I18n translates emails.
+	I18n *i18n.Bundle
+
+	caOnce sync.Once
+	caPool *x509.CertPool
+	caErr  error
 
 	syncMu   sync.Mutex
 	lastUp   string
@@ -262,6 +273,9 @@ func maskAll(ps []netip.Prefix) []netip.Prefix {
 // RunBackground starts periodic jobs until ctx is cancelled.
 func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.Collector.Run(ctx)
+	if svc.Mailer != nil {
+		go svc.Mailer.Run(ctx)
+	}
 	expiry := time.NewTicker(30 * time.Second)
 	purge := time.NewTicker(time.Hour)
 	resync := time.NewTicker(5 * time.Minute)
@@ -305,9 +319,12 @@ func (svc *Service) purge(ctx context.Context) {
 	t := time.Now()
 	_ = svc.Store.PurgeSessions(ctx, t.Unix(), t.Add(-svc.Cfg.Session.IdleTimeout).Unix())
 	_ = svc.Store.PurgeOneTimeLinks(ctx, t.Add(-24*time.Hour).Unix())
+	_ = svc.Store.PurgeAccountTokens(ctx, t.Add(-24*time.Hour).Unix())
+	_ = svc.Store.PurgeNotifications(ctx, t.AddDate(0, 0, -180).Unix())
 	if s, err := svc.Settings(ctx); err == nil {
 		_ = svc.Store.PurgeAudit(ctx, t.AddDate(0, 0, -s.AuditRetentionDays).UnixNano())
 	}
+	svc.expiryWarnings(ctx)
 }
 
 // Shutdown leaves the interface and the firewall rules in place: connected

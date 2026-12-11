@@ -22,10 +22,13 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
+	"github.com/pcmerc/wireguard-simpleui/internal/i18n"
+	"github.com/pcmerc/wireguard-simpleui/internal/mail"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/web"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
+	assets "github.com/pcmerc/wireguard-simpleui/web"
 )
 
 var version = "dev"
@@ -118,6 +121,10 @@ func run(configPath string) error {
 		Firewall:  firewall.NewManager(runner, log),
 		Log:       log,
 	}
+	if svc.I18n, err = i18n.Load(assets.FS, "locales"); err != nil {
+		return err
+	}
+	svc.Mailer = mail.NewMailer(svc.MailConfig, mail.SMTP{}, log)
 	if err := svc.Init(ctx); err != nil {
 		return err
 	}

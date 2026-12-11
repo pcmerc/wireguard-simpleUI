@@ -147,6 +147,7 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 			`DELETE FROM sso_identities WHERE user_id = ?`,
 			`DELETE FROM recovery_codes WHERE user_id = ?`,
 			`DELETE FROM sessions WHERE user_id = ?`,
+			`DELETE FROM account_tokens WHERE user_id = ?`,
 			`UPDATE clients SET owner_id = '' WHERE owner_id = ?`,
 		} {
 			if _, err := s.exec(ctx, tx, q, id); err != nil {

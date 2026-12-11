@@ -16,7 +16,7 @@ import (
 
 // Tables lists every table created by the migrations, children first.
 var Tables = []string{
-	"one_time_links", "audit_log", "sessions", "recovery_codes", "sso_identities",
+	"account_tokens", "notifications_sent", "one_time_links", "audit_log", "sessions", "recovery_codes", "sso_identities",
 	"group_members", "clients", "app_groups", "app_users", "app_settings", "schema_migrations",
 }
 

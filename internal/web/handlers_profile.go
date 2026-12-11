@@ -62,6 +62,12 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 	if l := r.PostFormValue("language"); l == "" || s.i18n.Has(l) {
 		u.Language = l
 	}
+	// Changing the address that receives password reset links requires
+	// re-authentication, so a hijacked session cannot take over the account.
+	if len(errs) == 0 && !strings.EqualFold(u.Email, rc.user.Email) && (rc.user.PasswordHash != "" || rc.user.TOTPEnabled) && !s.reauth(r, rc.user) {
+		s.audit(r, "profile.email_change_failed", u.Username, "re-authentication failed")
+		errs = append(errs, "profile.err_reauth_email")
+	}
 	if len(errs) > 0 {
 		s.profilePage(w, r, http.StatusUnprocessableEntity, errs)
 		return
@@ -71,6 +77,7 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "profile.updated", u.Username, "")
+	s.notifyEmailChange(r, rc.user, &u)
 	redirect(w, r, "/profile?flash=flash.profile_saved")
 }
 
@@ -124,7 +131,22 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 	// End every other session of this user.
 	_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, rc.session.IDHash)
 	s.audit(r, "password.changed", u.Username, "")
+	s.svc.NotifySecurity(ctx, &u, "", core.NoticePasswordChanged, rc.ip)
 	redirect(w, r, "/profile?flash=flash.password_changed")
+}
+
+// notifyEmailChange warns the previous address when an account's email
+// address changes, so a hijacked account cannot silently redirect password
+// reset emails.
+func (s *Server) notifyEmailChange(r *http.Request, before, after *store.User) {
+	if before.Email == "" || strings.EqualFold(before.Email, after.Email) {
+		return
+	}
+	newAddr := "-"
+	if after.Email != "" {
+		newAddr = core.MaskEmail(after.Email)
+	}
+	s.svc.NotifySecurity(r.Context(), after, before.Email, core.NoticeEmailChanged, getRC(r).ip, newAddr)
 }
 
 // ---- 2FA ----
@@ -202,6 +224,7 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "2fa.enabled", u.Username, "")
+	s.svc.NotifySecurity(ctx, u, "", core.Notice2FAEnabled, rc.ip)
 	s.render(w, r, http.StatusOK, "twofa", &Page{Title: "mfa.setup_title", Active: "profile", Flash: "flash.2fa_enabled", FlashKind: "success",
 		Data: &twoFAData{Enabled: true, Codes: codes}})
 }
@@ -251,6 +274,7 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 	_ = s.svc.Store.SetTOTP(r.Context(), rc.user.ID, "", false)
 	_ = s.svc.Store.ReplaceRecoveryCodes(r.Context(), rc.user.ID, nil)
 	s.audit(r, "2fa.disabled", rc.user.Username, "")
+	s.svc.NotifySecurity(r.Context(), rc.user, "", core.Notice2FADisabled, rc.ip)
 	redirect(w, r, "/profile?flash=flash.2fa_disabled")
 }
 

@@ -38,6 +38,25 @@ type Settings struct {
 	Gravatar           bool     `json:"gravatar"`
 	Require2FARoles    []string `json:"require_2fa_roles"`
 	AuditRetentionDays int      `json:"audit_retention_days"`
+
+	// Email. SMTP fields set in the configuration file override these.
+	SMTP                  SMTPSettings `json:"smtp"`
+	InviteLinkHours       int          `json:"invite_link_hours"`
+	SelfServiceReset      bool         `json:"self_service_reset"`
+	SecurityNotifications bool         `json:"security_notifications"`
+	ExpiryWarningDays     int          `json:"expiry_warning_days"`
+}
+
+// SMTPSettings are the SMTP fields editable in the UI. Password holds the
+// password sealed with the master key; it is never shown again.
+type SMTPSettings struct {
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+	From     string `json:"from"`
+	FromName string `json:"from_name"`
+	Security string `json:"security"`
 }
 
 const settingsKey = "settings"
@@ -60,6 +79,11 @@ func DefaultSettings(cfg *config.Config) Settings {
 		Gravatar:            true,
 		Require2FARoles:     []string{rbac.RoleAdmin},
 		AuditRetentionDays:  365,
+
+		InviteLinkHours:       72,
+		SelfServiceReset:      true,
+		SecurityNotifications: true,
+		ExpiryWarningDays:     3,
 	}
 }
 
@@ -154,6 +178,12 @@ func (s *Settings) Validate() error {
 	}
 	if s.AuditRetentionDays < 1 {
 		s.AuditRetentionDays = 365
+	}
+	if s.InviteLinkHours < 1 || s.InviteLinkHours > 24*30 {
+		add("invitation link lifetime must be between 1 and 720 hours")
+	}
+	if s.ExpiryWarningDays < 0 || s.ExpiryWarningDays > 90 {
+		add("expiry warning must be between 0 (off) and 90 days")
 	}
 	return errors.Join(errs...)
 }

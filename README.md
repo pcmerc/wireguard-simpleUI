@@ -459,8 +459,19 @@ how to report vulnerabilities.
 ## Releases
 
 Releases are listed on the [releases page](https://github.com/pcmerc/wireguard-simpleUI/releases)
-and in the [changelog](CHANGELOG.md). Pushing a `vX.Y.Z` tag publishes the
-`X.Y.Z`, `X.Y` and `latest` images (and their `-amneziawg` variants).
+and in the [changelog](CHANGELOG.md).
+
+Releases are made from the changelog. To release, merge a pull request that
+adds a `## [X.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md`. Once CI passes on
+`main`, the *Release and publish images* workflow:
+
+1. tags the tested commit `vX.Y.Z`;
+2. creates the GitHub release from that changelog section;
+3. publishes the `X.Y.Z`, `X.Y` and `latest` images (and their `-amneziawg`
+   variants).
+
+A version that is already tagged, or older than the latest release, is
+skipped. Pushing a `vX.Y.Z` tag by hand still publishes the release images.
 
 ## License
 

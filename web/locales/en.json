@@ -238,6 +238,7 @@
   "import.err_email_required": "an email address is required for invitations and emailed links",
   "import.err_empty": "There are no users to import.",
   "import.err_group": "unknown group %q",
+  "import.err_group_ambiguous": "the group name %q matches several groups that differ only in case; write it exactly",
   "import.err_line": "Line %d: %s",
   "import.err_more": "More errors are not shown. Fix these and try again.",
   "import.err_no_sso": "No single sign-on provider is configured.",

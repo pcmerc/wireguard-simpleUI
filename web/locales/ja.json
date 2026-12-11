@@ -238,6 +238,7 @@
   "import.err_email_required": "招待やメール送信リンクにはメールアドレスが必要です",
   "import.err_empty": "インポートするユーザーがありません。",
   "import.err_group": "不明なグループ %q",
+  "import.err_group_ambiguous": "グループ名 %q は大文字・小文字だけが異なる複数のグループに一致します。正確に入力してください",
   "import.err_line": "%d 行目: %s",
   "import.err_more": "これ以上のエラーは表示されません。これらを修正して再試行してください。",
   "import.err_no_sso": "シングルサインオンのプロバイダーが設定されていません。",

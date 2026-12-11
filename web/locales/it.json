@@ -238,6 +238,7 @@
   "import.err_email_required": "è necessario un indirizzo email per inviti e link via email",
   "import.err_empty": "Non ci sono utenti da importare.",
   "import.err_group": "gruppo sconosciuto %q",
+  "import.err_group_ambiguous": "il nome del gruppo %q corrisponde a più gruppi che differiscono solo per maiuscole/minuscole; scrivilo esattamente",
   "import.err_line": "Riga %d: %s",
   "import.err_more": "Altri errori non vengono mostrati. Correggi questi e riprova.",
   "import.err_no_sso": "Nessun provider di single sign-on configurato.",

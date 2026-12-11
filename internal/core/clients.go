@@ -243,6 +243,19 @@ func (svc *Service) checkNetwork(ctx context.Context, s *Settings, in *ClientInp
 // CreateClient validates input and creates a client. It returns the client
 // and, for generated key pairs, nothing secret (keys are stored sealed).
 func (svc *Service) CreateClient(ctx context.Context, in ClientInput, createdBy string) (*store.Client, error) {
+	c, err := svc.CreateClientNoSync(ctx, in, createdBy)
+	if err != nil {
+		return nil, err
+	}
+	_ = svc.Sync(ctx)
+	return c, nil
+}
+
+// CreateClientNoSync is CreateClient without applying the change to the
+// interface and firewall. Callers creating many clients call Sync once at
+// the end. Until then the new peers are absent from the interface, so they
+// have no access at all (the firewall stays closed for them).
+func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, createdBy string) (*store.Client, error) {
 	v := &ValidationError{}
 	in.normalize(v)
 	s, err := svc.Settings(ctx)
@@ -290,7 +303,6 @@ func (svc *Service) CreateClient(ctx context.Context, in ClientInput, createdBy 
 	if err != nil {
 		return nil, err
 	}
-	_ = svc.Sync(ctx)
 	return c, nil
 }
 

@@ -238,6 +238,7 @@
   "import.err_email_required": "é necessário um e-mail para convites e links enviados por e-mail",
   "import.err_empty": "Não há usuários para importar.",
   "import.err_group": "grupo desconhecido %q",
+  "import.err_group_ambiguous": "o nome de grupo %q corresponde a vários grupos que diferem só em maiúsculas/minúsculas; escreva-o exatamente",
   "import.err_line": "Linha %d: %s",
   "import.err_more": "Outros erros não são exibidos. Corrija estes e tente novamente.",
   "import.err_no_sso": "Nenhum provedor de login único está configurado.",

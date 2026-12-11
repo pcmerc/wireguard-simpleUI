@@ -238,6 +238,7 @@
   "import.err_email_required": "发送邀请和邮件链接需要邮箱地址",
   "import.err_empty": "没有要导入的用户。",
   "import.err_group": "未知组 %q",
+  "import.err_group_ambiguous": "组名 %q 匹配多个仅大小写不同的组；请准确填写",
   "import.err_line": "第 %d 行：%s",
   "import.err_more": "更多错误未显示。请修正这些错误后重试。",
   "import.err_no_sso": "未配置单点登录提供商。",

@@ -238,6 +238,7 @@
   "import.err_email_required": "se necesita un correo electrónico para invitaciones y enlaces por correo",
   "import.err_empty": "No hay usuarios para importar.",
   "import.err_group": "grupo desconocido %q",
+  "import.err_group_ambiguous": "el nombre de grupo %q coincide con varios grupos que solo difieren en mayúsculas; escríbalo exactamente",
   "import.err_line": "Línea %d: %s",
   "import.err_more": "No se muestran más errores. Corrija estos e inténtelo de nuevo.",
   "import.err_no_sso": "No hay ningún proveedor de inicio de sesión único configurado.",

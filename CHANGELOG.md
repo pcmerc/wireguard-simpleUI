@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-11
+
+Fixes for the CSV user import from 0.4.0. No configuration or database changes.
+
+### Security
+- **Import group names**: a name in the `groups` column could match a different group whose name differs only in case (possible on SQLite and PostgreSQL), putting the user in a group the administrator didn't name. An exact name now wins; a name that differs in case must match exactly one group, and is otherwise refused.
+
+### Fixed
+- **Import results**: a row that failed because someone took its username or address during the import was shown as created, with a link to a user that doesn't exist.
+- **Large imports with clients**: the clients are now applied to the interface and firewall once at the end of the import instead of after each client, so large imports finish well within the request timeout. One-time links are emailed after that.
+
 ## [0.4.0] - 2026-12-11
 
 Adds a CSV import for users. No configuration or database changes.

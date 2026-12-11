@@ -238,6 +238,7 @@
   "import.err_email_required": "voor uitnodigingen en gemailde links is een e-mailadres nodig",
   "import.err_empty": "Er zijn geen gebruikers om te importeren.",
   "import.err_group": "onbekende groep %q",
+  "import.err_group_ambiguous": "de groepsnaam %q komt overeen met meerdere groepen die alleen in hoofdletters verschillen; schrijf hem exact",
   "import.err_line": "Regel %d: %s",
   "import.err_more": "Meer fouten worden niet getoond. Los deze op en probeer het opnieuw.",
   "import.err_no_sso": "Er is geen single-sign-on-provider geconfigureerd.",

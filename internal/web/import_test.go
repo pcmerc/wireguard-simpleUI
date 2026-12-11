@@ -3,15 +3,19 @@ package web
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
 // postMultipart sends fields and an optional file as multipart/form-data.
@@ -221,4 +225,85 @@ func TestImportWithSSO(t *testing.T) {
 	if carol.PasswordHash != "" || carol.EmailVerified {
 		t.Errorf("carol: password %t verified %t", carol.PasswordHash != "", carol.EmailVerified)
 	}
+}
+
+// Group names may differ only in case on SQLite and PostgreSQL. The import
+// must not put a user in a group other than the one named.
+func TestImportGroupNamesMatchExactly(t *testing.T) {
+	e := newEnv(t)
+	e.enableMail()
+	upper := e.group("Engineering")
+	lower := e.group("engineering")
+	sup := e.group("Support")
+	admin := e.login("admin")
+	ctx := context.Background()
+
+	r := admin.post("/users/import", url.Values{"access": {"invite"}, "csv": {"username,email,groups\nzed,zed@example.com,engineering|support\nyan,yan@example.com,Engineering\n"}})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("import: %d\n%s", r.StatusCode, r.Body)
+	}
+	for name, want := range map[string][]string{"zed": {lower.ID, sup.ID}, "yan": {upper.ID}} {
+		u, err := e.svc.Store.GetUserByUsername(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := e.svc.Store.UserGroupIDs(ctx, u.ID)
+		if len(got) != len(want) {
+			t.Errorf("%s groups %v, want %v", name, got, want)
+			continue
+		}
+		for _, id := range want {
+			if !slices.Contains(got, id) {
+				t.Errorf("%s groups %v, want %v", name, got, want)
+			}
+		}
+	}
+
+	// A name that matches neither exactly but both ignoring case is refused.
+	before := e.userCount(t)
+	r = admin.post("/users/import", url.Values{"access": {"invite"}, "csv": {"username,email,groups\nxia,xia@example.com,ENGINEERING\n"}})
+	if r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "matches several groups") {
+		t.Fatalf("ambiguous group: %d", r.StatusCode)
+	}
+	if e.userCount(t) != before {
+		t.Fatal("user created with an ambiguous group")
+	}
+}
+
+type countingDevice struct {
+	wg.Device
+	syncs atomic.Int32
+}
+
+func (d *countingDevice) Sync(ctx context.Context, cfg wg.DeviceConfig) error {
+	d.syncs.Add(1)
+	return d.Device.Sync(ctx, cfg)
+}
+
+// An import applies its clients to the interface once, not once per client,
+// and emails links only after the clients are applied.
+func TestImportSyncsOnce(t *testing.T) {
+	e := newEnv(t)
+	rec := e.enableMail()
+	dev := &countingDevice{Device: e.svc.Device}
+	e.svc.Device = dev
+	admin := e.login("admin")
+	var b strings.Builder
+	b.WriteString("username,email\n")
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&b, "u%02d,u%02d@example.com\n", i, i)
+	}
+	dev.syncs.Store(0)
+	r := admin.post("/users/import", url.Values{"access": {"invite"}, "create_client": {"on"}, "client_link": {"on"}, "csv": {b.String()}})
+	if r.StatusCode != http.StatusOK || !strings.Contains(r.Body, "Created 20 of 20 users.") {
+		t.Fatalf("import: %d", r.StatusCode)
+	}
+	if n := dev.syncs.Load(); n != 1 {
+		t.Errorf("device synced %d times, want 1", n)
+	}
+	peers, _ := e.svc.Device.Peers(context.Background())
+	if len(peers) != 20 {
+		t.Errorf("%d peers on the interface, want 20", len(peers))
+	}
+	waitMail(t, rec, 40) // 20 invitations and 20 links
 }

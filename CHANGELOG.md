@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-12
+
+A layout fix for the sign-in pages. No configuration or database changes.
+
 ### Changed
 - **Sign-in page**: the logo, the name and the "Sign in" heading are centered on the login page, and the logo and name on the error page shown to signed-out visitors (invalid links, pages not found).
 

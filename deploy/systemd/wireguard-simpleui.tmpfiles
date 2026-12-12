@@ -1,0 +1,4 @@
+# Creates the iptables lock at boot so wireguard-simpleui.service, which has a
+# private /run, shares it with the other iptables users on the host.
+# Install as /etc/tmpfiles.d/wireguard-simpleui.conf.
+f /run/xtables.lock 0600 root root -

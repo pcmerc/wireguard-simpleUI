@@ -28,6 +28,18 @@ jobs:
         run: go test -race -count=1 ./...
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: systemd unit
+        # Fails if the unit has errors or its sandbox is weakened (exposure
+        # above 3.0). Both checks need the binary at the unit's ExecStart path.
+        run: |
+          go build -o "$RUNNER_TEMP/wireguard-simpleui" ./cmd/wireguard-simpleui
+          sudo install -m 0755 "$RUNNER_TEMP/wireguard-simpleui" /usr/local/bin/wireguard-simpleui
+          # Only complaints about this unit count: the runner's own units
+          # print warnings too.
+          out=$(systemd-analyze verify --man=no deploy/systemd/wireguard-simpleui.service 2>&1 || true)
+          out=$(printf '%s\n' "$out" | grep 'wireguard-simpleui' || true)
+          if [ -n "$out" ]; then printf '%s\n' "$out"; exit 1; fi
+          systemd-analyze security --offline=true --threshold=30 --no-pager deploy/systemd/wireguard-simpleui.service
 
   databases:
     runs-on: ubuntu-latest
@@ -95,3 +107,10 @@ jobs:
           curl -fsS http://127.0.0.1:5000/login | grep -q 'wireguard-simpleUI'
           docker exec wgsui wireguard-simpleui healthcheck
           docker exec wgsui sh -c 'wg --version; iptables --version; nft --version; (awg --version 2>/dev/null || true)'
+      - name: standalone binaries
+        if: matrix.target == 'final'
+        run: |
+          docker buildx build --target binary --platform linux/amd64,linux/arm64 \
+            --build-arg VERSION=ci-${{ github.sha }} --output type=local,dest=dist .
+          file dist/linux_amd64/wireguard-simpleui dist/linux_arm64/wireguard-simpleui
+          dist/linux_amd64/wireguard-simpleui -version

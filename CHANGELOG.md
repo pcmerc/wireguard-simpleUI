@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-12
+
+Standalone Linux binaries for running without Docker. No configuration or database changes.
+
+### Added
+- **Standalone binaries**: each release now attaches `wireguard-simpleui_X.Y.Z_linux_amd64.tar.gz` and `..._linux_arm64.tar.gz`, built with the same pinned Go toolchain as the images, plus `SHA256SUMS`. The archives are reproducible and carry signed build provenance (`gh attestation verify <file> --repo pcmerc/wireguard-simpleUI`).
+- **Hardened systemd unit** (`deploy/systemd/`, also in the archives): runs as root with only `CAP_NET_ADMIN`, `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE`, a read-only filesystem except the data directory, private `/tmp` and `/run` (systemd's and D-Bus's control sockets are out of reach), protected kernel settings and modules, and a system call filter. `systemd-analyze security` rates it 2.1. A tmpfiles snippet creates the iptables lock that the service shares with the host. CI fails if the unit's exposure rises above 3.0.
+
+### Changed
+- README: *Installing without Docker* now covers downloading and verifying a release, installing the unit, enabling IP forwarding and configuring the service. It replaces the earlier minimal unit, which did not set the data directory.
+
 ## [0.4.2] - 2026-12-12
 
 A layout fix for the sign-in pages. No configuration or database changes.

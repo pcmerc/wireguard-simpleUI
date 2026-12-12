@@ -29,14 +29,17 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: systemd unit
-        # Fails if the unit's sandbox is weakened (exposure above 3.0).
+        # Fails if the unit has errors or its sandbox is weakened (exposure
+        # above 3.0). Both checks need the binary at the unit's ExecStart path.
         run: |
-          # Only complaints about this unit count (the runner's own units
-          # produce warnings too), and the binary is not installed here.
+          go build -o "$RUNNER_TEMP/wireguard-simpleui" ./cmd/wireguard-simpleui
+          sudo install -m 0755 "$RUNNER_TEMP/wireguard-simpleui" /usr/local/bin/wireguard-simpleui
+          # Only complaints about this unit count: the runner's own units
+          # print warnings too.
           out=$(systemd-analyze verify --man=no deploy/systemd/wireguard-simpleui.service 2>&1 || true)
-          out=$(printf '%s\n' "$out" | grep 'wireguard-simpleui' | grep -v 'is not executable' || true)
+          out=$(printf '%s\n' "$out" | grep 'wireguard-simpleui' || true)
           if [ -n "$out" ]; then printf '%s\n' "$out"; exit 1; fi
-          systemd-analyze security --offline=true --threshold=3 --no-pager deploy/systemd/wireguard-simpleui.service
+          systemd-analyze security --offline=true --threshold=30 --no-pager deploy/systemd/wireguard-simpleui.service
 
   databases:
     runs-on: ubuntu-latest

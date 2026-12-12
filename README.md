@@ -8,12 +8,12 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.4.2](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.4.2)**, which
-centers the logo and heading on the login page and the logo on the error page.
-Upgrading from 0.1.x?
+**Latest release: [v0.4.3](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.4.3)**, which
+adds [standalone Linux binaries](#installing-without-docker) with a hardened
+systemd unit. Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.4.2`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.4.3`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -117,7 +117,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.4.2` in production so upgrades happen only when
+Pin a release tag such as `0.4.3` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -197,47 +197,102 @@ WGSUI_BUILD_TARGET=amneziawg WGSUI_WG_IMPLEMENTATION=amneziawg docker compose up
 
 ## Installing without Docker
 
-Requirements: Linux, Go 1.27.5+, `iproute2`, `wireguard-tools` (`wg`), and
-`nft` and/or `iptables`/`ip6tables` (`iptables-restore`). `wireguard-go` is used
-automatically when the kernel module is not available.
+Each release has standalone Linux binaries for `amd64` and `arm64`, built with
+the same pinned Go toolchain as the images. An archive holds the static binary,
+a hardened systemd unit, a tmpfiles snippet, the example configuration and the
+docs. The server runs on Linux only; clients on any platform use the official
+WireGuard apps.
+
+Host requirements: `iproute2`, `wireguard-tools` (`wg`) and `nftables` or
+`iptables`. The WireGuard kernel module (built into Linux 5.6 and later) is
+used when present; otherwise `wireguard-go` is started if it is installed.
+For AmneziaWG (experimental), install `awg` and `amneziawg-go` (or its kernel
+module) and set `WGSUI_WG_IMPLEMENTATION=amneziawg`.
+
+**1. Download and verify.** Check the checksum, and the signed build
+provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-make build
-sudo install -m 0755 bin/wireguard-simpleui /usr/local/bin/
-sudo mkdir -p /var/lib/wireguard-simpleui && sudo chmod 700 /var/lib/wireguard-simpleui
-sudo WGSUI_DATA_DIR=/var/lib/wireguard-simpleui WGSUI_ENDPOINT=vpn.example.com \
-     WGSUI_LISTEN=127.0.0.1:5000 wireguard-simpleui
+VERSION=0.4.3
+ARCH=amd64   # or arm64
+BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
+curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
+curl -fsSLO "$BASE/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify "wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz" --repo pcmerc/wireguard-simpleUI
+tar -xzf "wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
+cd "wireguard-simpleui_${VERSION}_linux_${ARCH}"
 ```
 
-A minimal systemd unit:
+**2. Install** the binary, the unit and the tmpfiles snippet (it creates the
+iptables lock that the service shares with the host):
 
-```ini
-[Unit]
-Description=wireguard-simpleUI
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Environment=WGSUI_CONFIG=/etc/wireguard-simpleui/config.yaml
-ExecStart=/usr/local/bin/wireguard-simpleui
-Restart=on-failure
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true
-ReadWritePaths=/var/lib/wireguard-simpleui
-StateDirectory=wireguard-simpleui
-StateDirectoryMode=0700
-
-[Install]
-WantedBy=multi-user.target
+```bash
+sudo install -m 0755 wireguard-simpleui /usr/local/bin/
+sudo install -m 0644 wireguard-simpleui.service /etc/systemd/system/
+sudo install -m 0644 wireguard-simpleui.tmpfiles /etc/tmpfiles.d/wireguard-simpleui.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/wireguard-simpleui.conf
 ```
 
-With only `CAP_NET_ADMIN`/`CAP_NET_RAW` (instead of full root) the WireGuard
-module must already be loaded and IP forwarding enabled via sysctl
-(`net.ipv4.ip_forward=1`, `net.ipv6.conf.all.forwarding=1`).
+**3. Enable IP forwarding.** The service cannot change kernel settings, so set
+them on the host:
+
+```bash
+printf 'net.ipv4.ip_forward = 1\nnet.ipv6.conf.all.forwarding = 1\n' |
+  sudo tee /etc/sysctl.d/99-wireguard-simpleui.conf
+sudo sysctl --system
+```
+
+**4. Configure.** Settings go in `/etc/wireguard-simpleui/env` (mode `0600`),
+with the same `WGSUI_*` variables as [`.env.example`](.env.example):
+
+```bash
+sudo install -d -m 0700 /etc/wireguard-simpleui
+sudo install -m 0600 /dev/null /etc/wireguard-simpleui/env
+sudoedit /etc/wireguard-simpleui/env
+```
+
+```bash
+WGSUI_ENDPOINT=vpn.example.com
+WGSUI_BASE_URL=https://vpn.example.com
+WGSUI_LISTEN=127.0.0.1:5000        # behind a reverse proxy; or use WGSUI_TLS_MODE=acme
+WGSUI_ADMIN_PASSWORD=change-me-to-a-long-password
+```
+
+To use a YAML file instead, put it in `/etc/wireguard-simpleui/config.yaml`
+and add `WGSUI_CONFIG=/etc/wireguard-simpleui/config.yaml` to the env file.
+Data (the database and the secret key) is kept in
+`/var/lib/wireguard-simpleui`; the unit sets this and it overrides `data_dir`.
+
+**5. Start:**
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now wireguard-simpleui
+journalctl -u wireguard-simpleui -f
+```
+
+To upgrade, verify and install the new binary, then
+`sudo systemctl restart wireguard-simpleui`. Stopping or restarting the
+service leaves the firewall rules in place. With the kernel module the
+interface stays up too; with `wireguard-go` it stops with the service and
+clients reconnect when it is back.
+
+**The sandbox.** The service runs as root, because it manages the interface
+and the firewall, but only with `CAP_NET_ADMIN`, `CAP_NET_RAW` and
+`CAP_NET_BIND_SERVICE`. The filesystem is read-only except
+`/var/lib/wireguard-simpleui`; `/home` is hidden; `/tmp` and `/run` are
+private (only the WireGuard sockets, the iptables lock and the resolver
+configuration are shared), so systemd's and D-Bus's control sockets are out
+of reach; kernel settings and modules are off limits; and system calls are
+filtered. `systemd-analyze security wireguard-simpleui` rates it about 2.1
+("OK"). Files the service only reads, such as TLS certificates in
+`/etc/letsencrypt`, work as they are; to keep data elsewhere, override the
+unit with `systemctl edit` rather than editing it.
+
+To build from source instead, run `make build` (Go 1.27.5 or later) and use
+`bin/wireguard-simpleui` with the unit from
+[`deploy/systemd/`](deploy/systemd/).
 
 ## Development
 
@@ -579,7 +634,9 @@ adds a `## [X.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md`. Once CI passes on
 1. tags the tested commit `vX.Y.Z`;
 2. creates the GitHub release from that changelog section;
 3. publishes the `X.Y.Z`, `X.Y` and `latest` images (and their `-amneziawg`
-   variants).
+   variants);
+4. attaches the standalone Linux binaries, `SHA256SUMS` and their signed
+   build provenance to the release.
 
 A version that is already tagged, or older than the latest release, is
 skipped. Images are only published from commits that passed CI on `main`:

@@ -5,6 +5,8 @@
 #   docker build -t wireguard-simpleui .                       # WireGuard
 #   docker build --target amneziawg -t wireguard-simpleui:awg . # + AmneziaWG (experimental)
 #
+# The `binary` target outputs only the static binary attached to releases.
+#
 # Base images are pinned by digest (Dependabot keeps them current), so a
 # rebuild cannot silently pick up a different image.
 
@@ -21,6 +23,12 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} GOARM=${TARGETVARIANT#v} go build -trimpath -buildvcs=false \
       -ldflags="-s -w -X main.version=${VERSION}" \
       -o /out/wireguard-simpleui ./cmd/wireguard-simpleui
+
+# ---- standalone binary for the release archives ----
+# docker buildx build --target binary --platform linux/amd64,linux/arm64 \
+#   --output type=local,dest=dist .
+FROM scratch AS binary
+COPY --from=build /out/wireguard-simpleui /wireguard-simpleui
 
 # ---- runtime base ----
 FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runtime

@@ -3,7 +3,8 @@ name: Release and publish images
 # Releases are driven by CHANGELOG.md. When CI passes on a push to main and
 # the newest version in the changelog ("## [X.Y.Z] - YYYY-MM-DD") has no tag
 # yet, this workflow tags the tested commit vX.Y.Z, creates the GitHub
-# release from that changelog section and publishes the images.
+# release from that changelog section, publishes the images and attaches the
+# standalone Linux binaries.
 #
 # Images go to GitHub Container Registry:
 #   ghcr.io/pcmerc/wireguard-simpleui            (WireGuard)
@@ -12,6 +13,13 @@ name: Release and publish images
 # Image tags: every green push to main publishes `main` and `sha-<short>`; a
 # release also publishes `X.Y.Z`, `X.Y` and `latest`. The AmneziaWG image gets
 # the same tags with an `-amneziawg` suffix.
+#
+# Release assets: wireguard-simpleui_X.Y.Z_linux_{amd64,arm64}.tar.gz (static
+# binary, systemd unit and tmpfiles snippet, example config, docs) and
+# SHA256SUMS, with signed build provenance (verify with
+# `gh attestation verify <file> --repo pcmerc/wireguard-simpleUI`). The
+# binaries are built by the Dockerfile's `binary` target, with the same pinned
+# Go toolchain as the images.
 #
 # Images are only published from commits that passed CI on main: a tag pushed
 # by hand does not trigger this workflow. To retry a failed publish, re-run
@@ -165,3 +173,58 @@ jobs:
           sbom: true
           cache-from: type=gha,scope=${{ matrix.target }}
           cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+
+  binaries:
+    needs: release
+    if: needs.release.outputs.version != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # upload the release assets
+      id-token: write # sign the build provenance
+      attestations: write # store the build provenance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          docker buildx build --target binary \
+            --platform linux/amd64,linux/arm64 \
+            --build-arg "VERSION=$VERSION" \
+            --output type=local,dest=dist .
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Reproducible archives: fixed order, owner and timestamps.
+          mtime=$(git log -1 --format=%ct)
+          mkdir -p out pkg
+          for arch in amd64 arm64; do
+            name="wireguard-simpleui_${VERSION}_linux_${arch}"
+            mkdir "pkg/$name"
+            install -m 0755 "dist/linux_${arch}/wireguard-simpleui" "pkg/$name/"
+            install -m 0644 deploy/systemd/wireguard-simpleui.service deploy/systemd/wireguard-simpleui.tmpfiles \
+              config.example.yaml LICENSE README.md CHANGELOG.md "pkg/$name/"
+            tar --sort=name --mtime="@$mtime" --owner=0 --group=0 --numeric-owner --format=gnu \
+              -C pkg -cf - "$name" | gzip -9n >"out/$name.tar.gz"
+          done
+          file dist/linux_amd64/wireguard-simpleui dist/linux_arm64/wireguard-simpleui
+          (cd out && sha256sum -- *.tar.gz >SHA256SUMS && cat SHA256SUMS)
+
+      - name: Build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*.tar.gz
+
+      - name: Upload to the release
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v$VERSION" out/*.tar.gz out/SHA256SUMS --clobber

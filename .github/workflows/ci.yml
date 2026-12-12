@@ -31,9 +31,10 @@ jobs:
       - name: systemd unit
         # Fails if the unit's sandbox is weakened (exposure above 3.0).
         run: |
-          # The binary is not installed here; any other complaint is an error.
+          # Only complaints about this unit count (the runner's own units
+          # produce warnings too), and the binary is not installed here.
           out=$(systemd-analyze verify --man=no deploy/systemd/wireguard-simpleui.service 2>&1 || true)
-          out=$(printf '%s\n' "$out" | grep -v 'is not executable' || true)
+          out=$(printf '%s\n' "$out" | grep 'wireguard-simpleui' | grep -v 'is not executable' || true)
           if [ -n "$out" ]; then printf '%s\n' "$out"; exit 1; fi
           systemd-analyze security --offline=true --threshold=3 --no-pager deploy/systemd/wireguard-simpleui.service
 

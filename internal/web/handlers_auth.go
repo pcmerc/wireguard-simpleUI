@@ -23,7 +23,7 @@ type loginData struct {
 }
 
 func (s *Server) loginPage(w http.ResponseWriter, r *http.Request, status int, username, errKey string) {
-	p := &Page{Title: "login.title", Data: loginData{
+	p := &Page{Title: "login.title", AuthCentered: true, Data: loginData{
 		Username: username, Next: safeNext(r.FormValue("next")), LocalLogin: s.cfg.Auth.LocalLogin, Providers: s.provList,
 		CanReset: s.resetAvailable(r),
 	}}

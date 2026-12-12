@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 
@@ -85,6 +86,34 @@ func DefaultSettings(cfg *config.Config) Settings {
 		SecurityNotifications: true,
 		ExpiryWarningDays:     3,
 	}
+}
+
+// ipv6Available reports whether the host can use IPv6: the kernel has it (not
+// booted with ipv6.disable=1) and it is not disabled on all interfaces.
+var ipv6Available = func() bool {
+	b, err := os.ReadFile("/proc/sys/net/ipv6/conf/all/disable_ipv6")
+	return err == nil && strings.TrimSpace(string(b)) != "1"
+}
+
+// firstRunSettings returns the settings saved on first start. Without IPv6 on
+// the host the IPv6 server address and DNS server are left out, because the
+// interface cannot come up with them. The clients' ::/0 route is kept, so
+// their IPv6 traffic still goes into the tunnel (where it is dropped) instead
+// of leaking outside it.
+func firstRunSettings(cfg *config.Config, ipv6 bool) Settings {
+	s := DefaultSettings(cfg)
+	if ipv6 {
+		return s
+	}
+	s.Addresses = slices.DeleteFunc(s.Addresses, func(a string) bool {
+		p, err := netip.ParsePrefix(a)
+		return err != nil || !p.Addr().Is4()
+	})
+	s.DNS = slices.DeleteFunc(s.DNS, func(d string) bool {
+		a, err := netip.ParseAddr(d)
+		return err != nil || !a.Is4()
+	})
+	return s
 }
 
 // ServerNetworks parses Addresses.

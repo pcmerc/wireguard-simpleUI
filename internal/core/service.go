@@ -92,7 +92,11 @@ func (svc *Service) Init(ctx context.Context) error {
 	if _, ok, err := svc.Store.GetSetting(ctx, settingsKey); err != nil {
 		return err
 	} else if !ok {
-		s := DefaultSettings(svc.Cfg)
+		ipv6 := svc.Cfg.WireGuard.Implementation == "mock" || ipv6Available()
+		if !ipv6 {
+			svc.Log.Warn("IPv6 is disabled on this host; using IPv4-only server addresses and DNS")
+		}
+		s := firstRunSettings(svc.Cfg, ipv6)
 		if err := s.Validate(); err != nil {
 			return err
 		}

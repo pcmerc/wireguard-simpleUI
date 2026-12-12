@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-12
+
+A first-start fix for hosts with IPv6 turned off. No configuration or database changes.
+
+### Fixed
+- **First start without IPv6**: on a host with IPv6 turned off (`ipv6.disable=1` or `net.ipv6.conf.all.disable_ipv6=1`), the default IPv6 server address kept the WireGuard interface from coming up until the addresses were edited in Settings. The first start now leaves out the IPv6 server address and DNS server there, and logs a warning. Clients keep their `::/0` route, so their IPv6 traffic still goes into the tunnel instead of around it. Saved settings are never changed.
+
 ## [0.4.3] - 2026-12-12
 
 Standalone Linux binaries for running without Docker. No configuration or database changes.

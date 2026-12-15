@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-15
+
+Bulk creation of clients. No configuration or database changes.
+
+### Added
+- **Client import**: administrators can create up to 500 clients at once on *Clients → Import clients*, by uploading or pasting a CSV file with the columns `name` (required), `owner`, `email`, `group`, `notes` and `expires`. A client needs no owner and no account: without one, administrators and the group's operators manage it. Keys are always generated on the server and network settings use the server defaults; key and address columns are refused. Every row is checked before anything is created (unknown owners or groups, names already in use or repeated, invalid addresses, past or malformed dates), and the clients are applied to the interface once. Optionally, each client is emailed a one-time link to its configuration, within the daily limit for emailed links. Importing needs a recent sign-in, and every created client and emailed link is audited.
+- New permission `clients:import`, held only by administrators.
+
+### Changed
+- The user and client imports share their CSV reading, header checks and group matching.
+
 ## [0.4.4] - 2026-12-12
 
 A first-start fix for hosts with IPv6 turned off. No configuration or database changes.

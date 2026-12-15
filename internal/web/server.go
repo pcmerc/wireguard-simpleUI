@@ -234,6 +234,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("GET /clients/new", s.perm(rbac.ClientsCreate, s.handleClientNew))
 	mux.Handle("POST /clients", s.perm(rbac.ClientsCreate, s.handleClientCreate))
 	mux.Handle("POST /clients/bulk", s.perm(rbac.ClientsView, s.handleClientsBulk))
+	mux.Handle("GET /clients/import", s.perm(rbac.ClientsImport, s.handleClientsImport))
+	mux.Handle("POST /clients/import", s.perm(rbac.ClientsImport, s.handleClientsImportPost))
 	mux.Handle("GET /clients/{id}", s.perm(rbac.ClientsView, s.handleClientDetail))
 	mux.Handle("GET /clients/{id}/edit", s.perm(rbac.ClientsEdit, s.handleClientEdit))
 	mux.Handle("POST /clients/{id}", s.perm(rbac.ClientsEdit, s.handleClientUpdate))

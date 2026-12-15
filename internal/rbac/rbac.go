@@ -57,6 +57,7 @@ const (
 	ClientsSecrets Permission = "clients:secrets" // download configs, QR codes, one-time links, rotate keys
 	ClientsState   Permission = "clients:state"   // enable/disable, expiry, group and owner assignment
 	ClientsNetwork Permission = "clients:network" // addresses, AllowedIPs, routed networks, DNS, MTU, firewall filters
+	ClientsImport  Permission = "clients:import"  // create clients in bulk from a CSV file
 	UsersManage    Permission = "users:manage"
 	GroupsManage   Permission = "groups:manage"
 	SettingsManage Permission = "settings:manage"
@@ -65,7 +66,7 @@ const (
 
 var matrix = map[string][]Permission{
 	RoleAdmin: {ClientsView, ClientsCreate, ClientsEdit, ClientsDelete, ClientsSecrets, ClientsState,
-		ClientsNetwork, UsersManage, GroupsManage, SettingsManage, AuditView},
+		ClientsNetwork, ClientsImport, UsersManage, GroupsManage, SettingsManage, AuditView},
 	RoleOperator: {ClientsView, ClientsCreate, ClientsEdit, ClientsDelete, ClientsSecrets, ClientsState, ClientsNetwork},
 	RoleViewer:   {ClientsView},
 	RoleUser:     {ClientsView, ClientsCreate, ClientsEdit, ClientsDelete, ClientsSecrets},

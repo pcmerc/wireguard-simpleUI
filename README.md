@@ -8,12 +8,12 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.4.4](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.4.4)**, which
-lets a first start on a host with IPv6 turned off come up with IPv4-only
-addresses. Upgrading from 0.1.x?
+**Latest release: [v0.5.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.5.0)**, which
+adds a CSV import for clients, so administrators can create many at once.
+Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.4.4`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.5.0`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -44,6 +44,7 @@ may still change.
 **Users and security**
 - Users and groups with RBAC: admin, operator, viewer and self-service user roles; access scoped by group.
 - CSV import of users, with email invitations or single sign-on, and an optional first client per user.
+- CSV import of clients, with or without an owner, and optional emailed one-time links.
 - Local accounts (Argon2id), TOTP two-factor authentication with recovery codes, mandatory 2FA per role.
 - Sign-in with Google, GitHub or any OpenID Connect provider (Authelia, Authentik, Keycloak, …), with allowlists and claim-to-role/group mapping.
 - Audit log of every change.
@@ -117,7 +118,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.4.4` in production so upgrades happen only when
+Pin a release tag such as `0.5.0` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -215,7 +216,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.4.4
+VERSION=0.5.0
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -324,6 +325,7 @@ build, test, lint and the dev server.
 | Enable/disable, expiry, group, owner | ✓ | ✓ (own groups) | – | – |
 | Addresses, AllowedIPs, routes, DNS, **firewall rules** | ✓ | ✓ | – | – |
 | Delete clients | ✓ | ✓ | – | ✓ |
+| Import clients from CSV | ✓ | – | – | – |
 | Users, groups, settings, audit log | ✓ | – | – | – |
 
 - **Groups** scope access. A client belongs to at most one group and may have an
@@ -364,6 +366,44 @@ bob,bob@example.com,,operator,Engineering|Support,
   lists them by line and creates nothing.
 - Importing needs a recent sign-in, like creating a single user, and each
   created user, invitation, client and emailed link is in the audit log.
+
+### Importing clients
+
+Administrators can create many clients at once on **Clients → Import clients**,
+from a CSV file in the same format (up to 500 clients, 256 KiB). Only `name` is
+required:
+
+```csv
+name,owner,email,group,notes,expires
+alice-laptop,alice,alice@example.com,Engineering,,2030-06-30
+lobby-kiosk,,,,Front desk,
+```
+
+- **A client needs no account.** The device only uses its configuration file;
+  nobody signs in to the web UI for it. `owner` is optional: it names an
+  existing user who may also manage the client and download its configuration.
+  Without an owner, administrators (and the group's operators, if `group` is
+  set) manage it.
+- **Columns**: `name` (at most 64 characters, not used by another client, so an
+  import can't run twice by mistake), `owner` (an existing username), `email`,
+  `group` (an existing group, matched as in the user import), `notes` and
+  `expires` (`YYYY-MM-DD` or `YYYY-MM-DD HH:MM` in the browser's time zone; a
+  date alone expires at the start of that day).
+- **Keys and network settings can't be imported.** Each client's key pair is
+  generated on the server and its private key encrypted at rest, as for a client
+  created on the form. Addresses come from the pool, and allowed IPs, DNS, MTU
+  and keepalive use the server defaults. Columns such as `private_key` or
+  `addresses` are refused.
+- **One-time links**: optionally email each client a one-time link to its
+  configuration, at the row's `email` (then required on every row). Links count
+  toward the daily limit for emailed client links; the configuration itself is
+  never emailed. Otherwise hand out configurations from each client's page.
+- **All or nothing**: every row is checked first. If any row has a problem, the
+  page lists them by line and creates nothing. A row can still fail later, for
+  example when the address pool runs out; the results say which. The clients
+  are applied to the interface and firewall once, after they are all created.
+- Importing needs a recent sign-in, and each created client and emailed link is
+  in the audit log.
 
 ## Configuration
 

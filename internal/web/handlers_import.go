@@ -122,23 +122,8 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 		errs = append(errs, "user.err_mail_unavailable")
 	}
 
-	data := []byte(f.CSV)
-	if file, hdr, err := r.FormFile("file"); err == nil {
-		defer file.Close()
-		if hdr.Size > importMaxBytes {
-			errs = append(errs, tr("import.err_too_large", importMaxBytes>>10))
-		} else if b, err := io.ReadAll(io.LimitReader(file, importMaxBytes+1)); err != nil || len(b) > importMaxBytes {
-			errs = append(errs, tr("import.err_too_large", importMaxBytes>>10))
-		} else if len(bytes.TrimSpace(b)) > 0 {
-			data = b
-			f.CSV = ""
-		}
-	} else if !errors.Is(err, http.ErrMissingFile) && !errors.Is(err, http.ErrNotMultipart) {
-		errs = append(errs, "import.err_read")
-	}
-	if len(data) > importMaxBytes {
-		errs = append(errs, tr("import.err_too_large", importMaxBytes>>10))
-	}
+	data, readErrs := importData(r, &f.CSV, tr)
+	errs = append(errs, readErrs...)
 
 	var rows []*importRow
 	if len(errs) == 0 {
@@ -237,45 +222,9 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 // one per problem, and creates nothing.
 func (s *Server) parseImport(r *http.Request, data []byte, f *importForm, tr func(string, ...any) string) ([]*importRow, []string) {
 	ctx := r.Context()
-	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")) // UTF-8 BOM from spreadsheets
-	if len(bytes.TrimSpace(data)) == 0 {
-		return nil, []string{"import.err_empty"}
-	}
-	cr := csv.NewReader(bytes.NewReader(data))
-	cr.TrimLeadingSpace = true
-	// Spreadsheets in many locales export with semicolons.
-	if first, _, _ := bytes.Cut(data, []byte("\n")); !bytes.Contains(first, []byte(",")) && bytes.Contains(first, []byte(";")) {
-		cr.Comma = ';'
-	}
-
-	header, err := cr.Read()
-	if err != nil {
-		return nil, []string{tr("import.err_csv", err.Error())}
-	}
-	col := map[string]int{}
-	var errs []string
-	for i, h := range header {
-		h = strings.ToLower(strings.TrimSpace(h))
-		if !slices.Contains(importColumns, h) {
-			errs = append(errs, tr("import.err_column", h))
-			continue
-		}
-		if _, dup := col[h]; dup {
-			errs = append(errs, tr("import.err_column_dup", h))
-		}
-		col[h] = i
-	}
-	if _, ok := col["username"]; !ok {
-		errs = append(errs, "import.err_no_username")
-	}
+	cr, get, errs := openImport(data, importColumns, "username", "import.err_no_username", "import.err_empty", tr)
 	if len(errs) > 0 {
 		return nil, errs
-	}
-	get := func(rec []string, name string) string {
-		if i, ok := col[name]; ok && i < len(rec) {
-			return strings.TrimSpace(rec[i])
-		}
-		return ""
 	}
 
 	groups, err := s.svc.Store.ListGroups(ctx)
@@ -357,21 +306,7 @@ func (s *Server) parseImport(r *http.Request, data []byte, f *importForm, tr fun
 			if name = strings.TrimSpace(name); name == "" {
 				continue
 			}
-			// An exact name wins. Otherwise the name may differ only in
-			// case, but must then match exactly one group: SQLite and
-			// PostgreSQL allow names that differ only in case.
-			i := slices.IndexFunc(groups, func(g *store.Group) bool { return g.Name == name })
-			if i < 0 {
-				for j, g := range groups {
-					if strings.EqualFold(g.Name, name) {
-						if i >= 0 {
-							i = -2
-							break
-						}
-						i = j
-					}
-				}
-			}
+			i := matchGroup(groups, name)
 			if i == -2 {
 				bad("import.err_group_ambiguous", name)
 				continue
@@ -408,4 +343,94 @@ func (s *Server) parseImport(r *http.Request, data []byte, f *importForm, tr fun
 		errs = append(errs[:50], "import.err_more")
 	}
 	return rows, errs
+}
+
+// importData returns the uploaded file or, without one, the pasted text.
+// An uploaded file replaces the pasted text, which is then cleared.
+func importData(r *http.Request, pasted *string, tr func(string, ...any) string) ([]byte, []string) {
+	data := []byte(*pasted)
+	var errs []string
+	if file, hdr, err := r.FormFile("file"); err == nil {
+		defer file.Close()
+		if hdr.Size > importMaxBytes {
+			errs = append(errs, tr("import.err_too_large", importMaxBytes>>10))
+		} else if b, err := io.ReadAll(io.LimitReader(file, importMaxBytes+1)); err != nil || len(b) > importMaxBytes {
+			errs = append(errs, tr("import.err_too_large", importMaxBytes>>10))
+		} else if len(bytes.TrimSpace(b)) > 0 {
+			data = b
+			*pasted = ""
+		}
+	} else if !errors.Is(err, http.ErrMissingFile) && !errors.Is(err, http.ErrNotMultipart) {
+		errs = append(errs, "import.err_read")
+	}
+	if len(data) > importMaxBytes {
+		errs = append(errs, tr("import.err_too_large", importMaxBytes>>10))
+	}
+	return data, errs
+}
+
+// openImport strips a byte order mark, picks the separator and checks the
+// header row against columns. get returns a row's trimmed value of a column,
+// or "" when the file has no such column.
+func openImport(data []byte, columns []string, required, missingKey, emptyKey string, tr func(string, ...any) string) (cr *csv.Reader, get func(rec []string, name string) string, errs []string) {
+	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")) // UTF-8 BOM from spreadsheets
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, nil, []string{emptyKey}
+	}
+	cr = csv.NewReader(bytes.NewReader(data))
+	cr.TrimLeadingSpace = true
+	// Spreadsheets in many locales export with semicolons.
+	if first, _, _ := bytes.Cut(data, []byte("\n")); !bytes.Contains(first, []byte(",")) && bytes.Contains(first, []byte(";")) {
+		cr.Comma = ';'
+	}
+
+	header, err := cr.Read()
+	if err != nil {
+		return nil, nil, []string{tr("import.err_csv", err.Error())}
+	}
+	col := map[string]int{}
+	for i, h := range header {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if !slices.Contains(columns, h) {
+			errs = append(errs, tr("import.err_column", h))
+			continue
+		}
+		if _, dup := col[h]; dup {
+			errs = append(errs, tr("import.err_column_dup", h))
+		}
+		col[h] = i
+	}
+	if _, ok := col[required]; !ok {
+		errs = append(errs, missingKey)
+	}
+	if len(errs) > 0 {
+		return nil, nil, errs
+	}
+	get = func(rec []string, name string) string {
+		if i, ok := col[name]; ok && i < len(rec) {
+			return strings.TrimSpace(rec[i])
+		}
+		return ""
+	}
+	return cr, get, nil
+}
+
+// matchGroup returns the index of the group called name, -1 if there is
+// none and -2 if the name is ambiguous. An exact name wins. Otherwise the
+// name may differ only in case, but must then match exactly one group:
+// SQLite and PostgreSQL allow names that differ only in case.
+func matchGroup(groups []*store.Group, name string) int {
+	if i := slices.IndexFunc(groups, func(g *store.Group) bool { return g.Name == name }); i >= 0 {
+		return i
+	}
+	i := -1
+	for j, g := range groups {
+		if strings.EqualFold(g.Name, name) {
+			if i >= 0 {
+				return -2
+			}
+			i = j
+		}
+	}
+	return i
 }

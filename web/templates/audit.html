@@ -9,17 +9,17 @@
 </div>
 <div class="card card-flush">
 <div class="table-wrap">
-<table class="table">
-  <thead><tr><th>{{.T "audit.time"}}</th><th>{{.T "audit.actor"}}</th><th>{{.T "audit.action"}}</th><th>{{.T "audit.target"}}</th><th class="hide-md">{{.T "audit.details"}}</th><th class="hide-sm">IP</th></tr></thead>
+<table class="table audit-table">
+  <thead><tr><th>{{.T "audit.time"}}</th><th>{{.T "audit.actor"}}</th><th>{{.T "audit.action"}}</th><th>{{.T "audit.target"}}</th><th>{{.T "audit.details"}}</th><th>IP</th></tr></thead>
   <tbody>
   {{range index .Data "Entries"}}
   <tr>
-    <td class="nowrap"><time datetime="{{$.ISO .Time.Unix}}" data-local>{{$.When .Time.Unix}}</time></td>
-    <td>{{.Actor}}</td>
-    <td><code class="action-{{.Action}}">{{.Action}}</code></td>
-    <td>{{.Target}}</td>
-    <td class="hide-md small muted">{{.Details}}</td>
-    <td class="hide-sm"><code class="muted">{{.IP}}</code></td>
+    <td class="a-time"><time datetime="{{$.ISO .Time.Unix}}" data-local>{{$.When .Time.Unix}}</time></td>
+    <td class="a-actor" data-label="{{$.T "audit.actor"}}">{{.Actor}}</td>
+    <td class="a-action"><code class="action-{{.Action}}">{{.Action}}</code></td>
+    <td class="a-target" data-label="{{$.T "audit.target"}}">{{.Target}}</td>
+    <td class="a-details small muted" data-label="{{$.T "audit.details"}}">{{.Details}}</td>
+    <td class="a-ip" data-label="IP">{{with .IP}}<code class="muted">{{.}}</code>{{end}}</td>
   </tr>
   {{else}}
   <tr><td colspan="6" class="empty-small">{{.T "audit.empty"}}</td></tr>

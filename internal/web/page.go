@@ -25,6 +25,9 @@ type Page struct {
 	Partial   string // render only this template (htmx)
 	// AuthCentered centers the brand and heading on the sign-in card.
 	AuthCentered bool
+	// Wide lets the page use the full window width instead of the usual
+	// content width, for wide tables such as the audit log.
+	Wide bool
 
 	s   *Server
 	r   *http.Request

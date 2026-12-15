@@ -57,7 +57,7 @@
       <button type="button" class="icon-btn menu-btn" data-sidebar-toggle aria-label="{{.T "nav.menu"}}"><span class="ico ico-menu"></span></button>
       <h1>{{.T .Title}}</h1>
     </header>
-    <main class="content">
+    <main class="content{{if .Wide}} content-wide{{end}}">
       {{template "flash" .}}
       {{template "content" .}}
     </main>

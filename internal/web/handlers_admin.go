@@ -863,7 +863,7 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pages := max(1, (total+per-1)/per)
-	s.render(w, r, http.StatusOK, "audit", &Page{Title: "audit.title", Active: "audit", Data: map[string]any{
+	s.render(w, r, http.StatusOK, "audit", &Page{Title: "audit.title", Active: "audit", Wide: true, Data: map[string]any{
 		"Entries": entries, "Q": q, "Page": page, "Pages": pages, "Total": total,
 	}})
 }

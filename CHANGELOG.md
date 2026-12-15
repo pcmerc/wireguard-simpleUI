@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-15
+
+A layout fix for the audit log. No configuration or database changes.
+
+### Fixed
+- **Audit log readability**: the Action and IP columns were squeezed to about one character wide, so actions and addresses wrapped letter by letter. Times, actions and addresses now stay on one line, and only the target and details wrap.
+
+### Changed
+- The audit log uses the full window width. On screens narrower than 1100px each entry is shown as a stacked block (action and time, then actor, target, details and IP) instead of hiding the details and IP columns.
+
 ## [0.5.0] - 2026-12-15
 
 Bulk creation of clients. No configuration or database changes.

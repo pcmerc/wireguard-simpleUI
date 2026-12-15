@@ -1,0 +1,65 @@
+{{define "content"}}
+{{$f := .Data}}
+{{if $f.Results}}
+<div class="alert alert-success" role="status">{{.T "clientimport.done" $f.Created (len $f.Results)}}</div>
+<div class="card card-flush">
+<div class="table-wrap">
+<table class="table">
+  <thead><tr><th>{{.T "import.line"}}</th><th>{{.T "client.name"}}</th><th class="hide-sm">{{.T "client.owner"}}</th><th class="hide-sm">{{.T "client.group"}}</th><th>{{.T "import.result"}}</th></tr></thead>
+  <tbody>
+  {{range $f.Results}}
+  <tr>
+    <td>{{.Line}}</td>
+    <td>{{if .ClientID}}<a href="/clients/{{.ClientID}}"><b>{{.In.Name}}</b></a>{{else}}<b>{{.In.Name}}</b>{{end}}{{if .In.Email}}<small class="muted"> {{.In.Email}}</small>{{end}}</td>
+    <td class="hide-sm">{{if .OwnerName}}{{.OwnerName}}{{else}}<span class="muted">—</span>{{end}}</td>
+    <td class="hide-sm">{{if .GroupName}}<span class="tag">{{.GroupName}}</span>{{else}}<span class="muted">—</span>{{end}}</td>
+    <td>
+      {{if .ClientID}}<span class="badge badge-ok">{{$.T "import.created"}}</span>{{end}}
+      {{if .LinkEmailed}}<span class="badge badge-ok">{{$.T "import.link_emailed"}}</span>{{end}}
+      {{range .Notes}}<div class="hint">{{.}}</div>{{end}}
+    </td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+</div>
+</div>
+<div class="form-actions">
+  <a class="btn" href="/clients/import">{{.T "import.again"}}</a>
+  <a class="btn btn-primary" href="/clients">{{.T "clientimport.to_clients"}}</a>
+</div>
+{{else}}
+<form method="post" action="/clients/import" enctype="multipart/form-data" class="form form-wide" autocomplete="off">
+  {{template "csrf" .}}
+  <input type="hidden" name="tz_offset" value="0" data-tz-offset>
+  <section class="card">
+    <h2>{{.T "import.file"}}</h2>
+    <p class="hint">{{.T "clientimport.intro" $f.MaxRows}}</p>
+    <pre class="code">{{range $i, $c := $f.Columns}}{{if $i}},{{end}}{{$c}}{{end}}
+alice-laptop,alice,alice@example.com,Engineering,,2030-06-30
+lobby-kiosk,,,,Front desk,</pre>
+    <ul class="hint">
+      <li>{{.T "clientimport.col_name"}}</li>
+      <li>{{.T "clientimport.col_owner"}}</li>
+      <li>{{.T "clientimport.col_email"}}</li>
+      <li>{{.T "clientimport.col_group"}}</li>
+      <li>{{.T "clientimport.col_expires"}}</li>
+    </ul>
+    <p class="hint">{{.T "clientimport.keys"}}</p>
+    <label class="field"><span>{{.T "import.upload"}}</span><input type="file" name="file" accept=".csv,text/csv,text/plain"></label>
+    <label class="field"><span>{{.T "import.paste"}}</span><textarea name="csv" rows="8" class="mono" spellcheck="false">{{$f.CSV}}</textarea><small>{{.T "import.paste_hint"}}</small></label>
+  </section>
+
+  <section class="card">
+    <h2>{{.T "clientimport.links"}}</h2>
+    <label class="check"><input type="checkbox" name="client_link" {{if $f.Link}}checked{{end}} {{if not $f.MailReady}}disabled{{end}}> {{.T "clientimport.link"}}</label>
+    <p class="hint">{{if $f.MailReady}}{{.T "import.client_link_hint"}}{{else}}{{.T "clientimport.link_unavailable"}}{{end}}</p>
+  </section>
+
+  <div class="form-actions">
+    <a class="btn" href="/clients">{{.T "action.cancel"}}</a>
+    <button type="submit" class="btn btn-primary">{{.T "clientimport.submit"}}</button>
+  </div>
+</form>
+{{end}}
+{{end}}

@@ -1,0 +1,281 @@
+package web
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+)
+
+// clientImportColumns are the CSV columns of a client import, in the order
+// of the template. Keys are always generated on the server and network
+// settings come from the server defaults.
+var clientImportColumns = []string{"name", "owner", "email", "group", "notes", "expires"}
+
+type clientImportForm struct {
+	MailReady bool
+	Link      bool
+	CSV       string
+	Columns   []string
+	MaxRows   int
+	Results   []*clientImportRow
+	Created   int
+}
+
+type clientImportRow struct {
+	Line        int
+	In          core.ClientInput
+	OwnerName   string
+	GroupName   string
+	ClientID    string
+	LinkEmailed bool
+	Notes       []string // translated warnings
+}
+
+func (s *Server) clientImportPage(w http.ResponseWriter, r *http.Request, status int, f *clientImportForm, errs []string) {
+	f.MailReady = s.svc.MailReady(r.Context())
+	f.Columns = clientImportColumns
+	f.MaxRows = importMaxRows
+	s.render(w, r, status, "clients_import", &Page{Title: "clientimport.title", Active: "clients", Data: f, Errors: errs})
+}
+
+func (s *Server) handleClientsImport(w http.ResponseWriter, r *http.Request) {
+	// Ask for a recent sign-in before the form is filled in, not after.
+	if !s.requireRecentAuth(w, r, "/clients/import") {
+		return
+	}
+	s.clientImportPage(w, r, http.StatusOK, &clientImportForm{}, nil)
+}
+
+func (s *Server) handleClientsImportPost(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rc := getRC(r)
+	lang := s.i18n.Resolve(rc.user.Language, r)
+	tr := func(key string, args ...any) string { return s.i18n.T(lang, key, args...) }
+
+	// Every imported client is a new way into the network.
+	if !s.requireRecentAuth(w, r, "/clients/import") {
+		return
+	}
+	f := &clientImportForm{
+		Link: r.PostFormValue("client_link") == "on",
+		CSV:  r.PostFormValue("csv"),
+	}
+	var errs []string
+	if f.Link && !s.svc.MailReady(ctx) {
+		errs = append(errs, "user.err_mail_unavailable")
+	}
+	data, readErrs := importData(r, &f.CSV, tr)
+	errs = append(errs, readErrs...)
+
+	var rows []*clientImportRow
+	if len(errs) == 0 {
+		off, _ := strconv.Atoi(r.PostFormValue("tz_offset"))
+		if off < -840 || off > 840 {
+			off = 0
+		}
+		rows, errs = s.parseClientImport(r, data, f.Link, time.Duration(off)*time.Minute, tr)
+	}
+	if len(errs) > 0 {
+		s.clientImportPage(w, r, http.StatusUnprocessableEntity, f, errs)
+		return
+	}
+
+	// Every row is valid: create the clients. A row can still fail, for
+	// example when the address pool runs out.
+	//
+	// The clients are applied to the interface and firewall once, after the
+	// loop (and before their links are emailed), not once per client.
+	var created []*store.Client
+	var links []*clientImportRow
+	for _, row := range rows {
+		c, err := s.svc.CreateClientNoSync(ctx, row.In, rc.user.ID)
+		var ve *core.ValidationError
+		if errors.As(err, &ve) {
+			row.Notes = append(row.Notes, tr("import.note_client_failed", strings.Join(ve.Errs, "; ")))
+			continue
+		} else if err != nil {
+			s.log.Error("import: creating client failed", "line", row.Line, "err", err)
+			row.Notes = append(row.Notes, tr("import.note_client_failed", "internal error"))
+			continue
+		}
+		row.ClientID = c.ID
+		created = append(created, c)
+		f.Created++
+		s.audit(r, "client.created", c.Name, fmt.Sprintf("id=%s managed_key=%t psk=%t import owner=%s group=%s", c.ID, c.Managed(), c.HasPSK(), row.OwnerName, row.GroupName))
+		if f.Link {
+			links = append(links, row)
+		}
+	}
+	if len(created) > 0 {
+		if err := s.svc.Sync(ctx); err != nil {
+			s.log.Error("import: applying clients failed", "err", err)
+		}
+	}
+	byID := map[string]*store.Client{}
+	for _, c := range created {
+		byID[c.ID] = c
+	}
+	for _, row := range links {
+		c := byID[row.ClientID]
+		// The same daily cap as links emailed one by one protects the
+		// mail server's reputation.
+		if !s.linkGlobal.Allow("all") {
+			row.Notes = append(row.Notes, tr("import.note_link_limit"))
+			continue
+		}
+		exp, err := s.svc.SendClientLink(ctx, c, rc.user, lang)
+		if err != nil {
+			s.log.Warn("import: client link not sent", "client", c.ID, "err", err)
+			row.Notes = append(row.Notes, tr("import.note_link_failed"))
+			continue
+		}
+		row.LinkEmailed = true
+		s.audit(r, "client.link_emailed", c.Name, "to "+c.Email+"; expires "+exp.UTC().Format(time.RFC3339))
+	}
+	s.audit(r, "clients.imported", fmt.Sprintf("%d clients", f.Created), fmt.Sprintf("rows=%d links=%t", len(rows), f.Link))
+	f.Results = rows
+	f.CSV = ""
+	s.clientImportPage(w, r, http.StatusOK, f, nil)
+}
+
+// parseClientImport reads and validates every row. It returns translated
+// errors, one per problem, and creates nothing. tz is the offset of the
+// administrator's browser from UTC, as in Date#getTimezoneOffset.
+func (s *Server) parseClientImport(r *http.Request, data []byte, link bool, tz time.Duration, tr func(string, ...any) string) ([]*clientImportRow, []string) {
+	ctx := r.Context()
+	cr, get, errs := openImport(data, clientImportColumns, "name", "clientimport.err_no_name", "clientimport.err_empty", tr)
+	if len(errs) > 0 {
+		return nil, errs
+	}
+	groups, err := s.svc.Store.ListGroups(ctx)
+	if err != nil {
+		return nil, []string{"error.internal"}
+	}
+	existing, err := s.svc.Store.ListClients(ctx, store.ClientScope{All: true})
+	if err != nil {
+		return nil, []string{"error.internal"}
+	}
+	// Client names need not be unique, but a name that is already taken
+	// most likely means the file was imported before.
+	names := map[string]int{}
+	for _, c := range existing {
+		names[strings.ToLower(c.Name)] = 0
+	}
+	owners := map[string]*store.User{}
+	now := time.Now()
+
+	var rows []*clientImportRow
+	for {
+		rec, err := cr.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			errs = append(errs, tr("import.err_csv", err.Error()))
+			if len(errs) > 50 {
+				break
+			}
+			continue
+		}
+		line, _ := cr.FieldPos(0)
+		if strings.TrimSpace(strings.Join(rec, "")) == "" {
+			continue
+		}
+		if len(rows) == importMaxRows {
+			errs = append(errs, tr("clientimport.err_too_many", importMaxRows))
+			break
+		}
+		row := &clientImportRow{Line: line, In: core.ClientInput{Enabled: true, Keepalive: -1}}
+		bad := func(key string, args ...any) {
+			errs = append(errs, tr("import.err_line", line, tr(key, args...)))
+		}
+		in := &row.In
+
+		var ok bool
+		if in.Name, ok = core.CleanText(get(rec, "name"), 64); !ok || in.Name == "" {
+			bad("import.err_client")
+		} else if prev, dup := names[strings.ToLower(in.Name)]; dup && prev > 0 {
+			bad("clientimport.err_name_dup", prev)
+		} else if dup {
+			bad("clientimport.err_name_taken", in.Name)
+		} else {
+			names[strings.ToLower(in.Name)] = line
+		}
+
+		if name := core.NormalizeUsername(get(rec, "owner")); name != "" {
+			u, seen := owners[name]
+			if !seen {
+				if u, err = s.svc.Store.GetUserByUsername(ctx, name); err != nil {
+					u = nil
+				}
+				owners[name] = u
+			}
+			if u == nil {
+				bad("clientimport.err_owner", name)
+			} else {
+				in.OwnerID, row.OwnerName = u.ID, u.Username
+			}
+		}
+
+		in.Email = strings.ToLower(get(rec, "email"))
+		switch {
+		case in.Email == "":
+			if link {
+				bad("clientimport.err_email_required")
+			}
+		case !core.ValidEmail(in.Email):
+			bad("import.err_email")
+		}
+
+		if name := get(rec, "group"); name != "" {
+			switch i := matchGroup(groups, name); i {
+			case -2:
+				bad("import.err_group_ambiguous", name)
+			case -1:
+				bad("import.err_group", name)
+			default:
+				in.GroupID, row.GroupName = groups[i].ID, groups[i].Name
+			}
+		}
+
+		if in.Notes, ok = core.CleanMultiline(get(rec, "notes"), 1000); !ok {
+			bad("clientimport.err_notes")
+		}
+
+		if v := get(rec, "expires"); v != "" {
+			t, err := time.Parse("2006-01-02 15:04", v)
+			if err != nil {
+				t, err = time.Parse("2006-01-02", v)
+			}
+			// The date is in the administrator's time zone, as on the
+			// client form.
+			t = t.Add(tz)
+			if err != nil {
+				bad("clientimport.err_expires", v)
+			} else if !t.After(now) {
+				bad("clientimport.err_expires_past", v)
+			} else {
+				in.ExpiresAt = t.Unix()
+			}
+		}
+
+		rows = append(rows, row)
+		if len(errs) > 50 {
+			break
+		}
+	}
+	if len(errs) == 0 && len(rows) == 0 {
+		errs = append(errs, "clientimport.err_empty")
+	}
+	if len(errs) > 50 {
+		errs = append(errs[:50], "import.err_more")
+	}
+	return rows, errs
+}

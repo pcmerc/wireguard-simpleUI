@@ -22,6 +22,7 @@
     <input type="hidden" name="sort" value="{{$l.Sort}}"><input type="hidden" name="dir" value="{{$l.Dir}}">
     <noscript><button type="submit" class="btn">{{.T "action.filter"}}</button></noscript>
   </form>
+  {{if .Can "clients:import"}}<a class="btn" href="/clients/import">{{.T "clientimport.title"}}</a>{{end}}
   {{if .Can "clients:create"}}<a class="btn btn-primary" href="/clients/new"><span class="ico ico-plus"></span>{{.T "client.new"}}</a>{{end}}
 </div>
 {{template "client_table" .}}

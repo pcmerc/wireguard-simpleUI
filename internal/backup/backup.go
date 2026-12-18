@@ -266,34 +266,22 @@ func Decrypt(r io.Reader, passphrase string) (*Contents, error) {
 	return &c, nil
 }
 
-// ReadPassphraseFile reads a passphrase from a file: the first line, without
-// its line ending. path "-" reads standard input.
-func ReadPassphraseFile(path string) (string, error) {
-	var r io.Reader
-	if path == "-" {
-		r = os.Stdin
-	} else {
-		f, err := os.Open(path)
-		if err != nil {
-			return "", err
-		}
-		defer f.Close()
-		r = f
-	}
-	b, err := io.ReadAll(io.LimitReader(r, 4*MaxPassphrase+2))
-	if err != nil {
-		return "", err
-	}
-	s, _, _ := strings.Cut(string(b), "\n")
-	return strings.TrimSuffix(s, "\r"), nil
-}
-
 // fileRe matches the names of scheduled and downloaded backups.
 var fileRe = regexp.MustCompile(`^wireguard-simpleui-backup-\d{8}-\d{6}\.wgsbk$`)
 
 // FileName returns the name for a backup made at t.
 func FileName(t time.Time) string {
 	return "wireguard-simpleui-backup-" + t.UTC().Format("20060102-150405") + Ext
+}
+
+// FileTime returns the time in the name of a backup made by FileName.
+func FileTime(name string) (time.Time, bool) {
+	if !fileRe.MatchString(name) {
+		return time.Time{}, false
+	}
+	ts := strings.TrimSuffix(strings.TrimPrefix(name, "wireguard-simpleui-backup-"), Ext)
+	t, err := time.Parse("20060102-150405", ts)
+	return t, err == nil
 }
 
 // WriteFile writes an encrypted backup to path, which must not exist yet.
@@ -329,7 +317,7 @@ func ReadFile(path, passphrase string) (*Contents, error) {
 	return Decrypt(f, passphrase)
 }
 
-// List returns the backups in dir made by WriteScheduled, newest first.
+// List returns the backups in dir named by FileName, newest first.
 func List(dir string) ([]os.FileInfo, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {

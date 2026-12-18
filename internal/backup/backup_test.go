@@ -269,31 +269,6 @@ func TestPassphraseRules(t *testing.T) {
 	}
 }
 
-func TestReadPassphraseFile(t *testing.T) {
-	dir := t.TempDir()
-	for content, want := range map[string]string{
-		"secret phrase 1\n":         "secret phrase 1",
-		"secret phrase 1\r\n":       "secret phrase 1",
-		"  spaced  \n":              "  spaced  ",
-		"first line\nsecond line\n": "first line",
-		"no newline":                "no newline",
-		strings.Repeat("x", 10000):  strings.Repeat("x", 4*MaxPassphrase+2),
-		"\n":                        "",
-	} {
-		p := filepath.Join(dir, "pass")
-		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		got, err := ReadPassphraseFile(p)
-		if err != nil || got != want {
-			t.Errorf("%q: got %q, %v", content, got, err)
-		}
-	}
-	if _, err := ReadPassphraseFile(filepath.Join(dir, "missing")); err == nil {
-		t.Error("missing file accepted")
-	}
-}
-
 func TestWriteFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, FileName(time.Now()))
@@ -374,5 +349,13 @@ func TestFileName(t *testing.T) {
 	got := FileName(time.Date(2026, 12, 18, 9, 4, 5, 0, loc))
 	if got != "wireguard-simpleui-backup-20261218-040405.wgsbk" || !fileRe.MatchString(got) {
 		t.Fatal(got)
+	}
+	if ts, ok := FileTime(got); !ok || !ts.Equal(time.Date(2026, 12, 18, 4, 4, 5, 0, time.UTC)) {
+		t.Fatalf("FileTime: %v %v", ts, ok)
+	}
+	for _, bad := range []string{"wireguard-simpleui-backup-20261318-040405.wgsbk", "x" + got, got + ".tmp"} {
+		if _, ok := FileTime(bad); ok {
+			t.Errorf("FileTime(%q) ok", bad)
+		}
 	}
 }

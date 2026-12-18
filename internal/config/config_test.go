@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadYAMLAndEnv(t *testing.T) {
@@ -87,5 +88,74 @@ func TestExampleConfig(t *testing.T) {
 	}
 	if len(c.Auth.Providers) != 4 || c.Auth.Providers[2].RoleMappings[0].Value != "admin" {
 		t.Fatalf("providers: %+v", c.Auth.Providers)
+	}
+}
+
+func TestBackupConfig(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WGSUI_DATA_DIR", dir)
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Backup.Passphrase != "" || c.Backup.Keep != 7 || c.Backup.Interval != 24*time.Hour || c.Backup.Dir != filepath.Join(dir, "backups") {
+		t.Fatalf("defaults: %+v", c.Backup)
+	}
+
+	// The passphrase file keeps spaces and drops only the line break.
+	p := filepath.Join(dir, "pass")
+	os.WriteFile(p, []byte("  twelve chars ok \r\nsecond line\n"), 0o600)
+	t.Setenv("WGSUI_BACKUP_PASSPHRASE_FILE", p)
+	t.Setenv("WGSUI_BACKUP_KEEP", "3")
+	t.Setenv("WGSUI_BACKUP_DIR", "/srv/backups")
+	c, err = Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Backup.Passphrase != "  twelve chars ok " || c.Backup.Keep != 3 || c.Backup.Dir != "/srv/backups" {
+		t.Fatalf("from env: %+v", c.Backup)
+	}
+
+	for i, mut := range []func(*Config){
+		func(c *Config) { c.Backup.Passphrase = "too short" },
+		func(c *Config) { c.Backup.Passphrase = strings.Repeat("a", MaxBackupPassphrase+1) },
+		func(c *Config) { c.Backup.Passphrase = "valid length \xff" },
+		func(c *Config) { c.Backup.Keep = 0 },
+		func(c *Config) { c.Backup.Interval = time.Minute },
+	} {
+		c := Default()
+		mut(c)
+		if c.Validate() == nil {
+			t.Errorf("case %d accepted", i)
+		}
+	}
+	c = Default()
+	c.Backup.Passphrase = strings.Repeat("ü", MinBackupPassphrase) // characters, not bytes
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadFirstLine(t *testing.T) {
+	dir := t.TempDir()
+	for content, want := range map[string]string{
+		"secret phrase 1\n":         "secret phrase 1",
+		"secret phrase 1\r\n":       "secret phrase 1",
+		"  spaced  \n":              "  spaced  ",
+		"first line\nsecond line\n": "first line",
+		"no newline":                "no newline",
+		"\n":                        "",
+	} {
+		p := filepath.Join(dir, "pass")
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadFirstLine(p)
+		if err != nil || got != want {
+			t.Errorf("%q: got %q, %v", content, got, err)
+		}
+	}
+	if _, err := ReadFirstLine(filepath.Join(dir, "missing")); err == nil {
+		t.Error("missing file accepted")
 	}
 }

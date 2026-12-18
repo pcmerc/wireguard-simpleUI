@@ -41,6 +41,41 @@ type Store struct {
 
 // Open connects to the database and runs pending migrations.
 func Open(ctx context.Context, driver, dsn, dataDir string) (*Store, error) {
+	return open(ctx, driver, dsn, dataDir, true)
+}
+
+// ErrNoDatabase is returned by OpenExisting when there is no database yet.
+var ErrNoDatabase = errors.New("store: no database found")
+
+// OpenExisting connects to a database that already has the current schema,
+// without creating or changing anything: for reading it next to a running
+// server, which may be an older version.
+func OpenExisting(ctx context.Context, driver, dsn, dataDir string) (*Store, error) {
+	if (driver == "sqlite" || driver == "") && dsn == "" {
+		if _, err := os.Stat(filepath.Join(dataDir, "wireguard-simpleui.db")); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, ErrNoDatabase
+			}
+			return nil, err
+		}
+	}
+	s, err := open(ctx, driver, dsn, dataDir, false)
+	if err != nil {
+		return nil, err
+	}
+	var v int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&v); err != nil {
+		s.Close()
+		return nil, ErrNoDatabase
+	}
+	if v != SchemaVersion() {
+		s.Close()
+		return nil, fmt.Errorf("store: the database schema is version %d, this version uses %d: run the service of this version once to upgrade it", v, SchemaVersion())
+	}
+	return s, nil
+}
+
+func open(ctx context.Context, driver, dsn, dataDir string, migrate bool) (*Store, error) {
 	var (
 		s   = &Store{}
 		err error
@@ -49,13 +84,15 @@ func Open(ctx context.Context, driver, dsn, dataDir string) (*Store, error) {
 	case "sqlite", "":
 		s.d = dialectSQLite
 		if dsn == "" {
-			if err := os.MkdirAll(dataDir, 0o700); err != nil {
-				return nil, err
-			}
 			path := filepath.Join(dataDir, "wireguard-simpleui.db")
-			// Pre-create the file with restrictive permissions.
-			if f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
-				f.Close()
+			if migrate {
+				if err := os.MkdirAll(dataDir, 0o700); err != nil {
+					return nil, err
+				}
+				// Pre-create the file with restrictive permissions.
+				if f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+					f.Close()
+				}
 			}
 			dsn = "file:" + path
 		}
@@ -90,9 +127,11 @@ func Open(ctx context.Context, driver, dsn, dataDir string) (*Store, error) {
 		s.db.Close()
 		return nil, fmt.Errorf("store: connect: %w", err)
 	}
-	if err := s.migrate(ctx); err != nil {
-		s.db.Close()
-		return nil, err
+	if migrate {
+		if err := s.migrate(ctx); err != nil {
+			s.db.Close()
+			return nil, err
+		}
 	}
 	return s, nil
 }

@@ -3,8 +3,11 @@ package store_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -300,5 +303,40 @@ func TestImportRejects(t *testing.T) {
 				t.Fatalf("a rejected backup removed sessions: %d %v", n, err)
 			}
 		})
+	}
+}
+
+// OpenExisting neither creates nor upgrades a database.
+func TestOpenExisting(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	if _, err := OpenExisting(ctx, "sqlite", "", dir); !errors.Is(err, ErrNoDatabase) {
+		t.Fatalf("empty dir: %v", err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("created %v", entries)
+	}
+	s, err := Open(ctx, "sqlite", "", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s, err = OpenExisting(ctx, "sqlite", "", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	// A database of another schema version is refused.
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "wireguard-simpleui.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE version = ?`, SchemaVersion()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenExisting(ctx, "sqlite", "", dir); err == nil || !strings.Contains(err.Error(), "schema is version") {
+		t.Fatalf("older schema: %v", err)
 	}
 }

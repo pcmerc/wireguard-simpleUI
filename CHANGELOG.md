@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-18
+
 Distributed mode. The database gains three tables (migration 4): every existing group, and the clients without a group, are assigned to the main server, so a standalone server works as before. Distributed mode stays off until `WGSUI_CLUSTER_MODE` is set.
 
 ### Added

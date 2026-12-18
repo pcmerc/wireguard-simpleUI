@@ -147,3 +147,34 @@ type AuditEntry struct {
 
 // Time returns At as a time.Time.
 func (a *AuditEntry) Time() time.Time { return time.Unix(0, a.At) }
+
+// MainLocation is the ID of the location served by the main server itself.
+const MainLocation = "main"
+
+// Location is a worker server of a distributed setup. The main server's own
+// location is not stored here; its ID is MainLocation.
+type Location struct {
+	ID      string
+	Name    string
+	Enabled bool
+	// Settings is the location's network settings as JSON (owned by core).
+	Settings string
+	// PublicKey is the worker's WireGuard public key, set when it joins.
+	PublicKey string
+	// TLSPin is the hex SHA-256 of the worker's TLS public key: the worker
+	// is recognised by it. Empty until the worker joins.
+	TLSPin string
+	// JoinHash is the hex SHA-256 of the secret of the pending join token,
+	// valid until JoinExpires. Empty when there is none.
+	JoinHash       string
+	JoinExpires    int64
+	Implementation string // wireguard or amneziawg, as the worker reports
+	AppVersion     string // the worker's version, as it reports
+	JoinedAt       int64
+	LastSeen       int64
+	CreatedAt      int64
+	UpdatedAt      int64
+}
+
+// Joined reports whether a worker has joined the location.
+func (l *Location) Joined() bool { return l.TLSPin != "" }

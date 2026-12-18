@@ -7,15 +7,22 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 )
 
-// CreateGroup inserts g.
+// CreateGroup inserts g. Its clients may use the main location, like the
+// clients of every group in a standalone setup.
 func (s *Store) CreateGroup(ctx context.Context, g *Group) error {
 	if g.ID == "" {
 		g.ID = secure.RandomID()
 	}
 	g.CreatedAt = now()
-	_, err := s.exec(ctx, s.db, `INSERT INTO app_groups (id, name, description, client_quota, created_at) VALUES (?, ?, ?, ?, ?)`,
-		g.ID, g.Name, g.Description, g.ClientQuota, g.CreatedAt)
-	return wrapErr(err)
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		_, err := s.exec(ctx, tx, `INSERT INTO app_groups (id, name, description, client_quota, created_at) VALUES (?, ?, ?, ?, ?)`,
+			g.ID, g.Name, g.Description, g.ClientQuota, g.CreatedAt)
+		if err != nil {
+			return wrapErr(err)
+		}
+		_, err = s.exec(ctx, tx, `INSERT INTO group_locations (group_id, location_id) VALUES (?, ?)`, g.ID, MainLocation)
+		return wrapErr(err)
+	})
 }
 
 // UpdateGroup writes name, description and quota.
@@ -89,6 +96,9 @@ func (s *Store) GroupMemberIDs(ctx context.Context, groupID string) ([]string, e
 func (s *Store) DeleteGroup(ctx context.Context, id string) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		if _, err := s.exec(ctx, tx, `DELETE FROM group_members WHERE group_id = ?`, id); err != nil {
+			return err
+		}
+		if _, err := s.exec(ctx, tx, `DELETE FROM group_locations WHERE group_id = ?`, id); err != nil {
 			return err
 		}
 		if _, err := s.exec(ctx, tx, `UPDATE clients SET group_id = '' WHERE group_id = ?`, id); err != nil {

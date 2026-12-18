@@ -1,0 +1,359 @@
+package web
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/cluster"
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
+)
+
+// distributed serves h only on a main server: elsewhere there are no
+// locations to manage.
+func (s *Server) distributed(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.svc.Distributed() {
+			s.notFound(w, r)
+			return
+		}
+		h(w, r)
+	}
+}
+
+// locationRow is a location in the list, with its worker's state.
+type locationRow struct {
+	core.LocationInfo
+	Online    bool
+	HasStatus bool
+	Status    core.LocationStatus
+	// Current reports whether the worker runs the latest configuration.
+	Current    bool
+	Clients    int // clients it serves
+	Connected  int
+	GroupNames []string
+	SyncErr    string // main server only
+}
+
+func (s *Server) groupNames(r *http.Request) map[string]string {
+	names := map[string]string{"": s.i18n.T(getRC(r).lang, "location.no_group")}
+	groups, _ := s.svc.Store.ListGroups(r.Context())
+	for _, g := range groups {
+		names[g.ID] = g.Name
+	}
+	return names
+}
+
+func (s *Server) locationRows(r *http.Request) ([]locationRow, error) {
+	ctx := r.Context()
+	locs, err := s.svc.Locations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	names := s.groupNames(r)
+	now := time.Now()
+	var out []locationRow
+	for _, li := range locs {
+		row := locationRow{LocationInfo: li}
+		for _, g := range li.Groups {
+			if n, ok := names[g]; ok {
+				row.GroupNames = append(row.GroupNames, n)
+			}
+		}
+		slices.Sort(row.GroupNames)
+		var snap *core.Snapshot
+		if li.Main {
+			row.Online, row.HasStatus, row.Current = true, true, true
+			if _, err := s.svc.Status(); err != nil {
+				row.SyncErr = err.Error()
+			}
+			if snap, err = s.svc.MainSnapshot(ctx); err != nil {
+				return nil, err
+			}
+		} else {
+			row.Status, row.HasStatus = s.svc.LocationStatusOf(li.ID)
+			row.Online = row.HasStatus && row.Status.Online(now)
+			if snap, err = s.svc.LocationSnapshot(ctx, li.Location); err != nil {
+				return nil, err
+			}
+			row.Current = row.HasStatus && row.Status.Applied == snap.Hash()
+		}
+		row.Clients = len(snap.Peers)
+		stats := s.svc.LocationPeerStats(li.ID)
+		for _, p := range snap.Peers {
+			if st, ok := stats[p.PublicKey]; ok && wg.IsConnected(st, now) {
+				row.Connected++
+			}
+		}
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+func (s *Server) handleLocations(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.locationRows(r)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	addr, addrErr := s.svc.ClusterAddress(r.Context())
+	s.render(w, r, http.StatusOK, "locations", &Page{Title: "locations.title", Active: "locations", Wide: true,
+		Data: map[string]any{"Rows": rows, "Address": addr, "AddressMissing": addrErr != nil}})
+}
+
+// locationForm is the form of a worker location or of the main server.
+type locationForm struct {
+	IsNew          bool
+	Main           bool
+	ID             string
+	Name           string
+	Enabled        bool
+	S              core.LocationSettings
+	Groups         []string
+	AllGroups      []*store.Group
+	OfflineHours   int
+	Defaults       core.Settings
+	Implementation string
+	// Joined worker, for an existing location.
+	Location *store.Location
+	Row      *locationRow
+	// PendingUntil is when an unused join token expires.
+	PendingUntil int64
+	Token        string
+	TokenExp     int64
+	Address      string
+}
+
+func (s *Server) locationFormPage(w http.ResponseWriter, r *http.Request, status int, f *locationForm, errs []string) {
+	f.AllGroups, _ = s.svc.Store.ListGroups(r.Context())
+	f.Defaults, _ = s.svc.Settings(r.Context())
+	f.Implementation = s.cfg.WireGuard.Implementation
+	if l := f.Location; l != nil && l.JoinHash != "" && l.JoinExpires > time.Now().Unix() && f.Token == "" {
+		f.PendingUntil = l.JoinExpires
+	}
+	if !f.IsNew {
+		if rows, err := s.locationRows(r); err == nil {
+			for i := range rows {
+				if rows[i].ID == f.ID {
+					f.Row = &rows[i]
+				}
+			}
+		}
+	}
+	title := "location.edit"
+	if f.IsNew {
+		title = "location.new"
+	}
+	s.render(w, r, status, "location_form", &Page{Title: title, Active: "locations", Data: f, Errors: errs})
+}
+
+func (s *Server) handleLocationNew(w http.ResponseWriter, r *http.Request) {
+	st, err := s.svc.Settings(r.Context())
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	// A new location is offered to nobody until it is assigned.
+	s.locationFormPage(w, r, http.StatusOK, &locationForm{IsNew: true, Enabled: true, S: core.NewLocationSettings(st)}, nil)
+}
+
+// parseLocationForm reads the fields shared by both kinds of location.
+func parseLocationForm(r *http.Request, f *locationForm) (errs []string) {
+	_ = r.ParseForm()
+	f.Name = r.PostFormValue("name")
+	f.Enabled = r.PostFormValue("enabled") == "on"
+	f.Groups = r.PostForm["groups"]
+	if f.Main {
+		f.OfflineHours = 0
+		if n, err := strconv.Atoi(strings.TrimSpace(r.PostFormValue("worker_offline_hours"))); err == nil {
+			f.OfflineHours = n
+		} else {
+			errs = append(errs, "location.err_offline_hours")
+		}
+		return errs
+	}
+	num := func(name string) int {
+		v := strings.TrimSpace(r.PostFormValue(name))
+		if v == "" {
+			return 0
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			errs = append(errs, name+" must be a number")
+		}
+		return n
+	}
+	f.S = core.LocationSettings{
+		Endpoint:        r.PostFormValue("endpoint"),
+		ListenPort:      num("listen_port"),
+		DNS:             splitList(r.PostFormValue("dns")),
+		AllowedIPs:      splitList(r.PostFormValue("allowed_ips")),
+		MTU:             num("mtu"),
+		FirewallBackend: r.PostFormValue("firewall_backend"),
+		WANInterface:    strings.TrimSpace(r.PostFormValue("wan_interface")),
+		NAT:             r.PostFormValue("nat") == "on",
+		ClientIsolation: r.PostFormValue("client_isolation") == "on",
+		OpenListenPort:  r.PostFormValue("open_listen_port") == "on",
+	}
+	return errs
+}
+
+// validationErrs returns the messages of a validation error, or nil for
+// any other error.
+func validationErrs(err error) []string {
+	var ve *core.ValidationError
+	if !errors.As(err, &ve) {
+		return nil
+	}
+	var out []string
+	for _, e := range ve.Errs {
+		out = append(out, strings.Split(e, "\n")...)
+	}
+	return out
+}
+
+func (s *Server) handleLocationCreate(w http.ResponseWriter, r *http.Request) {
+	f := &locationForm{IsNew: true}
+	errs := parseLocationForm(r, f)
+	if len(errs) == 0 {
+		l, err := s.svc.CreateLocation(r.Context(), f.Name, f.Enabled, f.S, f.Groups)
+		if errs = validationErrs(err); err != nil && errs == nil {
+			s.serverError(w, r, err)
+			return
+		}
+		if err == nil {
+			s.audit(r, "location.created", l.Name, fmt.Sprintf("endpoint=%s groups=%d enabled=%t", f.S.Endpoint, len(f.Groups), f.Enabled))
+			redirect(w, r, "/locations/"+l.ID+"?flash=flash.location_saved")
+			return
+		}
+	}
+	s.locationFormPage(w, r, http.StatusUnprocessableEntity, f, errs)
+}
+
+// loadLocationForm returns the form of location id, or false after a 404.
+func (s *Server) loadLocationForm(w http.ResponseWriter, r *http.Request) (*locationForm, bool) {
+	li, err := s.svc.Location(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		s.notFound(w, r)
+		return nil, false
+	} else if err != nil {
+		s.serverError(w, r, err)
+		return nil, false
+	}
+	f := &locationForm{ID: li.ID, Main: li.Main, Name: li.Name, Enabled: li.Enabled, S: li.Settings, Groups: li.Groups, Location: li.Location}
+	if li.Main {
+		st, err := s.svc.Settings(r.Context())
+		if err != nil {
+			s.serverError(w, r, err)
+			return nil, false
+		}
+		f.OfflineHours = st.WorkerOfflineHours
+	}
+	return f, true
+}
+
+func (s *Server) handleLocationEdit(w http.ResponseWriter, r *http.Request) {
+	f, ok := s.loadLocationForm(w, r)
+	if !ok {
+		return
+	}
+	s.locationFormPage(w, r, http.StatusOK, f, nil)
+}
+
+func (s *Server) handleLocationUpdate(w http.ResponseWriter, r *http.Request) {
+	f, ok := s.loadLocationForm(w, r)
+	if !ok {
+		return
+	}
+	errs := parseLocationForm(r, f)
+	if len(errs) == 0 {
+		var err error
+		if f.Main {
+			err = s.svc.SaveMainLocation(r.Context(), f.Name, f.Enabled, f.Groups, f.OfflineHours)
+		} else {
+			err = s.svc.UpdateLocation(r.Context(), f.Location, f.Name, f.Enabled, f.S, f.Groups)
+		}
+		if errs = validationErrs(err); err != nil && errs == nil {
+			s.serverError(w, r, err)
+			return
+		}
+		if err == nil {
+			details := fmt.Sprintf("groups=%d enabled=%t", len(f.Groups), f.Enabled)
+			if f.Main {
+				details += fmt.Sprintf(" offline_hours=%d", f.OfflineHours)
+			} else {
+				details += " endpoint=" + f.S.Endpoint
+			}
+			s.audit(r, "location.updated", s.locationLabel(r, f), details)
+			redirect(w, r, "/locations/"+f.ID+"?flash=flash.location_saved")
+			return
+		}
+	}
+	s.locationFormPage(w, r, http.StatusUnprocessableEntity, f, errs)
+}
+
+// locationLabel names a location in the audit log.
+func (s *Server) locationLabel(r *http.Request, f *locationForm) string {
+	if f.Name != "" {
+		return f.Name
+	}
+	return s.i18n.T(getRC(r).lang, "location.main")
+}
+
+// handleLocationToken creates a join token for a worker location. The
+// worker that uses it receives the keys of the location's clients, so it
+// needs a recent sign-in, and it is shown once.
+func (s *Server) handleLocationToken(w http.ResponseWriter, r *http.Request) {
+	f, ok := s.loadLocationForm(w, r)
+	if !ok {
+		return
+	}
+	if f.Main {
+		s.notFound(w, r)
+		return
+	}
+	if !s.requireRecentAuth(w, r, "/locations/"+f.ID) {
+		return
+	}
+	addr, err := s.svc.ClusterAddress(r.Context())
+	if err != nil {
+		s.locationFormPage(w, r, http.StatusUnprocessableEntity, f, []string{"location.err_no_address"})
+		return
+	}
+	secret, exp, err := s.svc.CreateJoinToken(r.Context(), f.Location)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	token, err := cluster.EncodeToken(addr, secret, s.svc.ClusterCert)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.audit(r, "location.token_created", f.Name, "main="+addr+"; expires "+exp.UTC().Format(time.RFC3339))
+	f.Token, f.TokenExp, f.Address = token, exp.Unix(), addr
+	s.locationFormPage(w, r, http.StatusOK, f, nil)
+}
+
+func (s *Server) handleLocationDelete(w http.ResponseWriter, r *http.Request) {
+	f, ok := s.loadLocationForm(w, r)
+	if !ok {
+		return
+	}
+	if f.Main {
+		s.notFound(w, r)
+		return
+	}
+	if err := s.svc.DeleteLocation(r.Context(), f.Location); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.audit(r, "location.deleted", f.Name, "")
+	redirect(w, r, "/locations?flash=flash.location_deleted")
+}

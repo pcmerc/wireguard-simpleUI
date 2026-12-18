@@ -1,0 +1,292 @@
+package web
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/cluster"
+	"github.com/pcmerc/wireguard-simpleui/internal/config"
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
+)
+
+// mainEnv is an environment whose server manages worker locations.
+func mainEnv(t *testing.T) *env {
+	t.Helper()
+	e := newEnv(t)
+	e.svc.Cfg.Cluster.Mode = config.ModeMain
+	id, err := cluster.NewIdentity(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.svc.ClusterCert = id.Cert
+	return e
+}
+
+var tokenRe = regexp.MustCompile(`wgsjoin1\.[A-Za-z0-9_-]+`)
+
+// joinLocation creates a token on the page and joins with it like a worker.
+func (e *env) joinLocation(b *browser, l *store.Location) {
+	e.t.Helper()
+	r := b.post("/locations/"+l.ID+"/token", nil)
+	tok := tokenRe.FindString(r.Body)
+	if r.StatusCode != http.StatusOK || tok == "" {
+		e.t.Fatalf("token: %d", r.StatusCode)
+	}
+	dt, err := cluster.DecodeToken(tok)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if dt.Address != "vpn.example.com:5001" || !bytes.Equal(dt.Cert, e.svc.ClusterCert) {
+		e.t.Fatalf("token for %s", dt.Address)
+	}
+	kp, _ := wg.GenerateKeyPair()
+	worker, _ := cluster.NewIdentity(false)
+	if _, err := e.svc.JoinLocation(context.Background(), core.JoinRequest{Secret: dt.Secret, Pin: worker.Pin(), PublicKey: kp.Public, Implementation: "mock", Version: "test"}, "192.0.2.1"); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *env) location(name string) *store.Location {
+	e.t.Helper()
+	ls, err := e.svc.Store.ListLocations(context.Background())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	for _, l := range ls {
+		if l.Name == name {
+			return l
+		}
+	}
+	e.t.Fatalf("no location %s", name)
+	return nil
+}
+
+func TestLocationsStandalone(t *testing.T) {
+	e := newEnv(t)
+	a := e.login("admin")
+	for _, p := range []string{"/locations", "/locations/new", "/locations/main"} {
+		if r := a.get(p); r.StatusCode != http.StatusNotFound {
+			t.Errorf("%s: %d", p, r.StatusCode)
+		}
+	}
+	if r := a.post("/locations", url.Values{"name": {"x"}, "endpoint": {"x.example.com"}, "listen_port": {"51820"}}); r.StatusCode != http.StatusNotFound {
+		t.Errorf("create: %d", r.StatusCode)
+	}
+	if r := a.get("/"); strings.Contains(r.Body, `href="/locations"`) {
+		t.Error("the navigation links to locations")
+	}
+	// Configs, links and narrowing behave as before.
+	c := e.client("laptop", "", "")
+	if r := a.get("/clients/" + c.ID + "/config"); r.StatusCode != http.StatusOK || !strings.Contains(r.Header.Get("Content-Disposition"), `"laptop.conf"`) {
+		t.Fatalf("config: %d %s", r.StatusCode, r.Header.Get("Content-Disposition"))
+	}
+	if r := a.get("/clients/" + c.ID + "/edit"); strings.Contains(r.Body, `name="locations"`) {
+		t.Error("the client form offers locations")
+	}
+}
+
+func TestLocationsAccess(t *testing.T) {
+	e := mainEnv(t)
+	e.group("staff")
+	e.user("op", rbac.RoleOperator, "staff")
+	e.user("viewer", rbac.RoleViewer, "staff")
+	e.user("bob", rbac.RoleUser)
+	for _, name := range []string{"op", "viewer", "bob"} {
+		b := e.login(name)
+		for _, p := range []string{"/locations", "/locations/new", "/locations/main"} {
+			if r := b.get(p); r.StatusCode != http.StatusForbidden {
+				t.Errorf("%s %s: %d", name, p, r.StatusCode)
+			}
+		}
+		if r := b.post("/locations", url.Values{"name": {"x"}}); r.StatusCode != http.StatusForbidden {
+			t.Errorf("%s create: %d", name, r.StatusCode)
+		}
+	}
+	a := e.login("admin")
+	if r := a.get("/"); !strings.Contains(r.Body, `href="/locations"`) {
+		t.Error("no navigation link for admins")
+	}
+	if r := a.get("/locations/0123456789abcdef"); r.StatusCode != http.StatusNotFound {
+		t.Errorf("unknown location: %d", r.StatusCode)
+	}
+	if r := a.post("/locations/main/token", nil); r.StatusCode != http.StatusNotFound {
+		t.Errorf("token for the main server: %d", r.StatusCode)
+	}
+	if r := a.post("/locations/main/delete", nil); r.StatusCode != http.StatusNotFound {
+		t.Errorf("deleting the main server: %d", r.StatusCode)
+	}
+}
+
+func TestLocationsPages(t *testing.T) {
+	ctx := context.Background()
+	e := mainEnv(t)
+	staff := e.group("staff")
+	a := e.login("admin")
+	form := url.Values{
+		"name": {"Frankfurt"}, "endpoint": {"fra.example.com"}, "listen_port": {"51820"}, "enabled": {"on"},
+		"firewall_backend": {"nftables"}, "nat": {"on"}, "groups": {staff.ID},
+	}
+	r := a.post("/locations", form)
+	if r.StatusCode != http.StatusSeeOther || !strings.HasPrefix(r.Header.Get("Location"), "/locations/") {
+		t.Fatalf("create: %d %s", r.StatusCode, r.Body)
+	}
+	fra := e.location("Frankfurt")
+	if r := a.post("/locations", form); r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "another location has this name") {
+		t.Fatalf("duplicate name: %d", r.StatusCode)
+	}
+	bad := url.Values{"name": {"Paris"}, "endpoint": {"bad host!"}, "listen_port": {"0"}, "firewall_backend": {"pf"}}
+	if r := a.post("/locations", bad); r.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid location: %d", r.StatusCode)
+	}
+	if r := a.get("/locations"); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, "Frankfurt") || !strings.Contains(r.Body, "vpn.example.com:5001") {
+		t.Fatalf("list: %d", r.StatusCode)
+	}
+	if r := a.get("/locations/" + fra.ID); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, "fra.example.com") {
+		t.Fatalf("edit page: %d", r.StatusCode)
+	}
+
+	// A join token needs a recent sign-in, is shown once and not logged.
+	if r := e.sessionWithoutProof("admin").post("/locations/"+fra.ID+"/token", nil); !strings.HasPrefix(r.Header.Get("Location"), "/reauth") {
+		t.Fatalf("token without a recent sign-in: %d %s", r.StatusCode, r.Header.Get("Location"))
+	}
+	e.joinLocation(a, fra)
+	entries, _, _ := e.svc.Store.ListAudit(ctx, "", 100, 0)
+	logged := false
+	for _, en := range entries {
+		if en.Action == "location.token_created" {
+			logged = true
+		}
+		if strings.Contains(en.Details, "wgsjoin1.") {
+			t.Fatal("the audit log holds a join token")
+		}
+	}
+	if !logged {
+		t.Fatal("token creation not audited")
+	}
+
+	// Staff clients get a config per location; others only the main one.
+	c := e.client("laptop", staff.ID, "")
+	other := e.client("phone", "", "")
+	r = a.get("/clients/" + c.ID)
+	if !strings.Contains(r.Body, "fra.example.com:51820") || !strings.Contains(r.Body, "/config?location="+fra.ID) {
+		t.Fatal("the client page does not list Frankfurt")
+	}
+	r = a.get("/clients/" + c.ID + "/config?location=" + fra.ID)
+	if r.StatusCode != http.StatusOK || !strings.Contains(r.Body, "Endpoint = fra.example.com:51820") || !strings.Contains(r.Header.Get("Content-Disposition"), `"laptop-Frankf.conf"`) {
+		t.Fatalf("config at Frankfurt: %d %s", r.StatusCode, r.Header.Get("Content-Disposition"))
+	}
+	for _, q := range []string{"?location=" + fra.ID, "?location=bogus", "?location=all"} {
+		if r := a.get("/clients/" + other.ID + "/config" + q); q != "?location=all" && r.StatusCode != http.StatusNotFound {
+			t.Errorf("phone %s: %d", q, r.StatusCode)
+		}
+	}
+	if r := a.get("/clients/" + other.ID + "/qr.png?location=" + fra.ID); r.StatusCode != http.StatusNotFound {
+		t.Errorf("QR outside the client's locations: %d", r.StatusCode)
+	}
+	r = a.get("/clients/" + c.ID + "/config?location=all")
+	if names := zipNames(t, r.Body); !slices.Equal(names, []string{"laptop.conf", "laptop-Frankf.conf"}) {
+		t.Fatalf("zip: %v", names)
+	}
+
+	// Narrowing on the client form.
+	update := func(locs ...string) result {
+		return a.post("/clients/"+c.ID, url.Values{
+			"name": {"laptop"}, "enabled": {"on"}, "group_id": {staff.ID}, "addresses": {strings.Join(c.Addresses, ", ")},
+			"locations_shown": {"1"}, "locations": locs,
+		})
+	}
+	if r := update(); r.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("no location ticked: %d", r.StatusCode)
+	}
+	if r := update(store.MainLocation); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("narrowing: %d %s", r.StatusCode, r.Body)
+	}
+	if ids, _ := e.svc.Store.ClientLocationIDs(ctx, c.ID); !slices.Equal(ids, []string{store.MainLocation}) {
+		t.Fatalf("narrowed to %v", ids)
+	}
+	if r := a.get("/clients/" + c.ID + "/config?location=" + fra.ID); r.StatusCode != http.StatusNotFound {
+		t.Fatalf("config outside the narrowed locations: %d", r.StatusCode)
+	}
+	if r := update(store.MainLocation, "0123456789abcdef"); r.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("unknown location: %d", r.StatusCode)
+	}
+	if r := update(store.MainLocation, fra.ID); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("all ticked: %d", r.StatusCode)
+	}
+	if ids, _ := e.svc.Store.ClientLocationIDs(ctx, c.ID); len(ids) != 0 {
+		t.Fatalf("all ticked stored %v instead of following the group", ids)
+	}
+
+	// A one-time link hands out every location at once.
+	r = a.post("/clients/"+c.ID+"/otl", nil)
+	link := regexp.MustCompile(`/l/([A-Za-z0-9_-]{43})`).FindStringSubmatch(r.Body)
+	if link == nil {
+		t.Fatal("no link")
+	}
+	anon := e.anon()
+	if r := anon.get("/l/" + link[1]); !strings.Contains(r.Body, "Frankfurt") {
+		t.Fatal("the link page does not name the locations")
+	}
+	r = anon.post("/l/"+link[1]+"/download", nil)
+	if names := zipNames(t, r.Body); len(names) != 2 {
+		t.Fatalf("link download: %v", names)
+	}
+	if r := anon.post("/l/"+link[1]+"/download", nil); r.StatusCode != http.StatusNotFound && r.StatusCode != http.StatusGone {
+		t.Fatalf("second use: %d", r.StatusCode)
+	}
+
+	// Locations on the dashboard.
+	if r := a.get("/"); !strings.Contains(r.Body, `href="/locations/`+fra.ID+`"`) {
+		t.Error("the dashboard does not list locations")
+	}
+
+	// The main server's own settings.
+	r = a.post("/locations/main", url.Values{"name": {"Zurich"}, "worker_offline_hours": {"48"}, "groups": {staff.ID}})
+	if r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("main location: %d %s", r.StatusCode, r.Body)
+	}
+	s, _ := e.svc.Settings(ctx)
+	if s.LocationName != "Zurich" || !s.MainLocationOff || s.WorkerOfflineHours != 48 {
+		t.Fatalf("main settings: %q %t %d", s.LocationName, s.MainLocationOff, s.WorkerOfflineHours)
+	}
+	if r := a.post("/locations/main", url.Values{"name": {"frankfurt"}, "worker_offline_hours": {"48"}, "enabled": {"on"}}); r.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("main named like a worker: %d", r.StatusCode)
+	}
+	if r := a.post("/locations/main", url.Values{"worker_offline_hours": {"0"}, "enabled": {"on"}}); r.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("offline limit 0: %d", r.StatusCode)
+	}
+
+	// Deleting a location.
+	if r := a.post("/locations/"+fra.ID+"/delete", nil); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("delete: %d", r.StatusCode)
+	}
+	if _, err := e.svc.Store.GetLocation(ctx, fra.ID); err == nil {
+		t.Fatal("location not deleted")
+	}
+	if r := a.get("/clients/" + c.ID); !strings.Contains(r.Body, "cannot use any location") {
+		t.Fatal("the client page does not say the client has no location")
+	}
+}
+
+func zipNames(t *testing.T, body string) []string {
+	t.Helper()
+	zr, err := zip.NewReader(strings.NewReader(body), int64(len(body)))
+	if err != nil {
+		t.Fatalf("not a zip: %v", err)
+	}
+	var out []string
+	for _, f := range zr.File {
+		out = append(out, f.Name)
+	}
+	return out
+}

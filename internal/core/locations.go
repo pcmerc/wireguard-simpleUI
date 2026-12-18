@@ -268,9 +268,22 @@ func (svc *Service) ClientLocationIDs(ctx context.Context, c *store.Client) ([]s
 // SetClientLocations narrows a client to some locations; none means all of
 // its group's. Unknown locations are refused.
 func (svc *Service) SetClientLocations(ctx context.Context, c *store.Client, ids []string) error {
-	all, err := svc.Locations(ctx)
+	ids, err := svc.checkLocationIDs(ctx, ids)
 	if err != nil {
 		return err
+	}
+	if err := svc.Store.SetClientLocations(ctx, c.ID, ids); err != nil {
+		return err
+	}
+	return svc.Sync(ctx)
+}
+
+// checkLocationIDs sorts and deduplicates location IDs, and refuses unknown
+// ones.
+func (svc *Service) checkLocationIDs(ctx context.Context, ids []string) ([]string, error) {
+	all, err := svc.Locations(ctx)
+	if err != nil {
+		return nil, err
 	}
 	known := map[string]bool{}
 	for _, l := range all {
@@ -281,13 +294,10 @@ func (svc *Service) SetClientLocations(ctx context.Context, c *store.Client, ids
 	ids = slices.Compact(ids)
 	for _, id := range ids {
 		if !known[id] {
-			return &ValidationError{Errs: []string{"unknown location"}}
+			return nil, &ValidationError{Errs: []string{"unknown location"}}
 		}
 	}
-	if err := svc.Store.SetClientLocations(ctx, c.ID, ids); err != nil {
-		return err
-	}
-	return svc.Sync(ctx)
+	return ids, nil
 }
 
 // clientLocation returns the location loc if the client may use it.
@@ -305,6 +315,63 @@ func (svc *Service) clientLocation(ctx context.Context, c *store.Client, loc str
 		}
 	}
 	return LocationInfo{}, ErrLocation
+}
+
+// ClientLocation returns the location loc if the client may use it and
+// its worker has joined. ErrLocation and ErrLocationNotReady say why not.
+func (svc *Service) ClientLocation(ctx context.Context, c *store.Client, loc string) (LocationInfo, error) {
+	return svc.clientLocation(ctx, c, loc)
+}
+
+// LocationConfig is a client's configuration at one location.
+type LocationConfig struct {
+	Location LocationInfo
+	Filename string
+	Text     string
+}
+
+// ClientConfigs returns the client's configuration at every location it
+// may use whose worker has joined, the main server first. Filenames are
+// unique.
+func (svc *Service) ClientConfigs(ctx context.Context, c *store.Client) ([]LocationConfig, error) {
+	locs, err := svc.ClientLocations(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	var out []LocationConfig
+	used := map[string]bool{}
+	for _, li := range locs {
+		if !li.Ready {
+			continue
+		}
+		text, err := svc.ClientConfig(ctx, c, li.ID)
+		if err != nil {
+			return nil, err
+		}
+		name := uniqueFilename(ConfigFilenameAt(c, li), used)
+		used[name] = true
+		out = append(out, LocationConfig{Location: li, Filename: name, Text: text})
+	}
+	return out, nil
+}
+
+// uniqueFilename replaces the end of a config filename with a number when
+// another config already has it, keeping it within 15 characters.
+func uniqueFilename(name string, used map[string]bool) string {
+	if !used[name] {
+		return name
+	}
+	base := strings.TrimSuffix(name, ".conf")
+	for n := 2; ; n++ {
+		suffix := fmt.Sprint(n)
+		b := base
+		if len(b)+len(suffix) > 15 {
+			b = b[:15-len(suffix)]
+		}
+		if c := b + suffix + ".conf"; !used[c] {
+			return c
+		}
+	}
 }
 
 // locationPSK returns the client's preshared key at a location: its own at
@@ -416,6 +483,19 @@ func (svc *Service) LocationSnapshot(ctx context.Context, l *store.Location) (*S
 		li.Enabled = false // a standalone server serves no workers
 	}
 	return svc.buildSnapshot(ctx, s, li)
+}
+
+// MainSnapshot returns the main server's own snapshot.
+func (svc *Service) MainSnapshot(ctx context.Context) (*Snapshot, error) {
+	s, err := svc.Settings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	groups, err := svc.Store.LocationGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return svc.buildSnapshot(ctx, s, svc.mainInfo(s, groups))
 }
 
 // Changes returns a channel that is closed at the next change of the
@@ -826,6 +906,15 @@ func (svc *Service) PeerStatsAt(pub string) []LocationStat {
 	}
 	slices.SortFunc(out, func(a, b LocationStat) int { return strings.Compare(a.Location, b.Location) })
 	return out
+}
+
+// LocationPeerStats returns the statistics of the clients at one location,
+// by public key (nil when its worker has not reported recently).
+func (svc *Service) LocationPeerStats(id string) map[string]wg.PeerStat {
+	if c := svc.collectors()[id]; c != nil {
+		return c.All()
+	}
+	return nil
 }
 
 // PeerHistory returns a peer's throughput history at the location of its

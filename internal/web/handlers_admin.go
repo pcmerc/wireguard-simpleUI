@@ -34,6 +34,7 @@ type dashboard struct {
 	Kind                                string
 	Endpoint                            string
 	ServerKey                           string
+	Locations                           []locationRow
 }
 
 func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
@@ -78,6 +79,11 @@ func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
 			d.Endpoint = wg.FormatEndpoint(st.Endpoint, st.ListenPort)
 		}
 		d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
+	}
+	if s.svc.Distributed() && rc.subject.Can(rbac.LocationsManage) {
+		if d.Locations, err = s.locationRows(r); err != nil {
+			return nil, err
+		}
 	}
 	return d, nil
 }

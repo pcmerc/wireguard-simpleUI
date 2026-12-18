@@ -96,6 +96,10 @@ type ClientInput struct {
 	GroupID       string
 	OwnerID       string
 	ExpiresAt     int64
+	// Locations narrows the client to some of its group's locations (none:
+	// all of them). Only applied with SetLocations.
+	Locations    []string `json:",omitempty"`
+	SetLocations bool     `json:"-"`
 
 	// Creation only
 	PublicKey    string // device-held key; empty generates a key pair
@@ -287,6 +291,7 @@ func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, crea
 			return nil, err
 		}
 	}
+	locs := svc.checkClientLocations(ctx, &in, v)
 	svc.syncMu.Lock() // serialize allocation with other writers
 	svc.checkNetwork(ctx, &s, &in, "", v)
 	if err := v.err(); err != nil {
@@ -303,7 +308,24 @@ func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, crea
 	if err != nil {
 		return nil, err
 	}
+	if in.SetLocations {
+		if err := svc.Store.SetClientLocations(ctx, c.ID, locs); err != nil {
+			return nil, err
+		}
+	}
 	return c, nil
+}
+
+// checkClientLocations validates the locations of in, when it sets them.
+func (svc *Service) checkClientLocations(ctx context.Context, in *ClientInput, v *ValidationError) []string {
+	if !in.SetLocations {
+		return nil
+	}
+	ids, err := svc.checkLocationIDs(ctx, in.Locations)
+	if err != nil {
+		v.add("%s", "unknown location")
+	}
+	return ids
 }
 
 func mustServerPub(ctx context.Context, svc *Service) string {
@@ -337,6 +359,7 @@ func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in Client
 	if err != nil {
 		return err
 	}
+	locs := svc.checkClientLocations(ctx, &in, v)
 	svc.syncMu.Lock()
 	svc.checkNetwork(ctx, &s, &in, c.ID, v)
 	if err := v.err(); err != nil {
@@ -353,6 +376,11 @@ func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in Client
 	svc.syncMu.Unlock()
 	if err != nil {
 		return err
+	}
+	if in.SetLocations {
+		if err := svc.Store.SetClientLocations(ctx, c.ID, locs); err != nil {
+			return err
+		}
 	}
 	_ = svc.Sync(ctx)
 	return nil

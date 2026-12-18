@@ -39,8 +39,9 @@ type Snapshot struct {
 
 // Source provides the data for metrics.
 type Source struct {
-	Store     *store.Store
-	Collector *wg.Collector
+	Store *store.Store
+	// Stats returns every peer's statistics, by public key.
+	Stats     func() map[string]wg.PeerStat
 	Interface string
 }
 
@@ -51,7 +52,7 @@ func (s *Source) Build(ctx context.Context) (*Snapshot, error) {
 		return nil, err
 	}
 	now := time.Now()
-	stats := s.Collector.All()
+	stats := s.Stats()
 	snap := &Snapshot{GeneratedAt: now.Unix(), Interface: s.Interface, ClientsTotal: len(clients), Clients: []ClientMetric{}}
 	for _, c := range clients {
 		m := ClientMetric{ID: c.ID, Name: c.Name, Enabled: c.Enabled, ExpiresAt: c.ExpiresAt}

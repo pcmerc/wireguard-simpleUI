@@ -13,7 +13,7 @@ func TestMatrix(t *testing.T) {
 	user := Subject{UserID: "u", Role: RoleUser}
 	unknown := Subject{UserID: "x", Role: "root"}
 
-	for _, p := range []Permission{ClientsImport, UsersManage, GroupsManage, SettingsManage, AuditView, BackupDownload} {
+	for _, p := range []Permission{ClientsImport, UsersManage, GroupsManage, SettingsManage, AuditView, BackupDownload, LocationsManage} {
 		if !admin.Can(p) || op.Can(p) || viewer.Can(p) || user.Can(p) || unknown.Can(p) {
 			t.Errorf("only admins may %s", p)
 		}

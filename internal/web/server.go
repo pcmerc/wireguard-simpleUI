@@ -111,7 +111,7 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 	if err := s.loadTemplates(); err != nil {
 		return nil, err
 	}
-	s.metricsSrc = &metrics.Source{Store: svc.Store, Collector: svc.Collector, Interface: svc.Device.Name()}
+	s.metricsSrc = &metrics.Source{Store: svc.Store, Stats: svc.PeerStats, Interface: svc.Device.Name()}
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(&metrics.Collector{Src: s.metricsSrc})
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
@@ -150,6 +150,9 @@ func (s *Server) loadTemplates() error {
 		"ints":     func(v ...int) []int { return v },
 		"av": func(p *Page, email, name string) map[string]any {
 			return map[string]any{"P": p, "Email": email, "Name": name}
+		},
+		"locBadge": func(p *Page, l locationRow) map[string]any {
+			return map[string]any{"P": p, "L": l}
 		},
 		"badge": func(p *Page, r clientRow) map[string]any {
 			return map[string]any{"P": p, "Connected": r.Connected, "Expired": r.Expired, "Enabled": r.Enabled}
@@ -276,6 +279,13 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("GET /backup", s.perm(rbac.BackupDownload, s.handleBackupPage))
 	mux.Handle("POST /backup", s.perm(rbac.BackupDownload, s.handleBackupDownload))
 	mux.Handle("GET /audit", s.perm(rbac.AuditView, s.handleAudit))
+	mux.Handle("GET /locations", s.perm(rbac.LocationsManage, s.distributed(s.handleLocations)))
+	mux.Handle("GET /locations/new", s.perm(rbac.LocationsManage, s.distributed(s.handleLocationNew)))
+	mux.Handle("POST /locations", s.perm(rbac.LocationsManage, s.distributed(s.handleLocationCreate)))
+	mux.Handle("GET /locations/{id}", s.perm(rbac.LocationsManage, s.distributed(s.handleLocationEdit)))
+	mux.Handle("POST /locations/{id}", s.perm(rbac.LocationsManage, s.distributed(s.handleLocationUpdate)))
+	mux.Handle("POST /locations/{id}/token", s.perm(rbac.LocationsManage, s.distributed(s.handleLocationToken)))
+	mux.Handle("POST /locations/{id}/delete", s.perm(rbac.LocationsManage, s.distributed(s.handleLocationDelete)))
 
 	// Own profile (any signed-in user; reachable while gated).
 	mux.Handle("GET /profile", s.authed(s.handleProfile))

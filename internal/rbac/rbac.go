@@ -64,11 +64,14 @@ const (
 	AuditView      Permission = "audit:view"
 	// BackupDownload covers backups, which hold every secret of the server.
 	BackupDownload Permission = "backup:download"
+	// LocationsManage covers worker locations and their join tokens: a
+	// worker receives the keys of the clients it serves.
+	LocationsManage Permission = "locations:manage"
 )
 
 var matrix = map[string][]Permission{
 	RoleAdmin: {ClientsView, ClientsCreate, ClientsEdit, ClientsDelete, ClientsSecrets, ClientsState,
-		ClientsNetwork, ClientsImport, UsersManage, GroupsManage, SettingsManage, AuditView, BackupDownload},
+		ClientsNetwork, ClientsImport, UsersManage, GroupsManage, SettingsManage, AuditView, BackupDownload, LocationsManage},
 	RoleOperator: {ClientsView, ClientsCreate, ClientsEdit, ClientsDelete, ClientsSecrets, ClientsState, ClientsNetwork},
 	RoleViewer:   {ClientsView},
 	RoleUser:     {ClientsView, ClientsCreate, ClientsEdit, ClientsDelete, ClientsSecrets},

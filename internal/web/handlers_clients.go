@@ -484,7 +484,14 @@ func (s *Server) formOptions(r *http.Request, f *clientForm) {
 		f.Locations, _ = s.svc.Locations(ctx)
 		ids := f.In.Locations
 		if !f.In.SetLocations && f.ID != "" {
-			ids, _ = s.svc.Store.ClientLocationIDs(ctx, f.ID)
+			var err error
+			if ids, err = s.svc.Store.ClientLocationIDs(ctx, f.ID); err != nil {
+				// Without the client's locations every box would be
+				// ticked, and saving would widen it: offer none, so a
+				// save keeps them.
+				s.log.Error("reading the locations of a client failed", "client", f.ID, "err", err)
+				f.Locations = nil
+			}
 		}
 		f.LocationIDs = ids
 		if len(ids) == 0 { // not narrowed: every location of its group

@@ -1,0 +1,259 @@
+package store_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"testing"
+
+	. "github.com/pcmerc/wireguard-simpleui/internal/store"
+)
+
+// The checks that keep clients from using more locations read rows that
+// other changes write. These tests run such changes at the same time and
+// check that no client ends up with more locations than either change
+// alone would give it. On SQLite they pass trivially; make test-db runs them
+// on PostgreSQL and MySQL.
+
+func raceRounds() int {
+	if os.Getenv("WGSUI_TEST_DB_DRIVER") == "" {
+		return 10
+	}
+	return 60
+}
+
+// together runs the functions at the same time and returns their errors.
+func together(fns ...func() error) []error {
+	errs := make([]error, len(fns))
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i, fn := range fns {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs[i] = fn()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	return errs
+}
+
+func mkLocations(t *testing.T, s *Store, prefix string, n int, groups ...string) []*Location {
+	t.Helper()
+	ctx := context.Background()
+	var out []*Location
+	for i := range n {
+		l := &Location{Name: fmt.Sprintf("%s-%d", prefix, i), Enabled: true, Settings: "{}"}
+		if err := s.CreateLocation(ctx, l); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetLocationGroups(ctx, l.ID, groups); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+// Two deletions of the two locations a client is narrowed to: one of them
+// must see the other and refuse.
+func TestRaceDeleteNarrowedLocations(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	g := &Group{Name: "g"}
+	if err := s.CreateGroup(ctx, g); err != nil {
+		t.Fatal(err)
+	}
+	for i := range raceRounds() {
+		ls := mkLocations(t, s, fmt.Sprintf("r%d", i), 3, g.ID)
+		c := &Client{Name: fmt.Sprintf("c%d", i), PublicKey: fmt.Sprintf("k%d", i), GroupID: g.ID}
+		if err := s.CreateClient(ctx, c, ls[0].ID, ls[1].ID); err != nil {
+			t.Fatal(err)
+		}
+		errs := together(
+			func() error { return s.DeleteLocation(ctx, ls[0].ID) },
+			func() error { return s.DeleteLocation(ctx, ls[1].ID) },
+		)
+		var we *WidenError
+		for _, err := range errs {
+			if err != nil && !errors.As(err, &we) {
+				t.Fatal(err)
+			}
+		}
+		ids, err := s.ClientLocationIDs(ctx, c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ids) == 0 {
+			t.Fatalf("round %d: the client is no longer narrowed (%v)", i, errs)
+		}
+	}
+}
+
+// A client narrowed to a location while that location is deleted: either
+// the deletion refuses, or the narrowing fails because the location is
+// gone; the client never ends up not narrowed.
+func TestRaceNarrowWhileDeletingLocation(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	g := &Group{Name: "g"}
+	if err := s.CreateGroup(ctx, g); err != nil {
+		t.Fatal(err)
+	}
+	for i := range raceRounds() {
+		ls := mkLocations(t, s, fmt.Sprintf("r%d", i), 2, g.ID)
+		c := &Client{Name: fmt.Sprintf("c%d", i), PublicKey: fmt.Sprintf("k%d", i), GroupID: g.ID}
+		if err := s.CreateClient(ctx, c, ls[1].ID); err != nil {
+			t.Fatal(err)
+		}
+		errs := together(
+			func() error { return s.DeleteLocation(ctx, ls[0].ID) },
+			func() error { return s.SetClientLocations(ctx, c.ID, []string{ls[0].ID}) },
+		)
+		var we *WidenError
+		if errs[0] != nil && !errors.As(errs[0], &we) {
+			t.Fatal(errs[0])
+		}
+		if errs[1] != nil && !errors.Is(errs[1], ErrNoLocation) {
+			t.Fatal(errs[1])
+		}
+		ids, err := s.ClientLocationIDs(ctx, c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ids) == 0 {
+			t.Fatalf("round %d: the client is no longer narrowed (%v)", i, errs)
+		}
+	}
+}
+
+// A client created, or moved, into a group while the group is deleted:
+// either it is saved first and the deletion narrows it, or the save fails
+// because the group is gone. It never joins the clients without a group
+// unnarrowed.
+func TestRaceSaveClientWhileDeletingGroup(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	// Clients without a group may use main and extra; the groups main only.
+	mkLocations(t, s, "extra", 1, "")
+	for i := range raceRounds() {
+		g := &Group{Name: fmt.Sprintf("g%d", i)}
+		if err := s.CreateGroup(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+		first := &Client{Name: fmt.Sprintf("first%d", i), PublicKey: fmt.Sprintf("f%d", i), GroupID: g.ID}
+		if err := s.CreateClient(ctx, first); err != nil {
+			t.Fatal(err)
+		}
+		created := &Client{Name: fmt.Sprintf("new%d", i), PublicKey: fmt.Sprintf("n%d", i), GroupID: g.ID}
+		moved := &Client{Name: fmt.Sprintf("moved%d", i), PublicKey: fmt.Sprintf("m%d", i)}
+		if err := s.CreateClient(ctx, moved); err != nil {
+			t.Fatal(err)
+		}
+		moved.GroupID = g.ID
+		errs := together(
+			func() error { return s.DeleteGroup(ctx, g.ID) },
+			func() error { return s.CreateClient(ctx, created) },
+			func() error { return s.UpdateClient(ctx, moved) },
+		)
+		if errs[0] != nil {
+			t.Fatal(errs[0])
+		}
+		for j, c := range []*Client{created, moved} {
+			if errs[j+1] != nil {
+				if !errors.Is(errs[j+1], ErrNoGroup) {
+					t.Fatal(errs[j+1])
+				}
+				continue
+			}
+			got, err := s.GetClient(ctx, c.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids, err := s.ClientLocationIDs(ctx, c.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.GroupID != "" {
+				t.Fatalf("round %d: %s is in a deleted group", i, c.Name)
+			}
+			if len(ids) != 1 || ids[0] != MainLocation {
+				t.Fatalf("round %d: %s may use %v, not main only", i, c.Name, ids)
+			}
+		}
+	}
+}
+
+// Two join tokens used at the same time by the same worker: only one
+// location takes its pin.
+func TestRaceJoinSamePin(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	for i := range raceRounds() {
+		ls := mkLocations(t, s, fmt.Sprintf("r%d", i), 2)
+		for _, l := range ls {
+			if err := s.SetLocationJoin(ctx, l.ID, "h-"+l.ID, 1000); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pin := fmt.Sprintf("pin-%d", i)
+		errs := together(
+			func() error {
+				_, err := s.JoinLocation(ctx, "h-"+ls[0].ID, 10, pin, "pub", "wireguard", "1")
+				return err
+			},
+			func() error {
+				_, err := s.JoinLocation(ctx, "h-"+ls[1].ID, 10, pin, "pub", "wireguard", "1")
+				return err
+			},
+		)
+		if errs[0] == nil && errs[1] == nil {
+			t.Fatalf("round %d: both locations took the same pin", i)
+		}
+	}
+}
+
+var errRunning = errors.New("a service runs")
+
+// A restore and a service that records that it runs at the same time:
+// either the restore sees the record and changes nothing, or the record is
+// written after the restore, never lost in between.
+func TestRaceImportWhileServiceStarts(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	for i := range raceRounds() {
+		d, err := s.Export(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := fmt.Sprintf("svc%d", i)
+		errs := together(
+			func() error {
+				return s.Import(ctx, d, func(all []*Instance) error {
+					if len(all) > 0 {
+						return errRunning
+					}
+					return nil
+				})
+			},
+			func() error { return s.MarkRunning(ctx, &Instance{ID: id, Host: "h", PID: 1, At: 1}) },
+		)
+		if errs[1] != nil || (errs[0] != nil && !errors.Is(errs[0], errRunning)) {
+			t.Fatal(errs)
+		}
+		all, err := s.Instances(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(all) != 1 || all[0].ID != id {
+			t.Fatalf("round %d: records %v after %v", i, all, errs)
+		}
+		if err := s.MarkStopped(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

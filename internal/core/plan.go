@@ -170,14 +170,20 @@ type Applier struct {
 // firewall goes first and fails closed: a peer only goes live once the
 // rules that restrict it are in place. If the firewall cannot be applied,
 // peers whose rules are not already active are left out, so they are
-// disconnected rather than unrestricted.
+// disconnected rather than unrestricted. If the interface cannot be
+// brought up, the peers it still has are reduced to those of the plan
+// whose rules are active, and none are added.
 func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	upKey := fmt.Sprint(p.Networks, p.MTU)
 	if upKey != a.lastUp {
 		if err := a.Device.Up(ctx, p.Networks, p.MTU); err != nil {
-			return fmt.Errorf("bring up interface: %w", err)
+			upErr := fmt.Errorf("bring up interface: %w", err)
+			if err := a.keepOnly(ctx, p, privateKey); err != nil {
+				return fmt.Errorf("%w; removing clients that must go failed: %v", upErr, err)
+			}
+			return upErr
 		}
 		a.lastUp = upKey
 	}
@@ -203,24 +209,63 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 	return nil
 }
 
-// DropPeers disconnects every client, for a server that must not serve
-// but has no valid plan to apply. It keeps the device as last applied,
-// without peers; if this process applied none, it removes the interface,
-// which may still hold the peers of an earlier run. The firewall rules
-// stay; the next Apply brings the interface up again.
-func (a *Applier) DropPeers(ctx context.Context, privateKey string) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.lastDev == nil {
-		a.lastUp = ""
-		return a.Device.Down(ctx)
+// keepOnly removes the peers of the interface that p does not keep with
+// active rules, without adding any (a.mu held). An interface whose peers
+// cannot be listed loses all of them.
+func (a *Applier) keepOnly(ctx context.Context, p *Plan, privateKey string) error {
+	current, err := a.Device.Peers(ctx)
+	if err != nil {
+		return a.clearPeers(ctx)
 	}
-	dev := *a.lastDev
-	dev.PrivateKey, dev.Peers = privateKey, nil
+	has := map[string]bool{}
+	for _, c := range current {
+		has[c.PublicKey] = true
+	}
+	spec := *p.Spec
+	spec.Interface = a.Device.Name()
+	dev := p.Device
+	dev.PrivateKey = privateKey
+	dev.Peers = nil
+	for _, peer := range safePeers(p.Device.Peers, p.PeerIDs, &spec, a.applied) {
+		if has[peer.PublicKey] {
+			dev.Peers = append(dev.Peers, peer)
+		}
+	}
+	if len(dev.Peers) == 0 {
+		return a.clearPeers(ctx)
+	}
 	if err := a.Device.Sync(ctx, dev); err != nil {
+		return a.clearPeers(ctx)
+	}
+	last := dev
+	last.PrivateKey = ""
+	a.lastDev = &last
+	return nil
+}
+
+// clearPeers removes every peer and checks that none is left (a.mu held).
+func (a *Applier) clearPeers(ctx context.Context) error {
+	if err := a.Device.ClearPeers(ctx); err != nil {
 		return err
 	}
-	a.lastDev = &dev
-	a.lastDev.PrivateKey = ""
+	if ps, err := a.Device.Peers(ctx); err == nil && len(ps) > 0 {
+		return fmt.Errorf("%d clients are still connected", len(ps))
+	}
+	if a.lastDev != nil {
+		last := *a.lastDev
+		last.Peers = nil
+		a.lastDev = &last
+	}
 	return nil
+}
+
+// DropPeers disconnects every client, for a server that must not serve
+// but has no valid plan to apply, or that stops because of an error. It
+// removes every peer of the interface, also those of an earlier run, and
+// works whether or not the interface is managed here. The firewall rules
+// stay; the next Apply adds the peers it should serve.
+func (a *Applier) DropPeers(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.clearPeers(ctx)
 }

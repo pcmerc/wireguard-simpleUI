@@ -39,6 +39,10 @@ type Device interface {
 	Peers(ctx context.Context) ([]PeerStat, error)
 	// Down removes the interface.
 	Down(ctx context.Context) error
+	// ClearPeers removes every peer of the interface, also ones this
+	// process did not configure, whether or not it manages the interface.
+	// An interface that does not exist has none.
+	ClearPeers(ctx context.Context) error
 }
 
 // NewDevice returns the device for implementation (wireguard, amneziawg or
@@ -193,6 +197,27 @@ func ParseDump(out []byte) []PeerStat {
 	return peers
 }
 
+func (d *cliDevice) ClearPeers(ctx context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out, err := run(ctx, d.tool, "show", d.name, "peers")
+	if err != nil {
+		if _, lerr := run(ctx, "ip", "link", "show", "dev", d.name); lerr != nil && strings.Contains(lerr.Error(), "does not exist") {
+			return nil
+		}
+		return err
+	}
+	for _, key := range strings.Fields(string(out)) {
+		if !ValidKey(key) {
+			return fmt.Errorf("wg: unexpected peer key %q", key)
+		}
+		if _, err := run(ctx, d.tool, "set", d.name, "peer", key, "remove"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (d *cliDevice) Down(ctx context.Context) error {
 	if !d.manage {
 		return nil
@@ -217,7 +242,9 @@ func newMockDevice(name string) *mockDevice {
 func (m *mockDevice) Name() string                                  { return m.name }
 func (m *mockDevice) Kind() string                                  { return "mock" }
 func (m *mockDevice) Up(context.Context, []netip.Prefix, int) error { return nil }
-func (m *mockDevice) Down(context.Context) error {
+func (m *mockDevice) Down(ctx context.Context) error                { return m.ClearPeers(ctx) }
+
+func (m *mockDevice) ClearPeers(context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.peers = map[string]*PeerStat{}

@@ -51,17 +51,23 @@ type Worker struct {
 
 	// Test hooks.
 	now   func() time.Time
+	mono  func() time.Duration
 	retry time.Duration
 	tick  time.Duration
 
-	mu          sync.Mutex
-	st          *workerState
-	client      *http.Client
-	lastKey     string // what was applied last
-	serving     bool   // whether that served clients
-	applied     string // hash of the snapshot applied, when it serves it
-	applyErr    error
-	savedAt     int64 // LastContact as last saved
+	mu       sync.Mutex
+	st       *workerState
+	client   *http.Client
+	lastKey  string // what was applied last
+	serving  bool   // whether that served clients
+	applied  string // hash of the snapshot applied, when it serves it
+	applyErr error
+	savedAt  int64 // LastContact as last saved
+	// contactMono is when this process last got its configuration, on
+	// the monotonic clock (haveContact), so a clock set back does not
+	// extend the offline limit.
+	contactMono time.Duration
+	haveContact bool
 	failingFrom time.Time
 	lastLog     time.Time
 	// kick asks for a status report now, after a change was applied.
@@ -86,6 +92,17 @@ type workerState struct {
 	// Pending is set when the worker joined again: until the first
 	// configuration of its new location arrives, it serves no clients.
 	Pending bool `json:"pending,omitempty"`
+}
+
+// processStart is the reference of monotonic.
+var processStart = time.Now()
+
+// monotonic reads a clock that only moves forward, unlike the wall clock.
+func (w *Worker) monotonic() time.Duration {
+	if w.mono != nil {
+		return w.mono()
+	}
+	return time.Since(processStart)
 }
 
 func (w *Worker) clock() time.Time {
@@ -121,8 +138,19 @@ func (w *Worker) load() (*workerState, error) {
 	if len(st.TLSKey) != ed25519.SeedSize || !wg.ValidKey(st.WGKey) {
 		return nil, errors.New("cluster: invalid worker state")
 	}
+	// A last contact in the future was recorded with a clock that was
+	// ahead: it says nothing about how long ago it was, so the offline
+	// limit counts as passed until the configuration arrives again.
+	if st.LastContact > w.clock().Unix()+futureContact {
+		w.Log.Warn("the last contact with the main server is dated in the future; serving no clients until it answers", "last_contact", time.Unix(st.LastContact, 0))
+		st.LastContact = 0
+	}
 	return st, nil
 }
+
+// futureContact is how far in the future a saved last contact may lie
+// (clock adjustments) before it counts as unknown.
+const futureContact = 5 * 60
 
 // save writes the state atomically (call with mu held).
 func (w *Worker) save() error {
@@ -258,8 +286,15 @@ func (w *Worker) join(ctx context.Context, old *workerState) (*workerState, erro
 	return st, nil
 }
 
-// Run joins if needed and serves until ctx is done.
-func (w *Worker) Run(ctx context.Context) error {
+// Run joins if needed and serves until ctx is done. If it fails, it
+// disconnects every client first: a worker that is not running must not
+// keep serving them.
+func (w *Worker) Run(ctx context.Context) (err error) {
+	defer func() {
+		if err != nil {
+			w.dropOnError(err)
+		}
+	}()
 	if w.retry == 0 {
 		w.retry = time.Second
 	}
@@ -275,6 +310,17 @@ func (w *Worker) Run(ctx context.Context) error {
 		return err
 	}
 	if w.JoinToken != "" && (st == nil || st.Token != tokenHash(w.JoinToken)) {
+		if st != nil {
+			// A new token moves this worker: it serves none of its
+			// clients while it joins.
+			w.mu.Lock()
+			w.st = st
+			pending := st.Pending
+			st.Pending = true
+			w.reconcile(ctx, applyForce)
+			st.Pending = pending
+			w.mu.Unlock()
+		}
 		for {
 			nst, err := w.join(ctx, st)
 			if err == nil {
@@ -311,12 +357,12 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 	w.mu.Lock()
 	w.st, w.client = st, client
-	if err := w.save(); err != nil {
-		w.mu.Unlock()
+	w.reconcile(ctx, applyForce)
+	err = w.save()
+	w.mu.Unlock()
+	if err != nil {
 		return fmt.Errorf("cluster: save the worker state: %w", err)
 	}
-	w.reconcile(ctx, true)
-	w.mu.Unlock()
 
 	var loops sync.WaitGroup
 	loops.Add(2)
@@ -325,6 +371,18 @@ func (w *Worker) Run(ctx context.Context) error {
 	w.configLoop(ctx)
 	loops.Wait()
 	return nil
+}
+
+// dropOnError disconnects every client of a worker that stops because of
+// err.
+func (w *Worker) dropOnError(err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if derr := w.Applier.DropPeers(ctx); derr != nil {
+		w.Log.Error("the worker stops and could not disconnect its clients", "err", err, "disconnect_err", derr)
+		return
+	}
+	w.Log.Error("the worker stops; its clients were disconnected", "err", err)
 }
 
 // desired returns the snapshot to run now: the main server's, without
@@ -340,7 +398,11 @@ func (w *Worker) desired() (*core.Snapshot, bool) {
 	if limit <= 0 {
 		limit = 24 * 3600
 	}
-	cut := w.st.Revoked || w.st.Pending || w.clock().Unix()-w.st.LastContact > limit
+	since := w.clock().Unix() - w.st.LastContact
+	if w.haveContact {
+		since = max(since, int64((w.monotonic()-w.contactMono)/time.Second))
+	}
+	cut := w.st.Revoked || w.st.Pending || since > limit
 	if cut {
 		snap.Enabled = false
 		snap.Peers = nil
@@ -348,9 +410,19 @@ func (w *Worker) desired() (*core.Snapshot, bool) {
 	return &snap, !cut
 }
 
-// reconcile applies the desired snapshot when it differs from what runs,
-// or always with force (call with mu held).
-func (w *Worker) reconcile(ctx context.Context, force bool) {
+// How reconcile applies the desired snapshot.
+const (
+	// applyChanged applies it when it differs from what was applied.
+	applyChanged = iota
+	// applyRetry also applies it again after an error.
+	applyRetry
+	// applyForce always applies it.
+	applyForce
+)
+
+// reconcile applies the desired snapshot as how says (call with mu held).
+// A status report follows when what runs, or its error, changed.
+func (w *Worker) reconcile(ctx context.Context, how int) {
 	snap, serving := w.desired()
 	if snap == nil {
 		return
@@ -361,7 +433,7 @@ func (w *Worker) reconcile(ctx context.Context, force bool) {
 		w.Log.Error("not applying the configuration", "err", err)
 		// A worker that must not serve disconnects its clients even so.
 		if !serving && (w.serving || w.lastKey != keyDropped) {
-			if err := w.Applier.DropPeers(ctx, w.st.WGKey); err != nil {
+			if err := w.Applier.DropPeers(ctx); err != nil {
 				w.Log.Error("disconnecting the clients failed", "err", err)
 				return
 			}
@@ -371,7 +443,7 @@ func (w *Worker) reconcile(ctx context.Context, force bool) {
 		return
 	}
 	key := fmt.Sprint(w.st.Hash, serving, plan.PeerIDs)
-	if key == w.lastKey && !force && w.applyErr == nil {
+	if key == w.lastKey && how != applyForce && (how == applyChanged || w.applyErr == nil) {
 		return
 	}
 	if !serving && w.serving {
@@ -381,11 +453,14 @@ func (w *Worker) reconcile(ctx context.Context, force bool) {
 			w.Log.Error("no contact with the main server for longer than the offline limit; clients were disconnected", "limit", time.Duration(snap.OfflineLimit)*time.Second)
 		}
 	}
+	oldKey, oldErr := w.lastKey, errText(w.applyErr)
 	w.applyErr = w.Applier.Apply(ctx, plan, w.st.WGKey)
 	w.lastKey, w.serving = key, serving
-	select {
-	case w.kick <- struct{}{}:
-	default:
+	if key != oldKey || errText(w.applyErr) != oldErr {
+		select {
+		case w.kick <- struct{}{}:
+		default:
+		}
 	}
 	if w.applyErr != nil {
 		w.Log.Error("applying the configuration failed", "err", w.applyErr)
@@ -395,6 +470,13 @@ func (w *Worker) reconcile(ctx context.Context, force bool) {
 	} else {
 		w.applied = ""
 	}
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // keyDropped is lastKey once the clients were disconnected without a plan.
@@ -410,9 +492,12 @@ func (w *Worker) contact(ctx context.Context, config bool) {
 	}
 	if config {
 		w.st.LastContact = w.clock().Unix()
+		w.contactMono, w.haveContact = w.monotonic(), true
 		if w.st.Revoked {
 			w.st.Revoked = false
-			_ = w.save()
+			if err := w.save(); err != nil {
+				w.Log.Warn("saving the worker state failed", "err", err)
+			}
 		}
 		// The contact time is saved at most every ten minutes.
 		if w.st.LastContact-w.savedAt >= 600 {
@@ -421,7 +506,7 @@ func (w *Worker) contact(ctx context.Context, config bool) {
 			}
 		}
 	}
-	w.reconcile(ctx, false)
+	w.reconcile(ctx, applyChanged)
 }
 
 // failed logs a failed exchange, at most every ten minutes.
@@ -441,9 +526,11 @@ func (w *Worker) failed(err error) {
 func (w *Worker) revoke(ctx context.Context) {
 	if !w.st.Revoked {
 		w.st.Revoked = true
-		_ = w.save()
+		if err := w.save(); err != nil {
+			w.Log.Error("saving the worker state failed; after a restart the worker serves its clients until the main server refuses it again or the offline limit passes", "err", err)
+		}
 	}
-	w.reconcile(ctx, false)
+	w.reconcile(ctx, applyChanged)
 }
 
 func (w *Worker) sleep(ctx context.Context, d time.Duration) bool {
@@ -613,7 +700,11 @@ func (w *Worker) watchdog(ctx context.Context) {
 	for w.sleep(ctx, w.tick) {
 		n++
 		w.mu.Lock()
-		w.reconcile(ctx, n%10 == 0)
+		how := applyRetry
+		if n%10 == 0 {
+			how = applyForce
+		}
+		w.reconcile(ctx, how)
 		w.mu.Unlock()
 	}
 }

@@ -102,10 +102,11 @@ private keys, so the web UI is treated as a high-value target.
   detected; a wrong passphrase and a damaged file are reported alike.
   Passphrases have 12 to 1024 characters.
 - Reading a file is bounded before any work: at most 320 MiB, 256 MiB once
-  decompressed, 2 million rows and 16 million values, with the nesting
-  checked before decoding, and Argon2id parameters up to 8 passes, 512 MiB
-  and 16 lanes. Backups over these limits are not written in the first
-  place. Every table, column and value is checked against the schema, the
+  decompressed, 2 million rows (array elements of any kind count) and 16
+  million values, with the nesting checked before decoding, and Argon2id
+  parameters up to 8 passes, 512 MiB and 16 lanes. A backup over these
+  limits leaves out the oldest audit log entries until it fits, and says
+  how many; one that does not fit without them is not written. Every table, column and value is checked against the schema, the
   recorded version is checked before it is shown, and the backup's key must
   decrypt its server key, before anything is written.
 - Sessions, one-time links, invitation and reset tokens, join tokens and the
@@ -118,17 +119,25 @@ private keys, so the web UI is treated as a high-value target.
   hour per administrator, sent with `Cache-Control: no-store`, and audited.
 - Restores happen only on the command line, which needs access to the server
   and its data. A restore refuses while the service holds its data directory
-  lock, and while any server recorded in the database in the last 3 minutes
-  that it runs (each does so every minute, so this covers a MySQL or
-  PostgreSQL database shared by servers on other hosts), unless `-force` is
-  given. It saves the current data and key first, before asking, and refuses
+  lock, and while the database holds the record of any server that runs,
+  also on another host sharing a MySQL or PostgreSQL database, unless
+  `-force` is given. A server writes its record before it reads anything
+  else from the database and removes it when it stops; the record is not
+  judged by its age, as the hosts' clocks may differ, and only the record of
+  a process of the same host that no longer runs is ignored. The restore
+  checks again in the transaction that replaces the data, and a server that
+  starts meanwhile waits for it, so the server either stops the restore or
+  reads the restored data. It saves the current data and key first, before asking, and refuses
   if it cannot (`-no-safety-copy` skips this). It replaces the database in
   one transaction and never overwrites a key set with
   `WGSUI_SECRET_KEY(_FILE)`; `-key-out` writes only a new file.
 - Scheduled backups are written with mode 0600 in a directory the service
   creates with mode 0700; an existing directory keeps its permissions, and a
-  warning is logged once if others can access it. Pruning removes only files
-  named like scheduled backups and ignores files dated in the future. They
+  warning is logged once if others can access it. Only files named like
+  scheduled backups, owned by the service's user and accessible to nobody
+  else count as backups, so files others put in a shared directory neither
+  delay backups nor make pruning remove real ones; files dated in the
+  future are ignored. They
   sit on the server's disk, so they protect against mistakes rather than the
   loss of the server: copy them elsewhere.
 
@@ -142,13 +151,21 @@ private keys, so the web UI is treated as a high-value target.
   location's. A worker generates its own WireGuard key, which never leaves
   it. The statistics a worker reports count only for the clients its
   location serves.
+- No change gives a client more locations than it may use: a location
+  cannot be deleted while clients are narrowed to it alone, and deleting a
+  group narrows its clients to the locations they had. Changes that decide
+  which locations a client may use (assignments, client groups and
+  narrowing, deletions, joins) run one at a time, with a database lock on
+  MySQL and PostgreSQL (SQLite writes one at a time anyway), and a client is
+  saved together with its locations.
 - Workers connect out to the main server, over HTTPS with **TLS 1.3 only**
   and client certificates on both sides. The main server has an Ed25519
   identity, stored encrypted with the master key and included in backups;
   the join token carries its self-signed certificate, which is the only one a
   worker trusts. Each worker has an Ed25519 key of its own, and the main
   server accepts a worker only by the SHA-256 pin of that key, recorded when
-  it joined, and a pin can belong to one location only. A worker is refused
+  it joined, and a pin can belong to one location only, also when two joins
+  happen at once. A worker is refused
   (`401`) once its location is deleted or a new worker joins it, and then
   removes all its clients. Other errors of the main server (a database
   error, for example) never answer `401`, so they do not disconnect anyone.
@@ -159,22 +176,32 @@ private keys, so the web UI is treated as a high-value target.
   limited to 10 a minute per address (an IPv6 /64 counts as one).
 - The worker API reads at most 4 KiB for a join and 16 MiB for a status
   report, allows 4 concurrent requests and 60 configuration and 60 status
-  requests a minute per worker, accepts at most 1024 connections (64 per
-  address), and has read, write and idle timeouts. Status reports are
+  requests a minute per worker, and 1200 requests a minute per address
+  before the worker is looked up. Connections whose worker is not known yet
+  are limited to 1024 in all and 32 per address, and the oldest is closed
+  to make room for a new one, so accepting never blocks; once its key is
+  known, each location's worker has 8 connections of its own. A refused
+  worker's connection is closed, status from a worker that was replaced is
+  refused, and there are read, write and idle timeouts. Status reports are
   checked: endpoints must be plain addresses with a port, handshake times
   cannot lie in the future, traffic totals cannot overflow, and control and
   formatting characters are removed from error messages.
 - A worker checks every configuration it receives before taking it, as the
   main server checks its own: a configuration with invalid settings is
   refused and the last good one is kept, and invalid or expired clients are
-  left out. A worker that joins again serves no clients until the
-  configuration of its new token arrives.
+  left out. A worker that joins again, or cannot read or save its state at
+  start, serves no clients until the configuration of its new token
+  arrives. When the WireGuard interface cannot be brought up, the clients
+  that must go are still removed, also from an interface the worker does not
+  manage.
 - A worker keeps the last configuration in `worker.state`, mode 0600,
   encrypted with its own master key, so it can keep serving while the main
   server is down. When it has not received its configuration for longer
   than the offline limit (24 hours by default, at most 30 days), it removes
   all its clients until it receives its configuration again, also when the
-  stored configuration cannot be applied. It applies firewall rules before
+  stored configuration cannot be applied. The limit is counted on a clock
+  that does not jump with the system time, and a last contact recorded in
+  the future counts as none. It applies firewall rules before
   peers and never removes them while the interface is up, as the main server
   does.
 - A worker has no database, web UI, users, backups or email. Its health
@@ -233,7 +260,11 @@ private keys, so the web UI is treated as a high-value target.
 
 ### Auditing
 Every security-relevant action is written to the audit log with actor, IP,
-target and a description (never secrets).
+target and a description (never secrets). Failed and refused sign-ins that
+need no account are written at most 3 times a minute per address and
+action and 30 times a minute in all, so nobody can fill the database
+through the sign-in page; the rest are logged, and one entry says how many
+were left out.
 
 ## Hardening checklist
 

@@ -59,14 +59,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		username = username[:128]
 	}
 	if !s.loginIP.Allow(ipKey(rc.ip)) || !s.loginUser.Allow(username) {
-		s.audit(r, "login.rate_limited", username, "")
+		s.auditFailure(r, "login.rate_limited", username, "")
 		s.loginPage(w, r, http.StatusTooManyRequests, username, "login.err_rate_limited")
 		return
 	}
 	u, err := s.svc.Store.GetUserByUsername(ctx, username)
 	if err != nil {
 		auth.VerifyDummy(ctx, password)
-		s.audit(r, "login.failed", username, "unknown user")
+		s.auditFailure(r, "login.failed", username, "unknown user")
 		s.loginPage(w, r, http.StatusUnauthorized, username, "login.err_invalid")
 		return
 	}
@@ -95,7 +95,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		s.audit(r, "login.failed", username, reason)
+		s.auditFailure(r, "login.failed", username, reason)
 		// One generic message: never reveal whether the user exists, is
 		// disabled or locked.
 		s.loginPage(w, r, http.StatusUnauthorized, username, "login.err_invalid")
@@ -249,7 +249,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	fail := func(reason string, err error) {
 		s.log.Warn("SSO login rejected", "provider", p.Cfg.ID, "reason", reason, "err", err)
-		s.audit(r, "login.sso_failed", p.Cfg.ID, reason)
+		s.auditFailure(r, "login.sso_failed", p.Cfg.ID, reason)
 		http.Redirect(w, r, "/login?error=login.err_sso", http.StatusSeeOther)
 	}
 	c, err := r.Cookie(s.cookieName("wgsui_sso"))

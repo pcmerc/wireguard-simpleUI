@@ -25,6 +25,33 @@ type runningState struct {
 	stopped bool
 }
 
+// RecordRunning records in the database that this service uses it: now,
+// before the service reads anything else from it, and then every
+// RunningInterval in its own goroutine until ctx ends or Shutdown. The first
+// record waits for a restore in progress, so the service reads the restored
+// data. The returned function removes the record, for a service that stops
+// before Shutdown.
+func (svc *Service) RecordRunning(ctx context.Context) (stop func()) {
+	svc.markRunning(ctx)
+	go func() {
+		t := time.NewTicker(RunningInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				svc.markRunning(ctx)
+			}
+		}
+	}()
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		svc.markStopped(ctx)
+	}
+}
+
 // markRunning records that this service uses the database.
 func (svc *Service) markRunning(ctx context.Context) {
 	r := &svc.running

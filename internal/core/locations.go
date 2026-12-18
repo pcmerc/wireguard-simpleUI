@@ -275,7 +275,7 @@ func (svc *Service) SetClientLocations(ctx context.Context, c *store.Client, ids
 		return err
 	}
 	if err := svc.Store.SetClientLocations(ctx, c.ID, ids); err != nil {
-		return err
+		return saveErr(err)
 	}
 	return svc.Sync(ctx)
 }
@@ -615,7 +615,7 @@ func (svc *Service) CreateLocation(ctx context.Context, name string, enabled boo
 		return nil, err
 	}
 	if err := svc.Store.SetLocationGroups(ctx, l.ID, groups); err != nil {
-		return nil, err
+		return nil, saveErr(err)
 	}
 	return l, svc.Sync(ctx)
 }
@@ -644,7 +644,7 @@ func (svc *Service) UpdateLocation(ctx context.Context, l *store.Location, name 
 		return err
 	}
 	if err := svc.Store.SetLocationGroups(ctx, l.ID, groups); err != nil {
-		return err
+		return saveErr(err)
 	}
 	return svc.Sync(ctx)
 }
@@ -675,7 +675,7 @@ func (svc *Service) SaveMainLocation(ctx context.Context, name string, enabled b
 		return err
 	}
 	if err := svc.Store.SetLocationGroups(ctx, store.MainLocation, groups); err != nil {
-		return err
+		return saveErr(err)
 	}
 	return svc.Sync(ctx)
 }

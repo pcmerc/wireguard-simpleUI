@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
@@ -47,36 +48,89 @@ func scanClient(r scanner) (*Client, error) {
 	return c, nil
 }
 
-// CreateClient inserts c.
-func (s *Store) CreateClient(ctx context.Context, c *Client) error {
+// CreateClient inserts c, narrowed to locations when there are any (none:
+// all of its group's), in one transaction. It returns ErrNoGroup when c's
+// group does not exist and ErrNoLocation for an unknown location.
+func (s *Store) CreateClient(ctx context.Context, c *Client, locations ...string) error {
 	if c.ID == "" {
 		c.ID = secure.RandomID()
 	}
 	t := now()
 	c.CreatedAt, c.UpdatedAt = t, t
-	_, err := s.exec(ctx, s.db, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(22)+`)`,
-		c.ID, c.Name, c.Email, c.Notes, c.Enabled, c.PublicKey, c.PrivateKey, c.PresharedKey,
-		encodeList(c.Addresses), encodeList(c.AllowedIPs), encodeList(c.RoutedIPs), encodeList(c.DNS),
-		c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID,
-		c.ExpiresAt, c.CreatedBy, c.CreatedAt, c.UpdatedAt)
-	return wrapErr(err)
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		if err := s.checkGroup(ctx, tx, c.GroupID); err != nil {
+			return err
+		}
+		_, err := s.exec(ctx, tx, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(22)+`)`,
+			c.ID, c.Name, c.Email, c.Notes, c.Enabled, c.PublicKey, c.PrivateKey, c.PresharedKey,
+			encodeList(c.Addresses), encodeList(c.AllowedIPs), encodeList(c.RoutedIPs), encodeList(c.DNS),
+			c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID,
+			c.ExpiresAt, c.CreatedBy, c.CreatedAt, c.UpdatedAt)
+		if err != nil {
+			return wrapErr(err)
+		}
+		if len(locations) == 0 {
+			return nil
+		}
+		return s.setClientLocations(ctx, tx, c.ID, locations)
+	})
 }
 
-// UpdateClient writes all mutable fields of c.
+// UpdateClient writes all mutable fields of c. It returns ErrNoGroup when
+// c's group does not exist.
 func (s *Store) UpdateClient(ctx context.Context, c *Client) error {
+	return s.updateClient(ctx, c, false, nil)
+}
+
+// UpdateClientLocations is UpdateClient that also narrows the client to
+// locations (none: all of its group's), in the same transaction. It returns
+// ErrNotFound when the client does not exist and ErrNoLocation for an
+// unknown location.
+func (s *Store) UpdateClientLocations(ctx context.Context, c *Client, locations []string) error {
+	return s.updateClient(ctx, c, true, locations)
+}
+
+func (s *Store) updateClient(ctx context.Context, c *Client, setLocations bool, locations []string) error {
 	c.UpdatedAt = now()
-	res, err := s.exec(ctx, s.db, `UPDATE clients SET name = ?, email = ?, notes = ?, enabled = ?, public_key = ?,
-		private_key = ?, preshared_key = ?, addresses = ?, allowed_ips = ?, routed_ips = ?, dns = ?, mtu = ?,
-		keepalive = ?, filter_enabled = ?, filter_rules = ?, group_id = ?, owner_id = ?, expires_at = ?, updated_at = ?
-		WHERE id = ?`,
-		c.Name, c.Email, c.Notes, c.Enabled, c.PublicKey, c.PrivateKey, c.PresharedKey,
-		encodeList(c.Addresses), encodeList(c.AllowedIPs), encodeList(c.RoutedIPs), encodeList(c.DNS), c.MTU,
-		c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID, c.ExpiresAt, c.UpdatedAt, c.ID)
-	if err != nil {
-		return wrapErr(err)
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		if err := s.checkGroup(ctx, tx, c.GroupID); err != nil {
+			return err
+		}
+		// MySQL counts only changed rows, so RowsAffected cannot tell
+		// whether the client exists.
+		_, err := s.exec(ctx, tx, `UPDATE clients SET name = ?, email = ?, notes = ?, enabled = ?, public_key = ?,
+			private_key = ?, preshared_key = ?, addresses = ?, allowed_ips = ?, routed_ips = ?, dns = ?, mtu = ?,
+			keepalive = ?, filter_enabled = ?, filter_rules = ?, group_id = ?, owner_id = ?, expires_at = ?, updated_at = ?
+			WHERE id = ?`,
+			c.Name, c.Email, c.Notes, c.Enabled, c.PublicKey, c.PrivateKey, c.PresharedKey,
+			encodeList(c.Addresses), encodeList(c.AllowedIPs), encodeList(c.RoutedIPs), encodeList(c.DNS), c.MTU,
+			c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID, c.ExpiresAt, c.UpdatedAt, c.ID)
+		if err != nil {
+			return wrapErr(err)
+		}
+		if !setLocations {
+			return nil
+		}
+		var one int
+		if err := s.queryRow(ctx, tx, `SELECT 1 FROM clients WHERE id = ?`, c.ID).Scan(&one); err != nil {
+			return wrapErr(err)
+		}
+		return s.setClientLocations(ctx, tx, c.ID, locations)
+	})
+}
+
+// checkGroup returns ErrNoGroup when the group id ("" for none) does not
+// exist.
+func (s *Store) checkGroup(ctx context.Context, tx *sql.Tx, id string) error {
+	if id == "" {
+		return nil
 	}
-	_ = res
-	return nil
+	var one int
+	err := s.queryRow(ctx, tx, `SELECT 1 FROM app_groups WHERE id = ?`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNoGroup
+	}
+	return err
 }
 
 // GetClient returns a client by ID.
@@ -140,7 +194,7 @@ func (s *Store) CountClientsOwnedBy(ctx context.Context, userID string) (int64, 
 
 // DeleteClient removes a client and its one-time links.
 func (s *Store) DeleteClient(ctx context.Context, id string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		if _, err := s.exec(ctx, tx, `DELETE FROM one_time_links WHERE client_id = ?`, id); err != nil {
 			return err
 		}

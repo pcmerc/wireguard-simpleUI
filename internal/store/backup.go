@@ -239,8 +239,11 @@ var ErrBackupSchema = errors.New("store: the backup was made by a newer version;
 // Import replaces the whole database with the dump, in one transaction: on
 // any error nothing changes. Sessions, one-time links and account tokens are
 // removed. Every table and column is checked against the current schema, and
-// every value against its column's type.
-func (s *Store) Import(ctx context.Context, d *Dump) error {
+// every value against its column's type. When running is not nil, it is
+// called in the transaction, before anything changes, with the services
+// that recorded that they use the database; an error from it stops the
+// import. No service records meanwhile (see MarkRunning).
+func (s *Store) Import(ctx context.Context, d *Dump, running func([]*Instance) error) error {
 	if d == nil || d.Tables == nil {
 		return errors.New("store: the backup holds no data")
 	}
@@ -310,7 +313,16 @@ func (s *Store) Import(ctx context.Context, d *Dump) error {
 		}
 	}
 
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		if running != nil {
+			all, err := s.instances(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if err := running(all); err != nil {
+				return err
+			}
+		}
 		for _, table := range wipeTables {
 			if _, err := s.exec(ctx, tx, "DELETE FROM "+table); err != nil { //nolint:gosec // fixed names
 				return fmt.Errorf("store: clear %s: %w", table, err)

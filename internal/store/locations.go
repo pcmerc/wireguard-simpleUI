@@ -18,6 +18,14 @@ func (e *WidenError) Error() string {
 	return fmt.Sprintf("store: the change would let %d clients use more locations", len(e.ClientIDs))
 }
 
+// ErrNoGroup is returned for a change that names a group that does not
+// exist (any more).
+var ErrNoGroup = errors.New("store: the group does not exist")
+
+// ErrNoLocation is returned for a change that names a location that does
+// not exist (any more).
+var ErrNoLocation = errors.New("store: the location does not exist")
+
 const locationColumns = `id, name, enabled, settings, public_key, tls_pin, join_hash, join_expires,
 	implementation, app_version, joined_at, last_seen, created_at, updated_at`
 
@@ -102,7 +110,7 @@ func (s *Store) ListLocations(ctx context.Context) ([]*Location, error) {
 // group's locations, so the location is not deleted while there is one: a
 // *WidenError names them.
 func (s *Store) DeleteLocation(ctx context.Context, id string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		rows, err := s.query(ctx, tx, `SELECT c.client_id FROM client_locations c WHERE c.location_id = ?
 			AND NOT EXISTS (SELECT 1 FROM client_locations o WHERE o.client_id = c.client_id AND o.location_id <> ?)
 			ORDER BY c.client_id`, id, id)
@@ -154,7 +162,9 @@ func (s *Store) JoinLocation(ctx context.Context, hash string, at int64, pin, pu
 		return nil, ErrNotFound
 	}
 	var out *Location
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	// The lock keeps two joins with the same pin from both passing the
+	// check below.
+	err := s.lockedTx(ctx, func(tx *sql.Tx) error {
 		l, err := scanLocation(s.queryRow(ctx, tx, `SELECT `+locationColumns+` FROM locations WHERE join_hash = ?`, hash))
 		if err != nil {
 			return err
@@ -264,13 +274,20 @@ func (s *Store) pairsIn(ctx context.Context, db querier, q string, args ...any) 
 }
 
 // SetLocationGroups replaces the groups that may use a location. The group
-// "" stands for the clients without a group.
+// "" stands for the clients without a group. It returns ErrNoGroup or
+// ErrNoLocation when one of them does not exist.
 func (s *Store) SetLocationGroups(ctx context.Context, locationID string, groupIDs []string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		if err := s.checkLocation(ctx, tx, locationID); err != nil {
+			return err
+		}
 		if _, err := s.exec(ctx, tx, `DELETE FROM group_locations WHERE location_id = ?`, locationID); err != nil {
 			return err
 		}
 		for _, g := range groupIDs {
+			if err := s.checkGroup(ctx, tx, g); err != nil {
+				return err
+			}
 			if _, err := s.exec(ctx, tx, `INSERT INTO group_locations (group_id, location_id) VALUES (?, ?)`, g, locationID); err != nil {
 				return wrapErr(err)
 			}
@@ -280,9 +297,15 @@ func (s *Store) SetLocationGroups(ctx context.Context, locationID string, groupI
 }
 
 // SetClientLocations narrows a client to the given locations; none means
-// all of its group's locations.
+// all of its group's. It returns ErrNoLocation for an unknown location.
 func (s *Store) SetClientLocations(ctx context.Context, clientID string, locationIDs []string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error { return s.setClientLocations(ctx, tx, clientID, locationIDs) })
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		var one int
+		if err := s.queryRow(ctx, tx, `SELECT 1 FROM clients WHERE id = ?`, clientID).Scan(&one); err != nil {
+			return wrapErr(err)
+		}
+		return s.setClientLocations(ctx, tx, clientID, locationIDs)
+	})
 }
 
 func (s *Store) setClientLocations(ctx context.Context, tx *sql.Tx, clientID string, locationIDs []string) error {
@@ -290,9 +313,25 @@ func (s *Store) setClientLocations(ctx context.Context, tx *sql.Tx, clientID str
 		return err
 	}
 	for _, l := range locationIDs {
+		if err := s.checkLocation(ctx, tx, l); err != nil {
+			return err
+		}
 		if _, err := s.exec(ctx, tx, `INSERT INTO client_locations (client_id, location_id) VALUES (?, ?)`, clientID, l); err != nil {
 			return wrapErr(err)
 		}
 	}
 	return nil
+}
+
+// checkLocation returns ErrNoLocation when the location id does not exist.
+func (s *Store) checkLocation(ctx context.Context, tx *sql.Tx, id string) error {
+	if id == MainLocation {
+		return nil
+	}
+	var one int
+	err := s.queryRow(ctx, tx, `SELECT 1 FROM locations WHERE id = ?`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNoLocation
+	}
+	return err
 }

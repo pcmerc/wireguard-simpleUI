@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -546,31 +547,35 @@ func TestRestoreSafetyCopy(t *testing.T) {
 	}
 }
 
-// A service that recorded recently that it uses the database stops a
-// restore, unless forced.
+// A service that recorded that it uses the database stops a restore,
+// however old the record (the clocks of the hosts may differ), unless
+// forced. The record of a process of this host that no longer runs does
+// not count.
 func TestRestoreRunningElsewhere(t *testing.T) {
 	src := t.TempDir()
 	startServer(t, src, "laptop")
 	file := makeBackup(t, src)
 	dst := t.TempDir()
 	startServer(t, dst, "phone")
-	cli(t, dst)
-	// A DSN, as for a database another host can use too.
-	t.Setenv("WGSUI_DB_DSN", "file:"+filepath.Join(dst, "wireguard-simpleui.db"))
+	out := cli(t, dst)
 	ctx := context.Background()
-	st, err := store.Open(ctx, "sqlite", "", dst)
-	if err != nil {
-		t.Fatal(err)
+	mark := func(in *store.Instance) {
+		t.Helper()
+		st, err := store.Open(ctx, "sqlite", "", dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if err := st.MarkRunning(ctx, in); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := st.MarkRunning(ctx, &store.Instance{ID: "other", Host: "vpn2.example.com", PID: 42, At: time.Now().Add(-time.Minute).Unix()}); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.MarkRunning(ctx, &store.Instance{ID: "old", Host: "vpn3", PID: 7, At: time.Now().Add(-time.Hour).Unix()}); err != nil {
-		t.Fatal(err)
-	}
-	st.Close()
+	self, _ := os.Hostname()
+	// A process of this host that no longer runs: a high PID nothing uses.
+	mark(&store.Instance{ID: "gone", Host: self, PID: 1 << 22, At: time.Now().Unix()})
+	mark(&store.Instance{ID: "old", Host: "vpn3.example.com", PID: 7, At: time.Now().Add(-48 * time.Hour).Unix()})
 	o := restoreOptions{passFile: passFile(t, testPass), yes: true, file: file}
-	if err := runRestore(o); err == nil || !strings.Contains(err.Error(), "vpn2.example.com, process 42") || !strings.Contains(err.Error(), "-force") {
+	if err := runRestore(o); err == nil || !strings.Contains(err.Error(), "vpn3.example.com, process 7") || !strings.Contains(err.Error(), "-force") {
 		t.Fatalf("restored under a service elsewhere: %v", err)
 	}
 	if _, clients, _ := state(t, dst); clients[0] != "phone" {
@@ -578,10 +583,63 @@ func TestRestoreRunningElsewhere(t *testing.T) {
 	}
 	o.force = true
 	if err := runRestore(o); err != nil {
-		t.Fatal(err)
+		t.Fatalf("%v\n%s", err, out)
 	}
 	if _, clients, _ := state(t, dst); clients[0] != "laptop" {
 		t.Fatalf("not restored: %v", clients)
+	}
+	if !strings.Contains(out.String(), "process 4194304 of this host, which no longer runs") {
+		t.Fatalf("output: %s", out)
+	}
+}
+
+// startsMeanwhile is standard input that records a service using the
+// database while the restore waits for its confirmation.
+type startsMeanwhile struct {
+	t    *testing.T
+	dir  string
+	done bool
+}
+
+func (r *startsMeanwhile) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, io.EOF
+	}
+	r.done = true
+	ctx := context.Background()
+	st, err := store.Open(ctx, "sqlite", "", r.dir)
+	if err != nil {
+		r.t.Error(err)
+		return 0, err
+	}
+	defer st.Close()
+	if err := st.MarkRunning(ctx, &store.Instance{ID: "late", Host: "vpn2.example.com", PID: 42, At: time.Now().Unix()}); err != nil {
+		r.t.Error(err)
+	}
+	return copy(p, "restore\n"), nil
+}
+
+// A service that starts while the restore waits is seen as the data is
+// replaced, and nothing is replaced.
+func TestRestoreServiceStartsMeanwhile(t *testing.T) {
+	src := t.TempDir()
+	startServer(t, src, "laptop")
+	file := makeBackup(t, src)
+	dst := t.TempDir()
+	startServer(t, dst, "phone")
+	cli(t, dst)
+	key, _, _ := state(t, dst)
+	isTerminal = func() bool { return true }
+	stdin = &startsMeanwhile{t: t, dir: dst}
+	err := runRestore(restoreOptions{passFile: passFile(t, testPass), file: file})
+	if err == nil || !strings.Contains(err.Error(), "vpn2.example.com, process 42") || !strings.Contains(err.Error(), "nothing was changed") {
+		t.Fatalf("restored under a service that started meanwhile: %v", err)
+	}
+	if gotKey, clients, _ := state(t, dst); clients[0] != "phone" || gotKey != key {
+		t.Fatalf("changed: %v", clients)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dst, "*.restoring")); len(left) != 0 {
+		t.Fatalf("left behind: %v", left)
 	}
 }
 
@@ -676,5 +734,31 @@ func TestRestoreKeyOutCleanedUp(t *testing.T) {
 	}
 	if m, _ := filepath.Glob(filepath.Join(dst, "secret.key*")); len(m) != 0 {
 		t.Fatalf("key files left behind: %v", m)
+	}
+}
+
+// A restore that stops before replacing anything removes the -key-out file
+// it wrote.
+func TestRestoreKeyOutRemovedOnFailure(t *testing.T) {
+	src := t.TempDir()
+	startServer(t, src, "laptop")
+	file := makeBackup(t, src)
+	dst := t.TempDir()
+	startServer(t, dst, "phone")
+	cli(t, dst)
+	// A leftover that cannot be removed: a directory that is not empty.
+	if err := os.MkdirAll(filepath.Join(dst, "secret.key.restoring", "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keyOut := filepath.Join(t.TempDir(), "restored.key")
+	err := runRestore(restoreOptions{passFile: passFile(t, testPass), yes: true, file: file, keyOut: keyOut})
+	if err == nil || !strings.Contains(err.Error(), "nothing was changed") {
+		t.Fatalf("restore: %v", err)
+	}
+	if _, err := os.Lstat(keyOut); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("-key-out left behind: %v", err)
+	}
+	if _, clients, _ := state(t, dst); clients[0] != "phone" {
+		t.Fatalf("changed: %v", clients)
 	}
 }

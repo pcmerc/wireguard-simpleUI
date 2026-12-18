@@ -300,20 +300,29 @@ func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, crea
 	}
 	apply(c, &in)
 	c.CreatedBy = createdBy
-	err = svc.Store.CreateClient(ctx, c)
+	// The client and its locations are written in one transaction: never
+	// with all of its group's locations for a moment.
+	err = svc.Store.CreateClient(ctx, c, locs...)
 	svc.syncMu.Unlock()
-	if errors.Is(err, store.ErrConflict) {
-		return nil, &ValidationError{Errs: []string{"this public key is already registered"}}
-	}
 	if err != nil {
-		return nil, err
-	}
-	if in.SetLocations {
-		if err := svc.Store.SetClientLocations(ctx, c.ID, locs); err != nil {
-			return nil, err
-		}
+		return nil, saveErr(err)
 	}
 	return c, nil
+}
+
+// saveErr turns the store's errors for a client that cannot be saved as
+// asked into validation errors: a key in use, or a group or location that
+// was removed meanwhile.
+func saveErr(err error) error {
+	switch {
+	case errors.Is(err, store.ErrConflict):
+		return &ValidationError{Errs: []string{"this public key is already registered"}}
+	case errors.Is(err, store.ErrNoGroup):
+		return &ValidationError{Errs: []string{"group does not exist"}}
+	case errors.Is(err, store.ErrNoLocation):
+		return &ValidationError{Errs: []string{"unknown location"}}
+	}
+	return err
 }
 
 // checkClientLocations validates the locations of in, when it sets them.
@@ -372,15 +381,14 @@ func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in Client
 		svc.syncMu.Unlock()
 		return &ValidationError{Errs: []string{"the expiry date is in the past; change it to enable the client"}}
 	}
-	err = svc.Store.UpdateClient(ctx, c)
+	if in.SetLocations {
+		err = svc.Store.UpdateClientLocations(ctx, c, locs)
+	} else {
+		err = svc.Store.UpdateClient(ctx, c)
+	}
 	svc.syncMu.Unlock()
 	if err != nil {
-		return err
-	}
-	if in.SetLocations {
-		if err := svc.Store.SetClientLocations(ctx, c.ID, locs); err != nil {
-			return err
-		}
+		return saveErr(err)
 	}
 	_ = svc.Sync(ctx)
 	return nil
@@ -431,10 +439,7 @@ func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic s
 		c.PublicKey, c.PrivateKey = kp.Public, sealed
 	}
 	if err := svc.Store.UpdateClient(ctx, c); err != nil {
-		if errors.Is(err, store.ErrConflict) {
-			return &ValidationError{Errs: []string{"this public key is already registered"}}
-		}
-		return err
+		return saveErr(err)
 	}
 	_ = svc.Store.RevokeOneTimeLinks(ctx, c.ID)
 	return svc.Sync(ctx)
@@ -452,7 +457,7 @@ func (svc *Service) SetPresharedKey(ctx context.Context, c *store.Client, enable
 		c.PresharedKey = ""
 	}
 	if err := svc.Store.UpdateClient(ctx, c); err != nil {
-		return err
+		return saveErr(err)
 	}
 	_ = svc.Store.RevokeOneTimeLinks(ctx, c.ID)
 	return svc.Sync(ctx)

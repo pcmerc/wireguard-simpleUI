@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -202,16 +203,69 @@ func TestSizeLimits(t *testing.T) {
 	}
 }
 
+// Contents over the size limit leave out the oldest audit log entries.
+func TestSizeLimitTrimsAudit(t *testing.T) {
+	saved := plainLimit
+	t.Cleanup(func() { plainLimit = saved })
+	c := sample()
+	for i := range 200 {
+		c.Tables["audit_log"] = append(c.Tables["audit_log"], map[string]any{
+			"id": fmt.Sprint(i), "at": int64(1000 - i), "details": strings.Repeat("x", 100)})
+	}
+	full, size, err := compress(c)
+	if err != nil || len(full) == 0 {
+		t.Fatal(err)
+	}
+	plainLimit = size - 5000
+	var buf bytes.Buffer
+	if err := Encrypt(&buf, c, pass); err != nil {
+		t.Fatal(err)
+	}
+	if c.AuditOmitted == 0 || c.AuditOmitted == 200 {
+		t.Fatalf("left out %d of 200", c.AuditOmitted)
+	}
+	got, err := Decrypt(bytes.NewReader(buf.Bytes()), pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := got.Tables["audit_log"]
+	if len(kept) != 200-c.AuditOmitted {
+		t.Fatalf("kept %d", len(kept))
+	}
+	// The newest entries (lowest i) are kept.
+	for _, r := range kept {
+		if at, _ := r["at"].(json.Number).Int64(); at <= int64(1000-200+c.AuditOmitted) {
+			t.Fatalf("kept an old entry: %v", r["at"])
+		}
+	}
+	// Too large even without the audit log.
+	plainLimit = 10
+	if err := Encrypt(&bytes.Buffer{}, sample(), pass); !errors.Is(err, ErrContentsTooLarge) {
+		t.Fatalf("too large without the audit log: %v", err)
+	}
+}
+
 // Rows and values are bounded both when a backup is made and when it is
 // read, and so is the nesting of the contents.
 func TestShapeLimits(t *testing.T) {
 	savedRows, savedValues := rowLimit, valueLimit
 	t.Cleanup(func() { rowLimit, valueLimit = savedRows, savedValues })
 	rowLimit, valueLimit = 3, 10
+	// Over the limits, the oldest audit log entries are left out.
 	big := sample()
-	big.Tables["audit_log"] = []map[string]any{{"id": "1"}, {"id": "2"}, {"id": "3"}}
-	if err := Encrypt(&bytes.Buffer{}, big, pass); !errors.Is(err, ErrContentsTooLarge) {
+	big.Tables["audit_log"] = []map[string]any{{"id": "new", "at": int64(30)}, {"id": "old", "at": int64(10)}, {"id": "mid", "at": int64(20)}}
+	if err := Encrypt(&bytes.Buffer{}, big, pass); err != nil {
 		t.Fatalf("rows over the limit: %v", err)
+	}
+	if got := asJSON(t, big.Tables["audit_log"]); big.AuditOmitted != 2 || got != `[{"at":30,"id":"new"}]` {
+		t.Fatalf("rows over the limit: %d left out, kept %s", big.AuditOmitted, got)
+	}
+	// Without the audit log, contents over the limits are refused.
+	many := sample()
+	many.Tables["app_groups"] = append(many.Tables["app_groups"], map[string]any{"name": "b"}, map[string]any{"name": "c"})
+	many.Tables["audit_log"] = []map[string]any{{"id": "1"}}
+	if err := Encrypt(&bytes.Buffer{}, many, pass); !errors.Is(err, ErrContentsTooLarge) {
+		t.Fatalf("rows over the limit without the audit log: %v", err)
 	}
 	wide := sample()
 	wide.Tables["app_users"][0]["a"], wide.Tables["app_users"][0]["b"], wide.Tables["app_users"][0]["c"] = 1, 2, 3
@@ -441,6 +495,73 @@ func TestFileName(t *testing.T) {
 	for _, bad := range []string{"wireguard-simpleui-backup-20261318-040405.wgsbk", "x" + got, got + ".tmp"} {
 		if _, ok := FileTime(bad); ok {
 			t.Errorf("FileTime(%q) ok", bad)
+		}
+	}
+}
+
+// Arrays of anything count against the row limit: decoding allocates for
+// each element, of the right type or not.
+func TestShapeCountsArrayElements(t *testing.T) {
+	saved := rowLimit
+	t.Cleanup(func() { rowLimit = saved })
+	rowLimit = 100
+	scalars := `{"tables":{"audit_log":[` + strings.Repeat("0,", 200) + `0]}}`
+	if err := checkShape([]byte(scalars)); !errors.Is(err, ErrContentsTooLarge) {
+		t.Fatalf("scalar elements: %v", err)
+	}
+	arrays := `{"tables":{"audit_log":[` + strings.Repeat("[],", 200) + `[]]}}`
+	if err := checkShape([]byte(arrays)); !errors.Is(err, ErrContentsTooLarge) {
+		t.Fatalf("empty array elements: %v", err)
+	}
+	// Within the limit, and commas in objects and strings do not count.
+	ok := `{"tables":{"a":[ ],"b":[{"x":1,"y":"a,b,[c]"}],"c":[` + strings.Repeat(`{"z":2},`, 90) + `{}]}}`
+	if err := checkShape([]byte(ok)); err != nil {
+		t.Fatalf("within the limits: %v", err)
+	}
+	if err := checkShape([]byte(`]]`)); err == nil {
+		t.Fatal("unbalanced brackets accepted")
+	}
+}
+
+// Files that others could have put in a shared directory are not backups:
+// readable or writable by others, or of another user.
+func TestListOwnFilesOnly(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	mine := FileName(now.Add(-48 * time.Hour))
+	if err := os.WriteFile(filepath.Join(dir, mine), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loose := FileName(now.Add(-time.Hour))
+	if err := os.WriteFile(filepath.Join(dir, loose), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(dir, loose), 0o664); err != nil {
+		t.Fatal(err)
+	}
+	planted := []string{loose}
+	if os.Geteuid() == 0 {
+		other := FileName(now.Add(-2 * time.Hour))
+		if err := os.WriteFile(filepath.Join(dir, other), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(filepath.Join(dir, other), 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+		planted = append(planted, other)
+	}
+	files, err := List(dir, now)
+	if err != nil || len(files) != 1 || files[0].Name() != mine {
+		t.Fatalf("list: %v %v", files, err)
+	}
+	// Keeping none removes the real backup only.
+	removed, err := Prune(dir, 0, now)
+	if err != nil || len(removed) != 1 || removed[0] != mine {
+		t.Fatalf("prune: %v %v", removed, err)
+	}
+	for _, n := range planted {
+		if _, err := os.Stat(filepath.Join(dir, n)); err != nil {
+			t.Fatalf("%s: %v", n, err)
 		}
 	}
 }

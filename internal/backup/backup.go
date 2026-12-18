@@ -17,6 +17,7 @@ package backup
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/aes"
@@ -32,6 +33,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -107,6 +109,9 @@ type Contents struct {
 	// MasterKey is the secret key that seals the secrets in the database.
 	MasterKey []byte `json:"master_key"`
 	store.Dump
+	// AuditOmitted is how many of the oldest audit log entries Encrypt left
+	// out, so the backup fits the limits a restore accepts.
+	AuditOmitted int `json:"-"`
 }
 
 // New makes the contents of a backup of st.
@@ -150,8 +155,11 @@ func header(p params, salt, nonce []byte) []byte {
 // accepts: MaxContents, MaxRows or MaxValues.
 var ErrContentsTooLarge = errors.New("backup: the contents are too large")
 
-// Encrypt writes c to w, encrypted with the passphrase. Contents that a
-// restore would refuse as too large are refused here already.
+// Encrypt writes c to w, encrypted with the passphrase. A restore refuses
+// contents over MaxContents, MaxRows or MaxValues, so when c is over them
+// Encrypt leaves out the oldest audit log entries until it fits, and counts
+// them in c.AuditOmitted; contents that do not fit even without the audit
+// log are refused.
 func Encrypt(w io.Writer, c *Contents, passphrase string) error {
 	if err := CheckPassphrase(passphrase); err != nil {
 		return err
@@ -167,23 +175,91 @@ func Encrypt(w io.Writer, c *Contents, passphrase string) error {
 		}
 	}
 	if rows > rowLimit || values > valueLimit {
-		return fmt.Errorf("%w: %d rows with %d values; a backup holds at most %d rows and %d values (shorten the audit log retention)",
-			ErrContentsTooLarge, rows, values, rowLimit, valueLimit)
+		if err := trimAudit(c, rows, values, 0); err != nil {
+			return err
+		}
 	}
+	plain, size, err := compress(c)
+	if err != nil {
+		return err
+	}
+	if size > plainLimit {
+		if err := trimAudit(c, 0, 0, size); err != nil {
+			return err
+		}
+		if plain, size, err = compress(c); err != nil {
+			return err
+		}
+		if size > plainLimit {
+			return fmt.Errorf("%w: %d MiB; a backup holds at most %d MiB", ErrContentsTooLarge, size>>20, plainLimit>>20)
+		}
+	}
+	return seal(w, plain, passphrase)
+}
+
+// OmittedNote says how many audit log entries Encrypt left out, or is empty
+// when it left out none.
+func (c *Contents) OmittedNote() string {
+	if c.AuditOmitted == 0 {
+		return ""
+	}
+	return fmt.Sprintf("the %d oldest audit log entries were left out to fit the backup limits", c.AuditOmitted)
+}
+
+// compress returns the gzip-compressed JSON of c and its size uncompressed.
+func compress(c *Contents) ([]byte, int64, error) {
 	var plain bytes.Buffer
 	zw := gzip.NewWriter(&plain)
 	cw := &countWriter{w: zw}
 	if err := json.NewEncoder(cw).Encode(c); err != nil {
-		return err
+		return nil, 0, err
 	}
 	if err := zw.Close(); err != nil {
-		return err
+		return nil, 0, err
 	}
-	if cw.n > plainLimit {
-		return fmt.Errorf("%w: %d MiB; a backup holds at most %d MiB (shorten the audit log retention)",
-			ErrContentsTooLarge, cw.n>>20, plainLimit>>20)
+	return plain.Bytes(), cw.n, nil
+}
+
+// trimAudit leaves out the oldest audit log entries of c until its rows,
+// values and size (uncompressed, 0 if not known) are within the limits.
+func trimAudit(c *Contents, rows, values int, size int64) error {
+	audit := slices.Clone(c.Tables["audit_log"])
+	slices.SortStableFunc(audit, func(a, b map[string]any) int { return cmp.Compare(auditTime(a), auditTime(b)) })
+	n := 0
+	for ; n < len(audit) && (rows > rowLimit || values > valueLimit || size > plainLimit); n++ {
+		rows--
+		values -= len(audit[n])
+		if size > 0 {
+			b, err := json.Marshal(audit[n])
+			if err != nil {
+				return err
+			}
+			size -= int64(len(b))
+		}
 	}
-	return seal(w, plain.Bytes(), passphrase)
+	if rows > rowLimit || values > valueLimit || size > plainLimit {
+		return fmt.Errorf("%w: a backup holds at most %d rows, %d values and %d MiB, even without the audit log",
+			ErrContentsTooLarge, rowLimit, valueLimit, plainLimit>>20)
+	}
+	if n > 0 {
+		c.Tables["audit_log"] = audit[n:]
+		c.AuditOmitted += n
+	}
+	return nil
+}
+
+// auditTime returns the time of an audit log row.
+func auditTime(row map[string]any) int64 {
+	switch v := row["at"].(type) {
+	case int64:
+		return v
+	case json.Number:
+		n, _ := v.Int64()
+		return n
+	case float64:
+		return int64(v)
+	}
+	return 0
 }
 
 type countWriter struct {
@@ -200,16 +276,17 @@ func (c *countWriter) Write(p []byte) (int, error) {
 // checkShape scans JSON contents before they are decoded: their nesting
 // is no deeper than a backup's (contents, tables, rows of a table, values
 // of a row), and they hold at most rowLimit rows and valueLimit values.
-// Decoding allocates for objects and their members only (values of the
-// wrong type are skipped), so it then uses memory in proportion to those
-// limits rather than to the size of the contents.
+// Decoding allocates for objects, their members and the elements of arrays
+// (values of the wrong type become empty), so it then uses memory in
+// proportion to those limits rather than to the size of the contents.
 func checkShape(raw []byte) error {
 	const (
 		maxDepth = 4
 		slack    = 64 // the members of the contents and of their tables
 	)
-	depth, objects, members := 0, 0, 0
-	inString, escaped := false, false
+	var open [maxDepth]byte // the kind of each open object or array
+	depth, objects, members, elements := 0, 0, 0, 0
+	inString, escaped, first := false, false, false
 	for _, b := range raw {
 		if inString {
 			switch {
@@ -222,6 +299,13 @@ func checkShape(raw []byte) error {
 			}
 			continue
 		}
+		if first && b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+			// The first element of an array, unless it is empty.
+			first = false
+			if b != ']' {
+				elements++
+			}
+		}
 		switch b {
 		case '"':
 			inString = true
@@ -229,16 +313,25 @@ func checkShape(raw []byte) error {
 			if depth++; depth > maxDepth {
 				return errors.New("backup: invalid contents: nested too deeply")
 			}
+			open[depth-1] = b
 			if b == '{' {
 				objects++
+			} else {
+				first = true
 			}
 		case '}', ']':
-			depth--
+			if depth--; depth < 0 {
+				return errors.New("backup: invalid contents")
+			}
 		case ':':
 			members++
+		case ',':
+			if depth > 0 && open[depth-1] == '[' {
+				elements++
+			}
 		}
 	}
-	if objects > rowLimit+2 || members > valueLimit+slack {
+	if objects > rowLimit+2 || elements > rowLimit+slack || members > valueLimit+slack {
 		return fmt.Errorf("%w: a backup holds at most %d rows and %d values", ErrContentsTooLarge, rowLimit, valueLimit)
 	}
 	return nil
@@ -422,7 +515,11 @@ func ReadFile(path, passphrase string) (*Contents, error) {
 const FutureSlack = time.Hour
 
 // List returns the backups in dir named by FileName, newest first,
-// leaving out those dated more than FutureSlack after now.
+// leaving out those dated more than FutureSlack after now. Only files that
+// this process could have written count: regular files of its user that
+// no one else may read or write (WriteFile makes them so). Files others
+// put in a shared directory neither delay the next backup nor make Prune
+// remove real ones.
 func List(dir string, now time.Time) ([]os.FileInfo, error) {
 	all, err := list(dir)
 	if err != nil {
@@ -465,13 +562,20 @@ func list(dir string) ([]os.FileInfo, error) {
 		if _, ok := FileTime(e.Name()); !ok {
 			continue
 		}
-		if fi, err := e.Info(); err == nil {
+		if fi, err := e.Info(); err == nil && own(fi) {
 			out = append(out, fi)
 		}
 	}
 	// The name holds the time, so it sorts by age.
 	slices.SortFunc(out, func(a, b os.FileInfo) int { return strings.Compare(b.Name(), a.Name()) })
 	return out, nil
+}
+
+// own reports whether fi is a regular file of this process's user that no
+// one else may read or write.
+func own(fi os.FileInfo) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && fi.Mode().IsRegular() && fi.Mode().Perm()&0o077 == 0 && int(st.Uid) == os.Geteuid()
 }
 
 // Prune removes all but the newest keep backups in dir, as List returns

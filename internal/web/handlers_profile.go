@@ -372,7 +372,7 @@ func (s *Server) consumeOTL(w http.ResponseWriter, r *http.Request) (*store.Clie
 		s.errorPage(w, r, http.StatusGone, "otl.invalid")
 		return nil, "", false
 	}
-	text, err := s.svc.ClientConfig(r.Context(), c)
+	text, err := s.svc.ClientConfig(r.Context(), c, store.MainLocation)
 	if err != nil {
 		s.serverError(w, r, err)
 		return nil, "", false

@@ -1,0 +1,854 @@
+package core
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/config"
+	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
+)
+
+const (
+	// MaxLocationName is the longest location name, in characters.
+	MaxLocationName = 64
+	// JoinTokenLifetime is how long a join token can be used.
+	JoinTokenLifetime = 24 * time.Hour
+	// JoinSecretLen is the length of a join token's secret in bytes.
+	JoinSecretLen = 32
+)
+
+var (
+	// ErrLocation is returned when a client may not use a location, or the
+	// location does not exist or is disabled.
+	ErrLocation = errors.New("core: the client cannot use this location")
+	// ErrLocationNotReady is returned for a location whose worker has not
+	// joined yet: its server key is unknown.
+	ErrLocationNotReady = errors.New("core: no worker has joined this location yet")
+
+	idRe      = regexp.MustCompile(`^[a-f0-9]{1,64}$`)
+	versionRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$`)
+)
+
+// LocationSettings are the network settings of a worker location. Empty DNS
+// and allowed IPs and a zero MTU use the main server's.
+type LocationSettings struct {
+	Endpoint        string   `json:"endpoint"`
+	ListenPort      int      `json:"listen_port"`
+	DNS             []string `json:"dns"`
+	AllowedIPs      []string `json:"allowed_ips"`
+	MTU             int      `json:"mtu"`
+	FirewallBackend string   `json:"firewall_backend"`
+	WANInterface    string   `json:"wan_interface"`
+	NAT             bool     `json:"nat"`
+	ClientIsolation bool     `json:"client_isolation"`
+	OpenListenPort  bool     `json:"open_listen_port"`
+}
+
+// NewLocationSettings returns the settings of a new location: the main
+// server's, without its endpoint, DNS, allowed IPs and MTU (which it
+// inherits) and with the WAN interface detected.
+func NewLocationSettings(s Settings) LocationSettings {
+	return LocationSettings{
+		ListenPort:      s.ListenPort,
+		FirewallBackend: firewall.BackendAuto,
+		NAT:             s.NAT,
+		ClientIsolation: s.ClientIsolation,
+		OpenListenPort:  s.OpenListenPort,
+	}
+}
+
+// Validate checks and normalizes the settings.
+func (ls *LocationSettings) Validate() error {
+	var errs []error
+	add := func(f string, a ...any) { errs = append(errs, fmt.Errorf(f, a...)) }
+	ls.Endpoint = strings.TrimSpace(ls.Endpoint)
+	if ls.Endpoint == "" {
+		add("a location needs the public hostname or IP address of its server")
+	} else if !wg.ValidEndpoint(ls.Endpoint) {
+		add("endpoint must be a hostname or IP address, optionally with :port (IPv6 in brackets)")
+	}
+	if ls.ListenPort < 1 || ls.ListenPort > 65535 {
+		add("listen port must be between 1 and 65535")
+	}
+	for i, d := range ls.DNS {
+		d = strings.TrimSpace(d)
+		ls.DNS[i] = d
+		if !wg.ValidDNS(d) {
+			add("invalid DNS entry %q", d)
+		}
+	}
+	if ips, err := wg.ParsePrefixes(ls.AllowedIPs); err != nil {
+		add("allowed IPs: %v", err)
+	} else {
+		ls.AllowedIPs = wg.MaskedStrings(ips)
+	}
+	if ls.MTU != 0 && (ls.MTU < 1280 || ls.MTU > 9000) {
+		add("MTU must be 0 (the main server's) or between 1280 and 9000")
+	}
+	if !slices.Contains(firewallBackends, ls.FirewallBackend) {
+		add("firewall backend must be auto, iptables, nftables or none")
+	}
+	if ls.FirewallBackend == firewall.BackendNone && ls.ClientIsolation {
+		add("client isolation needs a firewall backend; choose auto, iptables or nftables")
+	}
+	if ls.WANInterface != "" && !config.ValidInterfaceName(ls.WANInterface) {
+		add("invalid WAN interface name")
+	}
+	return errors.Join(errs...)
+}
+
+// Distributed reports whether this server manages worker locations.
+func (svc *Service) Distributed() bool { return svc.Cfg.Main() }
+
+// LocationInfo describes a location for display and for client configs.
+type LocationInfo struct {
+	ID       string
+	Name     string // "" for an unnamed main server
+	Main     bool
+	Enabled  bool
+	Ready    bool   // its server key is known, so configs can be made
+	Endpoint string // as client configs carry it
+	// Location and Settings are set for workers only.
+	Location *store.Location
+	Settings LocationSettings
+	// Groups lists the groups that may use it ("" = clients without one).
+	Groups []string
+}
+
+func (svc *Service) mainInfo(s Settings, groups map[string][]string) LocationInfo {
+	li := LocationInfo{
+		ID: store.MainLocation, Name: s.LocationName, Main: true,
+		Enabled:  !svc.Distributed() || !s.MainLocationOff,
+		Ready:    true,
+		Endpoint: wg.FormatEndpoint(s.Endpoint, s.ListenPort),
+	}
+	li.Groups = groupsOf(groups, store.MainLocation)
+	return li
+}
+
+func workerInfo(l *store.Location, groups map[string][]string) (LocationInfo, error) {
+	var ls LocationSettings
+	if err := json.Unmarshal([]byte(l.Settings), &ls); err != nil {
+		return LocationInfo{}, fmt.Errorf("core: location %s: decode settings: %w", l.ID, err)
+	}
+	return LocationInfo{
+		ID: l.ID, Name: l.Name, Enabled: l.Enabled, Ready: l.Joined() && wg.ValidKey(l.PublicKey),
+		Endpoint: wg.FormatEndpoint(ls.Endpoint, ls.ListenPort),
+		Location: l, Settings: ls, Groups: groupsOf(groups, l.ID),
+	}, nil
+}
+
+func groupsOf(groups map[string][]string, loc string) []string {
+	var out []string
+	for g, locs := range groups {
+		if slices.Contains(locs, loc) {
+			out = append(out, g)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Locations returns every location: the main server first, then the
+// workers by name. A standalone server has only the main location.
+func (svc *Service) Locations(ctx context.Context) ([]LocationInfo, error) {
+	s, err := svc.Settings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	groups, err := svc.Store.LocationGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := []LocationInfo{svc.mainInfo(s, groups)}
+	if !svc.Distributed() {
+		return out, nil
+	}
+	ls, err := svc.Store.ListLocations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range ls {
+		li, err := workerInfo(l, groups)
+		if err != nil {
+			svc.Log.Error("skipping location with invalid settings", "location", l.ID, "err", err)
+			continue
+		}
+		out = append(out, li)
+	}
+	return out, nil
+}
+
+// Location returns one location by ID.
+func (svc *Service) Location(ctx context.Context, id string) (LocationInfo, error) {
+	all, err := svc.Locations(ctx)
+	if err != nil {
+		return LocationInfo{}, err
+	}
+	for _, l := range all {
+		if l.ID == id {
+			return l, nil
+		}
+	}
+	return LocationInfo{}, store.ErrNotFound
+}
+
+// assignments say which clients may use which locations.
+type assignments struct {
+	groups  map[string][]string // group ID -> locations
+	clients map[string][]string // client ID -> the locations it was narrowed to
+}
+
+func (svc *Service) assignments(ctx context.Context) (*assignments, error) {
+	groups, err := svc.Store.LocationGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	clients, err := svc.Store.ClientLocations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &assignments{groups: groups, clients: clients}, nil
+}
+
+// allows reports whether a client may use a location: its group may, and
+// the client was not narrowed to other locations.
+func (a *assignments) allows(c *store.Client, loc string) bool {
+	if !slices.Contains(a.groups[c.GroupID], loc) {
+		return false
+	}
+	if n := a.clients[c.ID]; len(n) > 0 {
+		return slices.Contains(n, loc)
+	}
+	return true
+}
+
+// ClientLocations returns the enabled locations a client may use, the main
+// server first. On a standalone server that is always the main server.
+func (svc *Service) ClientLocations(ctx context.Context, c *store.Client) ([]LocationInfo, error) {
+	all, err := svc.Locations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !svc.Distributed() {
+		return all[:1], nil
+	}
+	a, err := svc.assignments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []LocationInfo
+	for _, l := range all {
+		if l.Enabled && a.allows(c, l.ID) {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+// ClientLocationIDs returns the locations a client was narrowed to (none:
+// all of its group's).
+func (svc *Service) ClientLocationIDs(ctx context.Context, c *store.Client) ([]string, error) {
+	return svc.Store.ClientLocationIDs(ctx, c.ID)
+}
+
+// SetClientLocations narrows a client to some locations; none means all of
+// its group's. Unknown locations are refused.
+func (svc *Service) SetClientLocations(ctx context.Context, c *store.Client, ids []string) error {
+	all, err := svc.Locations(ctx)
+	if err != nil {
+		return err
+	}
+	known := map[string]bool{}
+	for _, l := range all {
+		known[l.ID] = true
+	}
+	ids = slices.Clone(ids)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	for _, id := range ids {
+		if !known[id] {
+			return &ValidationError{Errs: []string{"unknown location"}}
+		}
+	}
+	if err := svc.Store.SetClientLocations(ctx, c.ID, ids); err != nil {
+		return err
+	}
+	return svc.Sync(ctx)
+}
+
+// clientLocation returns the location loc if the client may use it.
+func (svc *Service) clientLocation(ctx context.Context, c *store.Client, loc string) (LocationInfo, error) {
+	locs, err := svc.ClientLocations(ctx, c)
+	if err != nil {
+		return LocationInfo{}, err
+	}
+	for _, l := range locs {
+		if l.ID == loc {
+			if !l.Ready {
+				return LocationInfo{}, ErrLocationNotReady
+			}
+			return l, nil
+		}
+	}
+	return LocationInfo{}, ErrLocation
+}
+
+// locationPSK returns the client's preshared key at a location: its own at
+// the main server, one derived from it elsewhere.
+func (svc *Service) locationPSK(c *store.Client, loc string) (string, error) {
+	if c.PresharedKey == "" {
+		return "", nil
+	}
+	psk, err := svc.Box.OpenString(c.PresharedKey, aadPSK(c.ID))
+	if err != nil || loc == store.MainLocation {
+		return psk, err
+	}
+	return wg.DerivePresharedKey(psk, loc)
+}
+
+// ---- snapshots ----
+
+// buildSnapshot returns the snapshot of a location. The main server's
+// network settings are the defaults of every location.
+func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationInfo) (*Snapshot, error) {
+	clients, err := svc.Store.ListClients(ctx, storeAll)
+	if err != nil {
+		return nil, err
+	}
+	a, err := svc.assignments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	snap := &Snapshot{
+		Location:        li.ID,
+		Enabled:         li.Enabled,
+		ListenPort:      s.ListenPort,
+		Addresses:       s.Addresses,
+		MTU:             s.MTU,
+		FirewallBackend: s.FirewallBackend,
+		WANInterface:    s.WANInterface,
+		NAT:             s.NAT,
+		ClientIsolation: s.ClientIsolation,
+		OpenListenPort:  s.OpenListenPort,
+		Amnezia:         s.Amnezia,
+		OfflineLimit:    int64(s.WorkerOfflineHours) * 3600,
+		Peers:           []SnapshotPeer{},
+	}
+	dns := s.DNS
+	if !li.Main {
+		ls := li.Settings
+		snap.ListenPort, snap.FirewallBackend, snap.WANInterface = ls.ListenPort, ls.FirewallBackend, ls.WANInterface
+		snap.NAT, snap.ClientIsolation, snap.OpenListenPort = ls.NAT, ls.ClientIsolation, ls.OpenListenPort
+		if ls.MTU > 0 {
+			snap.MTU = ls.MTU
+		}
+		if len(ls.DNS) > 0 {
+			dns = ls.DNS
+		}
+	}
+	if !snap.Enabled {
+		return snap, nil
+	}
+	nets := s.ServerNetworks()
+	now := time.Now()
+	for _, c := range clients {
+		if !c.Enabled || c.Expired(now) || (svc.Distributed() && !a.allows(c, li.ID)) {
+			continue
+		}
+		addrs, err := wg.ParsePrefixes(c.Addresses)
+		if err != nil {
+			svc.Log.Warn("skipping client with invalid address", "client", c.ID, "err", err)
+			continue
+		}
+		routed, _ := wg.ParsePrefixes(c.RoutedIPs)
+		p := SnapshotPeer{
+			ID: c.ID, PublicKey: c.PublicKey, Filter: c.FilterEnabled, ExpiresAt: c.ExpiresAt,
+			AllowedIPs: wg.Strings(append(addrs[:len(addrs):len(addrs)], routed...)),
+		}
+		if p.PresharedKey, err = svc.locationPSK(c, li.ID); err != nil {
+			svc.Log.Error("cannot decrypt preshared key; skipping client", "client", c.ID)
+			continue
+		}
+		if c.FilterEnabled {
+			cdns := dns
+			if len(c.DNS) > 0 {
+				cdns = c.DNS
+			}
+			for _, a := range hostResolvers(cdns, nets) {
+				p.HostDNS = append(p.HostDNS, a.String())
+			}
+			p.Allow = append([]string{}, c.FilterRules...)
+		}
+		snap.Peers = append(snap.Peers, p)
+	}
+	return snap, nil
+}
+
+// LocationSnapshot returns what a worker location's server should run.
+func (svc *Service) LocationSnapshot(ctx context.Context, l *store.Location) (*Snapshot, error) {
+	s, err := svc.Settings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	groups, err := svc.Store.LocationGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	li, err := workerInfo(l, groups)
+	if err != nil {
+		return nil, err
+	}
+	if !svc.Distributed() {
+		li.Enabled = false // a standalone server serves no workers
+	}
+	return svc.buildSnapshot(ctx, s, li)
+}
+
+// Changes returns a channel that is closed at the next change of the
+// clients, settings or locations (after it was applied).
+func (svc *Service) Changes() <-chan struct{} {
+	svc.changeMu.Lock()
+	defer svc.changeMu.Unlock()
+	if svc.changed == nil {
+		svc.changed = make(chan struct{})
+	}
+	return svc.changed
+}
+
+func (svc *Service) notifyChange() {
+	svc.changeMu.Lock()
+	defer svc.changeMu.Unlock()
+	if svc.changed != nil {
+		close(svc.changed)
+	}
+	svc.changed = make(chan struct{})
+}
+
+// ---- managing locations ----
+
+func (svc *Service) checkLocationName(ctx context.Context, name, self string) (string, error) {
+	name, ok := CleanText(name, MaxLocationName)
+	if !ok || name == "" {
+		return "", &ValidationError{Errs: []string{"a location needs a name of up to 64 characters"}}
+	}
+	all, err := svc.Locations(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, l := range all {
+		if l.ID != self && strings.EqualFold(l.Name, name) {
+			return "", &ValidationError{Errs: []string{"another location has this name"}}
+		}
+	}
+	return name, nil
+}
+
+func (svc *Service) checkGroups(ctx context.Context, ids []string) ([]string, error) {
+	groups, err := svc.Store.ListGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	known := map[string]bool{"": true}
+	for _, g := range groups {
+		known[g.ID] = true
+	}
+	ids = slices.Clone(ids)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	for _, id := range ids {
+		if !known[id] {
+			return nil, &ValidationError{Errs: []string{"unknown group"}}
+		}
+	}
+	return ids, nil
+}
+
+// CreateLocation adds a worker location. Until a worker joins it, it has
+// no server key and offers no configs.
+func (svc *Service) CreateLocation(ctx context.Context, name string, enabled bool, ls LocationSettings, groups []string) (*store.Location, error) {
+	if !svc.Distributed() {
+		return nil, errors.New("core: locations need distributed mode")
+	}
+	name, err := svc.checkLocationName(ctx, name, "")
+	if err != nil {
+		return nil, err
+	}
+	if err := ls.Validate(); err != nil {
+		return nil, &ValidationError{Errs: []string{err.Error()}}
+	}
+	if groups, err = svc.checkGroups(ctx, groups); err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(ls)
+	if err != nil {
+		return nil, err
+	}
+	l := &store.Location{Name: name, Enabled: enabled, Settings: string(b)}
+	if err := svc.Store.CreateLocation(ctx, l); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return nil, &ValidationError{Errs: []string{"another location has this name"}}
+		}
+		return nil, err
+	}
+	if err := svc.Store.SetLocationGroups(ctx, l.ID, groups); err != nil {
+		return nil, err
+	}
+	return l, svc.Sync(ctx)
+}
+
+// UpdateLocation changes a worker location.
+func (svc *Service) UpdateLocation(ctx context.Context, l *store.Location, name string, enabled bool, ls LocationSettings, groups []string) error {
+	name, err := svc.checkLocationName(ctx, name, l.ID)
+	if err != nil {
+		return err
+	}
+	if err := ls.Validate(); err != nil {
+		return &ValidationError{Errs: []string{err.Error()}}
+	}
+	if groups, err = svc.checkGroups(ctx, groups); err != nil {
+		return err
+	}
+	b, err := json.Marshal(ls)
+	if err != nil {
+		return err
+	}
+	l.Name, l.Enabled, l.Settings = name, enabled, string(b)
+	if err := svc.Store.UpdateLocation(ctx, l); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return &ValidationError{Errs: []string{"another location has this name"}}
+		}
+		return err
+	}
+	if err := svc.Store.SetLocationGroups(ctx, l.ID, groups); err != nil {
+		return err
+	}
+	return svc.Sync(ctx)
+}
+
+// SaveMainLocation changes the main server's location: its name, whether
+// it serves clients, the groups that may use it and how long workers keep
+// going without it.
+func (svc *Service) SaveMainLocation(ctx context.Context, name string, enabled bool, groups []string, offlineHours int) error {
+	if name != "" {
+		var err error
+		if name, err = svc.checkLocationName(ctx, name, store.MainLocation); err != nil {
+			return err
+		}
+	}
+	groups, err := svc.checkGroups(ctx, groups)
+	if err != nil {
+		return err
+	}
+	s, err := svc.Settings(ctx)
+	if err != nil {
+		return err
+	}
+	s.LocationName, s.MainLocationOff, s.WorkerOfflineHours = name, !enabled, offlineHours
+	if err := s.Validate(); err != nil {
+		return &ValidationError{Errs: []string{err.Error()}}
+	}
+	if err := svc.SaveSettingsRaw(ctx, s); err != nil {
+		return err
+	}
+	if err := svc.Store.SetLocationGroups(ctx, store.MainLocation, groups); err != nil {
+		return err
+	}
+	return svc.Sync(ctx)
+}
+
+// DeleteLocation removes a worker location. Its worker is refused from now
+// on and disconnects its clients.
+func (svc *Service) DeleteLocation(ctx context.Context, l *store.Location) error {
+	if err := svc.Store.DeleteLocation(ctx, l.ID); err != nil {
+		return err
+	}
+	svc.statsMu.Lock()
+	delete(svc.remote, l.ID)
+	delete(svc.locStatus, l.ID)
+	svc.statsMu.Unlock()
+	return svc.Sync(ctx)
+}
+
+// ---- joining ----
+
+// CreateJoinToken returns a new join secret for a location, replacing any
+// earlier one. The worker that uses it replaces the location's current
+// worker.
+func (svc *Service) CreateJoinToken(ctx context.Context, l *store.Location) ([]byte, time.Time, error) {
+	secret := secure.RandomBytes(JoinSecretLen)
+	exp := time.Now().Add(JoinTokenLifetime)
+	if err := svc.Store.SetLocationJoin(ctx, l.ID, hashSecret(secret), exp.Unix()); err != nil {
+		return nil, time.Time{}, err
+	}
+	return secret, exp, nil
+}
+
+func hashSecret(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+// JoinRequest is what a worker sends to join its location.
+type JoinRequest struct {
+	Secret         []byte
+	Pin            string // SHA-256 of the worker's TLS public key
+	PublicKey      string // its WireGuard public key
+	Implementation string
+	Version        string
+}
+
+// ErrJoin is returned for a join token that is unknown, used or expired.
+var ErrJoin = errors.New("core: the join token is invalid, used or expired")
+
+// JoinLocation spends a join token: the location is served by the worker
+// from now on, and any worker that served it before is refused.
+func (svc *Service) JoinLocation(ctx context.Context, r JoinRequest, ip string) (*store.Location, error) {
+	if !svc.Distributed() || len(r.Secret) != JoinSecretLen {
+		return nil, ErrJoin
+	}
+	if !wg.ValidKey(r.PublicKey) || !validImplementation(r.Implementation) || !versionRe.MatchString(r.Version) ||
+		len(r.Pin) != 64 || !idRe.MatchString(r.Pin) {
+		return nil, &ValidationError{Errs: []string{"invalid join request"}}
+	}
+	l, err := svc.Store.JoinLocation(ctx, hashSecret(r.Secret), time.Now().Unix(), r.Pin, r.PublicKey, r.Implementation, r.Version)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, ErrJoin
+	}
+	if err != nil {
+		return nil, err
+	}
+	svc.Audit(ctx, nil, ip, "location.joined", l.Name, fmt.Sprintf("worker %s (%s), WireGuard key %s", r.Version, r.Implementation, r.PublicKey))
+	svc.statsMu.Lock()
+	delete(svc.remote, l.ID)
+	delete(svc.locStatus, l.ID)
+	svc.statsMu.Unlock()
+	svc.notifyChange()
+	return l, nil
+}
+
+func validImplementation(s string) bool { return s == "wireguard" || s == "amneziawg" || s == "mock" }
+
+// WorkerByPin returns the location whose worker has the TLS key pin, if
+// it is a worker of this distributed setup.
+func (svc *Service) WorkerByPin(ctx context.Context, pin string) (*store.Location, error) {
+	if !svc.Distributed() || pin == "" {
+		return nil, store.ErrNotFound
+	}
+	return svc.Store.GetLocationByPin(ctx, pin)
+}
+
+// ClusterAddress returns the host:port at which workers reach this server:
+// the configured address, or the WireGuard endpoint's host with the port
+// the main server listens on for workers.
+func (svc *Service) ClusterAddress(ctx context.Context) (string, error) {
+	if svc.Cfg.Cluster.Address != "" {
+		return svc.Cfg.Cluster.Address, nil
+	}
+	s, err := svc.Settings(ctx)
+	if err != nil {
+		return "", err
+	}
+	host := s.Endpoint
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	_, port, err := net.SplitHostPort(svc.Cfg.Cluster.Listen)
+	if host == "" || err != nil {
+		return "", errors.New("core: set the server's endpoint, or WGSUI_CLUSTER_ADDRESS, so workers can reach it")
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
+// ---- status ----
+
+// Report is what a worker tells the main server about itself.
+type Report struct {
+	Version        string
+	Implementation string
+	Applied        string // hash of the snapshot it runs
+	Error          string // its last error applying it
+	Peers          []wg.PeerStat
+}
+
+// LocationStatus is the last report of a worker.
+type LocationStatus struct {
+	LastSeen       time.Time
+	Version        string
+	Implementation string
+	Applied        string
+	Error          string
+}
+
+// Online reports whether the worker was in contact in the last two minutes.
+func (st LocationStatus) Online(now time.Time) bool {
+	return !st.LastSeen.IsZero() && now.Sub(st.LastSeen) < 2*time.Minute
+}
+
+// maxReportPeers bounds the statistics a worker can send.
+const maxReportPeers = 1 << 16
+
+// remoteStale is when a worker's statistics are dropped.
+const remoteStale = 10 * time.Minute
+
+// LocationReport records a worker's report and its clients' statistics.
+func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Report) {
+	now := time.Now()
+	if !versionRe.MatchString(r.Version) {
+		r.Version = "unknown"
+	}
+	if !validImplementation(r.Implementation) {
+		r.Implementation = "unknown"
+	}
+	if len(r.Applied) != 64 || !idRe.MatchString(r.Applied) {
+		r.Applied = ""
+	}
+	if e, ok := CleanText(r.Error, 500); ok {
+		r.Error = e
+	} else {
+		r.Error = "invalid error message"
+	}
+	if len(r.Peers) > maxReportPeers {
+		r.Peers = r.Peers[:maxReportPeers]
+	}
+	svc.statsMu.Lock()
+	if svc.locStatus == nil {
+		svc.locStatus = map[string]*LocationStatus{}
+		svc.remote = map[string]*wg.Collector{}
+	}
+	prev := svc.locStatus[l.ID]
+	svc.locStatus[l.ID] = &LocationStatus{LastSeen: now, Version: r.Version, Implementation: r.Implementation, Applied: r.Applied, Error: r.Error}
+	c := svc.remote[l.ID]
+	if c == nil {
+		c = wg.NewCollector(nil, svc.Cfg.WireGuard.StatsInterval, time.Hour, svc.Log)
+		svc.remote[l.ID] = c
+	}
+	svc.statsMu.Unlock()
+	c.Ingest(r.Peers, now)
+	// The database records contact at most once a minute.
+	if prev == nil || now.Sub(time.Unix(l.LastSeen, 0)) >= time.Minute || prev.Version != r.Version || l.AppVersion != r.Version {
+		if err := svc.Store.TouchLocation(ctx, l.ID, now.Unix(), r.Implementation, r.Version); err != nil {
+			svc.Log.Warn("recording worker contact failed", "location", l.ID, "err", err)
+		}
+	}
+}
+
+// LocationStatusOf returns the last report of a worker location.
+func (svc *Service) LocationStatusOf(id string) (LocationStatus, bool) {
+	svc.statsMu.Lock()
+	defer svc.statsMu.Unlock()
+	st, ok := svc.locStatus[id]
+	if !ok {
+		return LocationStatus{}, false
+	}
+	return *st, true
+}
+
+// LocationStat is a client's statistics at one location.
+type LocationStat struct {
+	Location string
+	Stat     wg.PeerStat
+}
+
+// collectors returns the main server's collector and those of the workers
+// that reported recently, keyed by location.
+func (svc *Service) collectors() map[string]*wg.Collector {
+	out := map[string]*wg.Collector{store.MainLocation: svc.Collector}
+	svc.statsMu.Lock()
+	defer svc.statsMu.Unlock()
+	now := time.Now()
+	for id, c := range svc.remote {
+		if st := svc.locStatus[id]; st != nil && now.Sub(st.LastSeen) < remoteStale {
+			out[id] = c
+		}
+	}
+	return out
+}
+
+// PeerStats returns every peer's statistics across all locations: traffic
+// added up, and the handshake and endpoint of the latest location.
+func (svc *Service) PeerStats() map[string]wg.PeerStat {
+	out := map[string]wg.PeerStat{}
+	for _, c := range svc.collectors() {
+		for k, st := range c.All() {
+			if cur, ok := out[k]; ok {
+				st.RxBytes += cur.RxBytes
+				st.TxBytes += cur.TxBytes
+				if cur.LatestHandshake.After(st.LatestHandshake) {
+					st.LatestHandshake, st.Endpoint = cur.LatestHandshake, cur.Endpoint
+				}
+			}
+			out[k] = st
+		}
+	}
+	return out
+}
+
+// PeerStat returns one peer's statistics across all locations.
+func (svc *Service) PeerStat(pub string) (wg.PeerStat, bool) {
+	var (
+		out wg.PeerStat
+		has bool
+	)
+	for _, st := range svc.PeerStatsAt(pub) {
+		if !has || st.Stat.LatestHandshake.After(out.LatestHandshake) {
+			out.LatestHandshake, out.Endpoint = st.Stat.LatestHandshake, st.Stat.Endpoint
+		}
+		out.PublicKey = pub
+		out.RxBytes += st.Stat.RxBytes
+		out.TxBytes += st.Stat.TxBytes
+		has = true
+	}
+	return out, has
+}
+
+// PeerStatsAt returns a peer's statistics at each location that has them.
+func (svc *Service) PeerStatsAt(pub string) []LocationStat {
+	var out []LocationStat
+	for id, c := range svc.collectors() {
+		if st, ok := c.Stat(pub); ok {
+			out = append(out, LocationStat{Location: id, Stat: st})
+		}
+	}
+	slices.SortFunc(out, func(a, b LocationStat) int { return strings.Compare(a.Location, b.Location) })
+	return out
+}
+
+// PeerHistory returns a peer's throughput history at the location of its
+// latest handshake.
+func (svc *Service) PeerHistory(pub string) []wg.Sample {
+	best, at := "", time.Time{}
+	for _, st := range svc.PeerStatsAt(pub) {
+		if best == "" || st.Stat.LatestHandshake.After(at) {
+			best, at = st.Location, st.Stat.LatestHandshake
+		}
+	}
+	if best == "" {
+		return nil
+	}
+	return svc.collectors()[best].History(pub)
+}
+
+// statsState is the part of Service that tracks workers.
+type statsState struct {
+	statsMu   sync.Mutex
+	remote    map[string]*wg.Collector
+	locStatus map[string]*LocationStatus
+
+	changeMu sync.Mutex
+	changed  chan struct{}
+}

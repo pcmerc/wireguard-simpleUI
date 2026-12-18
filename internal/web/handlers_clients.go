@@ -841,7 +841,7 @@ func (s *Server) handleClientConfig(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	text, err := s.svc.ClientConfig(r.Context(), c)
+	text, err := s.svc.ClientConfig(r.Context(), c, store.MainLocation)
 	if err != nil {
 		s.serverError(w, r, err)
 		return
@@ -870,7 +870,7 @@ func (s *Server) handleClientQR(w http.ResponseWriter, r *http.Request) {
 		s.errorPage(w, r, http.StatusBadRequest, "client.qr_unavailable")
 		return
 	}
-	text, err := s.svc.ClientConfig(r.Context(), c)
+	text, err := s.svc.ClientConfig(r.Context(), c, store.MainLocation)
 	if err != nil {
 		s.serverError(w, r, err)
 		return

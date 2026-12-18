@@ -209,3 +209,23 @@ func TestClientConfigRenderRefusesUnsafeValues(t *testing.T) {
 		t.Fatalf("base config: %v", err)
 	}
 }
+
+func TestDerivePresharedKey(t *testing.T) {
+	psk := GeneratePresharedKey()
+	a, err := DerivePresharedKey(psk, "loc-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, _ := DerivePresharedKey(psk, "loc-a")
+	b, _ := DerivePresharedKey(psk, "loc-b")
+	other, _ := DerivePresharedKey(GeneratePresharedKey(), "loc-a")
+	if a != a2 {
+		t.Fatal("not deterministic")
+	}
+	if a == b || a == psk || a == other || !ValidKey(a) || !ValidKey(b) {
+		t.Fatalf("derived keys: %s %s %s %s", psk, a, b, other)
+	}
+	if _, err := DerivePresharedKey("not a key", "loc-a"); err == nil {
+		t.Fatal("an invalid key was accepted")
+	}
+}

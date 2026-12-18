@@ -3,6 +3,8 @@
 package wg
 
 import (
+	"crypto/hkdf"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 
@@ -52,6 +54,21 @@ func PublicKey(private string) (string, error) {
 // GeneratePresharedKey returns a random 256-bit preshared key.
 func GeneratePresharedKey() string {
 	return base64.StdEncoding.EncodeToString(secure.RandomBytes(KeyLen))
+}
+
+// DerivePresharedKey derives the preshared key a client uses at one
+// location from its own preshared key. Each location gets a different key,
+// and none of them reveals the client's key or another location's.
+func DerivePresharedKey(psk, location string) (string, error) {
+	k, err := decodeKey(psk)
+	if err != nil {
+		return "", err
+	}
+	out, err := hkdf.Key(sha256.New, k, nil, "wireguard-simpleui location psk v1\x00"+location, KeyLen)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(out), nil
 }
 
 // ErrInvalidKey is returned for malformed keys.

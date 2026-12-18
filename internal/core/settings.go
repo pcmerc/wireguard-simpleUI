@@ -46,6 +46,13 @@ type Settings struct {
 	SelfServiceReset      bool         `json:"self_service_reset"`
 	SecurityNotifications bool         `json:"security_notifications"`
 	ExpiryWarningDays     int          `json:"expiry_warning_days"`
+
+	// Distributed mode. LocationName names this server's location ("" is
+	// shown as the translated "Main server"); MainLocationOff stops it
+	// serving clients, so it only manages the workers.
+	LocationName       string `json:"location_name"`
+	MainLocationOff    bool   `json:"main_location_off"`
+	WorkerOfflineHours int    `json:"worker_offline_hours"`
 }
 
 // SMTPSettings are the SMTP fields editable in the UI. Password holds the
@@ -85,6 +92,8 @@ func DefaultSettings(cfg *config.Config) Settings {
 		SelfServiceReset:      true,
 		SecurityNotifications: true,
 		ExpiryWarningDays:     3,
+
+		WorkerOfflineHours: 24,
 	}
 }
 
@@ -212,6 +221,14 @@ func (s *Settings) Validate() error {
 	}
 	if s.ExpiryWarningDays < 0 || s.ExpiryWarningDays > 90 {
 		add("expiry warning must be between 0 (off) and 90 days")
+	}
+	if name, ok := CleanText(s.LocationName, MaxLocationName); !ok {
+		add("the location name is too long or has control characters")
+	} else {
+		s.LocationName = name
+	}
+	if s.WorkerOfflineHours < 1 || s.WorkerOfflineHours > 24*30 {
+		add("the time workers keep going without the main server must be between 1 and 720 hours")
 	}
 	return errors.Join(errs...)
 }

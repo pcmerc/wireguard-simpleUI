@@ -65,16 +65,23 @@ func (c *Collector) Run(ctx context.Context) {
 // Poll fetches statistics once.
 func (c *Collector) Poll(ctx context.Context) {
 	stats, err := c.dev.Peers(ctx)
-	now := time.Now()
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if err != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
 		if c.lastErr == nil || c.lastErr.Error() != err.Error() {
 			c.log.Warn("reading WireGuard statistics failed", "err", err)
 		}
 		c.lastErr = err
 		return
 	}
+	c.Ingest(stats, time.Now())
+}
+
+// Ingest records statistics read at time now: from the device, or as a
+// worker reported them (a collector made with a nil device).
+func (c *Collector) Ingest(stats []PeerStat, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.lastErr = nil
 	seen := make(map[string]bool, len(stats))
 	for _, s := range stats {

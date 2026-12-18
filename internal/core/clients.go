@@ -432,38 +432,53 @@ func (svc *Service) SetPresharedKey(ctx context.Context, c *store.Client, enable
 
 // ClientConfig renders the wg-quick configuration of c. When the private key
 // is device-held a template with a placeholder is returned.
-func (svc *Service) ClientConfig(ctx context.Context, c *store.Client) (string, error) {
+func (svc *Service) ClientConfig(ctx context.Context, c *store.Client, loc string) (string, error) {
 	s, err := svc.Settings(ctx)
 	if err != nil {
 		return "", err
 	}
-	pub, err := svc.ServerPublicKey(ctx)
+	li, err := svc.clientLocation(ctx, c, loc)
 	if err != nil {
 		return "", err
 	}
 	cc := wg.ClientConfig{
-		ServerPublicKey:     pub,
-		Endpoint:            wg.FormatEndpoint(s.Endpoint, s.ListenPort),
+		Endpoint:            li.Endpoint,
 		MTU:                 s.MTU,
 		DNS:                 s.DNS,
 		PersistentKeepalive: s.PersistentKeepalive,
+	}
+	allowed := s.AllowedIPs
+	amnezia := svc.Cfg.WireGuard.Implementation == "amneziawg"
+	if li.Main {
+		if cc.ServerPublicKey, err = svc.ServerPublicKey(ctx); err != nil {
+			return "", err
+		}
+	} else {
+		cc.ServerPublicKey = li.Location.PublicKey
+		amnezia = li.Location.Implementation == "amneziawg"
+		if li.Settings.MTU > 0 {
+			cc.MTU = li.Settings.MTU
+		}
+		if len(li.Settings.DNS) > 0 {
+			cc.DNS = li.Settings.DNS
+		}
+		if len(li.Settings.AllowedIPs) > 0 {
+			allowed = li.Settings.AllowedIPs
+		}
 	}
 	if c.PrivateKey != "" {
 		if cc.PrivateKey, err = svc.Box.OpenString(c.PrivateKey, aadPrivate(c.ID)); err != nil {
 			return "", err
 		}
 	}
-	if c.PresharedKey != "" {
-		if cc.PresharedKey, err = svc.Box.OpenString(c.PresharedKey, aadPSK(c.ID)); err != nil {
-			return "", err
-		}
+	if cc.PresharedKey, err = svc.locationPSK(c, li.ID); err != nil {
+		return "", err
 	}
 	if cc.Addresses, err = wg.ParsePrefixes(c.Addresses); err != nil {
 		return "", err
 	}
-	allowed := c.AllowedIPs
-	if len(allowed) == 0 {
-		allowed = s.AllowedIPs
+	if len(c.AllowedIPs) > 0 {
+		allowed = c.AllowedIPs
 	}
 	if cc.AllowedIPs, err = wg.ParsePrefixes(allowed); err != nil {
 		return "", err
@@ -477,7 +492,7 @@ func (svc *Service) ClientConfig(ctx context.Context, c *store.Client) (string, 
 	if c.Keepalive >= 0 {
 		cc.PersistentKeepalive = int(c.Keepalive)
 	}
-	if svc.Cfg.WireGuard.Implementation == "amneziawg" && s.Amnezia.Enabled() {
+	if amnezia && s.Amnezia.Enabled() {
 		a := s.Amnezia
 		cc.Amnezia = &a
 	}
@@ -503,6 +518,27 @@ func ConfigFilename(c *store.Client) string {
 		name = "wg-client"
 	}
 	return name + ".conf"
+}
+
+// ConfigFilenameAt returns the download filename of a client's config for
+// a location: the client's at the main server, the client's and the
+// location's names elsewhere, within the 15 characters of an interface name.
+func ConfigFilenameAt(c *store.Client, li LocationInfo) string {
+	if li.Main {
+		return ConfigFilename(c)
+	}
+	loc := strings.TrimSuffix(ConfigFilename(&store.Client{Name: li.Name}), ".conf")
+	if loc == "wg-client" {
+		loc = "loc"
+	}
+	if len(loc) > 6 {
+		loc = loc[:6]
+	}
+	name := strings.TrimSuffix(ConfigFilename(c), ".conf")
+	if max := 15 - 1 - len(loc); len(name) > max {
+		name = name[:max]
+	}
+	return name + "-" + loc + ".conf"
 }
 
 // CreateOneTimeLink creates a single-use download link and returns the raw

@@ -1,0 +1,72 @@
+package wg
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// fakeTools puts scripts named wg and ip first on PATH. wg prints peers
+// for "show <if> peers" and records "set" calls; ip answers "link show"
+// as missing when missing is set.
+func fakeTools(t *testing.T, peers []string, missing bool) (calls string) {
+	t.Helper()
+	dir := t.TempDir()
+	calls = filepath.Join(dir, "calls")
+	wgScript := "#!/bin/sh\necho \"$@\" >> " + calls + "\n"
+	if missing {
+		wgScript += "echo 'Unable to access interface: No such device' >&2\nexit 1\n"
+	} else {
+		wgScript += "if [ \"$3\" = peers ]; then printf '" + strings.Join(peers, "\\n") + "\\n'; fi\n"
+	}
+	ipScript := "#!/bin/sh\n"
+	if missing {
+		ipScript += "echo 'Device \"wg0\" does not exist.' >&2\nexit 1\n"
+	}
+	for name, body := range map[string]string{"wg": wgScript, "ip": ipScript} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	return calls
+}
+
+func TestClearPeersUnmanaged(t *testing.T) {
+	a, b := testPublicKey(t), testPublicKey(t)
+	calls := fakeTools(t, []string{a, b}, false)
+	d, err := NewDevice("wireguard", "wg0", t.TempDir(), false, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ClearPeers(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(calls)
+	for _, k := range []string{a, b} {
+		if !strings.Contains(string(got), "set wg0 peer "+k+" remove") {
+			t.Errorf("peer %s not removed; calls:\n%s", k, got)
+		}
+	}
+}
+
+func TestClearPeersNoInterface(t *testing.T) {
+	fakeTools(t, nil, true)
+	d, _ := NewDevice("wireguard", "wg0", t.TempDir(), true, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := d.ClearPeers(context.Background()); err != nil {
+		t.Fatalf("an interface that does not exist: %v", err)
+	}
+}
+
+func testPublicKey(t *testing.T) string {
+	t.Helper()
+	kp, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return kp.Public
+}

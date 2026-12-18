@@ -79,10 +79,16 @@ const (
 	requestsPerMinute = 60
 	// joinsPerMinute bounds join attempts per address (IPv6: per /64).
 	joinsPerMinute = 10
-	// maxConns and maxConnsPerIP bound open connections to the API, so
-	// connections that never authenticate cannot use up the server.
-	maxConns      = 1024
-	maxConnsPerIP = 64
+	// addressRequestsPerMinute bounds the config and status requests of
+	// an address, before its key is looked up; several workers may share
+	// one address.
+	addressRequestsPerMinute = 1200
+	// Connection limits (see limitListener): connections whose key is not
+	// known yet, in all and per address, and connections of a known
+	// worker, per location.
+	maxUnverified       = 1024
+	maxUnverifiedPerIP  = 32
+	maxConnsPerLocation = 8
 )
 
 // Server is the main server's API for its workers.
@@ -92,19 +98,21 @@ type Server struct {
 	// LongPoll overrides longPoll (tests).
 	LongPoll time.Duration
 
-	joins    *auth.RateLimiter
-	requests *auth.RateLimiter
-	busyMu   sync.Mutex
-	busy     map[string]int
+	joins     *auth.RateLimiter
+	requests  *auth.RateLimiter
+	addresses *auth.RateLimiter
+	busyMu    sync.Mutex
+	busy      map[string]int
 }
 
 // NewServer returns the API of a main server.
 func NewServer(svc *core.Service, log *slog.Logger) *Server {
 	return &Server{
 		Svc: svc, Log: log, LongPoll: longPoll,
-		joins:    auth.NewRateLimiter(joinsPerMinute),
-		requests: auth.NewRateLimiter(requestsPerMinute),
-		busy:     map[string]int{},
+		joins:     auth.NewRateLimiter(joinsPerMinute),
+		requests:  auth.NewRateLimiter(requestsPerMinute),
+		addresses: auth.NewRateLimiter(addressRequestsPerMinute),
+		busy:      map[string]int{},
 	}
 }
 
@@ -151,6 +159,7 @@ func (s *Server) Serve(ctx context.Context, addr string, id *Identity) error {
 		WriteTimeout:      s.LongPoll + 30*time.Second,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    16 << 10,
+		ConnContext:       withConn,
 		// Handshake failures of scanners are noise.
 		ErrorLog: slog.NewLogLogger(s.Log.Handler(), slog.LevelDebug),
 	}
@@ -158,7 +167,7 @@ func (s *Server) Serve(ctx context.Context, addr string, id *Identity) error {
 	if err != nil {
 		return err
 	}
-	ln = newLimitListener(ln, maxConns, maxConnsPerIP)
+	ln = newLimitListener(ln, maxUnverified, maxUnverifiedPerIP, maxConnsPerLocation)
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ServeTLS(ln, "", "") }()
 	s.Log.Info("listening for workers", "addr", addr)
@@ -218,7 +227,16 @@ func decodeBody(w http.ResponseWriter, r *http.Request, limit int64, v any) bool
 	return true
 }
 
+// closeConn ends the connection after the response: it has no known
+// worker's key, so it may not stay open.
+func closeConn(w http.ResponseWriter) {
+	w.Header().Set("Connection", "close")
+}
+
 func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
+	// A worker joins with a new key, which is not known on this
+	// connection yet.
+	closeConn(w)
 	ip := clientIP(r)
 	if !s.joins.Allow(ipKey(ip)) {
 		writeJSON(w, http.StatusTooManyRequests, errorResponse{"too many attempts; try again in a minute"})
@@ -255,11 +273,20 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 var errNotPart = errorResponse{"this worker is not part of the setup: it was removed or replaced"}
 
 // worker authenticates a request by its certificate's pin. An unknown pin
-// is told so with 401. A worker's requests on each path are rate limited.
+// is told so with 401, and its connection is closed; a known one's
+// connection counts for its location from then on. Requests are rate
+// limited per address before the lookup, and a worker's requests on each
+// path after it.
 func (s *Server) worker(path string, h func(http.ResponseWriter, *http.Request, *store.Location)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.addresses.Allow(ipKey(clientIP(r))) {
+			closeConn(w)
+			writeJSON(w, http.StatusTooManyRequests, errorResponse{"too many requests"})
+			return
+		}
 		l, err := s.Svc.WorkerByPin(r.Context(), peerPin(r))
 		if errors.Is(err, store.ErrNotFound) {
+			closeConn(w)
 			writeJSON(w, http.StatusUnauthorized, errNotPart)
 			return
 		}
@@ -268,6 +295,7 @@ func (s *Server) worker(path string, h func(http.ResponseWriter, *http.Request, 
 			writeJSON(w, http.StatusInternalServerError, errorResponse{"internal error"})
 			return
 		}
+		verifyConn(r, l.ID)
 		if !s.requests.Allow(path + " " + l.ID) {
 			writeJSON(w, http.StatusTooManyRequests, errorResponse{"too many requests"})
 			return
@@ -323,6 +351,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request, l *store.L
 			// error the worker keeps its clients and asks again.
 			cur, err := s.Svc.Store.GetLocation(ctx, l.ID)
 			if errors.Is(err, store.ErrNotFound) || (err == nil && peerPin(r) != cur.TLSPin) {
+				closeConn(w)
 				writeJSON(w, http.StatusUnauthorized, errNotPart)
 				return
 			}
@@ -341,6 +370,20 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, l *store.L
 	if !decodeBody(w, r, maxStatusBody, &req) {
 		return
 	}
+	// Reading the report takes time: a worker replaced or removed
+	// meanwhile is not the location's worker any more.
+	cur, err := s.Svc.Store.GetLocation(r.Context(), l.ID)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && peerPin(r) != cur.TLSPin) {
+		closeConn(w)
+		writeJSON(w, http.StatusUnauthorized, errNotPart)
+		return
+	}
+	if err != nil {
+		s.Log.Error("looking up a worker failed", "location", l.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, errorResponse{"internal error"})
+		return
+	}
+	l = cur
 	rep := core.Report{Version: req.Version, Implementation: req.Implementation, Applied: req.Applied, Error: req.Error}
 	now := time.Now()
 	for _, p := range req.Peers {

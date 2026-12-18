@@ -1,80 +1,180 @@
 package cluster
 
 import (
+	"container/list"
+	"context"
+	"crypto/tls"
 	"net"
+	"net/http"
 	"sync"
 )
 
-// limitListener bounds the open connections of a listener: in all, and
-// per address (IPv6: per /64). At the overall limit Accept waits for a
-// connection to close; a connection over an address's limit is closed
-// at once.
+// limitListener bounds the open connections of the worker API without
+// ever making Accept wait, so connections that never authenticate cannot
+// keep workers out.
+//
+// Every connection starts unverified. Unverified connections are limited
+// per address (IPv6: per /64): one over the limit is closed at once. They
+// are also limited in all: when that limit is reached, the oldest
+// unverified connection is closed to make room for the new one. A
+// connection on which a request carries the key of a known worker becomes
+// verified: it then counts only for its location, which keeps its newest
+// perLocation connections.
 type limitListener struct {
 	net.Listener
-	slots chan struct{}
-	perIP int
-	done  chan struct{}
-	once  sync.Once
+	total, perIP, perLocation int
 
-	mu  sync.Mutex
-	ips map[string]int
+	mu         sync.Mutex
+	unverified list.List // *limitConn, oldest first
+	ips        map[string]int
+	locations  map[string]*list.List
 }
 
-func newLimitListener(ln net.Listener, total, perIP int) *limitListener {
-	return &limitListener{Listener: ln, slots: make(chan struct{}, total), perIP: perIP, done: make(chan struct{}), ips: map[string]int{}}
+func newLimitListener(ln net.Listener, total, perIP, perLocation int) *limitListener {
+	return &limitListener{Listener: ln, total: total, perIP: perIP, perLocation: perLocation, ips: map[string]int{}, locations: map[string]*list.List{}}
+}
+
+type connState int
+
+const (
+	connUnverified connState = iota
+	connVerified
+	connClosed
+)
+
+// limitConn is a connection counted by a limitListener.
+type limitConn struct {
+	net.Conn
+	l   *limitListener
+	key string
+
+	// Guarded by l.mu.
+	state    connState
+	elem     *list.Element
+	location string
+}
+
+func addrKey(a net.Addr) string {
+	key := a.String()
+	if host, _, err := net.SplitHostPort(key); err == nil {
+		key = ipKey(host)
+	}
+	return key
 }
 
 func (l *limitListener) Accept() (net.Conn, error) {
 	for {
-		select {
-		case l.slots <- struct{}{}:
-		case <-l.done:
-			return nil, net.ErrClosed
-		}
 		c, err := l.Listener.Accept()
 		if err != nil {
-			<-l.slots
 			return nil, err
 		}
-		key := c.RemoteAddr().String()
-		if host, _, err := net.SplitHostPort(key); err == nil {
-			key = ipKey(host)
-		}
+		key := addrKey(c.RemoteAddr())
 		l.mu.Lock()
 		if l.ips[key] >= l.perIP {
 			l.mu.Unlock()
 			c.Close()
-			<-l.slots
 			continue
 		}
+		var oldest *limitConn
+		if l.unverified.Len() >= l.total {
+			oldest = l.unverified.Front().Value.(*limitConn)
+			l.forget(oldest)
+		}
+		lc := &limitConn{Conn: c, l: l, key: key}
+		lc.elem = l.unverified.PushBack(lc)
 		l.ips[key]++
 		l.mu.Unlock()
-		return &limitConn{Conn: c, release: func() { l.release(key) }}, nil
+		if oldest != nil {
+			oldest.Conn.Close()
+		}
+		return lc, nil
 	}
 }
 
-func (l *limitListener) release(key string) {
+// forget stops counting c (l.mu held).
+func (l *limitListener) forget(c *limitConn) {
+	switch c.state {
+	case connUnverified:
+		l.unverified.Remove(c.elem)
+		if l.ips[c.key]--; l.ips[c.key] <= 0 {
+			delete(l.ips, c.key)
+		}
+	case connVerified:
+		ll := l.locations[c.location]
+		ll.Remove(c.elem)
+		if ll.Len() == 0 {
+			delete(l.locations, c.location)
+		}
+	}
+	c.state, c.elem = connClosed, nil
+}
+
+// counts returns the unverified connections and the verified ones of
+// each location (tests).
+func (l *limitListener) counts() (int, map[string]int) {
 	l.mu.Lock()
-	if l.ips[key]--; l.ips[key] <= 0 {
-		delete(l.ips, key)
+	defer l.mu.Unlock()
+	per := map[string]int{}
+	for id, ll := range l.locations {
+		per[id] = ll.Len()
 	}
-	l.mu.Unlock()
-	<-l.slots
-}
-
-func (l *limitListener) Close() error {
-	l.once.Do(func() { close(l.done) })
-	return l.Listener.Close()
-}
-
-type limitConn struct {
-	net.Conn
-	once    sync.Once
-	release func()
+	return l.unverified.Len(), per
 }
 
 func (c *limitConn) Close() error {
 	err := c.Conn.Close()
-	c.once.Do(c.release)
+	c.l.mu.Lock()
+	if c.state != connClosed {
+		c.l.forget(c)
+	}
+	c.l.mu.Unlock()
 	return err
+}
+
+// verify counts c for location from now on, closing the location's
+// oldest connection if it has too many.
+func (c *limitConn) verify(location string) {
+	l := c.l
+	l.mu.Lock()
+	if c.state != connUnverified {
+		l.mu.Unlock()
+		return
+	}
+	l.forget(c)
+	var oldest *limitConn
+	if ll := l.locations[location]; ll != nil && ll.Len() >= l.perLocation {
+		oldest = ll.Front().Value.(*limitConn)
+		l.forget(oldest)
+	}
+	ll := l.locations[location]
+	if ll == nil {
+		ll = list.New()
+		l.locations[location] = ll
+	}
+	c.state, c.location = connVerified, location
+	c.elem = ll.PushBack(c)
+	l.mu.Unlock()
+	if oldest != nil {
+		oldest.Conn.Close()
+	}
+}
+
+type connKey struct{}
+
+// withConn keeps a request's connection in its context, so a handler can
+// mark it verified.
+func withConn(ctx context.Context, c net.Conn) context.Context {
+	return context.WithValue(ctx, connKey{}, c)
+}
+
+// verifyConn counts the connection of r for location: a known worker
+// sent it.
+func verifyConn(r *http.Request, location string) {
+	c, _ := r.Context().Value(connKey{}).(net.Conn)
+	if tc, ok := c.(*tls.Conn); ok {
+		c = tc.NetConn()
+	}
+	if lc, ok := c.(*limitConn); ok {
+		lc.verify(location)
+	}
 }

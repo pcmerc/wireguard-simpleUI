@@ -1,12 +1,18 @@
 package cluster
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -328,16 +334,19 @@ func TestLimitListener(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln := newLimitListener(raw, 4, 2)
+	// Three unverified connections in all, two per address, two per
+	// location once verified. Every test connection has one address, so
+	// the per-address limit is raised further down.
+	ln := newLimitListener(raw, 3, 2, 2)
 	defer ln.Close()
-	accepted := make(chan net.Conn, 10)
+	accepted := make(chan *limitConn, 10)
 	go func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			accepted <- c
+			accepted <- c.(*limitConn)
 		}
 	}()
 	dial := func() net.Conn {
@@ -346,40 +355,199 @@ func TestLimitListener(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { c.Close() })
 		return c
 	}
-	c1, c2, c3 := dial(), dial(), dial()
-	defer c1.Close()
-	defer c2.Close()
-	defer c3.Close()
-	var got []net.Conn
-	for range 2 {
+	accept := func() *limitConn {
+		t.Helper()
 		select {
 		case c := <-accepted:
-			got = append(got, c)
+			t.Cleanup(func() { c.Close() })
+			return c
 		case <-time.After(2 * time.Second):
 			t.Fatal("connection not accepted")
+			return nil
 		}
 	}
-	// The third connection of the address is closed at once.
-	c3.SetReadDeadline(time.Now().Add(2 * time.Second))
-	if _, err := c3.Read(make([]byte, 1)); err == nil {
-		t.Fatal("a third connection of one address stayed open")
+	closed := func(c net.Conn) bool {
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err := c.Read(make([]byte, 1))
+		return err != nil && !errors.Is(err, os.ErrDeadlineExceeded)
+	}
+	c1, c2 := dial(), dial()
+	s1, s2 := accept(), accept()
+	// A third unverified connection of the address is closed at once.
+	c3 := dial()
+	if !closed(c3) {
+		t.Fatal("a third unverified connection of one address stayed open")
 	}
 	select {
 	case <-accepted:
 		t.Fatal("a third connection of one address was accepted")
 	default:
 	}
-	// Once one closes, the address may connect again.
-	got[0].Close()
-	c4 := dial()
-	defer c4.Close()
-	select {
-	case c := <-accepted:
-		c.Close()
-	case <-time.After(2 * time.Second):
-		t.Fatal("no connection accepted after one closed")
+	// A verified connection no longer counts for its address.
+	s1.verify("loc")
+	if n, per := ln.counts(); n != 1 || per["loc"] != 1 {
+		t.Fatalf("counts after verify: %d unverified, %v", n, per)
 	}
-	got[1].Close()
+	dial()
+	s4 := accept()
+
+	// In all, the oldest unverified connection makes room for a new one;
+	// Accept never waits.
+	ln.mu.Lock()
+	ln.perIP = 10
+	ln.mu.Unlock()
+	dial()
+	accept()
+	dial()
+	accept()
+	if !closed(c2) {
+		t.Fatal("the oldest unverified connection was not closed when the limit was reached")
+	}
+	if closed(c1) {
+		t.Fatal("a verified connection was closed for unverified ones")
+	}
+	if n, _ := ln.counts(); n != 3 {
+		t.Fatalf("%d unverified connections, want 3", n)
+	}
+	_ = s2
+
+	// A location keeps its newest connections.
+	s4.verify("loc")
+	c7 := dial()
+	s7 := accept()
+	s7.verify("loc")
+	if !closed(c1) {
+		t.Fatal("the location's oldest connection stayed open")
+	}
+	if _, per := ln.counts(); per["loc"] != 2 {
+		t.Fatalf("location connections: %v", per)
+	}
+	// Closing releases the slot once, also when closed twice.
+	s7.Close()
+	s7.Close()
+	if !closed(c7) {
+		t.Fatal("closed connection still open")
+	}
+	if _, per := ln.counts(); per["loc"] != 1 {
+		t.Fatalf("location connections after close: %v", per)
+	}
+}
+
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	return addr
+}
+
+// Connections without a known key, from many addresses, cannot keep a
+// worker from connecting: the oldest make room, and one refused with 401
+// is closed.
+func TestConnectionFloodKeepsWorkersIn(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens over a thousand connections")
+	}
+	m := newMain(t)
+	addr := freeAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.srv.Serve(ctx, addr, m.id)
+	m.addr = addr
+	l := m.location(t, "fra")
+	w := newWorker(t, t.TempDir(), newBox(t), m.token(t, l))
+	var st *workerState
+	for range 50 {
+		var err error
+		if st, err = w.join(ctx, nil); err == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if st == nil {
+		t.Fatal("the worker could not join")
+	}
+	id := &Identity{Key: ed25519.NewKeyFromSeed(st.TLSKey), Cert: st.TLSCert}
+	honest := func() error {
+		c, err := newClient(st.MainCert, id)
+		if err != nil {
+			return err
+		}
+		c.Timeout = 5 * time.Second
+		resp, err := c.Post("https://"+addr+pathStatus, "application/json", strings.NewReader("{}"))
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			return fmt.Errorf("status %d", resp.StatusCode)
+		}
+		return nil
+	}
+	if err := honest(); err != nil {
+		t.Fatal(err)
+	}
+
+	attacker, _ := NewIdentity(false)
+	cfg := &tls.Config{InsecureSkipVerify: true, Certificates: []tls.Certificate{attacker.TLSCertificate()}, MinVersion: tls.VersionTLS13}
+	dial := func(ip int) (*tls.Conn, error) {
+		d := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 1, byte(ip))}, Timeout: 5 * time.Second}
+		return tls.DialWithDialer(d, "tcp", addr, cfg)
+	}
+	// One refused with 401 is closed by the server.
+	c, err := dial(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintf(c, "GET /v1/config HTTP/1.1\r\nHost: x\r\n\r\n")
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := br.ReadByte(); resp.StatusCode != http.StatusUnauthorized || err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("an unknown key's connection: status %d, still open: %v", resp.StatusCode, err)
+	}
+	c.Close()
+
+	// Fill every unverified slot with connections that never send a
+	// request.
+	var mu sync.Mutex
+	var held []net.Conn
+	var wg sync.WaitGroup
+	addrs := maxUnverified/maxUnverifiedPerIP + 8
+	for ip := 2; ip < 2+addrs; ip++ {
+		for range maxUnverifiedPerIP {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if c, err := dial(ip); err == nil {
+					mu.Lock()
+					held = append(held, c)
+					mu.Unlock()
+				}
+			}()
+		}
+	}
+	wg.Wait()
+	defer func() {
+		for _, c := range held {
+			c.Close()
+		}
+	}()
+	if len(held) < maxUnverified {
+		t.Fatalf("only %d connections opened", len(held))
+	}
+	if err := honest(); err != nil {
+		t.Fatalf("a worker could not connect during the flood: %v", err)
+	}
 }

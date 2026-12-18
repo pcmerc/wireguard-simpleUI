@@ -83,6 +83,7 @@ func newMain(t *testing.T) *mainSetup {
 	srv.LongPoll = 300 * time.Millisecond
 	// The test workers poll and report far more often than real ones.
 	srv.requests = auth.NewRateLimiter(1 << 20)
+	srv.addresses = auth.NewRateLimiter(1 << 20)
 	ts := httptest.NewUnstartedServer(srv.Handler())
 	ts.TLS = TLSConfig(id)
 	ts.StartTLS()

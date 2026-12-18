@@ -46,6 +46,9 @@ type Service struct {
 	Master []byte
 	// Version is the version of this program.
 	Version string
+	// ClusterCert is the main server's certificate (DER), which join tokens
+	// carry; nil when not distributed.
+	ClusterCert []byte
 
 	backups backupState
 	statsState

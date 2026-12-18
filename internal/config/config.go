@@ -670,6 +670,10 @@ func (c *Config) Validate() error {
 		if c.Cluster.Address != "" && !ValidHostPort(c.Cluster.Address, false) {
 			add("cluster.address must be host:port")
 		}
+		_, web, _ := net.SplitHostPort(c.Listen)
+		if _, port, err := net.SplitHostPort(c.Cluster.Listen); err == nil && port == web {
+			add("cluster.listen must use another port than listen")
+		}
 	}
 	if c.Cluster.Mode == ModeWorker {
 		if c.Cluster.Main != "" && !ValidHostPort(c.Cluster.Main, false) {

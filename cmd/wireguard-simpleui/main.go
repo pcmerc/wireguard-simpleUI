@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/crypto/acme/autocert"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/cluster"
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
@@ -83,7 +84,7 @@ func run(configPath string) error {
 	}
 	log := newLogger(cfg.LogLevel)
 	web.Version = version
-	log.Info("starting wireguard-simpleUI", "version", version, "implementation", cfg.WireGuard.Implementation, "database", cfg.Database.Driver)
+	log.Info("starting wireguard-simpleUI", "version", version, "mode", cfg.Cluster.Mode, "implementation", cfg.WireGuard.Implementation)
 
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return fmt.Errorf("create data dir: %w", err)
@@ -105,11 +106,6 @@ func run(configPath string) error {
 		return fmt.Errorf("secret key: %w", err)
 	}
 	restrictDataPermissions(log, cfg.DataDir, keyPath)
-	for _, p := range cfg.TrustedProxyPrefixes() {
-		if (p.Addr().Is4() && p.Bits() < 24) || (!p.Addr().Is4() && p.Bits() < 64) {
-			log.Warn("broad trusted proxy range: anyone in it can set their client address with X-Forwarded-For; trust only the proxy's own address", "range", p)
-		}
-	}
 	box, err := secure.NewBox(master)
 	if err != nil {
 		return err
@@ -118,6 +114,15 @@ func run(configPath string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if cfg.Worker() {
+		return runWorker(ctx, cfg, log, box)
+	}
+	for _, p := range cfg.TrustedProxyPrefixes() {
+		if (p.Addr().Is4() && p.Bits() < 24) || (!p.Addr().Is4() && p.Bits() < 64) {
+			log.Warn("broad trusted proxy range: anyone in it can set their client address with X-Forwarded-For; trust only the proxy's own address", "range", p)
+		}
+	}
+	log.Info("opening the database", "driver", cfg.Database.Driver)
 	st, err := store.Open(ctx, cfg.Database.Driver, cfg.Database.DSN, cfg.DataDir)
 	if err != nil {
 		return err
@@ -128,15 +133,6 @@ func run(configPath string) error {
 	if err != nil {
 		return err
 	}
-	runner := firewall.Runner(firewall.ExecRunner)
-	if cfg.WireGuard.Implementation == "mock" {
-		runner = func(ctx context.Context, stdin, name string, args ...string) (string, error) {
-			log.Debug("mock firewall", "cmd", name, "args", args)
-			return "", nil
-		}
-	} else if cfg.WireGuard.EnableIPForwarding {
-		core.EnableIPForwarding(log)
-	}
 	svc := &core.Service{
 		Cfg:       cfg,
 		Store:     st,
@@ -145,7 +141,7 @@ func run(configPath string) error {
 		Version:   version,
 		Device:    dev,
 		Collector: wg.NewCollector(dev, cfg.WireGuard.StatsInterval, time.Hour, log),
-		Firewall:  firewall.NewManager(runner, log),
+		Firewall:  firewall.NewManager(newRunner(cfg, log), log),
 		Log:       log,
 	}
 	if svc.I18n, err = i18n.Load(assets.FS, "locales"); err != nil {
@@ -154,6 +150,13 @@ func run(configPath string) error {
 	svc.Mailer = mail.NewMailer(svc.MailConfig, mail.SMTP{}, log)
 	if err := svc.Init(ctx); err != nil {
 		return err
+	}
+	var clusterID *cluster.Identity
+	if cfg.Main() {
+		if clusterID, err = cluster.LoadOrCreateMain(ctx, st, box); err != nil {
+			return err
+		}
+		svc.ClusterCert = clusterID.Cert
 	}
 	if err := svc.Sync(ctx); err != nil {
 		log.Warn("initial synchronisation failed; the UI is still available to fix the configuration", "err", err)
@@ -182,7 +185,11 @@ func run(configPath string) error {
 	defer bgCancel()
 	go svc.RunBackground(bgCtx)
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
+	if clusterID != nil {
+		cs := cluster.NewServer(svc, log)
+		go func() { errCh <- cs.Serve(bgCtx, cfg.Cluster.Listen, clusterID) }()
+	}
 	var redirectSrv *http.Server
 	switch cfg.TLS.Mode {
 	case "acme":
@@ -227,6 +234,96 @@ func run(configPath string) error {
 	bgCancel()
 	svc.Shutdown(shutdownCtx)
 	return nil
+}
+
+// newRunner returns the command runner for firewall rules: a logging no-op
+// with the mock device. With a real device it also turns IP forwarding on
+// when configured.
+func newRunner(cfg *config.Config, log *slog.Logger) firewall.Runner {
+	if cfg.WireGuard.Implementation == "mock" {
+		return func(ctx context.Context, stdin, name string, args ...string) (string, error) {
+			log.Debug("mock firewall", "cmd", name, "args", args)
+			return "", nil
+		}
+	}
+	if cfg.WireGuard.EnableIPForwarding {
+		core.EnableIPForwarding(log)
+	}
+	return firewall.ExecRunner
+}
+
+// runWorker serves the location this instance joined, with the
+// configuration the main server sends. It has no database and no web UI:
+// only a health endpoint on the loopback interface.
+func runWorker(ctx context.Context, cfg *config.Config, log *slog.Logger, box *secure.Box) error {
+	dev, err := wg.NewDevice(cfg.WireGuard.Implementation, cfg.WireGuard.Interface, filepath.Join(cfg.DataDir, "run"), cfg.WireGuard.ManageInterface, log)
+	if err != nil {
+		return err
+	}
+	w := &cluster.Worker{
+		DataDir:        cfg.DataDir,
+		Box:            box,
+		Device:         dev,
+		Applier:        &core.Applier{Device: dev, Firewall: firewall.NewManager(newRunner(cfg, log), log)},
+		Implementation: cfg.WireGuard.Implementation,
+		Version:        version,
+		JoinToken:      cfg.Cluster.JoinToken,
+		Main:           cfg.Cluster.Main,
+		StatsInterval:  cfg.WireGuard.StatsInterval,
+		Log:            log,
+	}
+	health := &http.Server{
+		Addr:              healthAddr(cfg),
+		Handler:           workerHealth(w),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		MaxHeaderBytes:    8 << 10,
+		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+	}
+	errCh := make(chan error, 2)
+	go func() { errCh <- w.Run(ctx) }()
+	go func() { errCh <- health.ListenAndServe() }()
+	log.Info("worker health endpoint listening", "addr", health.Addr)
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case err := <-errCh:
+		if !errors.Is(err, http.ErrServerClosed) {
+			runErr = err
+		}
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = health.Shutdown(shutdownCtx)
+	log.Info("shutting down; WireGuard interface and firewall rules are left in place")
+	return runErr
+}
+
+// healthAddr is where a worker answers health checks: the loopback
+// interface, on the port of the listen address.
+func healthAddr(cfg *config.Config) string {
+	_, port, err := net.SplitHostPort(cfg.Listen)
+	if err != nil {
+		port = "5000"
+	}
+	return net.JoinHostPort("127.0.0.1", port)
+}
+
+func workerHealth(w *cluster.Worker) http.Handler {
+	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		rw.Header().Set("Cache-Control", "no-store")
+		if r.URL.Path != "/healthz" {
+			http.NotFound(rw, r)
+			return
+		}
+		if err := w.Health(); err != nil {
+			http.Error(rw, "unhealthy", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = rw.Write([]byte("ok\n"))
+	})
 }
 
 func serveTLS(s *http.Server, cert, key string) error {
@@ -278,7 +375,8 @@ func healthcheck() int {
 	}
 	scheme := "http"
 	client := &http.Client{Timeout: 5 * time.Second}
-	if cfg.TLS.Mode != "none" {
+	// A worker's health endpoint is plain HTTP on the loopback interface.
+	if cfg.TLS.Mode != "none" && !cfg.Worker() {
 		scheme = "https"
 		// Loopback probe of our own listener; the certificate is issued for
 		// the public name, so verification is skipped for 127.0.0.1 only.

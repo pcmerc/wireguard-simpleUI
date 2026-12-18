@@ -136,6 +136,68 @@ func TestBackupConfig(t *testing.T) {
 	}
 }
 
+func TestClusterConfig(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WGSUI_DATA_DIR", dir)
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Cluster.Mode != ModeStandalone || c.Main() || c.Worker() || c.Cluster.Listen != ":5001" {
+		t.Fatalf("defaults: %+v", c.Cluster)
+	}
+
+	tok := filepath.Join(dir, "token")
+	os.WriteFile(tok, []byte("wgsjoin1.abc\n"), 0o600)
+	t.Setenv("WGSUI_CLUSTER_MODE", "worker")
+	t.Setenv("WGSUI_CLUSTER_MAIN", "[2001:db8::1]:5001")
+	t.Setenv("WGSUI_CLUSTER_JOIN_TOKEN_FILE", tok)
+	c, err = Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Worker() || c.Cluster.JoinToken != "wgsjoin1.abc" || c.Cluster.Main != "[2001:db8::1]:5001" {
+		t.Fatalf("from env: %+v", c.Cluster)
+	}
+
+	for i, mut := range []func(*Config){
+		func(c *Config) { c.Cluster.Mode = "master" },
+		func(c *Config) { c.Cluster.Mode = ModeMain; c.Cluster.Listen = "5001" },
+		func(c *Config) { c.Cluster.Mode = ModeMain; c.Cluster.Listen = ":0" },
+		func(c *Config) { c.Cluster.Mode = ModeMain; c.Cluster.Listen = ":5000" },
+		func(c *Config) { c.Cluster.Mode = ModeMain; c.Cluster.Address = ":5001" },
+		func(c *Config) { c.Cluster.Mode = ModeMain; c.Cluster.Address = "https://vpn.example.com:5001" },
+		func(c *Config) { c.Cluster.Mode = ModeMain; c.Cluster.Address = "vpn.example.com:70000" },
+		func(c *Config) { c.Cluster.Mode = ModeWorker; c.Cluster.Main = "vpn example:5001" },
+		func(c *Config) { c.Cluster.Mode = ModeWorker; c.Cluster.Main = "vpn.example.com" },
+		func(c *Config) { c.Cluster.Mode = ModeWorker; c.Cluster.JoinToken = strings.Repeat("a", 9000) },
+	} {
+		c := Default()
+		mut(c)
+		if c.Validate() == nil {
+			t.Errorf("case %d accepted", i)
+		}
+	}
+	for i, mut := range []func(*Config){
+		func(c *Config) { c.Cluster.Mode = "" },
+		func(c *Config) { c.Cluster.Mode = ModeMain },
+		func(c *Config) {
+			c.Cluster.Mode = ModeMain
+			c.Cluster.Listen = "10.0.0.1:7000"
+			c.Cluster.Address = "vpn.example.com:7000"
+		},
+		func(c *Config) { c.Cluster.Mode = ModeMain; c.Cluster.Address = "[2001:db8::1]:5001" },
+		func(c *Config) { c.Cluster.Mode = ModeWorker },
+		func(c *Config) { c.Cluster.Mode = ModeWorker; c.Cluster.Main = "203.0.113.7:5001" },
+	} {
+		c := Default()
+		mut(c)
+		if err := c.Validate(); err != nil {
+			t.Errorf("valid case %d refused: %v", i, err)
+		}
+	}
+}
+
 func TestReadFirstLine(t *testing.T) {
 	dir := t.TempDir()
 	for content, want := range map[string]string{

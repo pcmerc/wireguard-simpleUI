@@ -193,6 +193,39 @@ func (s *Store) tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	return tx.Commit()
 }
 
+// lockedTx runs fn in a transaction that runs alone: one that changes
+// which locations clients may use (group and client assignments, location
+// and group deletions, joins), or that records or replaces the services
+// using the database (MarkRunning, Import). Their checks read rows the
+// others write, which MySQL and PostgreSQL let interleave at their default
+// isolation, so these transactions first lock one row that every database
+// has, the first row of schema_migrations. On PostgreSQL they run at READ
+// COMMITTED, so each statement after the lock sees what the previous one
+// committed whatever the server's default isolation. SQLite needs no lock:
+// every transaction takes the write lock when it begins (_txlock=immediate).
+func (s *Store) lockedTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	var opts *sql.TxOptions
+	if s.d == dialectPostgres {
+		opts = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	tx, err := s.db.BeginTx(ctx, opts)
+	if err != nil {
+		return err
+	}
+	if s.d != dialectSQLite {
+		var v int64
+		if err := s.queryRow(ctx, tx, `SELECT version FROM schema_migrations WHERE version = 1 FOR UPDATE`).Scan(&v); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("store: lock assignments: %w", err)
+		}
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
 // placeholders returns "?, ?, ?" with n entries.
 func placeholders(n int) string {
 	if n <= 0 {

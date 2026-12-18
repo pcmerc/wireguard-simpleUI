@@ -136,7 +136,12 @@ func runBackup(configPath, passFile, out string) error {
 	if out != "-" {
 		name = filepath.Base(out)
 	}
-	if err := st.AddAudit(ctx, &store.AuditEntry{Actor: "system", Action: "backup.created", Target: name, Details: "command line"}); err != nil {
+	details := "command line"
+	if note := c.OmittedNote(); note != "" {
+		details += "; " + note
+		fmt.Fprintf(stderr, "Note: %s; shorten the audit log retention to keep them all.\n", note)
+	}
+	if err := st.AddAudit(ctx, &store.AuditEntry{Actor: "system", Action: "backup.created", Target: name, Details: details}); err != nil {
 		fmt.Fprintln(stderr, "warning: cannot write the audit log:", err)
 	}
 	fmt.Fprintf(stderr, "Backup written to %s: %s.\nKeep the passphrase safe: the backup cannot be restored without it, and it\nholds every secret of this server.\n", out, summary(&c.Dump))
@@ -154,16 +159,19 @@ func restoreCommand(args []string) int {
 	fs.BoolVar(&o.yes, "yes", false, "do not ask for confirmation")
 	fs.BoolVar(&o.noSafetyCopy, "no-safety-copy", false, "replace the current data without saving it first")
 	fs.BoolVar(&o.rejoinWorkers, "rejoin-workers", false, "make every worker of a distributed setup join again with a new token")
-	fs.BoolVar(&o.force, "force", false, "restore although a running service cannot be ruled out (see above)")
+	fs.BoolVar(&o.force, "force", false, "restore although a service may be running (see above)")
 	fs.Usage = func() {
 		fmt.Fprint(stderr, `Usage: wireguard-simpleui restore [flags] FILE
 
 Replaces ALL data in the database with the backup in FILE, and installs the
 secret key from the backup. Stop the service first: the restore refuses to
-run while a service holds the data directory, or while a service recorded
-in the database in the last 3 minutes that it uses it (also from another
-host). If the data directory cannot be locked, or a stopped service did
-not remove its record, -force restores anyway. Everyone has to sign in
+run while a service holds the data directory, or while the database holds
+the record of a service that uses it (also from another host): a service
+records that it runs while it does, and removes the record when it stops.
+The restore checks again as it replaces the data. A record left by a
+process of this host that no longer runs does not count. If the data
+directory cannot be locked, or a service that was killed or whose host is
+gone left its record, -force restores anyway. Everyone has to sign in
 again afterwards; one-time links, invitations and join tokens are void.
 
 The current data is saved first as wireguard-simpleui-before-restore-
@@ -206,10 +214,6 @@ type restoreOptions struct {
 	force                              bool
 }
 
-// recentlyRunning is how recently a service must have recorded that it
-// uses the database for a restore to refuse.
-const recentlyRunning = 3 * core.RunningInterval
-
 func runRestore(o restoreOptions) error {
 	syscall.Umask(0o077)
 	cfg, err := config.Load(o.configPath)
@@ -231,7 +235,6 @@ func runRestore(o restoreOptions) error {
 		return fmt.Errorf("create data dir: %w", err)
 	}
 	lock, err := lockDataDir(cfg.DataDir)
-	locked := err == nil
 	if errors.Is(err, errLocked) {
 		return errors.New("the service is running: stop it before restoring")
 	} else if err != nil {
@@ -265,12 +268,15 @@ func runRestore(o restoreOptions) error {
 		return err
 	}
 	defer st.Close()
-	// The lock covers only a SQLite database in the data directory; a
-	// service elsewhere records in the database that it uses it.
-	if !locked || cfg.Database.Driver != "sqlite" || cfg.Database.DSN != "" {
-		if err := checkNotRunning(ctx, st, o.force); err != nil {
-			return err
-		}
+	// The lock covers only a service using this data directory; any
+	// service using the database records that it does. Import checks
+	// again.
+	running, err := st.Instances(ctx)
+	if err != nil {
+		return err
+	}
+	if err := refuseRunning(running, o.force, true); err != nil {
+		return err
 	}
 	hasData, err := st.HasData(ctx)
 	if err != nil {
@@ -355,7 +361,10 @@ func runRestore(o restoreOptions) error {
 	if !configured && !sameKey {
 		newKey = keyPath + ".restoring"
 		if err := os.Remove(newKey); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			if o.keyOut != "" {
+				os.Remove(o.keyOut)
+			}
+			return fmt.Errorf("secret key: %w; nothing was changed", err)
 		}
 		if err := writeKey(newKey, c.MasterKey); err != nil {
 			if o.keyOut != "" {
@@ -364,7 +373,9 @@ func runRestore(o restoreOptions) error {
 			return fmt.Errorf("secret key: %w", err)
 		}
 	}
-	if err := st.Import(ctx, &c.Dump); err != nil {
+	// A service that started meanwhile has recorded that it runs before
+	// reading the database; the import refuses then.
+	if err := st.Import(ctx, &c.Dump, func(all []*store.Instance) error { return refuseRunning(all, o.force, false) }); err != nil {
 		if newKey != "" {
 			os.Remove(newKey)
 		}
@@ -395,31 +406,39 @@ func runRestore(o restoreOptions) error {
 	return nil
 }
 
-// checkNotRunning refuses while a service recorded recently that it uses
-// the database, unless forced.
-func checkNotRunning(ctx context.Context, st *store.Store, force bool) error {
-	all, err := st.Instances(ctx)
-	if err != nil {
-		return err
-	}
-	now := time.Now()
+// refuseRunning refuses while a service recorded that it uses the database,
+// unless forced; warn prints the records that -force ignores. A record left
+// by a process of this host that no longer runs does not count. Records are
+// not judged by their age: the clocks of the hosts may differ.
+func refuseRunning(all []*store.Instance, force, warn bool) error {
+	self, _ := os.Hostname()
 	for _, in := range all {
-		age := now.Sub(time.Unix(in.At, 0))
-		if age >= recentlyRunning {
+		if self != "" && in.Host == self && in.PID > 0 && !processRuns(in.PID) {
+			if warn {
+				fmt.Fprintf(stderr, "Ignoring the record of process %d of this host, which no longer runs.\n", in.PID)
+			}
 			continue
 		}
 		host := in.Host
 		if !hostRe.MatchString(host) {
 			host = "an unknown host"
 		}
-		msg := fmt.Sprintf("a service using this database (on %s, process %d) recorded %s ago that it runs", host, in.PID, max(age, 0).Round(time.Second))
+		msg := fmt.Sprintf("a service using this database (on %s, process %d) recorded that it runs, last at %s by its clock, and has not recorded that it stopped",
+			host, in.PID, time.Unix(in.At, 0).UTC().Format(time.RFC3339))
 		if !force {
-			return fmt.Errorf("%s: stop it before restoring. If it is stopped, run again in %s, or with -force",
-				msg, (recentlyRunning - max(age, 0)).Round(time.Second))
+			return fmt.Errorf("%s: stop it before restoring. If it no longer runs (it was killed, or its host is gone), run again with -force", msg)
 		}
-		fmt.Fprintln(stderr, "warning:", msg)
+		if warn {
+			fmt.Fprintln(stderr, "warning:", msg)
+		}
 	}
 	return nil
+}
+
+// processRuns reports whether a process of this host runs.
+func processRuns(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 var hostRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$`)
@@ -454,6 +473,9 @@ func saveSafetyCopy(cfg *config.Config, c *backup.Contents, pass, passName, stam
 		return fmt.Errorf("save the current data: %w", err)
 	}
 	fmt.Fprintf(stderr, "The current data was saved to %s (%s).\n", path, passName)
+	if note := c.OmittedNote(); note != "" {
+		fmt.Fprintf(stderr, "Note: in that copy, %s.\n", note)
+	}
 	return nil
 }
 

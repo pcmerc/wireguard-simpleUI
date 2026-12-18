@@ -205,7 +205,7 @@ func TestExportImportRoundTrip(t *testing.T) {
 			}
 		}
 	}
-	if err := s.Import(ctx, reload(t, raw)); err != nil {
+	if err := s.Import(ctx, reload(t, raw), nil); err != nil {
 		t.Fatal(err)
 	}
 	_, after := exportJSON(t, s)
@@ -241,7 +241,7 @@ func TestImportSchema3(t *testing.T) {
 	for _, tbl := range []string{"locations", "group_locations", "client_locations"} {
 		delete(d.Tables, tbl)
 	}
-	if err := s.Import(ctx, d); err != nil {
+	if err := s.Import(ctx, d, nil); err != nil {
 		t.Fatal(err)
 	}
 	g, err := s.GetGroupByName(ctx, "staff1")
@@ -265,7 +265,7 @@ func TestImportSchema3(t *testing.T) {
 	d = reload(t, raw)
 	d.SchemaVersion = 3
 	d.Tables["app_groups"][0]["id"] = json.Number("1")
-	if err := s.Import(ctx, d); err == nil {
+	if err := s.Import(ctx, d, nil); err == nil {
 		t.Fatal("a group without a string id was accepted")
 	}
 }
@@ -281,7 +281,7 @@ func TestImportLimits(t *testing.T) {
 	d.Tables["app_users"][0]["locked_until"] = json.Number("-9223372036854775808")
 	// 60,000 bytes: MySQL's TEXT holds 65,535.
 	d.Tables["app_settings"][0]["val"] = strings.Repeat("ü", 30_000)
-	if err := s.Import(ctx, d); err != nil {
+	if err := s.Import(ctx, d, nil); err != nil {
 		t.Fatal(err)
 	}
 	entries, _, err := s.ListAudit(ctx, "", 10, 0)
@@ -338,7 +338,7 @@ func TestImportRejects(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := s.Import(ctx, tc.mutate(reload(t, raw)))
+			err := s.Import(ctx, tc.mutate(reload(t, raw)), nil)
 			if err == nil {
 				t.Fatal("accepted")
 			}
@@ -432,7 +432,7 @@ func TestBackupLeavesOutTokensAndInstances(t *testing.T) {
 	old.Tables["locations"][0]["join_hash"] = "pending-hash"
 	old.Tables["locations"][0]["join_expires"] = json.Number("1099511627776")
 	old.Tables["app_settings"] = append(old.Tables["app_settings"], map[string]any{"name": "instance:b", "val": `{"host":"x","pid":2,"at":200}`})
-	if err := s.Import(ctx, old); err != nil {
+	if err := s.Import(ctx, old, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.GetLocation(ctx, l.ID)

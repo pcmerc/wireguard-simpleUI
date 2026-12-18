@@ -24,3 +24,21 @@ func TestRunningRecord(t *testing.T) {
 		t.Fatalf("records after the shutdown: %+v", all)
 	}
 }
+
+// RecordRunning records at once, and its stop function removes the record
+// of a service that stops before Shutdown.
+func TestRecordRunningStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var fail atomic.Bool
+	svc := syncService(t, &fail)
+	stop := svc.RecordRunning(ctx)
+	if all, err := svc.Store.Instances(ctx); err != nil || len(all) != 1 {
+		t.Fatalf("records: %+v %v", all, err)
+	}
+	cancel()
+	stop()
+	if all, _ := svc.Store.Instances(context.Background()); len(all) != 0 {
+		t.Fatalf("records after stop: %+v", all)
+	}
+}

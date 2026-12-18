@@ -115,7 +115,7 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 			return
 		}
 	}
-	name, err := svc.writeBackup(ctx, now)
+	name, note, err := svc.writeBackup(ctx, now)
 	svc.backups.mu.Lock()
 	wasFailing := svc.backups.err != nil
 	if err != nil {
@@ -132,7 +132,12 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 		return
 	}
 	svc.Log.Info("scheduled backup written", "file", filepath.Join(b.Dir, name))
-	svc.Audit(ctx, nil, "", "backup.created", name, "scheduled")
+	details := "scheduled"
+	if note != "" {
+		svc.Log.Warn("the scheduled backup is incomplete: "+note+"; shorten the audit log retention", "file", name)
+		details += "; " + note
+	}
+	svc.Audit(ctx, nil, "", "backup.created", name, details)
 	if future, _ := backup.Future(b.Dir, now); len(future) > 0 {
 		svc.Log.Warn("ignoring backups dated in the future; check the clock, or move them away", "dir", b.Dir, "files", strings.Join(future, ", "))
 	}
@@ -145,28 +150,28 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 	}
 }
 
-func (svc *Service) writeBackup(ctx context.Context, now time.Time) (string, error) {
+func (svc *Service) writeBackup(ctx context.Context, now time.Time) (name, note string, err error) {
 	dir := svc.Cfg.Backup.Dir
 	// A directory this server did not create may be shared on purpose, so
 	// its permissions are left alone; the backups in it are readable by
 	// their owner only, and encrypted.
 	if _, err := os.Stat(dir); err == nil {
 		if loose, err := secure.RestrictPermissions(dir, false); err != nil {
-			return "", err
+			return "", "", err
 		} else if loose && !svc.backups.warnedLoose.Swap(true) {
 			svc.Log.Warn("the backup directory is accessible by other users; the backups are encrypted, but consider restricting it", "path", dir)
 		}
 	} else if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
+		return "", "", err
 	}
 	c, err := MakeBackup(ctx, svc.Store, svc.Master, svc.Version)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	c.CreatedAt = now.UTC()
-	name := backup.FileName(now)
+	name = backup.FileName(now)
 	if err := backup.WriteFile(filepath.Join(dir, name), c, svc.Cfg.Backup.Passphrase); err != nil {
-		return "", fmt.Errorf("write %s: %w", name, err)
+		return "", "", fmt.Errorf("write %s: %w", name, err)
 	}
-	return name, nil
+	return name, c.OmittedNote(), nil
 }

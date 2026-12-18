@@ -45,6 +45,7 @@ type Server struct {
 
 	loginIP   *auth.RateLimiter
 	loginUser *auth.RateLimiter
+	failures  failureLimit
 	mfa       *auth.RateLimiter
 	mfaUser   *auth.RateLimiter // second-factor and re-authentication attempts per account
 	otl       *auth.RateLimiter

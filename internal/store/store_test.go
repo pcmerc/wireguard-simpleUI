@@ -36,6 +36,11 @@ func TestUsersAndUniqueness(t *testing.T) {
 func TestClientScope(t *testing.T) {
 	ctx := context.Background()
 	s := open(t)
+	for _, g := range []string{"g1", "g2"} {
+		if err := s.CreateGroup(ctx, &Group{ID: g, Name: g}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	mk := func(name, group, owner string) {
 		if err := s.CreateClient(ctx, &Client{Name: name, PublicKey: name, GroupID: group, OwnerID: owner, Addresses: []string{"10.0.0." + name}}); err != nil {
 			t.Fatal(err)

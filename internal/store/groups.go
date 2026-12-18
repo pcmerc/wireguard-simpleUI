@@ -100,7 +100,7 @@ func (s *Store) GroupMemberIDs(ctx context.Context, groupID string) ([]string, e
 // all of them; the group is not deleted while there is one: a *WidenError
 // names them.
 func (s *Store) DeleteGroup(ctx context.Context, id string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		groups, err := s.pairsIn(ctx, tx, `SELECT group_id, location_id FROM group_locations WHERE group_id IN (?, ?)`, id, "")
 		if err != nil {
 			return err

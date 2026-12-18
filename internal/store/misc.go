@@ -182,19 +182,21 @@ func (s *Store) GetSetting(ctx context.Context, name string) (string, bool, erro
 
 // SetSetting creates or replaces a setting.
 func (s *Store) SetSetting(ctx context.Context, name, val string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		var n int
-		if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM app_settings WHERE name = ?`, name).Scan(&n); err != nil {
-			return err
-		}
-		var err error
-		if n > 0 {
-			_, err = s.exec(ctx, tx, `UPDATE app_settings SET val = ? WHERE name = ?`, val, name)
-		} else {
-			_, err = s.exec(ctx, tx, `INSERT INTO app_settings (name, val) VALUES (?, ?)`, name, val)
-		}
+	return s.tx(ctx, func(tx *sql.Tx) error { return s.setSetting(ctx, tx, name, val) })
+}
+
+func (s *Store) setSetting(ctx context.Context, tx *sql.Tx, name, val string) error {
+	var n int
+	if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM app_settings WHERE name = ?`, name).Scan(&n); err != nil {
 		return err
-	})
+	}
+	var err error
+	if n > 0 {
+		_, err = s.exec(ctx, tx, `UPDATE app_settings SET val = ? WHERE name = ?`, val, name)
+	} else {
+		_, err = s.exec(ctx, tx, `INSERT INTO app_settings (name, val) VALUES (?, ?)`, name, val)
+	}
+	return err
 }
 
 func truncate(s string, n int) string {

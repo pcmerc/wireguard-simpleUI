@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"strings"
 )
@@ -19,13 +20,15 @@ type Instance struct {
 	At int64 `json:"at"`
 }
 
-// MarkRunning records that the service in records runs, at in.At.
+// MarkRunning records that the service in runs, at in.At. It waits for a
+// restore (Import) in progress: a service that records before it reads the
+// database then reads the restored data, or the restore sees the record.
 func (s *Store) MarkRunning(ctx context.Context, in *Instance) error {
 	b, err := json.Marshal(in)
 	if err != nil {
 		return err
 	}
-	return s.SetSetting(ctx, instancePrefix+in.ID, string(b))
+	return s.lockedTx(ctx, func(tx *sql.Tx) error { return s.setSetting(ctx, tx, instancePrefix+in.ID, string(b)) })
 }
 
 // MarkStopped removes the record of a service that stops.
@@ -37,7 +40,11 @@ func (s *Store) MarkStopped(ctx context.Context, id string) error {
 // Instances returns the services that recorded that they run, including
 // ones that stopped without removing their record.
 func (s *Store) Instances(ctx context.Context) ([]*Instance, error) {
-	rows, err := s.query(ctx, s.db, `SELECT name, val FROM app_settings WHERE name LIKE ?`, instancePrefix+"%")
+	return s.instances(ctx, s.db)
+}
+
+func (s *Store) instances(ctx context.Context, q querier) ([]*Instance, error) {
+	rows, err := s.query(ctx, q, `SELECT name, val FROM app_settings WHERE name LIKE ?`, instancePrefix+"%")
 	if err != nil {
 		return nil, err
 	}

@@ -55,6 +55,7 @@ type Server struct {
 	mailSend   *auth.RateLimiter // emails triggered by a signed-in user
 	linkDaily  *auth.RateLimiter // client link emails per user, per day
 	linkGlobal *auth.RateLimiter // client link emails of all users, per day
+	backupDL   *auth.RateLimiter // backup downloads per user, per hour
 
 	stepUp stepUps          // recent identity confirmations per session
 	now    func() time.Time // clock (replaced in tests)
@@ -96,6 +97,7 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 		mailSend:   auth.NewRateLimiter(10),
 		linkDaily:  auth.NewRateLimiterPer(linkEmailsPerDay, 24*time.Hour),
 		linkGlobal: auth.NewRateLimiterPer(linkEmailsPerDayAll, 24*time.Hour),
+		backupDL:   auth.NewRateLimiterPer(backupsPerHour, time.Hour),
 		now:        time.Now,
 	}
 	s.assetVer, err = hashFS(static)
@@ -271,6 +273,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("POST /settings/amnezia/randomize", s.perm(rbac.SettingsManage, s.handleAmneziaRandomize))
 	mux.Handle("POST /settings/mail", s.perm(rbac.SettingsManage, s.handleSMTPSave))
 	mux.Handle("POST /settings/mail/test", s.perm(rbac.SettingsManage, s.handleSMTPTest))
+	mux.Handle("GET /backup", s.perm(rbac.BackupDownload, s.handleBackupPage))
+	mux.Handle("POST /backup", s.perm(rbac.BackupDownload, s.handleBackupDownload))
 	mux.Handle("GET /audit", s.perm(rbac.AuditView, s.handleAudit))
 
 	// Own profile (any signed-in user; reachable while gated).

@@ -1,0 +1,53 @@
+{{define "content"}}
+{{$d := .Data}}{{$st := $d.Status}}
+<form method="post" action="/backup" class="form form-wide" autocomplete="off">
+  {{template "csrf" .}}
+  <section class="card">
+    <h2>{{.T "backup.download"}}</h2>
+    <p class="hint">{{.T "backup.download_hint"}}</p>
+    <div class="grid-2">
+      <label class="field"><span>{{.T "backup.passphrase"}}</span><input type="password" name="passphrase" minlength="{{$d.MinLen}}" maxlength="{{$d.MaxLen}}" autocomplete="new-password" required>
+        <small>{{.T "backup.passphrase_hint" $d.MinLen}}</small></label>
+      <label class="field"><span>{{.T "backup.passphrase_confirm"}}</span><input type="password" name="passphrase_confirm" minlength="{{$d.MinLen}}" maxlength="{{$d.MaxLen}}" autocomplete="new-password" required></label>
+    </div>
+    {{if .User.PasswordHash}}
+    <label class="field"><span>{{.T "password.current"}}</span><input type="password" name="password" autocomplete="current-password" maxlength="256" required><small>{{.T "backup.reauth_hint"}}</small></label>
+    {{else if .User.TOTPEnabled}}
+    <label class="field"><span>{{.T "mfa.code"}}</span><input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required><small>{{.T "backup.reauth_hint"}}</small></label>
+    {{end}}
+    <div class="form-actions">
+      <button type="submit" class="btn btn-primary">{{.T "backup.download_button"}}</button>
+    </div>
+  </section>
+</form>
+
+<div class="form form-wide form-after">
+<section class="card" id="scheduled">
+  <div class="card-head">
+    <h2>{{.T "backup.scheduled"}}</h2>
+    {{if $st.Enabled}}<span class="badge badge-ok">{{.T "status.enabled"}}</span>{{else}}<span class="badge badge-muted">{{.T "status.disabled"}}</span>{{end}}
+  </div>
+  {{if $st.Enabled}}
+  {{if $st.Err}}<div class="alert alert-error" role="alert">{{.T "backup.failed" (.WhenT $st.ErrAt)}}<br><code class="break">{{$st.Err}}</code></div>{{end}}
+  <dl class="kv">
+    <dt>{{.T "backup.dir"}}</dt><dd><code class="break">{{$st.Dir}}</code></dd>
+    <dt>{{.T "backup.interval"}}</dt><dd>{{$d.Interval}}</dd>
+    <dt>{{.T "backup.keep"}}</dt><dd>{{$st.Keep}}</dd>
+    <dt>{{.T "backup.latest"}}</dt><dd>{{if $st.Count}}{{.WhenT $st.Last}} <small class="muted">({{$d.LastSize}})</small>{{else}}<span class="muted">{{.T "backup.none_yet"}}</span>{{end}}</dd>
+    <dt>{{.T "backup.count"}}</dt><dd>{{$st.Count}}</dd>
+  </dl>
+  <p class="hint">{{.T "backup.offsite_hint"}}</p>
+  {{else}}
+  <p class="hint">{{.T "backup.scheduled_off"}}</p>
+  <pre class="code">WGSUI_BACKUP_PASSPHRASE_FILE=/run/secrets/wgsui_backup_passphrase</pre>
+  {{end}}
+</section>
+
+<section class="card" id="restore">
+  <h2>{{.T "backup.restore"}}</h2>
+  <p class="hint">{{.T "backup.restore_hint"}}</p>
+  <pre class="code">wireguard-simpleui restore wireguard-simpleui-backup-YYYYMMDD-HHMMSS.wgsbk</pre>
+  <p class="hint">{{.T "backup.restore_after"}}</p>
+</section>
+</div>
+{{end}}

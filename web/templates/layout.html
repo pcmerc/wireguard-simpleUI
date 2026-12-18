@@ -34,6 +34,9 @@
       {{if .Can "settings:manage"}}
       <a href="/settings" class="{{if .ActiveIs "settings"}}active{{end}}"><span class="ico ico-settings"></span>{{.T "nav.settings"}}</a>
       {{end}}
+      {{if .Can "backup:download"}}
+      <a href="/backup" class="{{if .ActiveIs "backup"}}active{{end}}"><span class="ico ico-backup"></span>{{.T "nav.backup"}}</a>
+      {{end}}
       {{if .Can "audit:view"}}
       <a href="/audit" class="{{if .ActiveIs "audit"}}active{{end}}"><span class="ico ico-audit"></span>{{.T "nav.audit"}}</a>
       {{end}}

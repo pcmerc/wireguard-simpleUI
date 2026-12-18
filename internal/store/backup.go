@@ -1,0 +1,291 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// Column kinds of the portable schema (see migrations).
+const (
+	kindString = "string" // VARCHAR(n) and TEXT
+	kindInt    = "int"    // BIGINT
+	kindBool   = "bool"   // BOOLEAN
+)
+
+// backupTables are the tables a backup holds, in restore order. Sessions,
+// one-time links and account tokens are left out on purpose: a restored
+// server starts with everyone signed out and no outstanding links or
+// invitations.
+var backupTables = []string{
+	"app_settings",
+	"app_users",
+	"app_groups",
+	"group_members",
+	"sso_identities",
+	"recovery_codes",
+	"clients",
+	"notifications_sent",
+	"audit_log",
+}
+
+// wipeTables are emptied by a restore: every table of the schema.
+var wipeTables = []string{
+	"sessions", "one_time_links", "account_tokens",
+	"audit_log", "notifications_sent", "clients", "recovery_codes",
+	"sso_identities", "group_members", "app_groups", "app_users", "app_settings",
+}
+
+var (
+	createRe = regexp.MustCompile(`(?s)^\s*CREATE TABLE (\w+) \((.*)\)\s*$`)
+	columnRe = regexp.MustCompile(`^\s*(\w+) (VARCHAR\(\d+\)|TEXT|BIGINT|BOOLEAN) NOT NULL`)
+	alterRe  = regexp.MustCompile(`^\s*ALTER TABLE (\w+) ADD COLUMN (\w+) (VARCHAR\(\d+\)|TEXT|BIGINT|BOOLEAN) NOT NULL`)
+)
+
+// column is a column of the current schema.
+type column struct {
+	Name string
+	Kind string
+}
+
+// schemaColumns returns every table's columns, in order, as the migrations
+// define them. The schema uses only VARCHAR, TEXT, BIGINT and BOOLEAN, so a
+// backup is independent of the database it was made from.
+func schemaColumns() map[string][]column {
+	kind := func(t string) string {
+		switch {
+		case t == "BIGINT":
+			return kindInt
+		case t == "BOOLEAN":
+			return kindBool
+		default:
+			return kindString
+		}
+	}
+	tables := map[string][]column{}
+	for _, stmts := range migrations {
+		for _, stmt := range stmts {
+			if m := createRe.FindStringSubmatch(stmt); m != nil {
+				var cols []column
+				for _, line := range strings.Split(m[2], "\n") {
+					if c := columnRe.FindStringSubmatch(line); c != nil {
+						cols = append(cols, column{c[1], kind(c[2])})
+					}
+				}
+				tables[m[1]] = cols
+			} else if m := alterRe.FindStringSubmatch(stmt); m != nil {
+				tables[m[1]] = append(tables[m[1]], column{m[2], kind(m[3])})
+			}
+		}
+	}
+	return tables
+}
+
+// Dump is the content of the database as a backup holds it.
+type Dump struct {
+	SchemaVersion int64                       `json:"schema_version"`
+	Tables        map[string][]map[string]any `json:"tables"`
+}
+
+// SchemaVersion returns the schema version this binary creates.
+func SchemaVersion() int64 { return int64(len(migrations)) }
+
+// minBackupSchema is the schema version of the first release with backups.
+const minBackupSchema = 3
+
+// dumpUpgrades bring a dump from the previous schema version up to the
+// version of its key, the way the migration of that version changes the
+// database: add new columns to every row and change data like its UPDATE
+// statements do. Every migration after minBackupSchema needs an entry, even
+// one that does nothing; TestDumpUpgrades checks that.
+var dumpUpgrades = map[int64]func(*Dump) error{}
+
+// Export reads every backed-up table in one read-only transaction, so the
+// dump is consistent even while the server keeps running.
+func (s *Store) Export(ctx context.Context) (*Dump, error) {
+	schema := schemaColumns()
+	opts := &sql.TxOptions{ReadOnly: true}
+	if s.d != dialectSQLite {
+		// A snapshot across all tables; SQLite transactions already are.
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	tx, err := s.db.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck // read-only
+
+	d := &Dump{SchemaVersion: SchemaVersion(), Tables: map[string][]map[string]any{}}
+	for _, table := range backupTables {
+		cols := schema[table]
+		names := make([]string, len(cols))
+		for i, c := range cols {
+			names[i] = c.Name
+		}
+		// Table and column names come from the migrations, never from input.
+		rows, err := s.query(ctx, tx, "SELECT "+strings.Join(names, ", ")+" FROM "+table) //nolint:gosec
+		if err != nil {
+			return nil, fmt.Errorf("store: export %s: %w", table, err)
+		}
+		out := []map[string]any{}
+		for rows.Next() {
+			dst := make([]any, len(cols))
+			for i, c := range cols {
+				switch c.Kind {
+				case kindInt:
+					dst[i] = new(int64)
+				case kindBool:
+					dst[i] = new(bool)
+				default:
+					dst[i] = new(string)
+				}
+			}
+			if err := rows.Scan(dst...); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("store: export %s: %w", table, err)
+			}
+			row := make(map[string]any, len(cols))
+			for i, c := range cols {
+				switch v := dst[i].(type) {
+				case *int64:
+					row[c.Name] = *v
+				case *bool:
+					row[c.Name] = *v
+				case *string:
+					row[c.Name] = *v
+				}
+			}
+			out = append(out, row)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: export %s: %w", table, err)
+		}
+		rows.Close()
+		d.Tables[table] = out
+	}
+	return d, nil
+}
+
+// ErrBackupSchema is returned when a backup comes from a newer version.
+var ErrBackupSchema = errors.New("store: the backup was made by a newer version; upgrade before restoring it")
+
+// Import replaces the whole database with the dump, in one transaction: on
+// any error nothing changes. Sessions, one-time links and account tokens are
+// removed. Every table and column is checked against the current schema, and
+// every value against its column's type.
+func (s *Store) Import(ctx context.Context, d *Dump) error {
+	if d == nil || d.Tables == nil {
+		return errors.New("store: the backup holds no data")
+	}
+	if d.SchemaVersion > SchemaVersion() {
+		return ErrBackupSchema
+	}
+	if d.SchemaVersion < minBackupSchema {
+		return fmt.Errorf("store: unsupported backup schema version %d", d.SchemaVersion)
+	}
+	for v := d.SchemaVersion + 1; v <= SchemaVersion(); v++ {
+		up, ok := dumpUpgrades[v]
+		if !ok {
+			return fmt.Errorf("store: no upgrade for backups to schema version %d", v)
+		}
+		if err := up(d); err != nil {
+			return fmt.Errorf("store: upgrade backup to schema version %d: %w", v, err)
+		}
+		d.SchemaVersion = v
+	}
+	schema := schemaColumns()
+	for table := range d.Tables {
+		if !slices.Contains(backupTables, table) {
+			return fmt.Errorf("store: the backup has an unexpected table %q", table)
+		}
+	}
+	// Validate everything before touching the database.
+	type insert struct {
+		table string
+		names []string
+		args  []any
+	}
+	var inserts []insert
+	for _, table := range backupTables {
+		kinds := map[string]string{}
+		for _, c := range schema[table] {
+			kinds[c.Name] = c.Kind
+		}
+		for i, row := range d.Tables[table] {
+			names := make([]string, 0, len(row))
+			for name := range row {
+				if _, ok := kinds[name]; !ok {
+					return fmt.Errorf("store: %s row %d: unknown column %q", table, i+1, name)
+				}
+				names = append(names, name)
+			}
+			slices.Sort(names) // a stable statement per column set
+			args := make([]any, len(names))
+			for j, name := range names {
+				v, err := convert(row[name], kinds[name])
+				if err != nil {
+					return fmt.Errorf("store: %s row %d, column %s: %w", table, i+1, name, err)
+				}
+				args[j] = v
+			}
+			// A backup from an older schema lacks newer columns; those all
+			// have defaults. Any other missing column is an error.
+			for _, c := range schema[table] {
+				if _, ok := row[c.Name]; !ok && d.SchemaVersion == SchemaVersion() {
+					return fmt.Errorf("store: %s row %d: missing column %q", table, i+1, c.Name)
+				}
+			}
+			inserts = append(inserts, insert{table, names, args})
+		}
+	}
+
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		for _, table := range wipeTables {
+			if _, err := s.exec(ctx, tx, "DELETE FROM "+table); err != nil { //nolint:gosec // fixed names
+				return fmt.Errorf("store: clear %s: %w", table, err)
+			}
+		}
+		for _, in := range inserts {
+			q := "INSERT INTO " + in.table + " (" + strings.Join(in.names, ", ") + ") VALUES (" + placeholders(len(in.names)) + ")" //nolint:gosec // validated names
+			if _, err := s.exec(ctx, tx, q, in.args...); err != nil {
+				return fmt.Errorf("store: restore %s: %w", in.table, err)
+			}
+		}
+		return nil
+	})
+}
+
+// convert checks a decoded JSON value against a column kind. Numbers must
+// be decoded with json.Decoder.UseNumber.
+func convert(v any, kind string) (any, error) {
+	switch kind {
+	case kindInt:
+		switch n := v.(type) {
+		case json.Number:
+			i, err := n.Int64()
+			if err != nil {
+				return nil, errors.New("not an integer")
+			}
+			return i, nil
+		case int64:
+			return n, nil
+		}
+		return nil, errors.New("not an integer")
+	case kindBool:
+		if b, ok := v.(bool); ok {
+			return b, nil
+		}
+		return nil, errors.New("not a boolean")
+	default:
+		if s, ok := v.(string); ok {
+			return s, nil
+		}
+		return nil, errors.New("not a string")
+	}
+}

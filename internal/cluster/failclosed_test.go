@@ -452,9 +452,14 @@ func freeAddr(t *testing.T) string {
 // is closed.
 func TestConnectionFloodKeepsWorkersIn(t *testing.T) {
 	if testing.Short() {
-		t.Skip("opens over a thousand connections")
+		t.Skip("opens over a hundred connections")
 	}
 	m := newMain(t)
+	// The real limits, scaled down: over a thousand handshakes at once
+	// take longer than the dial timeout on a small CI runner with the race
+	// detector, and need more open files than it allows.
+	total, perIP := 64, 8
+	m.srv.conns = [3]int{total, perIP, maxConnsPerLocation}
 	addr := freeAddr(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -524,9 +529,9 @@ func TestConnectionFloodKeepsWorkersIn(t *testing.T) {
 	var mu sync.Mutex
 	var held []net.Conn
 	var wg sync.WaitGroup
-	addrs := maxUnverified/maxUnverifiedPerIP + 8
+	addrs := total/perIP + 8
 	for ip := 2; ip < 2+addrs; ip++ {
-		for range maxUnverifiedPerIP {
+		for range perIP {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -544,7 +549,7 @@ func TestConnectionFloodKeepsWorkersIn(t *testing.T) {
 			c.Close()
 		}
 	}()
-	if len(held) < maxUnverified {
+	if len(held) < total {
 		t.Fatalf("only %d connections opened", len(held))
 	}
 	if err := honest(); err != nil {

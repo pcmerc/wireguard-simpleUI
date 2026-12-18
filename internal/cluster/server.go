@@ -103,6 +103,9 @@ type Server struct {
 	addresses *auth.RateLimiter
 	busyMu    sync.Mutex
 	busy      map[string]int
+	// conns are the connection limits of limitListener: unverified in all
+	// and per address, and verified per location.
+	conns [3]int
 }
 
 // NewServer returns the API of a main server.
@@ -113,6 +116,7 @@ func NewServer(svc *core.Service, log *slog.Logger) *Server {
 		requests:  auth.NewRateLimiter(requestsPerMinute),
 		addresses: auth.NewRateLimiter(addressRequestsPerMinute),
 		busy:      map[string]int{},
+		conns:     [3]int{maxUnverified, maxUnverifiedPerIP, maxConnsPerLocation},
 	}
 }
 
@@ -167,7 +171,7 @@ func (s *Server) Serve(ctx context.Context, addr string, id *Identity) error {
 	if err != nil {
 		return err
 	}
-	ln = newLimitListener(ln, maxUnverified, maxUnverifiedPerIP, maxConnsPerLocation)
+	ln = newLimitListener(ln, s.conns[0], s.conns[1], s.conns[2])
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ServeTLS(ln, "", "") }()
 	s.Log.Info("listening for workers", "addr", addr)

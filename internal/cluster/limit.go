@@ -72,7 +72,7 @@ func (l *limitListener) Accept() (net.Conn, error) {
 		l.mu.Lock()
 		if l.ips[key] >= l.perIP {
 			l.mu.Unlock()
-			c.Close()
+			_ = c.Close() // refused: nothing to report
 			continue
 		}
 		var oldest *limitConn
@@ -85,7 +85,7 @@ func (l *limitListener) Accept() (net.Conn, error) {
 		l.ips[key]++
 		l.mu.Unlock()
 		if oldest != nil {
-			oldest.Conn.Close()
+			_ = oldest.Conn.Close() // evicted: its server goroutine sees the error
 		}
 		return lc, nil
 	}
@@ -155,7 +155,7 @@ func (c *limitConn) verify(location string) {
 	c.elem = ll.PushBack(c)
 	l.mu.Unlock()
 	if oldest != nil {
-		oldest.Conn.Close()
+		_ = oldest.Conn.Close() // evicted: its server goroutine sees the error
 	}
 }
 

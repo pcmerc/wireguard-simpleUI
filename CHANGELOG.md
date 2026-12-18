@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-18
+
+Security and reliability fixes for distributed mode, locations, sign-in records and backup and restore. No configuration or database changes.
+
+### Security
+- **Location and group changes on MySQL and PostgreSQL** now run one at a time. Changes made at the same moment (two location deletions, a group deletion while a client is saved in that group, narrowing a client while its location is deleted) could leave a client with more locations than either change allowed. A client is now saved together with its locations, and a group or location deleted meanwhile is refused with a message. Two workers can no longer join with the same key at the same moment.
+- **Worker API connections**: connections whose worker is not known yet are limited to 1024 in all and 32 per address, and the oldest is closed to make room, so new connections are never held up; each location's worker has 8 connections of its own. Requests are limited to 1200 a minute per address before the worker is looked up, a refused worker's connection is closed, and a status report from a worker that was replaced is refused.
+- **Workers fail closed** in more cases: when the WireGuard interface cannot be brought up, the clients that must go are still removed; a worker that cannot read or save its state at start, or joins with a new token, serves no clients until it has its configuration; the offline limit is counted on a clock that does not jump with the system time, and a last contact recorded in the future counts as none; a worker removes its clients also from an interface it does not manage. A configuration that keeps failing is retried on a timer instead of in a tight loop.
+- **Sign-in failure records**: failed and refused sign-ins that need no account are written to the audit log at most 3 times a minute per address and action, and 30 times a minute in all. The rest are logged, and one audit entry says how many were left out.
+- **Backups never fail because of the audit log**: when the data is over the backup limits, the oldest audit log entries are left out until it fits. The Backup page's audit entry, the `backup` command, the restore safety copy and scheduled backups (with a warning) say how many.
+- **Restore and running services**: a service now records that it runs before it reads the database, and the record stays until it stops. A restore refuses on any such record, however old, unless `-force` is given; a record of a process of the same host that no longer runs does not count. The restore checks again as it replaces the data, so a service that starts meanwhile stops it. The check also runs when the data directory lock was taken.
+- **Backup directories**: only regular files of the service's user that nobody else may read or write count as backups, so files others put in a shared directory neither delay scheduled backups nor make old ones be removed.
+- **Reading backup files**: array elements now count against the row limit before decoding.
+
+### Fixed
+- `restore -key-out` removes the file it wrote also when the restore stops before installing the key.
+- The client form no longer offers every location as ticked when the client's locations cannot be read; it leaves them out, so saving keeps them.
+- A client's locations are no longer saved in a second step after the client.
+
 ## [0.7.1] - 2026-12-18
 
 Fixes for distributed mode and for backup and restore. No configuration or database changes. `restore` has three new flags.

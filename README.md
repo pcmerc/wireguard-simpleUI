@@ -8,15 +8,15 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.7.1](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.1)**, with
-security and reliability fixes for [distributed mode](#distributed-mode) and
-[backup and restore](#backup-and-restore). 0.7.0 added distributed mode: one
+**Latest release: [v0.7.2](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.2)**, with
+security and reliability fixes for [distributed mode](#distributed-mode),
+sign-in records and [backup and restore](#backup-and-restore). 0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.7.1`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.7.2`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -123,7 +123,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.7.1` in production so upgrades happen only when
+Pin a release tag such as `0.7.2` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -222,7 +222,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.7.1
+VERSION=0.7.2
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -487,8 +487,9 @@ directory and keeps the newest 7:
 
 These backups are on the same disk as the server, so copy them somewhere else
 too (rsync, restic, object storage). Only files named like scheduled backups
-are counted and removed, and files dated in the future (after a clock
-error) are left alone and named in a warning. The **Backup** page shows the latest one
+that belong to the service's user and that nobody else may read or write
+(as the service writes them) are counted and removed, and files dated in
+the future (after a clock error) are left alone and named in a warning. The **Backup** page shows the latest one
 and any error, which is also logged and written to the audit log. With the
 systemd unit, a `WGSUI_BACKUP_DIR` outside `/var/lib/wireguard-simpleui`
 needs `ReadWritePaths=` in a `systemctl edit` override.
@@ -511,9 +512,11 @@ sudo sh -c 'set -a; . /etc/wireguard-simpleui/env; WGSUI_DATA_DIR=/var/lib/wireg
 
 `-passphrase-file FILE` reads the passphrase from a file instead (`-` for
 standard input), and `-` as the output file writes to standard output.
-A backup holds at most 256 MiB of uncompressed data and 2 million rows, and
-one that a restore would refuse is not written; the audit log is usually the
-largest part, so shorten its retention in **Settings** if you reach the limit.
+A backup holds at most 256 MiB of uncompressed data and 2 million rows. The
+audit log is usually the largest part: when the data is over these limits,
+the oldest audit log entries are left out until it fits, and the command,
+the audit log and the service's log say how many. Shorten the audit log
+retention in **Settings** to keep them all.
 
 **Restore** on the command line with the service stopped. It replaces all
 data, so it asks you to type `restore` (or pass `-yes`):
@@ -533,12 +536,14 @@ sudo systemctl start wireguard-simpleui
 The restore:
 
 - refuses while the service runs: the service locks its data directory, and
-  every server records in the database each minute that it runs. A restore
-  refuses while a server did so in the last 3 minutes, also one on another
-  host that shares a MySQL or PostgreSQL database. Stop every server that
-  uses the database first. If the data directory cannot be locked, or a
-  server stopped without removing its record (a crash), wait 3 minutes or
-  pass `-force`;
+  every server records in the database that it runs, before it reads
+  anything else, and removes the record when it stops. A restore refuses
+  while there is such a record, also one of a server on another host that
+  shares a MySQL or PostgreSQL database, and checks again as it replaces the
+  data. Stop every server that uses the database first. The record of a
+  process of the same host that no longer runs does not count. If the data
+  directory cannot be locked, or a server was killed or its host is gone
+  and left its record, pass `-force`;
 - saves the current data first as
   `wireguard-simpleui-before-restore-<time>.wgsbk` in the backup directory,
   encrypted with the configured backup passphrase, or else with the

@@ -10,7 +10,7 @@ image) that runs the VPN interface, the firewall rules and a modern web UI.
 
 **Latest release: [v0.7.2](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.2)**, with
 security and reliability fixes for [distributed mode](#distributed-mode),
-sign-in records and [backup and restore](#backup-and-restore). 0.7.0 added distributed mode: one
+locations, sign-in records and [backup and restore](#backup-and-restore). 0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
 Upgrading from 0.1.x?
@@ -596,8 +596,11 @@ connected to each other.
   configuration they received, which they keep encrypted on disk. When they
   have not received their configuration for 24 hours, they disconnect their
   clients until the main server is back. The limit is set on the main
-  server's location page (1 to 720 hours). A worker never takes a
-  configuration it cannot apply: it keeps the last good one.
+  server's location page (1 to 720 hours). Setting the worker's system
+  clock back does not extend it, and a last contact dated in the future
+  (after a clock error) counts as none: the worker serves no clients until
+  the main server answers. A worker never takes a configuration it cannot
+  apply: it keeps the last good one.
 - The dashboard, the client list and the metrics add up traffic across
   locations. The **Locations** page shows whether each worker is online and
   up to date, and its version.
@@ -662,7 +665,10 @@ stay valid, but serves no clients until it has received the configuration of
 its new token; a worker on a new server has a new key, and its clients need the
 location's configuration again. A worker serves one location: a join with a
 key that another location uses is refused. Deleting a location refuses its
-worker, which then disconnects all its clients. A restored backup keeps the
+worker, which then disconnects all its clients. A worker that cannot read or
+save its state when it starts (for example because its secret key changed)
+disconnects its clients and stops with an error, as on any error that stops
+it; its firewall rules stay in place. A restored backup keeps the
 main server's identity, so the workers that had joined when it was made stay
 joined; see [Backup and restore](#backup-and-restore). Run the same version on
 the main server and its workers, and upgrade them together.

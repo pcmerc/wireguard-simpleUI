@@ -19,7 +19,7 @@
     <td>
       {{template "location_badge" (locBadge $ .)}}
     </td>
-    <td><code>{{.Endpoint}}</code></td>
+    <td class="nowrap"><code>{{.Endpoint}}</code></td>
     <td>{{if .GroupNames}}{{join .GroupNames ", "}}{{else}}<span class="muted">{{$.T "location.no_groups"}}</span>{{end}}</td>
     <td class="num">{{.Clients}}</td>
     <td class="num">{{.Connected}}</td>

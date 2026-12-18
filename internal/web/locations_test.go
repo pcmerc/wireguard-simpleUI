@@ -173,6 +173,13 @@ func TestLocationsPages(t *testing.T) {
 	if !logged {
 		t.Fatal("token creation not audited")
 	}
+	joined, _ := e.svc.Store.GetLocation(ctx, fra.ID)
+	if r := a.get("/locations/" + fra.ID); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, joined.PublicKey) {
+		t.Fatalf("edit page of a joined location: %d", r.StatusCode)
+	}
+	if r := a.get("/locations"); r.StatusCode != http.StatusOK {
+		t.Fatalf("list with a joined location: %d", r.StatusCode)
+	}
 
 	// Staff clients get a config per location; others only the main one.
 	c := e.client("laptop", staff.ID, "")

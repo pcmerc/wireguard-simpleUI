@@ -83,7 +83,7 @@
     {{range $d.Locations}}
     <tr>
       <td><b>{{if .Name}}{{.Name}}{{else}}{{$.T "location.main"}}{{end}}</b></td>
-      <td><code>{{.Endpoint}}</code></td>
+      <td class="nowrap"><code>{{.Endpoint}}</code></td>
       <td>{{if not .Ready}}<span class="badge badge-warn">{{$.T "location.waiting"}}</span>{{else if .Connected}}<span class="badge badge-ok"><span class="dot"></span>{{$.T "status.connected"}}</span>{{else if .HasStat}}{{if .Stat.LatestHandshake.IsZero}}{{$.T "time.never"}}{{else}}{{$.Ago .Stat.LatestHandshake}}{{end}}{{else}}—{{end}}</td>
       <td class="num">{{if .HasStat}}{{bytes .Stat.RxBytes}} / {{bytes .Stat.TxBytes}}{{else}}—{{end}}</td>
       <td><div class="btn-row">{{if .Ready}}

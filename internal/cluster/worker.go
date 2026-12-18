@@ -64,6 +64,8 @@ type Worker struct {
 	savedAt     int64 // LastContact as last saved
 	failingFrom time.Time
 	lastLog     time.Time
+	// kick asks for a status report now, after a change was applied.
+	kick chan struct{}
 }
 
 type workerState struct {
@@ -259,6 +261,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	if w.StatsInterval <= 0 {
 		w.StatsInterval = 10 * time.Second
 	}
+	w.kick = make(chan struct{}, 1)
 	st, err := w.load()
 	if err != nil {
 		return err
@@ -362,6 +365,10 @@ func (w *Worker) reconcile(ctx context.Context, force bool) {
 	}
 	w.applyErr = w.Applier.Apply(ctx, plan, w.st.WGKey)
 	w.lastKey, w.serving = key, serving
+	select {
+	case w.kick <- struct{}{}:
+	default:
+	}
 	if w.applyErr != nil {
 		w.Log.Error("applying the configuration failed", "err", w.applyErr)
 		w.applied = ""
@@ -498,9 +505,19 @@ func (w *Worker) handleConfig(ctx context.Context, resp *http.Response) {
 	}
 }
 
+// statusLoop reports at the start, after each change it applied, and
+// every StatsInterval.
 func (w *Worker) statusLoop(ctx context.Context) {
-	for w.sleep(ctx, w.StatsInterval) {
+	t := time.NewTicker(w.StatsInterval)
+	defer t.Stop()
+	for {
 		w.report(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		case <-w.kick:
+		}
 	}
 }
 

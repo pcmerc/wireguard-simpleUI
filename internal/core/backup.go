@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/backup"
@@ -68,6 +69,9 @@ type backupState struct {
 	mu    sync.Mutex
 	err   error
 	errAt time.Time
+	// warnedLoose is set once the loose permissions of the backup
+	// directory were logged.
+	warnedLoose atomic.Bool
 }
 
 // backupRetry is how long a failed scheduled backup waits before the next
@@ -78,7 +82,7 @@ const backupRetry = time.Hour
 func (svc *Service) BackupStatus() BackupStatus {
 	b := svc.Cfg.Backup
 	st := BackupStatus{Enabled: b.Passphrase != "", Dir: b.Dir, Keep: b.Keep, Interval: b.Interval}
-	if files, err := backup.List(b.Dir); err == nil && len(files) > 0 {
+	if files, err := backup.List(b.Dir, time.Now()); err == nil && len(files) > 0 {
 		st.Count = len(files)
 		st.Last, _ = backup.FileTime(files[0].Name())
 		st.LastSize = files[0].Size()
@@ -104,7 +108,7 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 	if failed && now.Sub(errAt) < backupRetry {
 		return
 	}
-	if files, err := backup.List(b.Dir); err == nil && len(files) > 0 {
+	if files, err := backup.List(b.Dir, now); err == nil && len(files) > 0 {
 		// A few minutes of slack keep the time of day from drifting by
 		// the check interval.
 		if last, ok := backup.FileTime(files[0].Name()); ok && now.Sub(last) < b.Interval-5*time.Minute {
@@ -129,7 +133,10 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 	}
 	svc.Log.Info("scheduled backup written", "file", filepath.Join(b.Dir, name))
 	svc.Audit(ctx, nil, "", "backup.created", name, "scheduled")
-	removed, err := backup.Prune(b.Dir, b.Keep)
+	if future, _ := backup.Future(b.Dir, now); len(future) > 0 {
+		svc.Log.Warn("ignoring backups dated in the future; check the clock, or move them away", "dir", b.Dir, "files", strings.Join(future, ", "))
+	}
+	removed, err := backup.Prune(b.Dir, b.Keep, now)
 	if err != nil {
 		svc.Log.Error("removing old backups failed", "dir", b.Dir, "err", err)
 	}
@@ -140,13 +147,17 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 
 func (svc *Service) writeBackup(ctx context.Context, now time.Time) (string, error) {
 	dir := svc.Cfg.Backup.Dir
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	// A directory this server did not create may be shared on purpose, so
+	// its permissions are left alone; the backups in it are readable by
+	// their owner only, and encrypted.
+	if _, err := os.Stat(dir); err == nil {
+		if loose, err := secure.RestrictPermissions(dir, false); err != nil {
+			return "", err
+		} else if loose && !svc.backups.warnedLoose.Swap(true) {
+			svc.Log.Warn("the backup directory is accessible by other users; the backups are encrypted, but consider restricting it", "path", dir)
+		}
+	} else if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
-	}
-	if loose, err := secure.RestrictPermissions(dir, true); err != nil {
-		return "", err
-	} else if loose {
-		svc.Log.Warn("removed group and other access", "path", dir)
 	}
 	c, err := MakeBackup(ctx, svc.Store, svc.Master, svc.Version)
 	if err != nil {

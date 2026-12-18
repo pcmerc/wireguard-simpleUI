@@ -217,7 +217,12 @@ func newMockDevice(name string) *mockDevice {
 func (m *mockDevice) Name() string                                  { return m.name }
 func (m *mockDevice) Kind() string                                  { return "mock" }
 func (m *mockDevice) Up(context.Context, []netip.Prefix, int) error { return nil }
-func (m *mockDevice) Down(context.Context) error                    { return nil }
+func (m *mockDevice) Down(context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.peers = map[string]*PeerStat{}
+	return nil
+}
 
 func (m *mockDevice) Sync(_ context.Context, cfg DeviceConfig) error {
 	if _, err := cfg.Render(); err != nil {

@@ -73,6 +73,16 @@ const (
 	longPoll = 50 * time.Second
 	// maxRequests bounds a worker's concurrent requests.
 	maxRequests = 4
+	// requestsPerMinute bounds a worker's config and status requests, each
+	// on its own: it long-polls for config about once a minute and reports
+	// every ten seconds, and more often after changes.
+	requestsPerMinute = 60
+	// joinsPerMinute bounds join attempts per address (IPv6: per /64).
+	joinsPerMinute = 10
+	// maxConns and maxConnsPerIP bound open connections to the API, so
+	// connections that never authenticate cannot use up the server.
+	maxConns      = 1024
+	maxConnsPerIP = 64
 )
 
 // Server is the main server's API for its workers.
@@ -82,14 +92,20 @@ type Server struct {
 	// LongPoll overrides longPoll (tests).
 	LongPoll time.Duration
 
-	joins  *auth.RateLimiter
-	busyMu sync.Mutex
-	busy   map[string]int
+	joins    *auth.RateLimiter
+	requests *auth.RateLimiter
+	busyMu   sync.Mutex
+	busy     map[string]int
 }
 
 // NewServer returns the API of a main server.
 func NewServer(svc *core.Service, log *slog.Logger) *Server {
-	return &Server{Svc: svc, Log: log, LongPoll: longPoll, joins: auth.NewRateLimiter(10), busy: map[string]int{}}
+	return &Server{
+		Svc: svc, Log: log, LongPoll: longPoll,
+		joins:    auth.NewRateLimiter(joinsPerMinute),
+		requests: auth.NewRateLimiter(requestsPerMinute),
+		busy:     map[string]int{},
+	}
 }
 
 // TLSConfig returns the TLS configuration of the API: TLS 1.3 only, with a
@@ -115,8 +131,8 @@ func TLSConfig(id *Identity) *tls.Config {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+pathJoin, s.handleJoin)
-	mux.HandleFunc("GET "+pathConfig, s.worker(s.handleConfig))
-	mux.HandleFunc("POST "+pathStatus, s.worker(s.handleStatus))
+	mux.HandleFunc("GET "+pathConfig, s.worker(pathConfig, s.handleConfig))
+	mux.HandleFunc("POST "+pathStatus, s.worker(pathStatus, s.handleStatus))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -142,6 +158,7 @@ func (s *Server) Serve(ctx context.Context, addr string, id *Identity) error {
 	if err != nil {
 		return err
 	}
+	ln = newLimitListener(ln, maxConns, maxConnsPerIP)
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ServeTLS(ln, "", "") }()
 	s.Log.Info("listening for workers", "addr", addr)
@@ -170,6 +187,17 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
+// ipKey is the key that limits an address: IPv6 addresses per /64, since
+// one host commonly holds a whole /64.
+func ipKey(ip string) string {
+	a, err := netip.ParseAddr(ip)
+	if err != nil || a.Unmap().Is4() {
+		return ip
+	}
+	p, _ := a.WithZone("").Prefix(64)
+	return p.String()
+}
+
 func peerPin(r *http.Request) string {
 	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
 		return ""
@@ -192,7 +220,7 @@ func decodeBody(w http.ResponseWriter, r *http.Request, limit int64, v any) bool
 
 func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
-	if !s.joins.Allow(ip) {
+	if !s.joins.Allow(ipKey(ip)) {
 		writeJSON(w, http.StatusTooManyRequests, errorResponse{"too many attempts; try again in a minute"})
 		return
 	}
@@ -222,19 +250,26 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, joinResponse{Location: l.ID, Name: l.Name})
 }
 
-// worker authenticates a request by its certificate's pin. An unknown pin
-// is told so with 401: the worker was removed or replaced, and stops
+// errNotPart tells a worker that it was removed or replaced: it stops
 // serving its clients.
-func (s *Server) worker(h func(http.ResponseWriter, *http.Request, *store.Location)) http.HandlerFunc {
+var errNotPart = errorResponse{"this worker is not part of the setup: it was removed or replaced"}
+
+// worker authenticates a request by its certificate's pin. An unknown pin
+// is told so with 401. A worker's requests on each path are rate limited.
+func (s *Server) worker(path string, h func(http.ResponseWriter, *http.Request, *store.Location)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		l, err := s.Svc.WorkerByPin(r.Context(), peerPin(r))
 		if errors.Is(err, store.ErrNotFound) {
-			writeJSON(w, http.StatusUnauthorized, errorResponse{"this worker is not part of the setup: it was removed or replaced"})
+			writeJSON(w, http.StatusUnauthorized, errNotPart)
 			return
 		}
 		if err != nil {
 			s.Log.Error("looking up a worker failed", "err", err)
 			writeJSON(w, http.StatusInternalServerError, errorResponse{"internal error"})
+			return
+		}
+		if !s.requests.Allow(path + " " + l.ID) {
+			writeJSON(w, http.StatusTooManyRequests, errorResponse{"too many requests"})
 			return
 		}
 		s.busyMu.Lock()
@@ -283,11 +318,20 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request, l *store.L
 			w.WriteHeader(http.StatusNoContent)
 			return
 		case <-changed:
-			// The location may have changed or gone.
-			if l, err = s.Svc.Store.GetLocation(ctx, l.ID); err != nil || peerPin(r) != l.TLSPin {
-				writeJSON(w, http.StatusUnauthorized, errorResponse{"this worker is not part of the setup: it was removed or replaced"})
+			// The location may have changed or gone. Only a location that
+			// is gone or has another worker refuses this one: on any other
+			// error the worker keeps its clients and asks again.
+			cur, err := s.Svc.Store.GetLocation(ctx, l.ID)
+			if errors.Is(err, store.ErrNotFound) || (err == nil && peerPin(r) != cur.TLSPin) {
+				writeJSON(w, http.StatusUnauthorized, errNotPart)
 				return
 			}
+			if err != nil {
+				s.Log.Error("looking up a worker failed", "location", l.ID, "err", err)
+				writeJSON(w, http.StatusInternalServerError, errorResponse{"internal error"})
+				return
+			}
+			l = cur
 		}
 	}
 }
@@ -298,16 +342,24 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, l *store.L
 		return
 	}
 	rep := core.Report{Version: req.Version, Implementation: req.Implementation, Applied: req.Applied, Error: req.Error}
+	now := time.Now()
 	for _, p := range req.Peers {
 		if !wg.ValidKey(p.PublicKey) || p.Rx < 0 || p.Tx < 0 {
 			continue
 		}
 		st := wg.PeerStat{PublicKey: p.PublicKey, RxBytes: p.Rx, TxBytes: p.Tx}
-		if ap, err := netip.ParseAddrPort(p.Endpoint); err == nil {
-			st.Endpoint = ap.String()
+		// A client's address as the worker sees it: no zone, which only
+		// a link-local address on the worker's own network would have.
+		if ap, err := netip.ParseAddrPort(p.Endpoint); err == nil && ap.Addr().Zone() == "" && ap.Port() != 0 {
+			st.Endpoint = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
 		}
+		// A handshake cannot be in the future; a worker whose clock is
+		// ahead reports it as now.
 		if p.Handshake > 0 {
 			st.LatestHandshake = time.Unix(p.Handshake, 0)
+			if st.LatestHandshake.After(now) {
+				st.LatestHandshake = now
+			}
 		}
 		rep.Peers = append(rep.Peers, st)
 	}

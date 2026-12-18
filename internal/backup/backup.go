@@ -63,18 +63,26 @@ const (
 
 	// Limits for reading, so a crafted file cannot make a restore use
 	// unbounded memory or time.
-	maxArgonTime    = 10
-	maxArgonMemory  = 1024 * 1024 // KiB = 1 GiB
-	maxArgonThreads = 64
+	maxArgonTime    = 8
+	maxArgonMemory  = 512 * 1024 // KiB = 512 MiB
+	maxArgonThreads = 16
 	// MaxFileSize is the largest backup file accepted.
-	MaxFileSize = 512 << 20
+	MaxFileSize = 320 << 20
+	// MaxContents is the largest size of the uncompressed contents.
+	MaxContents = 256 << 20
+	// MaxRows and MaxValues bound the database rows and their values in a
+	// backup: decoded, each takes many times its size in the file.
+	MaxRows   = 2_000_000
+	MaxValues = 16_000_000
 )
 
 // Variables so tests can use smaller values.
 var (
 	newParams  = params{argonTime, argonMemory, argonThreads}
 	fileLimit  = int64(MaxFileSize)
-	plainLimit = int64(1 << 30)
+	plainLimit = int64(MaxContents)
+	rowLimit   = MaxRows
+	valueLimit = MaxValues
 )
 
 var (
@@ -138,7 +146,12 @@ func header(p params, salt, nonce []byte) []byte {
 	return append(h, nonce...)
 }
 
-// Encrypt writes c to w, encrypted with the passphrase.
+// ErrContentsTooLarge is returned for a backup over the limits a restore
+// accepts: MaxContents, MaxRows or MaxValues.
+var ErrContentsTooLarge = errors.New("backup: the contents are too large")
+
+// Encrypt writes c to w, encrypted with the passphrase. Contents that a
+// restore would refuse as too large are refused here already.
 func Encrypt(w io.Writer, c *Contents, passphrase string) error {
 	if err := CheckPassphrase(passphrase); err != nil {
 		return err
@@ -146,15 +159,89 @@ func Encrypt(w io.Writer, c *Contents, passphrase string) error {
 	if c == nil || len(c.MasterKey) < 32 || c.Tables == nil {
 		return errors.New("backup: incomplete contents")
 	}
+	rows, values := 0, 0
+	for _, t := range c.Tables {
+		rows += len(t)
+		for _, r := range t {
+			values += len(r)
+		}
+	}
+	if rows > rowLimit || values > valueLimit {
+		return fmt.Errorf("%w: %d rows with %d values; a backup holds at most %d rows and %d values (shorten the audit log retention)",
+			ErrContentsTooLarge, rows, values, rowLimit, valueLimit)
+	}
 	var plain bytes.Buffer
 	zw := gzip.NewWriter(&plain)
-	if err := json.NewEncoder(zw).Encode(c); err != nil {
+	cw := &countWriter{w: zw}
+	if err := json.NewEncoder(cw).Encode(c); err != nil {
 		return err
 	}
 	if err := zw.Close(); err != nil {
 		return err
 	}
+	if cw.n > plainLimit {
+		return fmt.Errorf("%w: %d MiB; a backup holds at most %d MiB (shorten the audit log retention)",
+			ErrContentsTooLarge, cw.n>>20, plainLimit>>20)
+	}
 	return seal(w, plain.Bytes(), passphrase)
+}
+
+type countWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// checkShape scans JSON contents before they are decoded: their nesting
+// is no deeper than a backup's (contents, tables, rows of a table, values
+// of a row), and they hold at most rowLimit rows and valueLimit values.
+// Decoding allocates for objects and their members only (values of the
+// wrong type are skipped), so it then uses memory in proportion to those
+// limits rather than to the size of the contents.
+func checkShape(raw []byte) error {
+	const (
+		maxDepth = 4
+		slack    = 64 // the members of the contents and of their tables
+	)
+	depth, objects, members := 0, 0, 0
+	inString, escaped := false, false
+	for _, b := range raw {
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case b == '\\':
+				escaped = true
+			case b == '"':
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{', '[':
+			if depth++; depth > maxDepth {
+				return errors.New("backup: invalid contents: nested too deeply")
+			}
+			if b == '{' {
+				objects++
+			}
+		case '}', ']':
+			depth--
+		case ':':
+			members++
+		}
+	}
+	if objects > rowLimit+2 || members > valueLimit+slack {
+		return fmt.Errorf("%w: a backup holds at most %d rows and %d values", ErrContentsTooLarge, rowLimit, valueLimit)
+	}
+	return nil
 }
 
 // seal encrypts compressed contents and writes the file.
@@ -218,7 +305,8 @@ func Decrypt(r io.Reader, passphrase string) (*Contents, error) {
 	if err != nil {
 		return nil, err
 	}
-	plain, err := gcm.Open(nil, nonce, data[headerLen:], h)
+	// Decrypted in place: the file can be large.
+	plain, err := gcm.Open(data[headerLen:headerLen], nonce, data[headerLen:], h)
 	if err != nil {
 		return nil, ErrDecrypt
 	}
@@ -231,7 +319,10 @@ func Decrypt(r io.Reader, passphrase string) (*Contents, error) {
 		return nil, ErrDecrypt
 	}
 	if int64(len(raw)) > plainLimit {
-		return nil, errors.New("backup: the contents are too large")
+		return nil, ErrContentsTooLarge
+	}
+	if err := checkShape(raw); err != nil {
+		return nil, err
 	}
 	// Check the format first, so a file from a newer version says so rather
 	// than failing on a field this version does not know.
@@ -263,8 +354,14 @@ func Decrypt(r io.Reader, passphrase string) (*Contents, error) {
 	if c.Tables == nil {
 		return nil, errors.New("backup: the file holds no data")
 	}
+	if !versionRe.MatchString(c.AppVersion) {
+		c.AppVersion = "unknown"
+	}
 	return &c, nil
 }
+
+// versionRe matches the versions a backup can name; others are not shown.
+var versionRe = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$`)
 
 // fileRe matches the names of scheduled and downloaded backups.
 var fileRe = regexp.MustCompile(`^wireguard-simpleui-backup-\d{8}-\d{6}\.wgsbk$`)
@@ -317,8 +414,45 @@ func ReadFile(path, passphrase string) (*Contents, error) {
 	return Decrypt(f, passphrase)
 }
 
-// List returns the backups in dir named by FileName, newest first.
-func List(dir string) ([]os.FileInfo, error) {
+// FutureSlack is how far after the current time the time in a backup's
+// name may be. A backup dated later (the clock was wrong when it was made,
+// or it was not made here) is left out by List and Prune: it would count
+// as the newest and keep new backups from being made, or push real ones
+// out of the number to keep.
+const FutureSlack = time.Hour
+
+// List returns the backups in dir named by FileName, newest first,
+// leaving out those dated more than FutureSlack after now.
+func List(dir string, now time.Time) ([]os.FileInfo, error) {
+	all, err := list(dir)
+	if err != nil {
+		return nil, err
+	}
+	out := all[:0]
+	for _, fi := range all {
+		if t, _ := FileTime(fi.Name()); !t.After(now.Add(FutureSlack)) {
+			out = append(out, fi)
+		}
+	}
+	return out, nil
+}
+
+// Future returns the names of the backups in dir that List leaves out.
+func Future(dir string, now time.Time) ([]string, error) {
+	all, err := list(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, fi := range all {
+		if t, _ := FileTime(fi.Name()); t.After(now.Add(FutureSlack)) {
+			out = append(out, fi.Name())
+		}
+	}
+	return out, nil
+}
+
+func list(dir string) ([]os.FileInfo, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -326,6 +460,9 @@ func List(dir string) ([]os.FileInfo, error) {
 	var out []os.FileInfo
 	for _, e := range entries {
 		if !e.Type().IsRegular() || !fileRe.MatchString(e.Name()) {
+			continue
+		}
+		if _, ok := FileTime(e.Name()); !ok {
 			continue
 		}
 		if fi, err := e.Info(); err == nil {
@@ -337,10 +474,11 @@ func List(dir string) ([]os.FileInfo, error) {
 	return out, nil
 }
 
-// Prune removes all but the newest keep backups in dir. Only files named
-// like backups are touched.
-func Prune(dir string, keep int) (removed []string, err error) {
-	files, err := List(dir)
+// Prune removes all but the newest keep backups in dir, as List returns
+// them. Only files named like backups are touched, and never one dated
+// after now.
+func Prune(dir string, keep int, now time.Time) (removed []string, err error) {
+	files, err := List(dir, now)
 	if err != nil {
 		return nil, err
 	}

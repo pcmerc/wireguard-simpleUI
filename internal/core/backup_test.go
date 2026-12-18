@@ -57,7 +57,7 @@ func TestScheduledBackups(t *testing.T) {
 	start := time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC)
 
 	svc.scheduledBackup(ctx, start)
-	files, err := backup.List(svc.Cfg.Backup.Dir)
+	files, err := backup.List(svc.Cfg.Backup.Dir, time.Now())
 	if err != nil || len(files) != 1 || files[0].Mode().Perm() != 0o600 {
 		t.Fatalf("first backup: %v %v", files, err)
 	}
@@ -76,11 +76,11 @@ func TestScheduledBackups(t *testing.T) {
 	for _, d := range []time.Duration{time.Minute, time.Hour, 23 * time.Hour} {
 		svc.scheduledBackup(ctx, start.Add(d))
 	}
-	if files, _ := backup.List(svc.Cfg.Backup.Dir); len(files) != 1 {
+	if files, _ := backup.List(svc.Cfg.Backup.Dir, time.Now()); len(files) != 1 {
 		t.Fatalf("backed up early: %d files", len(files))
 	}
 	svc.scheduledBackup(ctx, start.Add(24*time.Hour-4*time.Minute))
-	if files, _ := backup.List(svc.Cfg.Backup.Dir); len(files) != 2 {
+	if files, _ := backup.List(svc.Cfg.Backup.Dir, time.Now()); len(files) != 2 {
 		t.Fatalf("second backup: %d files", len(files))
 	}
 
@@ -90,7 +90,7 @@ func TestScheduledBackups(t *testing.T) {
 	for day := 2; day <= 5; day++ {
 		svc.scheduledBackup(ctx, start.Add(time.Duration(day)*24*time.Hour))
 	}
-	files, _ = backup.List(svc.Cfg.Backup.Dir)
+	files, _ = backup.List(svc.Cfg.Backup.Dir, time.Now())
 	if len(files) != 3 || files[0].Name() != backup.FileName(start.Add(5*24*time.Hour)) {
 		t.Fatalf("kept %d, newest %s", len(files), files[0].Name())
 	}
@@ -103,6 +103,39 @@ func TestScheduledBackups(t *testing.T) {
 	st := svc.BackupStatus()
 	if !st.Enabled || st.Count != 3 || !st.Last.Equal(start.Add(5*24*time.Hour)) || st.LastSize == 0 || st.Err != "" {
 		t.Fatalf("status: %+v", st)
+	}
+}
+
+// A backup dated in the future neither stops scheduled backups nor makes
+// them remove real ones; a backup directory made by someone else keeps its
+// permissions.
+func TestScheduledBackupsFutureAndShared(t *testing.T) {
+	ctx := context.Background()
+	svc := backupService(t)
+	dir := svc.Cfg.Backup.Dir
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC)
+	future := filepath.Join(dir, backup.FileName(start.AddDate(10, 0, 0)))
+	if err := os.WriteFile(future, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for day := 0; day < 5; day++ {
+		svc.scheduledBackup(ctx, start.Add(time.Duration(day)*24*time.Hour))
+	}
+	files, _ := backup.List(dir, start.Add(4*24*time.Hour))
+	if len(files) != 3 || files[0].Name() != backup.FileName(start.Add(4*24*time.Hour)) {
+		t.Fatalf("kept %d backups", len(files))
+	}
+	if _, err := os.Stat(future); err != nil {
+		t.Fatalf("the future backup was removed: %v", err)
+	}
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o750 {
+		t.Fatalf("backup dir: %v %v", fi.Mode(), err)
 	}
 }
 

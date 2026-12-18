@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -151,15 +152,29 @@ func restoreCommand(args []string) int {
 	fs.StringVar(&o.passFile, "passphrase-file", "", "read the passphrase from the first line of this file (- for standard input)")
 	fs.StringVar(&o.keyOut, "key-out", "", "also write the backup's secret key to this new file")
 	fs.BoolVar(&o.yes, "yes", false, "do not ask for confirmation")
+	fs.BoolVar(&o.noSafetyCopy, "no-safety-copy", false, "replace the current data without saving it first")
+	fs.BoolVar(&o.rejoinWorkers, "rejoin-workers", false, "make every worker of a distributed setup join again with a new token")
+	fs.BoolVar(&o.force, "force", false, "restore although a running service cannot be ruled out (see above)")
 	fs.Usage = func() {
 		fmt.Fprint(stderr, `Usage: wireguard-simpleui restore [flags] FILE
 
 Replaces ALL data in the database with the backup in FILE, and installs the
-secret key from the backup. Stop the service first. Everyone has to sign in
-again afterwards; one-time links and invitations are void.
+secret key from the backup. Stop the service first: the restore refuses to
+run while a service holds the data directory, or while a service recorded
+in the database in the last 3 minutes that it uses it (also from another
+host). If the data directory cannot be locked, or a stopped service did
+not remove its record, -force restores anyway. Everyone has to sign in
+again afterwards; one-time links, invitations and join tokens are void.
 
-The current data is saved first, encrypted with the same passphrase, as
-wireguard-simpleui-before-restore-<time>.wgsbk in the backup directory.
+The current data is saved first as wireguard-simpleui-before-restore-
+<time>.wgsbk in the backup directory, encrypted with the configured backup
+passphrase, else with the backup's. If it cannot be saved (its secret key
+cannot be read, or does not decrypt it), the restore refuses unless
+-no-safety-copy is given.
+
+Workers of a distributed setup that joined after the backup was made must
+join again; a worker that was replaced since is trusted again until its
+location gets a new token. -rejoin-workers makes every worker join again.
 
 If the secret key is set in the configuration (WGSUI_SECRET_KEY or
 secret_key_file) and differs from the backup's key, the restore needs
@@ -187,8 +202,13 @@ Flags:
 
 type restoreOptions struct {
 	configPath, passFile, keyOut, file string
-	yes                                bool
+	yes, noSafetyCopy, rejoinWorkers   bool
+	force                              bool
 }
+
+// recentlyRunning is how recently a service must have recorded that it
+// uses the database for a restore to refuse.
+const recentlyRunning = 3 * core.RunningInterval
 
 func runRestore(o restoreOptions) error {
 	syscall.Umask(0o077)
@@ -202,14 +222,23 @@ func runRestore(o restoreOptions) error {
 	if o.passFile == "-" && !o.yes {
 		return errors.New("-passphrase-file - reads standard input, so the confirmation cannot: add -yes")
 	}
+	if o.keyOut != "" {
+		if _, err := os.Lstat(o.keyOut); err == nil {
+			return fmt.Errorf("-key-out: %s already exists", o.keyOut)
+		}
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return fmt.Errorf("create data dir: %w", err)
 	}
 	lock, err := lockDataDir(cfg.DataDir)
+	locked := err == nil
 	if errors.Is(err, errLocked) {
 		return errors.New("the service is running: stop it before restoring")
 	} else if err != nil {
-		fmt.Fprintln(stderr, "warning: cannot lock the data directory, so a running service cannot be detected:", err)
+		if !o.force {
+			return fmt.Errorf("cannot lock the data directory, so a running service cannot be ruled out (%v): stop the service, then run again with -force", err)
+		}
+		fmt.Fprintln(stderr, "warning: cannot lock the data directory, so a running service cannot be ruled out:", err)
 	}
 	defer lock.Close()
 
@@ -236,15 +265,56 @@ func runRestore(o restoreOptions) error {
 		return err
 	}
 	defer st.Close()
+	// The lock covers only a SQLite database in the data directory; a
+	// service elsewhere records in the database that it uses it.
+	if !locked || cfg.Database.Driver != "sqlite" || cfg.Database.DSN != "" {
+		if err := checkNotRunning(ctx, st, o.force); err != nil {
+			return err
+		}
+	}
+	hasData, err := st.HasData(ctx)
+	if err != nil {
+		return err
+	}
 	users, err := st.CountUsers(ctx)
 	if err != nil {
 		return err
 	}
 
+	// The safety copy is made now, so a restore that could not save the
+	// current data stops before it asks.
+	var safety *backup.Contents
+	safetyPass, passName := pass, "the passphrase of this backup"
+	if cfg.Backup.Passphrase != "" {
+		safetyPass, passName = cfg.Backup.Passphrase, "the configured backup passphrase"
+	}
+	if hasData && !o.noSafetyCopy {
+		if keyErr != nil {
+			return fmt.Errorf("the current data cannot be saved first: its secret key cannot be read (%v); run again with -no-safety-copy to replace it without a copy", keyErr)
+		}
+		if safety, err = core.MakeBackup(ctx, st, cur, version); err != nil {
+			return fmt.Errorf("the current data cannot be saved first (%v); run again with -no-safety-copy to replace it without a copy", err)
+		}
+		if err := backup.CheckPassphrase(safetyPass); err != nil {
+			return fmt.Errorf("the current data cannot be saved first: %v; run again with -no-safety-copy to replace it without a copy", err)
+		}
+	}
+	workers := joinedWorkers(&c.Dump)
+	if o.rejoinWorkers {
+		for _, row := range c.Dump.Tables["locations"] {
+			row["tls_pin"] = ""
+		}
+	}
+
 	fmt.Fprintf(stderr, "Backup %s\n  made %s by version %s\n  %s\n", o.file, c.CreatedAt.Local().Format("2006-01-02 15:04:05 MST"), c.AppVersion, summary(&c.Dump))
 	fmt.Fprintf(stderr, "Database: %s\n", describeDB(cfg))
-	if users > 0 {
-		fmt.Fprintf(stderr, "  It holds %d user(s) now. ALL its data will be replaced.\n", users)
+	if hasData {
+		fmt.Fprintf(stderr, "  It holds data now (%d user(s)). ALL its data will be replaced.\n", users)
+		if safety != nil {
+			fmt.Fprintf(stderr, "  It is saved first in %s, encrypted with %s.\n", cfg.Backup.Dir, passName)
+		} else {
+			fmt.Fprintln(stderr, "  It is NOT saved first (-no-safety-copy).")
+		}
 	}
 	if !configured && !sameKey {
 		if errors.Is(keyErr, os.ErrNotExist) {
@@ -253,7 +323,12 @@ func runRestore(o restoreOptions) error {
 			fmt.Fprintf(stderr, "The secret key %s will be replaced by the backup's key.\n", keyPath)
 		}
 	}
-	fmt.Fprintln(stderr, "Everyone will have to sign in again; one-time links and invitations become void.")
+	fmt.Fprintln(stderr, "Everyone will have to sign in again; one-time links, invitations and join tokens become void.")
+	if workers > 0 && o.rejoinWorkers {
+		fmt.Fprintf(stderr, "Every worker (%d) will have to join again with a new token from its location's page.\n", workers)
+	} else if workers > 0 {
+		fmt.Fprintf(stderr, "%d worker(s) joined when the backup was made. A worker that joined later must join again;\na worker that was replaced since is trusted again until its location gets a new token\n(-rejoin-workers makes every worker join again).\n", workers)
+	}
 	if !o.yes {
 		if !isTerminal() {
 			return errors.New("standard input is not a terminal: add -yes to restore without confirmation")
@@ -266,8 +341,8 @@ func runRestore(o restoreOptions) error {
 	}
 
 	stamp := time.Now().UTC().Format("20060102-150405")
-	if users > 0 {
-		if err := safetyBackup(ctx, cfg, st, cur, keyErr, pass, stamp); err != nil {
+	if safety != nil {
+		if err := saveSafetyCopy(cfg, safety, safetyPass, passName, stamp); err != nil {
 			return err
 		}
 	}
@@ -275,7 +350,6 @@ func runRestore(o restoreOptions) error {
 		if err := writeKey(o.keyOut, c.MasterKey); err != nil {
 			return fmt.Errorf("-key-out: %w", err)
 		}
-		fmt.Fprintf(stderr, "The backup's secret key was written to %s.\n", o.keyOut)
 	}
 	var newKey string
 	if !configured && !sameKey {
@@ -284,6 +358,9 @@ func runRestore(o restoreOptions) error {
 			return err
 		}
 		if err := writeKey(newKey, c.MasterKey); err != nil {
+			if o.keyOut != "" {
+				os.Remove(o.keyOut)
+			}
 			return fmt.Errorf("secret key: %w", err)
 		}
 	}
@@ -291,7 +368,13 @@ func runRestore(o restoreOptions) error {
 		if newKey != "" {
 			os.Remove(newKey)
 		}
+		if o.keyOut != "" {
+			os.Remove(o.keyOut)
+		}
 		return fmt.Errorf("%w; nothing was changed", err)
+	}
+	if o.keyOut != "" {
+		fmt.Fprintf(stderr, "The backup's secret key was written to %s.\n", o.keyOut)
 	}
 	if newKey != "" {
 		if err := installKey(newKey, keyPath, stamp); err != nil {
@@ -299,6 +382,9 @@ func runRestore(o restoreOptions) error {
 		}
 	}
 	details := fmt.Sprintf("backup made %s by version %s", c.CreatedAt.UTC().Format(time.RFC3339), c.AppVersion)
+	if o.rejoinWorkers {
+		details += "; workers must join again"
+	}
 	if err := st.AddAudit(ctx, &store.AuditEntry{Actor: "system", Action: "backup.restored", Target: filepath.Base(o.file), Details: details}); err != nil {
 		fmt.Fprintln(stderr, "warning: cannot write the audit log:", err)
 	}
@@ -309,21 +395,54 @@ func runRestore(o restoreOptions) error {
 	return nil
 }
 
-// safetyBackup saves the current data before a restore replaces it.
-func safetyBackup(ctx context.Context, cfg *config.Config, st *store.Store, key []byte, keyErr error, pass, stamp string) error {
-	if keyErr != nil {
-		fmt.Fprintf(stderr, "warning: the current data is not saved first: its secret key cannot be read (%v)\n", keyErr)
-		return nil
-	}
-	if err := os.MkdirAll(cfg.Backup.Dir, 0o700); err != nil {
-		return fmt.Errorf("save the current data: %w", err)
-	}
-	c, err := backup.New(ctx, st, key, version)
+// checkNotRunning refuses while a service recorded recently that it uses
+// the database, unless forced.
+func checkNotRunning(ctx context.Context, st *store.Store, force bool) error {
+	all, err := st.Instances(ctx)
 	if err != nil {
+		return err
+	}
+	now := time.Now()
+	for _, in := range all {
+		age := now.Sub(time.Unix(in.At, 0))
+		if age >= recentlyRunning {
+			continue
+		}
+		host := in.Host
+		if !hostRe.MatchString(host) {
+			host = "an unknown host"
+		}
+		msg := fmt.Sprintf("a service using this database (on %s, process %d) recorded %s ago that it runs", host, in.PID, max(age, 0).Round(time.Second))
+		if !force {
+			return fmt.Errorf("%s: stop it before restoring. If it is stopped, run again in %s, or with -force",
+				msg, (recentlyRunning - max(age, 0)).Round(time.Second))
+		}
+		fmt.Fprintln(stderr, "warning:", msg)
+	}
+	return nil
+}
+
+var hostRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$`)
+
+// joinedWorkers counts the locations of a dump that a worker had joined.
+func joinedWorkers(d *store.Dump) int {
+	n := 0
+	for _, row := range d.Tables["locations"] {
+		if pin, _ := row["tls_pin"].(string); pin != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// saveSafetyCopy writes the current data before a restore replaces it.
+func saveSafetyCopy(cfg *config.Config, c *backup.Contents, pass, passName, stamp string) error {
+	if err := os.MkdirAll(cfg.Backup.Dir, 0o700); err != nil {
 		return fmt.Errorf("save the current data: %w", err)
 	}
 	base := filepath.Join(cfg.Backup.Dir, "wireguard-simpleui-before-restore-"+stamp)
 	path := base + backup.Ext
+	var err error
 	for i := 2; ; i++ {
 		err = backup.WriteFile(path, c, pass)
 		if !errors.Is(err, os.ErrExist) || i > 99 {
@@ -334,7 +453,7 @@ func safetyBackup(ctx context.Context, cfg *config.Config, st *store.Store, key 
 	if err != nil {
 		return fmt.Errorf("save the current data: %w", err)
 	}
-	fmt.Fprintf(stderr, "The current data was saved to %s (same passphrase).\n", path)
+	fmt.Fprintf(stderr, "The current data was saved to %s (%s).\n", path, passName)
 	return nil
 }
 

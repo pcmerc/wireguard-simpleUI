@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"slices"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 )
@@ -93,8 +94,48 @@ func (s *Store) GroupMemberIDs(ctx context.Context, groupID string) ([]string, e
 }
 
 // DeleteGroup removes a group; its clients become unassigned (admin only).
+// Unassigned clients may use the locations of the group "", so a client
+// that could then use a location it may not use now is narrowed to the
+// locations it may use now. A client that may use none would fall back to
+// all of them; the group is not deleted while there is one: a *WidenError
+// names them.
 func (s *Store) DeleteGroup(ctx context.Context, id string) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
+		groups, err := s.pairsIn(ctx, tx, `SELECT group_id, location_id FROM group_locations WHERE group_id IN (?, ?)`, id, "")
+		if err != nil {
+			return err
+		}
+		narrowed, err := s.pairsIn(ctx, tx, `SELECT l.client_id, l.location_id FROM client_locations l
+			JOIN clients c ON c.id = l.client_id WHERE c.group_id = ? ORDER BY l.client_id, l.location_id`, id)
+		if err != nil {
+			return err
+		}
+		rows, err := s.query(ctx, tx, `SELECT id FROM clients WHERE group_id = ? ORDER BY id`, id)
+		if err != nil {
+			return err
+		}
+		clients, err := scanStrings(rows)
+		if err != nil {
+			return err
+		}
+		var widen []string
+		for _, c := range clients {
+			now := effectiveLocations(groups[id], narrowed[c])
+			after := effectiveLocations(groups[""], narrowed[c])
+			if !slices.ContainsFunc(after, func(l string) bool { return !slices.Contains(now, l) }) {
+				continue
+			}
+			if len(now) == 0 {
+				widen = append(widen, c)
+				continue
+			}
+			if err := s.setClientLocations(ctx, tx, c, now); err != nil {
+				return err
+			}
+		}
+		if len(widen) > 0 {
+			return &WidenError{ClientIDs: widen}
+		}
 		if _, err := s.exec(ctx, tx, `DELETE FROM group_members WHERE group_id = ?`, id); err != nil {
 			return err
 		}

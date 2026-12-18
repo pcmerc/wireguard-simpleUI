@@ -161,6 +161,9 @@ type Applier struct {
 	lastUp string
 	// applied is the last firewall spec that was applied successfully.
 	applied *firewall.Spec
+	// lastDev is the last device configuration applied, without the
+	// private key.
+	lastDev *wg.DeviceConfig
 }
 
 // Apply brings the interface up, then the firewall, then the peers. The
@@ -191,8 +194,33 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 	if err := a.Device.Sync(ctx, dev); err != nil {
 		return fmt.Errorf("apply WireGuard configuration: %w", err)
 	}
+	last := dev
+	last.PrivateKey = ""
+	a.lastDev = &last
 	if fwErr != nil {
 		return fmt.Errorf("apply firewall (clients whose rules are not active were disconnected): %w", fwErr)
 	}
+	return nil
+}
+
+// DropPeers disconnects every client, for a server that must not serve
+// but has no valid plan to apply. It keeps the device as last applied,
+// without peers; if this process applied none, it removes the interface,
+// which may still hold the peers of an earlier run. The firewall rules
+// stay; the next Apply brings the interface up again.
+func (a *Applier) DropPeers(ctx context.Context, privateKey string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.lastDev == nil {
+		a.lastUp = ""
+		return a.Device.Down(ctx)
+	}
+	dev := *a.lastDev
+	dev.PrivateKey, dev.Peers = privateKey, nil
+	if err := a.Device.Sync(ctx, dev); err != nil {
+		return err
+	}
+	a.lastDev = &dev
+	a.lastDev.PrivateKey = ""
 	return nil
 }

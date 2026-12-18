@@ -274,6 +274,18 @@ func TestLocationsPages(t *testing.T) {
 		t.Fatalf("offline limit 0: %d", r.StatusCode)
 	}
 
+	// A location is not deleted while a client is narrowed to it alone.
+	if r := update(fra.ID); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("narrowing to Frankfurt: %d", r.StatusCode)
+	}
+	if r := a.post("/locations/"+fra.ID+"/delete", nil); r.StatusCode != http.StatusConflict ||
+		!strings.Contains(r.Body, "Change their locations first: laptop") {
+		t.Fatalf("delete with a narrowed client: %d", r.StatusCode)
+	}
+	if r := update(store.MainLocation, fra.ID); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("all ticked: %d", r.StatusCode)
+	}
+
 	// Deleting a location.
 	if r := a.post("/locations/"+fra.ID+"/delete", nil); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("delete: %d", r.StatusCode)
@@ -283,6 +295,25 @@ func TestLocationsPages(t *testing.T) {
 	}
 	if r := a.get("/clients/" + c.ID); !strings.Contains(r.Body, "cannot use any location") {
 		t.Fatal("the client page does not say the client has no location")
+	}
+
+	// A group whose clients may use no location is not deleted: as clients
+	// without a group they could use the main server.
+	if err := e.svc.Store.SetLocationGroups(ctx, store.MainLocation, []string{""}); err != nil {
+		t.Fatal(err)
+	}
+	if r := a.post("/groups/"+staff.ID+"/delete", nil); r.StatusCode != http.StatusConflict ||
+		!strings.Contains(r.Body, "Move them to another group first: laptop") {
+		t.Fatalf("delete a group without locations: %d", r.StatusCode)
+	}
+	if _, err := e.svc.Store.GetGroup(ctx, staff.ID); err != nil {
+		t.Fatalf("group deleted: %v", err)
+	}
+	if err := e.svc.Store.SetLocationGroups(ctx, store.MainLocation, []string{"", staff.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if r := a.post("/groups/"+staff.ID+"/delete", nil); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("delete group: %d", r.StatusCode)
 	}
 }
 

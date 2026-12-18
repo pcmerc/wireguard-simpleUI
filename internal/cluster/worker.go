@@ -69,18 +69,23 @@ type Worker struct {
 }
 
 type workerState struct {
-	Location    string         `json:"location"`
-	Name        string         `json:"name"`
-	Main        string         `json:"main"`
-	MainCert    []byte         `json:"main_cert"`
-	TLSKey      []byte         `json:"tls_key"` // Ed25519 seed
-	TLSCert     []byte         `json:"tls_cert"`
-	WGKey       string         `json:"wg_key"`
-	Token       string         `json:"token"` // SHA-256 of the join token used
+	Location string `json:"location"`
+	Name     string `json:"name"`
+	Main     string `json:"main"`
+	MainCert []byte `json:"main_cert"`
+	TLSKey   []byte `json:"tls_key"` // Ed25519 seed
+	TLSCert  []byte `json:"tls_cert"`
+	WGKey    string `json:"wg_key"`
+	Token    string `json:"token"` // SHA-256 of the join token used
+	// LastContact is when the worker last got its configuration from the
+	// main server (Unix seconds); the offline limit counts from it.
 	LastContact int64          `json:"last_contact"`
 	Snapshot    *core.Snapshot `json:"snapshot,omitempty"`
 	Hash        string         `json:"hash,omitempty"`
 	Revoked     bool           `json:"revoked,omitempty"`
+	// Pending is set when the worker joined again: until the first
+	// configuration of its new location arrives, it serves no clients.
+	Pending bool `json:"pending,omitempty"`
 }
 
 func (w *Worker) clock() time.Time {
@@ -209,6 +214,9 @@ func (w *Worker) join(ctx context.Context, old *workerState) (*workerState, erro
 	st := &workerState{Main: t.Address, MainCert: t.Cert, TLSKey: id.Key.Seed(), TLSCert: id.Cert, Token: tokenHash(w.JoinToken)}
 	if old != nil {
 		st.WGKey = old.WGKey
+		// The interface still serves the clients of the old snapshot: it
+		// is kept to serve none of them until the new one arrives.
+		st.Snapshot, st.Pending = old.Snapshot, old.Snapshot != nil
 	} else {
 		kp, err := wg.GenerateKeyPair()
 		if err != nil {
@@ -320,8 +328,9 @@ func (w *Worker) Run(ctx context.Context) error {
 }
 
 // desired returns the snapshot to run now: the main server's, without
-// clients once the worker was removed or has not reached the main server
-// for longer than its offline limit (call with mu held).
+// clients once the worker was removed, joined again and has not received
+// its new configuration yet, or has not received its configuration for
+// longer than its offline limit (call with mu held).
 func (w *Worker) desired() (*core.Snapshot, bool) {
 	if w.st.Snapshot == nil {
 		return nil, false
@@ -331,7 +340,7 @@ func (w *Worker) desired() (*core.Snapshot, bool) {
 	if limit <= 0 {
 		limit = 24 * 3600
 	}
-	cut := w.st.Revoked || w.clock().Unix()-w.st.LastContact > limit
+	cut := w.st.Revoked || w.st.Pending || w.clock().Unix()-w.st.LastContact > limit
 	if cut {
 		snap.Enabled = false
 		snap.Peers = nil
@@ -350,6 +359,15 @@ func (w *Worker) reconcile(ctx context.Context, force bool) {
 	if err != nil {
 		w.applyErr = fmt.Errorf("the main server sent an invalid configuration: %w", err)
 		w.Log.Error("not applying the configuration", "err", err)
+		// A worker that must not serve disconnects its clients even so.
+		if !serving && (w.serving || w.lastKey != keyDropped) {
+			if err := w.Applier.DropPeers(ctx, w.st.WGKey); err != nil {
+				w.Log.Error("disconnecting the clients failed", "err", err)
+				return
+			}
+			w.Log.Error("clients were disconnected")
+			w.lastKey, w.serving, w.applied = keyDropped, false, ""
+		}
 		return
 	}
 	key := fmt.Sprint(w.st.Hash, serving, plan.PeerIDs)
@@ -379,21 +397,28 @@ func (w *Worker) reconcile(ctx context.Context, force bool) {
 	}
 }
 
+// keyDropped is lastKey once the clients were disconnected without a plan.
+const keyDropped = "dropped"
+
 // contact records a successful exchange with the main server (mu held).
-func (w *Worker) contact(ctx context.Context) {
-	w.st.LastContact = w.clock().Unix()
+// Only an exchange of the configuration (config) counts for the offline
+// limit: the worker then knows it runs what the main server wants.
+func (w *Worker) contact(ctx context.Context, config bool) {
 	if !w.failingFrom.IsZero() {
 		w.Log.Info("the main server is reachable again")
 		w.failingFrom = time.Time{}
 	}
-	if w.st.Revoked {
-		w.st.Revoked = false
-		_ = w.save()
-	}
-	// The contact time is saved at most every ten minutes.
-	if w.st.LastContact-w.savedAt >= 600 {
-		if err := w.save(); err != nil {
-			w.Log.Warn("saving the worker state failed", "err", err)
+	if config {
+		w.st.LastContact = w.clock().Unix()
+		if w.st.Revoked {
+			w.st.Revoked = false
+			_ = w.save()
+		}
+		// The contact time is saved at most every ten minutes.
+		if w.st.LastContact-w.savedAt >= 600 {
+			if err := w.save(); err != nil {
+				w.Log.Warn("saving the worker state failed", "err", err)
+			}
 		}
 	}
 	w.reconcile(ctx, false)
@@ -457,12 +482,12 @@ func (w *Worker) configLoop(ctx context.Context) {
 			backoff = min(backoff*2, 60*w.retry)
 			continue
 		}
-		w.handleConfig(ctx, resp)
+		ok := w.handleConfig(ctx, resp)
 		resp.Body.Close()
-		switch resp.StatusCode {
-		case http.StatusOK, http.StatusNoContent:
+		switch {
+		case ok:
 			backoff = w.retry
-		case http.StatusUnauthorized:
+		case resp.StatusCode == http.StatusUnauthorized:
 			if !w.sleep(ctx, 300*w.retry) {
 				return
 			}
@@ -478,7 +503,9 @@ func (w *Worker) configLoop(ctx context.Context) {
 // maxConfigBody bounds a snapshot from the main server.
 const maxConfigBody = 64 << 20
 
-func (w *Worker) handleConfig(ctx context.Context, resp *http.Response) {
+// handleConfig takes the main server's answer to a config request; it
+// reports whether the worker now has its current configuration.
+func (w *Worker) handleConfig(ctx context.Context, resp *http.Response) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	switch resp.StatusCode {
@@ -486,23 +513,32 @@ func (w *Worker) handleConfig(ctx context.Context, resp *http.Response) {
 		var cr configResponse
 		if err := json.NewDecoder(io.LimitReader(resp.Body, maxConfigBody)).Decode(&cr); err != nil || cr.Snapshot == nil || cr.Hash == "" {
 			w.failed(fmt.Errorf("invalid configuration response: %v", err))
-			return
+			return false
 		}
-		w.st.Snapshot, w.st.Hash = cr.Snapshot, cr.Hash
-		w.st.LastContact = w.clock().Unix()
-		w.st.Revoked = false
+		// A configuration this worker cannot apply is not taken: it keeps
+		// the last one, and the offline limit runs on.
+		if _, err := core.PlanFromSnapshot(cr.Snapshot, w.Implementation, w.clock(), slog.New(slog.DiscardHandler)); err != nil {
+			w.applyErr = fmt.Errorf("the main server sent an invalid configuration: %w", err)
+			w.failed(w.applyErr)
+			return false
+		}
+		w.st.Snapshot, w.st.Hash, w.st.Pending = cr.Snapshot, cr.Hash, false
+		w.st.LastContact, w.st.Revoked = w.clock().Unix(), false
 		if err := w.save(); err != nil {
 			w.Log.Warn("saving the worker state failed", "err", err)
 		}
-		w.contact(ctx)
+		w.contact(ctx, true)
+		return true
 	case http.StatusNoContent:
-		w.contact(ctx)
+		w.contact(ctx, true)
+		return true
 	case http.StatusUnauthorized:
 		w.Log.Error("the main server refused this worker", "reason", readError(resp))
 		w.revoke(ctx)
 	default:
 		w.failed(errors.New(readError(resp)))
 	}
+	return false
 }
 
 // statusLoop reports at the start, after each change it applied, and
@@ -562,7 +598,7 @@ func (w *Worker) report(ctx context.Context) {
 	defer w.mu.Unlock()
 	switch resp.StatusCode {
 	case http.StatusNoContent:
-		w.contact(ctx)
+		w.contact(ctx, false)
 	case http.StatusUnauthorized:
 		w.revoke(ctx)
 	default:

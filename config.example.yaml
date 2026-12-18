@@ -33,6 +33,17 @@ backup:
   keep: 7                  # newest backups kept
   interval: 24h            # at least 1h
 
+# Distributed mode (README, "Distributed mode"): a main server manages
+# WireGuard servers in other locations, which connect to it.
+# cluster:
+#   mode: main             # standalone (default), main or worker
+#   listen: ":5001"        # main: where workers connect (mutual TLS 1.3)
+#   address: vpn.example.com:5001   # main: default the endpoint's host and listen port
+#   # On a worker, instead:
+#   # mode: worker
+#   # join_token_file: /run/secrets/wgsui_join_token   # from the location's page
+#   # main: 192.0.2.10:5001  # only to reach the main server at another address
+
 tls:
   mode: none               # none (reverse proxy), file, acme
   # cert_file: /etc/ssl/vpn.crt

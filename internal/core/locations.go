@@ -433,7 +433,7 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 	nets := s.ServerNetworks()
 	now := time.Now()
 	for _, c := range clients {
-		if !c.Enabled || c.Expired(now) || (svc.Distributed() && !a.allows(c, li.ID)) {
+		if !svc.serves(a, c, li.ID, now) {
 			continue
 		}
 		addrs, err := wg.ParsePrefixes(c.Addresses)
@@ -463,6 +463,34 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 		snap.Peers = append(snap.Peers, p)
 	}
 	return snap, nil
+}
+
+// serves reports whether a location serves a client at time now.
+func (svc *Service) serves(a *assignments, c *store.Client, loc string, now time.Time) bool {
+	return c.Enabled && !c.Expired(now) && (!svc.Distributed() || a.allows(c, loc))
+}
+
+// servedKeys returns the public keys of the clients a location serves.
+func (svc *Service) servedKeys(ctx context.Context, l *store.Location) (map[string]bool, error) {
+	keys := map[string]bool{}
+	if !l.Enabled {
+		return keys, nil
+	}
+	clients, err := svc.Store.ListClients(ctx, storeAll)
+	if err != nil {
+		return nil, err
+	}
+	a, err := svc.assignments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	for _, c := range clients {
+		if svc.serves(a, c, l.ID, now) {
+			keys[c.PublicKey] = true
+		}
+	}
+	return keys, nil
 }
 
 // LocationSnapshot returns what a worker location's server should run.
@@ -805,6 +833,19 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 	if len(r.Peers) > maxReportPeers {
 		r.Peers = r.Peers[:maxReportPeers]
 	}
+	// A worker's statistics count only for the clients it serves, so a
+	// worker cannot make a client of another location look connected.
+	keys, err := svc.servedKeys(ctx, l)
+	if err != nil {
+		svc.Log.Warn("cannot check a worker's statistics; ignoring them", "location", l.ID, "err", err)
+	}
+	peers := make([]wg.PeerStat, 0, len(r.Peers))
+	for _, p := range r.Peers {
+		if keys[p.PublicKey] {
+			peers = append(peers, p)
+		}
+	}
+	r.Peers = peers
 	svc.statsMu.Lock()
 	if svc.locStatus == nil {
 		svc.locStatus = map[string]*LocationStatus{}

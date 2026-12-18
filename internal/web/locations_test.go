@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"html/template"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -174,7 +175,7 @@ func TestLocationsPages(t *testing.T) {
 		t.Fatal("token creation not audited")
 	}
 	joined, _ := e.svc.Store.GetLocation(ctx, fra.ID)
-	if r := a.get("/locations/" + fra.ID); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, joined.PublicKey) {
+	if r := a.get("/locations/" + fra.ID); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, htmlText(joined.PublicKey)) {
 		t.Fatalf("edit page of a joined location: %d", r.StatusCode)
 	}
 	if r := a.get("/locations"); r.StatusCode != http.StatusOK {
@@ -296,4 +297,10 @@ func zipNames(t *testing.T, body string) []string {
 		out = append(out, f.Name)
 	}
 	return out
+}
+
+// htmlText returns s as html/template writes it in text, where "+" (common
+// in base64 keys) becomes "&#43;".
+func htmlText(s string) string {
+	return strings.ReplaceAll(template.HTMLEscapeString(s), "+", "&#43;")
 }

@@ -267,6 +267,9 @@ func TestMainIdentity(t *testing.T) {
 // and the main server only to workers it knows.
 func TestTLSPinning(t *testing.T) {
 	m := newMain(t)
+	if c := TLSConfig(m.id); c.MinVersion != tls.VersionTLS13 || !c.SessionTicketsDisabled || c.ClientAuth != tls.RequireAnyClientCert {
+		t.Fatalf("TLS configuration %+v", c)
+	}
 	impostor, _ := NewIdentity(true)
 	l := m.location(t, "fra")
 	secret, _, _ := m.svc.CreateJoinToken(context.Background(), l)

@@ -121,6 +121,44 @@ private keys, so the web UI is treated as a high-value target.
   server's disk, so they protect against mistakes rather than the loss of
   the server: copy them elsewhere.
 
+### Distributed mode
+- The main server holds every secret; a worker gets only what it needs to
+  serve its location: its settings and, for each client it serves, the
+  client's ID, public key, tunnel addresses, firewall filter, expiry and a
+  preshared key derived for that location with HKDF-SHA256. Names, private
+  keys and the client's own preshared key never leave the main server, and
+  one location's preshared key reveals neither the client's nor another
+  location's. A worker generates its own WireGuard key, which never leaves
+  it. The statistics a worker reports count only for the clients its
+  location serves.
+- Workers connect out to the main server, over HTTPS with **TLS 1.3 only**
+  and client certificates on both sides. The main server has an Ed25519
+  identity, stored encrypted with the master key and included in backups;
+  the join token carries its self-signed certificate, which is the only one a
+  worker trusts. Each worker has an Ed25519 key of its own, and the main
+  server accepts a worker only by the SHA-256 pin of that key, recorded when
+  it joined. A worker is refused (`401`) once its location is deleted or a new
+  worker joins it, and then removes all its clients.
+- A join token holds 32 random bytes, of which the main server stores only a
+  SHA-256 hash. It works once, expires after 24 hours, needs the
+  `locations:manage` permission (administrators only) and a recent sign-in to
+  create, is shown once and is never written to the audit log. Joins are
+  limited to 10 a minute per address.
+- The worker API reads at most 4 KiB for a join and 16 MiB for a status
+  report, allows 4 concurrent requests per worker, and has read, write and
+  idle timeouts. A worker checks every configuration it receives before
+  applying it, as the main server checks its own: invalid settings are
+  refused, and invalid or expired clients are left out.
+- A worker keeps the last configuration in `worker.state`, mode 0600,
+  encrypted with its own master key, so it can keep serving while the main
+  server is down. After the offline limit (24 hours by default, at most 30 days) it
+  removes all its clients until the main server answers again. It applies
+  firewall rules before peers and never removes them while the interface is
+  up, as the main server does.
+- A worker has no database, web UI, users, backups or email. Its health
+  endpoint listens on the loopback interface only and says only `ok` or
+  `unhealthy`.
+
 ### Email
 - SMTP uses STARTTLS by default and never falls back to plaintext; implicit
   TLS is also supported. Unencrypted delivery is allowed only to a server on
@@ -185,6 +223,7 @@ target and a description (never secrets).
 - [ ] Store `WGSUI_SECRET_KEY` as a secret separate from the data volume, and back it up.
 - [ ] Turn on scheduled backups with a long passphrase stored apart from them, and copy the backups off the server.
 - [ ] Use a dedicated metrics token, and scrape over TLS or a private network.
+- [ ] In distributed mode, open the cluster port (5001) only to your workers, run the same version everywhere, and delete a location whose worker is lost.
 - [ ] If you enable email, use `starttls` or `tls`, a dedicated SMTP account, and keep security notifications on.
 - [ ] Prefer device-held keys for high-value clients.
 - [ ] Review the audit log regularly; adjust retention in Settings.

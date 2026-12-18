@@ -66,6 +66,7 @@ may still change.
 - Experimental AmneziaWG support (obfuscation parameters, `awg`/`amneziawg-go`).
 - Optional Gravatar avatars, automatic light/dark mode, 10 languages: English, German, French, Spanish,
   Chinese, Japanese, Russian, Portuguese, Italian, Dutch.
+- **Distributed mode**: one main server manages WireGuard servers in other locations; clients get a configuration per location they may use.
 - Docker configurations for production and development.
 
 ## Quick start (Docker)
@@ -310,7 +311,7 @@ WireGuard peers and traffic.
 ```bash
 make dev          # http://127.0.0.1:5000  admin / Dev-Secret-Passw0rd!
 make test         # unit + HTTP integration tests (SQLite, race detector)
-make test-db      # the same store/web tests against PostgreSQL and MySQL in Docker
+make test-db      # the store, core, cluster and web tests against PostgreSQL and MySQL in Docker
 make lint         # gofmt + go vet
 make docker-dev   # the dev stack in Docker
 ```
@@ -455,6 +456,7 @@ edited on the **Settings** page.
 | `WGSUI_SMTP_FROM`, `WGSUI_SMTP_FROM_NAME` | – | Sender address and name |
 | `WGSUI_SMTP_CA_FILE` | – | PEM CA bundle for a server with a private certificate |
 | `WGSUI_BACKUP_PASSPHRASE` / `_FILE`, `WGSUI_BACKUP_*` | – | Scheduled backups (see [Backup and restore](#backup-and-restore)) |
+| `WGSUI_CLUSTER_MODE`, `WGSUI_CLUSTER_*` | `standalone` | Main server or worker (see [Distributed mode](#distributed-mode)) |
 
 **Back up regularly** (see [Backup and restore](#backup-and-restore)).
 Private keys, preshared keys and TOTP secrets are encrypted with the secret
@@ -537,6 +539,100 @@ If the secret key comes from `WGSUI_SECRET_KEY(_FILE)` and differs from the
 backup's, the restore never overwrites it: run it with `-key-out FILE`, then
 point `WGSUI_SECRET_KEY_FILE` at that file before starting the service.
 A backup restores on the same or a newer version, not on an older one.
+
+## Distributed mode
+
+A server on its own runs in **standalone** mode, the default. In
+**distributed** mode, one **main** server manages WireGuard servers in other
+locations, its **workers**. Users, groups, clients and settings stay on the
+main server, and each worker receives only what it needs to serve its
+location. Each location is an independent exit, with its own server key and
+public endpoint: its clients reach the internet from there. Locations are not
+connected to each other.
+
+- **Clients** keep one key pair and the same tunnel address everywhere, and
+  get one configuration (and QR code) per location they may use. The client
+  page and one-time links offer each one, or all of them in a ZIP file. Each
+  location uses its own preshared key, derived from the client's.
+- **Assignment**: a location serves the groups ticked on its page, and
+  "Clients without a group" is one of them. A new location serves nobody
+  until it is assigned. On a client's page, the client can be narrowed to
+  fewer locations.
+- **The main server is a location too**, so existing clients keep working
+  when you switch to distributed mode. Turn it off on its location page to
+  keep the main server for management only.
+- **Workers connect out** to the main server, over HTTPS with mutual TLS 1.3
+  on a port of its own (5001). Only WireGuard clients connect to a worker. A
+  change on the main server reaches the workers within a second.
+- **While the main server is down**, workers keep serving the last
+  configuration they received, which they keep encrypted on disk. After
+  24 hours they disconnect their clients until the main server is back. The
+  limit is set on the main server's location page (1 to 720 hours).
+- The dashboard, the client list and the metrics add up traffic across
+  locations. The **Locations** page shows whether each worker is online and
+  up to date, and its version.
+- Only administrators manage locations.
+
+**1. Make the server the main server.** Set `WGSUI_CLUSTER_MODE=main` and
+let the workers reach TCP port 5001: uncomment that port in
+`docker-compose.yml`, or open it in the host firewall for a systemd install.
+Workers connect to the WireGuard endpoint's host on that port; set
+`WGSUI_CLUSTER_ADDRESS` if they reach the main server at another address. The
+**Locations** page appears in the menu.
+
+**2. Add a location** under **Locations → New location**: its name, the
+worker's public host name or IP address (optionally with a port), and the
+groups it serves. Network fields left empty use the main server's settings
+(DNS, allowed IPs, MTU); the listen port, NAT and client isolation start as
+the main server's.
+
+**3. Create a join token** on the location's page. It needs a recent
+sign-in, is shown once, works once and expires after 24 hours: treat it like
+a password.
+
+**4. Start the worker** on the other server with the token. With Docker, copy
+[`docker-compose.worker.yml`](docker-compose.worker.yml) there with a `.env`
+that sets `WGSUI_IMAGE`, and save the token in `secrets/join_token`:
+
+```bash
+mkdir -p secrets
+(umask 077; cat > secrets/join_token)   # paste the token, then press Ctrl-D
+docker compose -f docker-compose.worker.yml up -d
+```
+
+With systemd, install the binary as in [Installing without
+Docker](#installing-without-docker), save the token in
+`/etc/wireguard-simpleui/join_token` (mode `0600`), and put this in
+`/etc/wireguard-simpleui/env`:
+
+```bash
+WGSUI_CLUSTER_MODE=worker
+WGSUI_CLUSTER_JOIN_TOKEN_FILE=/etc/wireguard-simpleui/join_token
+```
+
+The worker joins, and the location shows it as online within seconds. From
+then on it is known by its own key, and the token is spent. In Docker, keep
+the location's listen port at 51820, the container side of the port mapping;
+if `WGSUI_WG_PORT` publishes another port, add it to the location's endpoint.
+
+| Variable | Default | Description |
+|---|---|---|
+| `WGSUI_CLUSTER_MODE` | `standalone` | `standalone`, `main` or `worker` |
+| `WGSUI_CLUSTER_LISTEN` | `:5001` | Main server: where it accepts workers |
+| `WGSUI_CLUSTER_ADDRESS` | endpoint host, listen port | Main server: the `host:port` workers connect to, carried in join tokens |
+| `WGSUI_CLUSTER_JOIN_TOKEN` / `_FILE` | – | Worker: the join token |
+| `WGSUI_CLUSTER_MAIN` | – | Worker: connect to this `host:port` instead of the token's address |
+
+A worker has no database, web UI, backups or email. It answers health checks
+on `127.0.0.1` at the port of `WGSUI_LISTEN`, which the image's health check
+uses. To replace a worker, create a new join token for its location and start
+the new worker with it: once it joins, the old one is refused. A worker that
+rejoins with a new token keeps its WireGuard key, so client configurations
+stay valid; a worker on a new server has a new key, and its clients need the
+location's configuration again. Deleting a location refuses its worker, which then disconnects
+all its clients. A restored backup keeps the main server's identity, so its
+workers stay joined. Run the same version on the main server and its
+workers, and upgrade them together.
 
 ## Single sign-on
 

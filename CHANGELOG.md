@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+Distributed mode. The database gains three tables (migration 4): every existing group, and the clients without a group, are assigned to the main server, so a standalone server works as before. Distributed mode stays off until `WGSUI_CLUSTER_MODE` is set.
+
+### Added
+- **Distributed mode**: a main server (`WGSUI_CLUSTER_MODE=main`) manages WireGuard servers in other locations, its workers (`WGSUI_CLUSTER_MODE=worker`). Users, groups, clients and settings stay on the main server; each worker receives only its location's settings and, for each client it serves, the public key, tunnel addresses, firewall filter, expiry and a preshared key derived for that location. Each location is an independent exit with its own server key and endpoint. See the README section "Distributed mode".
+- **Locations page** for administrators: add, edit and delete locations, assign them to groups ("Clients without a group" included), and see whether each worker is online, up to date and which version it runs. A new location serves nobody until it is assigned. New permission `locations:manage`, held only by administrators.
+- **The main server is a location**: existing clients keep working when distributed mode is turned on, and it can be turned off to keep the main server for management only. Its location page also sets how long workers keep serving without the main server (24 hours by default, 1 to 720).
+- **Join tokens**: a worker joins its location with a one-time token from the location's page. It needs a recent sign-in, is shown once, expires after 24 hours and is never written to the audit log; the main server stores only a hash. A new token replaces a location's worker once it is used.
+- **Worker protocol**: workers connect out to the main server over HTTPS with mutual TLS 1.3 on its own port (`WGSUI_CLUSTER_LISTEN`, default `:5001`), each side pinned to the other's key. Changes reach the workers within a second. A worker keeps the last configuration encrypted on disk, keeps serving it while the main server is down, and disconnects its clients after the offline limit or as soon as its location is deleted.
+- **Per-location client configurations**: a client keeps one key pair and the same tunnel address everywhere, and gets one configuration and QR code per location it may use, on its page and through one-time links, or all of them in a ZIP file. A client can be narrowed to fewer locations than its group's.
+- Traffic statistics, the dashboard and the metrics add up across locations; a worker's statistics count only for the clients its location serves.
+- `docker-compose.worker.yml` runs a worker, with the join token as a Docker secret. A worker has no database or web UI, answers health checks on `127.0.0.1` at the port of `WGSUI_LISTEN`, and refuses the `backup` and `restore` commands.
+- New settings `WGSUI_CLUSTER_MODE`, `WGSUI_CLUSTER_LISTEN`, `WGSUI_CLUSTER_ADDRESS`, `WGSUI_CLUSTER_MAIN` and `WGSUI_CLUSTER_JOIN_TOKEN(_FILE)`, and the `cluster:` block in the YAML file.
+
+### Changed
+- Backups include the locations, their assignments and the main server's cluster identity, so a restored main server keeps its workers. Backups made by 0.6.0 restore with every group assigned to the main server.
+- `secrets/` is in `.gitignore`.
+
 ## [0.6.0] - 2026-12-18
 
 Encrypted backup and restore. No database changes; the new backup settings are optional, and scheduled backups stay off until a passphrase is set.

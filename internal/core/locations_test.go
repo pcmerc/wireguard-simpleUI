@@ -464,7 +464,7 @@ func TestPlanFromSnapshot(t *testing.T) {
 	if p, err := PlanFromSnapshot(s, "amneziawg", now, log); err != nil || p.Device.Amnezia == nil || p.Device.Amnezia.Jc != 4 {
 		t.Fatalf("amnezia: %v %v", p, err)
 	}
-	if base().Hash() != base().Hash() || base().Hash() == s.Hash() {
+	if h1, h2 := base().Hash(), base().Hash(); h1 != h2 || h1 == s.Hash() {
 		t.Fatal("hash")
 	}
 }
@@ -504,6 +504,40 @@ func TestLocationStats(t *testing.T) {
 	svc.LocationReport(ctx, fra, Report{Version: "<b>", Implementation: "x"})
 	if status, _ := svc.LocationStatusOf(fra.ID); status.Version != "unknown" || status.Implementation != "unknown" {
 		t.Fatalf("unchecked report %+v", status)
+	}
+	// A worker's statistics count only for the clients its location serves.
+	other := mkClient(t, svc, "desktop", "")
+	stranger, _ := wg.GenerateKeyPair()
+	svc.LocationReport(ctx, fra, Report{Version: "0.7.0", Implementation: "wireguard", Peers: []wg.PeerStat{
+		{PublicKey: other.PublicKey, RxBytes: 1 << 30, LatestHandshake: now},
+		{PublicKey: stranger.Public, RxBytes: 1 << 30, LatestHandshake: now},
+		{PublicKey: c.PublicKey, RxBytes: 6, TxBytes: 8, LatestHandshake: now},
+	}})
+	if _, ok := svc.PeerStat(other.PublicKey); ok {
+		t.Fatal("statistics of a client the location does not serve were counted")
+	}
+	if _, ok := svc.PeerStats()[stranger.Public]; ok {
+		t.Fatal("statistics of an unknown key were counted")
+	}
+	if got := svc.LocationPeerStats(fra.ID); len(got) != 1 || got[c.PublicKey].RxBytes != 6 {
+		t.Fatalf("location statistics %+v", got)
+	}
+	// Nor once a client is disabled or the location is.
+	if err := svc.SetClientsEnabled(ctx, []*store.Client{c}, false); err != nil {
+		t.Fatal(err)
+	}
+	disabled := *fra
+	disabled.Enabled = false
+	for _, l := range []*store.Location{fra, &disabled} {
+		svc.LocationReport(ctx, l, Report{Version: "0.7.0", Implementation: "wireguard", Peers: []wg.PeerStat{
+			{PublicKey: c.PublicKey, RxBytes: 1 << 30, LatestHandshake: now},
+		}})
+		if st, ok := svc.LocationPeerStats(fra.ID)[c.PublicKey]; ok {
+			t.Fatalf("statistics counted: %+v", st)
+		}
+		if err := svc.SetClientsEnabled(ctx, []*store.Client{c}, true); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// Deleting the location drops its statistics.
 	if err := svc.DeleteLocation(ctx, fra); err != nil {

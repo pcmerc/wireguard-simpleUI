@@ -41,6 +41,8 @@ services:
     ports:
       - "${WGSUI_WG_PORT:-51820}:51820/udp"
       - "${WGSUI_UI_BIND:-127.0.0.1}:${WGSUI_UI_PORT:-5000}:5000/tcp"
+      # Distributed mode (WGSUI_CLUSTER_MODE=main): workers connect here.
+      # - "${WGSUI_CLUSTER_PORT:-5001}:5001/tcp"
     volumes:
       - wgsui-data:/data
       # Single sign-on: providers are defined in a YAML file (see README,

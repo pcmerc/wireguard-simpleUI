@@ -93,13 +93,15 @@ func NewServer(svc *core.Service, log *slog.Logger) *Server {
 }
 
 // TLSConfig returns the TLS configuration of the API: TLS 1.3 only, with a
-// client certificate, which the handlers check against the pins.
+// client certificate, which the handlers check against the pins. Sessions
+// are never resumed, so every connection presents its certificate afresh.
 func TLSConfig(id *Identity) *tls.Config {
 	return &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{id.TLSCertificate()},
-		ClientAuth:   tls.RequireAnyClientCert,
-		NextProtos:   []string{"http/1.1"},
+		MinVersion:             tls.VersionTLS13,
+		Certificates:           []tls.Certificate{id.TLSCertificate()},
+		ClientAuth:             tls.RequireAnyClientCert,
+		NextProtos:             []string{"http/1.1"},
+		SessionTicketsDisabled: true,
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 			if len(raw) != 1 || len(raw[0]) > maxCert {
 				return errors.New("cluster: a worker sends one certificate")

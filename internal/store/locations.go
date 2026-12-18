@@ -41,10 +41,18 @@ func (s *Store) UpdateLocation(ctx context.Context, l *Location) error {
 	if err != nil {
 		return wrapErr(err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+	return s.updated(ctx, res, l.ID)
+}
+
+// updated returns ErrNotFound if an update of location id found no row.
+// MySQL counts only the rows it changed, so an update that changes nothing
+// is told apart from a missing location by looking it up.
+func (s *Store) updated(ctx context.Context, res sql.Result, id string) error {
+	if n, err := res.RowsAffected(); err == nil && n > 0 {
+		return nil
 	}
-	return nil
+	_, err := s.GetLocation(ctx, id)
+	return err
 }
 
 // GetLocation returns a location by ID.
@@ -105,10 +113,7 @@ func (s *Store) SetLocationJoin(ctx context.Context, id, hash string, expires in
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.updated(ctx, res, id)
 }
 
 // JoinLocation uses the join token with the given secret hash: if it is

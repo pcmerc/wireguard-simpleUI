@@ -28,6 +28,10 @@ func TestLocations(t *testing.T) {
 	if err := s.UpdateLocation(ctx, got); err != nil {
 		t.Fatal(err)
 	}
+	// An update that changes nothing (MySQL then counts no rows) still works.
+	if err := s.UpdateLocation(ctx, got); err != nil {
+		t.Fatalf("unchanged update: %v", err)
+	}
 	if err := s.UpdateLocation(ctx, &Location{ID: "missing"}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("update missing: %v", err)
 	}

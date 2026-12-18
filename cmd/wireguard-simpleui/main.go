@@ -35,8 +35,15 @@ import (
 var version = "dev"
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
-		os.Exit(healthcheck())
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "healthcheck":
+			os.Exit(healthcheck())
+		case "backup":
+			os.Exit(backupCommand(os.Args[2:]))
+		case "restore":
+			os.Exit(restoreCommand(os.Args[2:]))
+		}
 	}
 	configPath := flag.String("config", os.Getenv("WGSUI_CONFIG"), "path to the YAML configuration file (optional)")
 	showVersion := flag.Bool("version", false, "print the version and exit")
@@ -81,6 +88,14 @@ func run(configPath string) error {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return fmt.Errorf("create data dir: %w", err)
 	}
+	// Held until the process exits: a restore refuses to run meanwhile.
+	lock, err := lockDataDir(cfg.DataDir)
+	if errors.Is(err, errLocked) {
+		return fmt.Errorf("%s is in use: is another instance running, or a restore?", cfg.DataDir)
+	} else if err != nil {
+		log.Warn("cannot lock the data directory; a restore cannot tell that the service is running", "err", err)
+	}
+	defer lock.Close()
 	keyPath := cfg.SecretKeyFile
 	if keyPath == "" || cfg.SecretKey != "" {
 		keyPath = filepath.Join(cfg.DataDir, "secret.key")
@@ -126,6 +141,8 @@ func run(configPath string) error {
 		Cfg:       cfg,
 		Store:     st,
 		Box:       box,
+		Master:    master,
+		Version:   version,
 		Device:    dev,
 		Collector: wg.NewCollector(dev, cfg.WireGuard.StatsInterval, time.Hour, log),
 		Firewall:  firewall.NewManager(runner, log),

@@ -49,7 +49,8 @@ func newEnv(t *testing.T) *env {
 	cfg.Metrics.Enabled = true
 	cfg.Metrics.Token = "metrics-token-0123456789"
 
-	box, err := secure.NewBox(secure.RandomBytes(secure.MasterKeySize))
+	master := secure.RandomBytes(secure.MasterKeySize)
+	box, err := secure.NewBox(master)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +61,7 @@ func newEnv(t *testing.T) *env {
 	}
 	noop := func(context.Context, string, string, ...string) (string, error) { return "", nil }
 	svc := &core.Service{
-		Cfg: cfg, Store: st, Box: box, Device: dev,
+		Cfg: cfg, Store: st, Box: box, Master: master, Device: dev,
 		Collector: wg.NewCollector(dev, time.Second, time.Hour, log),
 		Firewall:  firewall.NewManager(noop, log),
 		Log:       log,

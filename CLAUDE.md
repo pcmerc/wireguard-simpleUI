@@ -24,7 +24,7 @@ wireguard-simpleUI is an all-in-one WireGuard server and web UI written in Go. T
 - `make build`: build the binary into `bin/`.
 - `make dev`: run locally with the mock WireGuard device and no firewall.
 - `make test`: run the tests with the race detector.
-- `make test-db`: run the store and web tests against PostgreSQL and MySQL.
+- `make test-db`: run the store, core and web tests against PostgreSQL and MySQL.
 - `make lint`: gofmt and go vet.
 - `make vuln`: govulncheck.
 

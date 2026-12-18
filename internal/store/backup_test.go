@@ -1,0 +1,343 @@
+package store_test
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	. "github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
+)
+
+// The backup lists must cover the schema exactly, and the columns parsed
+// from the migrations must be the ones the database has.
+func TestBackupSchemaMatchesDatabase(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	backup, wipe, columns := BackupSchema()
+
+	var all []string
+	for _, tbl := range storetest.Tables {
+		if tbl != "schema_migrations" {
+			all = append(all, tbl)
+		}
+	}
+	sorted := func(v []string) []string {
+		v = slices.Clone(v)
+		for i := range v {
+			v[i] = strings.ToLower(v[i])
+		}
+		slices.Sort(v)
+		return v
+	}
+	if !slices.Equal(sorted(wipe), sorted(all)) {
+		t.Fatalf("a restore must clear every table: %v", wipe)
+	}
+	var left []string
+	for _, tbl := range all {
+		if !slices.Contains(backup, tbl) {
+			left = append(left, tbl)
+		}
+	}
+	if !slices.Equal(sorted(left), []string{"account_tokens", "one_time_links", "sessions"}) {
+		t.Fatalf("tables left out of a backup: %v", left)
+	}
+	for _, tbl := range all {
+		got, err := s.DBColumns(ctx, tbl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(sorted(got), sorted(columns[tbl])) {
+			t.Errorf("%s: database has %v, migrations parse to %v", tbl, sorted(got), sorted(columns[tbl]))
+		}
+	}
+}
+
+// Every migration after the first release with backups needs a way to bring
+// older backups up to date.
+func TestDumpUpgrades(t *testing.T) {
+	have := DumpUpgradeVersions()
+	for v := int64(MinBackupSchema) + 1; v <= SchemaVersion(); v++ {
+		if !have[v] {
+			t.Errorf("migration %d has no dump upgrade", v)
+		}
+		delete(have, v)
+	}
+	if len(have) != 0 {
+		t.Errorf("dump upgrades for unknown versions: %v", have)
+	}
+}
+
+func seedBackup(t *testing.T, s *Store, tag string) {
+	t.Helper()
+	ctx := context.Background()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	u := &User{
+		Username: "alice" + tag, Email: "alice" + tag + "@example.com", DisplayName: "Älice \"A\" ✓\nline",
+		PasswordHash: "$argon2id$v=19$hash", Role: "admin", MustChangePassword: true, TOTPSecret: "sealed-totp",
+		TOTPEnabled: true, TOTPLastStep: 58_000_000, Language: "de", ClientQuota: -1, EmailVerified: true,
+	}
+	must(s.CreateUser(ctx, u))
+	g := &Group{Name: "staff" + tag, Description: "", ClientQuota: 3}
+	must(s.CreateGroup(ctx, g))
+	must(s.SetUserGroups(ctx, u.ID, []string{g.ID}))
+	must(s.LinkSSOIdentity(ctx, &SSOIdentity{Provider: "oidc", Subject: "sub-" + tag, UserID: u.ID, Email: u.Email, CreatedAt: 1}))
+	must(s.ReplaceRecoveryCodes(ctx, u.ID, []string{"hash-a" + tag, "hash-b" + tag}))
+	c := &Client{
+		Name: "laptop" + tag, Enabled: true, PublicKey: "pub" + tag, PrivateKey: "sealed-private", PresharedKey: "sealed-psk",
+		Addresses: []string{"10.8.0.2/32", "fd00::2/128"}, AllowedIPs: []string{"0.0.0.0/0"}, DNS: []string{"1.1.1.1"},
+		GroupID: g.ID, OwnerID: u.ID, MTU: 1420, Keepalive: 25,
+	}
+	must(s.CreateClient(ctx, c))
+	_, err := s.MarkNotified(ctx, "expiry", c.ID)
+	must(err)
+	must(s.AddAudit(ctx, &AuditEntry{ActorID: u.ID, Actor: u.Username, Action: "client.create", Target: c.Name, Details: "x", IP: "192.0.2.1"}))
+	must(s.SetSetting(ctx, "server"+tag, `{"endpoint":"vpn.example.com"}`))
+	now := time.Now().Unix()
+	must(s.CreateSession(ctx, &Session{IDHash: "session" + tag, UserID: u.ID, CreatedAt: now, LastSeen: now, ExpiresAt: now + 3600}))
+	must(s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: "otl" + tag, ClientID: c.ID, CreatedBy: u.ID, CreatedAt: now, ExpiresAt: now + 3600}))
+	must(s.CreateAccountToken(ctx, &AccountToken{TokenHash: "tok" + tag, UserID: u.ID, Purpose: TokenInvite, CreatedAt: now, ExpiresAt: now + 3600}))
+}
+
+// canonical renders a dump with rows in a fixed order, so two dumps of the
+// same data compare equal whatever order the database returns rows in.
+func canonical(t *testing.T, d *Dump) string {
+	t.Helper()
+	var b strings.Builder
+	tables := make([]string, 0, len(d.Tables))
+	for tbl := range d.Tables {
+		tables = append(tables, tbl)
+	}
+	slices.Sort(tables)
+	for _, tbl := range tables {
+		rows := make([]string, 0, len(d.Tables[tbl]))
+		for _, r := range d.Tables[tbl] {
+			j, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows = append(rows, string(j))
+		}
+		slices.Sort(rows)
+		b.WriteString(tbl + "\n" + strings.Join(rows, "\n") + "\n")
+	}
+	return b.String()
+}
+
+// reload sends a dump through JSON the way a backup file does.
+func reload(t *testing.T, raw []byte) *Dump {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var d Dump
+	if err := dec.Decode(&d); err != nil {
+		t.Fatal(err)
+	}
+	return &d
+}
+
+func exportJSON(t *testing.T, s *Store) ([]byte, *Dump) {
+	t.Helper()
+	d, err := s.Export(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw, d
+}
+
+func TestExportImportRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	seedBackup(t, s, "1")
+	raw, before := exportJSON(t, s)
+	if before.SchemaVersion != SchemaVersion() {
+		t.Fatalf("schema version %d", before.SchemaVersion)
+	}
+	for _, tbl := range []string{"app_users", "app_groups", "group_members", "sso_identities", "clients", "notifications_sent", "audit_log", "app_settings"} {
+		if len(before.Tables[tbl]) == 0 {
+			t.Errorf("%s was not exported", tbl)
+		}
+	}
+	for _, tbl := range []string{"sessions", "one_time_links", "account_tokens"} {
+		if _, ok := before.Tables[tbl]; ok {
+			t.Errorf("%s must not be exported", tbl)
+		}
+	}
+	if len(before.Tables["recovery_codes"]) != 2 {
+		t.Errorf("recovery codes: %v", before.Tables["recovery_codes"])
+	}
+
+	// Change everything, then restore.
+	seedBackup(t, s, "2")
+	users, err := s.ListUsers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range users {
+		if u.Username == "alice1" {
+			if err := s.DeleteUser(ctx, u.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := s.Import(ctx, reload(t, raw)); err != nil {
+		t.Fatal(err)
+	}
+	_, after := exportJSON(t, s)
+	if got, want := canonical(t, after), canonical(t, reload(t, raw)); got != want {
+		t.Fatalf("restored data differs:\n%s\nwant:\n%s", got, want)
+	}
+	for _, tbl := range []string{"sessions", "one_time_links", "account_tokens"} {
+		if n, err := s.CountRows(ctx, tbl); err != nil || n != 0 {
+			t.Errorf("%s after restore: %d rows, %v", tbl, n, err)
+		}
+	}
+	u, err := s.GetUserByUsername(ctx, "alice1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.DisplayName != "Älice \"A\" ✓\nline" || !u.TOTPEnabled || u.TOTPLastStep != 58_000_000 || u.ClientQuota != -1 || !u.EmailVerified {
+		t.Fatalf("restored user: %+v", u)
+	}
+	if _, err := s.GetUserByUsername(ctx, "alice2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("data added after the backup survived the restore: %v", err)
+	}
+}
+
+// Values at the edges of their types survive a backup.
+func TestImportLimits(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	seedBackup(t, s, "1")
+	raw, _ := exportJSON(t, s)
+	d := reload(t, raw)
+	d.Tables["audit_log"][0]["at"] = json.Number("9223372036854775807")
+	d.Tables["app_users"][0]["locked_until"] = json.Number("-9223372036854775808")
+	// 60,000 bytes: MySQL's TEXT holds 65,535.
+	d.Tables["app_settings"][0]["val"] = strings.Repeat("ü", 30_000)
+	if err := s.Import(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	entries, _, err := s.ListAudit(ctx, "", 10, 0)
+	if err != nil || len(entries) != 1 || entries[0].At != 9223372036854775807 {
+		t.Fatalf("audit: %v %v", entries, err)
+	}
+}
+
+func TestImportRejects(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	seedBackup(t, s, "1")
+	raw, _ := exportJSON(t, s)
+	want := canonical(t, reload(t, raw))
+	user := func(d *Dump) map[string]any { return d.Tables["app_users"][0] }
+
+	cases := []struct {
+		name   string
+		mutate func(d *Dump) *Dump
+		is     error
+	}{
+		{"nil", func(*Dump) *Dump { return nil }, nil},
+		{"no tables", func(d *Dump) *Dump { d.Tables = nil; return d }, nil},
+		{"newer schema", func(d *Dump) *Dump { d.SchemaVersion = SchemaVersion() + 1; return d }, ErrBackupSchema},
+		{"no schema", func(d *Dump) *Dump { d.SchemaVersion = 0; return d }, nil},
+		{"schema before backups", func(d *Dump) *Dump { d.SchemaVersion = MinBackupSchema - 1; return d }, nil},
+		{"sessions table", func(d *Dump) *Dump {
+			d.Tables["sessions"] = []map[string]any{{"id_hash": "x"}}
+			return d
+		}, nil},
+		{"schema_migrations table", func(d *Dump) *Dump { d.Tables["schema_migrations"] = nil; return d }, nil},
+		{"injected table name", func(d *Dump) *Dump { d.Tables["app_users; DROP TABLE clients"] = nil; return d }, nil},
+		{"unknown column", func(d *Dump) *Dump { user(d)["is_admin"] = true; return d }, nil},
+		{"injected column name", func(d *Dump) *Dump { user(d)["role) VALUES ('admin'); --"] = "x"; return d }, nil},
+		{"missing column", func(d *Dump) *Dump { delete(user(d), "email_verified"); return d }, nil},
+		{"string for bool", func(d *Dump) *Dump { user(d)["disabled"] = "false"; return d }, nil},
+		{"number for bool", func(d *Dump) *Dump { user(d)["disabled"] = json.Number("0"); return d }, nil},
+		{"string for int", func(d *Dump) *Dump { user(d)["client_quota"] = "1"; return d }, nil},
+		{"fraction for int", func(d *Dump) *Dump { user(d)["client_quota"] = json.Number("1.5"); return d }, nil},
+		{"overflowing int", func(d *Dump) *Dump { user(d)["client_quota"] = json.Number("9223372036854775808"); return d }, nil},
+		{"float for int", func(d *Dump) *Dump { user(d)["client_quota"] = float64(1); return d }, nil},
+		{"number for string", func(d *Dump) *Dump { user(d)["username"] = json.Number("1"); return d }, nil},
+		{"null", func(d *Dump) *Dump { user(d)["username"] = nil; return d }, nil},
+		{"null row", func(d *Dump) *Dump {
+			d.Tables["clients"] = append(d.Tables["clients"], nil)
+			return d
+		}, nil},
+		// The duplicate fails only at INSERT time, after every table was
+		// cleared: the transaction must roll all of it back.
+		{"duplicate key", func(d *Dump) *Dump {
+			d.Tables["app_users"] = append(d.Tables["app_users"], user(d))
+			return d
+		}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := s.Import(ctx, tc.mutate(reload(t, raw)))
+			if err == nil {
+				t.Fatal("accepted")
+			}
+			if tc.is != nil && !errors.Is(err, tc.is) {
+				t.Fatalf("got %v, want %v", err, tc.is)
+			}
+			_, now := exportJSON(t, s)
+			if got := canonical(t, now); got != want {
+				t.Fatalf("a rejected backup changed the database:\n%s", got)
+			}
+			if n, err := s.CountRows(ctx, "sessions"); err != nil || n != 1 {
+				t.Fatalf("a rejected backup removed sessions: %d %v", n, err)
+			}
+		})
+	}
+}
+
+// OpenExisting neither creates nor upgrades a database.
+func TestOpenExisting(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	if _, err := OpenExisting(ctx, "sqlite", "", dir); !errors.Is(err, ErrNoDatabase) {
+		t.Fatalf("empty dir: %v", err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("created %v", entries)
+	}
+	s, err := Open(ctx, "sqlite", "", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s, err = OpenExisting(ctx, "sqlite", "", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	// A database of another schema version is refused.
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "wireguard-simpleui.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE version = ?`, SchemaVersion()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenExisting(ctx, "sqlite", "", dir); err == nil || !strings.Contains(err.Error(), "schema is version") {
+		t.Fatalf("older schema: %v", err)
+	}
+}

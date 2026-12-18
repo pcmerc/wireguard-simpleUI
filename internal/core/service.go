@@ -42,6 +42,12 @@ type Service struct {
 	Mailer *mail.Mailer
 	// I18n translates emails.
 	I18n *i18n.Bundle
+	// Master is the master secret key, which backups hold.
+	Master []byte
+	// Version is the version of this program.
+	Version string
+
+	backups backupState
 
 	caOnce sync.Once
 	caPool *x509.CertPool
@@ -347,10 +353,13 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	expiry := time.NewTicker(30 * time.Second)
 	purge := time.NewTicker(time.Hour)
 	resync := time.NewTicker(5 * time.Minute)
+	backups := time.NewTicker(5 * time.Minute)
 	defer expiry.Stop()
 	defer purge.Stop()
 	defer resync.Stop()
+	defer backups.Stop()
 	svc.purge(ctx)
+	svc.scheduledBackup(ctx, time.Now())
 	for {
 		select {
 		case <-ctx.Done():
@@ -359,6 +368,8 @@ func (svc *Service) RunBackground(ctx context.Context) {
 			svc.expire(ctx)
 		case <-purge.C:
 			svc.purge(ctx)
+		case <-backups.C:
+			svc.scheduledBackup(ctx, time.Now())
 		case <-resync.C:
 			// Periodically re-assert state in case something else changed
 			// the interface or firewall.

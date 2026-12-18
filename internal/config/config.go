@@ -9,10 +9,12 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
@@ -37,6 +39,7 @@ type Config struct {
 	Auth           AuthConfig      `yaml:"auth"`
 	Metrics        MetricsConfig   `yaml:"metrics"`
 	SMTP           SMTPConfig      `yaml:"smtp"`
+	Backup         BackupConfig    `yaml:"backup"`
 	Bootstrap      BootstrapConfig `yaml:"bootstrap"`
 
 	trustedPrefixes []netip.Prefix
@@ -165,6 +168,27 @@ type SMTPConfig struct {
 	CAFile string `yaml:"ca_file"`
 }
 
+// BackupConfig controls scheduled backups. They are off until a passphrase
+// is set.
+type BackupConfig struct {
+	// Passphrase encrypts the backups. PassphraseFile is read up to its
+	// first line break.
+	Passphrase     string `yaml:"passphrase"`
+	PassphraseFile string `yaml:"passphrase_file"`
+	// Dir holds the backups; default <data_dir>/backups.
+	Dir string `yaml:"dir"`
+	// Keep is the number of backups kept; default 7.
+	Keep int `yaml:"keep"`
+	// Interval between backups; default 24h, at least 1h.
+	Interval time.Duration `yaml:"interval"`
+}
+
+// Passphrase length limits, in characters (see internal/backup).
+const (
+	MinBackupPassphrase = 12
+	MaxBackupPassphrase = 1024
+)
+
 type BootstrapConfig struct {
 	AdminUsername     string `yaml:"admin_username"`
 	AdminPassword     string `yaml:"admin_password"`
@@ -198,6 +222,7 @@ func Default() *Config {
 			LoginRateLimit:   10,
 			LockoutThreshold: 5,
 		},
+		Backup:    BackupConfig{Keep: 7, Interval: 24 * time.Hour},
 		Bootstrap: BootstrapConfig{AdminUsername: "admin"},
 	}
 }
@@ -311,6 +336,11 @@ func (c *Config) applyEnv() error {
 	str("WGSUI_SMTP_FROM_NAME", &c.SMTP.FromName)
 	str("WGSUI_SMTP_SECURITY", &c.SMTP.Security)
 	str("WGSUI_SMTP_CA_FILE", &c.SMTP.CAFile)
+	str("WGSUI_BACKUP_PASSPHRASE", &c.Backup.Passphrase)
+	str("WGSUI_BACKUP_PASSPHRASE_FILE", &c.Backup.PassphraseFile)
+	str("WGSUI_BACKUP_DIR", &c.Backup.Dir)
+	integer("WGSUI_BACKUP_KEEP", &c.Backup.Keep)
+	dur("WGSUI_BACKUP_INTERVAL", &c.Backup.Interval)
 	str("WGSUI_ADMIN_USERNAME", &c.Bootstrap.AdminUsername)
 	str("WGSUI_ADMIN_PASSWORD", &c.Bootstrap.AdminPassword)
 	str("WGSUI_ADMIN_PASSWORD_FILE", &c.Bootstrap.AdminPasswordFile)
@@ -355,6 +385,14 @@ func (c *Config) resolveFiles() error {
 	if err := read(c.SMTP.PasswordFile, &c.SMTP.Password); err != nil {
 		return err
 	}
+	if c.Backup.PassphraseFile != "" {
+		// Spaces may be part of a passphrase: drop only the line break.
+		p, err := ReadFirstLine(c.Backup.PassphraseFile)
+		if err != nil {
+			return fmt.Errorf("config: %w", err)
+		}
+		c.Backup.Passphrase = p
+	}
 	for i := range c.Auth.Providers {
 		if err := read(c.Auth.Providers[i].ClientSecretFile, &c.Auth.Providers[i].ClientSecret); err != nil {
 			return err
@@ -367,6 +405,27 @@ var (
 	ifaceRe    = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,15}$`)
 	providerRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 )
+
+// ReadFirstLine reads a file up to its first line break (LF or CRLF).
+func ReadFirstLine(path string) (string, error) {
+	var r io.Reader
+	if path == "-" {
+		r = os.Stdin
+	} else {
+		f, err := os.Open(path)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		r = f
+	}
+	b, err := io.ReadAll(io.LimitReader(r, 64<<10))
+	if err != nil {
+		return "", err
+	}
+	line, _, _ := strings.Cut(string(b), "\n")
+	return strings.TrimSuffix(line, "\r"), nil
+}
 
 // ValidInterfaceName reports whether s is a safe Linux interface name.
 func ValidInterfaceName(s string) bool { return ifaceRe.MatchString(s) && s != "." && s != ".." }
@@ -515,6 +574,20 @@ func (c *Config) Validate() error {
 	}
 	if strings.ContainsAny(c.SMTP.Host+c.SMTP.From+c.SMTP.FromName+c.SMTP.Username+c.SMTP.Password, "\r\n") {
 		add("smtp settings must not contain line breaks")
+	}
+	if p := c.Backup.Passphrase; p != "" {
+		if n := utf8.RuneCountInString(p); !utf8.ValidString(p) || n < MinBackupPassphrase || n > MaxBackupPassphrase {
+			add("backup.passphrase must be %d to %d characters", MinBackupPassphrase, MaxBackupPassphrase)
+		}
+	}
+	if c.Backup.Dir == "" {
+		c.Backup.Dir = filepath.Join(c.DataDir, "backups")
+	}
+	if c.Backup.Keep < 1 || c.Backup.Keep > 1000 {
+		add("backup.keep must be between 1 and 1000")
+	}
+	if c.Backup.Interval < time.Hour {
+		add("backup.interval must be at least 1h")
 	}
 	c.trustedPrefixes = nil
 	for _, s := range c.TrustedProxies {

@@ -1,0 +1,357 @@
+// Package backup reads and writes encrypted backup files.
+//
+// A backup holds the database (see store.Dump) and the master secret key, so
+// it restores on a new server. The file is a fixed header followed by the
+// AES-256-GCM encryption of the gzip-compressed JSON contents. The key is
+// derived from a passphrase with Argon2id; its parameters, the salt and the
+// nonce are in the header, which is authenticated as additional data.
+//
+//	magic     8 bytes  "WGSUIBK1"
+//	time      4 bytes  Argon2id passes, big endian
+//	memory    4 bytes  Argon2id memory in KiB, big endian
+//	threads   1 byte   Argon2id parallelism
+//	salt     16 bytes
+//	nonce    12 bytes
+//	sealed   the rest: ciphertext and 16-byte GCM tag
+package backup
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/crypto/argon2"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+)
+
+const (
+	magic     = "WGSUIBK1"
+	saltSize  = 16
+	nonceSize = 12
+	headerLen = len(magic) + 4 + 4 + 1 + saltSize + nonceSize
+
+	// Format is the version of the JSON contents.
+	Format = 1
+	// Ext is the file name extension of backups.
+	Ext = ".wgsbk"
+
+	// MinPassphrase and MaxPassphrase bound the passphrase, in characters.
+	MinPassphrase = 12
+	MaxPassphrase = 1024
+
+	// Argon2id parameters for new backups: OWASP's first choice uses less
+	// memory; a backup is made rarely, so it can afford more.
+	argonTime    = 3
+	argonMemory  = 64 * 1024 // KiB
+	argonThreads = 4
+
+	// Limits for reading, so a crafted file cannot make a restore use
+	// unbounded memory or time.
+	maxArgonTime    = 10
+	maxArgonMemory  = 1024 * 1024 // KiB = 1 GiB
+	maxArgonThreads = 64
+	// MaxFileSize is the largest backup file accepted.
+	MaxFileSize = 512 << 20
+)
+
+// Variables so tests can use smaller values.
+var (
+	newParams  = params{argonTime, argonMemory, argonThreads}
+	fileLimit  = int64(MaxFileSize)
+	plainLimit = int64(1 << 30)
+)
+
+var (
+	// ErrNotBackup is returned for a file that is not a backup.
+	ErrNotBackup = errors.New("backup: not a wireguard-simpleUI backup file")
+	// ErrDecrypt is returned for a wrong passphrase or a damaged file; the
+	// two cannot be told apart.
+	ErrDecrypt = errors.New("backup: wrong passphrase, or the file is damaged")
+	// ErrTooLarge is returned for a file over MaxFileSize.
+	ErrTooLarge = errors.New("backup: the file is too large")
+	// ErrNewer is returned for a backup made by a newer version.
+	ErrNewer = errors.New("backup: the file was made by a newer version; upgrade before restoring it")
+	// ErrPassphrase is returned for a passphrase outside the length limits.
+	ErrPassphrase = fmt.Errorf("backup: the passphrase must be %d to %d characters", MinPassphrase, MaxPassphrase)
+)
+
+// Contents is what a backup holds.
+type Contents struct {
+	Format     int       `json:"format"`
+	CreatedAt  time.Time `json:"created_at"`
+	AppVersion string    `json:"app_version"`
+	// MasterKey is the secret key that seals the secrets in the database.
+	MasterKey []byte `json:"master_key"`
+	store.Dump
+}
+
+// New makes the contents of a backup of st.
+func New(ctx context.Context, st *store.Store, masterKey []byte, appVersion string) (*Contents, error) {
+	d, err := st.Export(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &Contents{Format: Format, CreatedAt: time.Now().UTC(), AppVersion: appVersion, MasterKey: masterKey, Dump: *d}, nil
+}
+
+// CheckPassphrase reports whether p is acceptable for a new backup.
+func CheckPassphrase(p string) error {
+	n := utf8.RuneCountInString(p)
+	if !utf8.ValidString(p) || n < MinPassphrase || n > MaxPassphrase {
+		return ErrPassphrase
+	}
+	return nil
+}
+
+type params struct {
+	time, memory uint32
+	threads      uint8
+}
+
+func deriveKey(pass string, salt []byte, p params) []byte {
+	return argon2.IDKey([]byte(pass), salt, p.time, p.memory, p.threads, 32)
+}
+
+func header(p params, salt, nonce []byte) []byte {
+	h := make([]byte, 0, headerLen)
+	h = append(h, magic...)
+	h = binary.BigEndian.AppendUint32(h, p.time)
+	h = binary.BigEndian.AppendUint32(h, p.memory)
+	h = append(h, p.threads)
+	h = append(h, salt...)
+	return append(h, nonce...)
+}
+
+// Encrypt writes c to w, encrypted with the passphrase.
+func Encrypt(w io.Writer, c *Contents, passphrase string) error {
+	if err := CheckPassphrase(passphrase); err != nil {
+		return err
+	}
+	if c == nil || len(c.MasterKey) < 32 || c.Tables == nil {
+		return errors.New("backup: incomplete contents")
+	}
+	var plain bytes.Buffer
+	zw := gzip.NewWriter(&plain)
+	if err := json.NewEncoder(zw).Encode(c); err != nil {
+		return err
+	}
+	if err := zw.Close(); err != nil {
+		return err
+	}
+	return seal(w, plain.Bytes(), passphrase)
+}
+
+// seal encrypts compressed contents and writes the file.
+func seal(w io.Writer, plain []byte, passphrase string) error {
+	p := newParams
+	salt, nonce := make([]byte, saltSize), make([]byte, nonceSize)
+	if _, err := rand.Read(salt); err != nil {
+		return err
+	}
+	if _, err := rand.Read(nonce); err != nil {
+		return err
+	}
+	gcm, err := newGCM(deriveKey(passphrase, salt, p))
+	if err != nil {
+		return err
+	}
+	h := header(p, salt, nonce)
+	sealed := gcm.Seal(nil, nonce, plain, h)
+	if _, err := w.Write(h); err != nil {
+		return err
+	}
+	_, err = w.Write(sealed)
+	return err
+}
+
+func newGCM(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+// Decrypt reads a backup from r and checks it. Database rows are checked
+// against the schema later, by store.Import.
+func Decrypt(r io.Reader, passphrase string) (*Contents, error) {
+	data, err := io.ReadAll(io.LimitReader(r, fileLimit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > fileLimit {
+		return nil, ErrTooLarge
+	}
+	if len(data) < headerLen || string(data[:len(magic)]) != magic {
+		return nil, ErrNotBackup
+	}
+	h := data[:headerLen]
+	rest := h[len(magic):]
+	p := params{
+		time:    binary.BigEndian.Uint32(rest[0:4]),
+		memory:  binary.BigEndian.Uint32(rest[4:8]),
+		threads: rest[8],
+	}
+	if p.time < 1 || p.time > maxArgonTime || p.memory < 8*uint32(p.threads) || p.memory > maxArgonMemory ||
+		p.threads < 1 || p.threads > maxArgonThreads {
+		return nil, ErrNotBackup
+	}
+	salt := rest[9 : 9+saltSize]
+	nonce := rest[9+saltSize:]
+	gcm, err := newGCM(deriveKey(passphrase, salt, p))
+	if err != nil {
+		return nil, err
+	}
+	plain, err := gcm.Open(nil, nonce, data[headerLen:], h)
+	if err != nil {
+		return nil, ErrDecrypt
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(plain))
+	if err != nil {
+		return nil, ErrDecrypt
+	}
+	raw, err := io.ReadAll(io.LimitReader(zr, plainLimit+1))
+	if err != nil {
+		return nil, ErrDecrypt
+	}
+	if int64(len(raw)) > plainLimit {
+		return nil, errors.New("backup: the contents are too large")
+	}
+	// Check the format first, so a file from a newer version says so rather
+	// than failing on a field this version does not know.
+	var probe struct {
+		Format int `json:"format"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return nil, fmt.Errorf("backup: invalid contents: %w", err)
+	}
+	if probe.Format > Format {
+		return nil, ErrNewer
+	}
+	if probe.Format != Format {
+		return nil, fmt.Errorf("backup: unsupported format %d", probe.Format)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // store.Import needs exact integers
+	dec.DisallowUnknownFields()
+	var c Contents
+	if err := dec.Decode(&c); err != nil {
+		return nil, fmt.Errorf("backup: invalid contents: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("backup: unexpected data after the contents")
+	}
+	if len(c.MasterKey) < 32 || len(c.MasterKey) > 1024 {
+		return nil, errors.New("backup: the secret key in the file is invalid")
+	}
+	if c.Tables == nil {
+		return nil, errors.New("backup: the file holds no data")
+	}
+	return &c, nil
+}
+
+// fileRe matches the names of scheduled and downloaded backups.
+var fileRe = regexp.MustCompile(`^wireguard-simpleui-backup-\d{8}-\d{6}\.wgsbk$`)
+
+// FileName returns the name for a backup made at t.
+func FileName(t time.Time) string {
+	return "wireguard-simpleui-backup-" + t.UTC().Format("20060102-150405") + Ext
+}
+
+// FileTime returns the time in the name of a backup made by FileName.
+func FileTime(name string) (time.Time, bool) {
+	if !fileRe.MatchString(name) {
+		return time.Time{}, false
+	}
+	ts := strings.TrimSuffix(strings.TrimPrefix(name, "wireguard-simpleui-backup-"), Ext)
+	t, err := time.Parse("20060102-150405", ts)
+	return t, err == nil
+}
+
+// WriteFile writes an encrypted backup to path, which must not exist yet.
+// The file is readable by its owner only; it is removed again if writing
+// fails.
+func WriteFile(path string, c *Contents, passphrase string) (err error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			f.Close()
+			os.Remove(path)
+		}
+	}()
+	if err := Encrypt(f, c, passphrase); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// ReadFile decrypts the backup at path.
+func ReadFile(path, passphrase string) (*Contents, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return Decrypt(f, passphrase)
+}
+
+// List returns the backups in dir named by FileName, newest first.
+func List(dir string) ([]os.FileInfo, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []os.FileInfo
+	for _, e := range entries {
+		if !e.Type().IsRegular() || !fileRe.MatchString(e.Name()) {
+			continue
+		}
+		if fi, err := e.Info(); err == nil {
+			out = append(out, fi)
+		}
+	}
+	// The name holds the time, so it sorts by age.
+	slices.SortFunc(out, func(a, b os.FileInfo) int { return strings.Compare(b.Name(), a.Name()) })
+	return out, nil
+}
+
+// Prune removes all but the newest keep backups in dir. Only files named
+// like backups are touched.
+func Prune(dir string, keep int) (removed []string, err error) {
+	files, err := List(dir)
+	if err != nil {
+		return nil, err
+	}
+	for i, fi := range files {
+		if i < keep {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, fi.Name())); err != nil {
+			return removed, err
+		}
+		removed = append(removed, fi.Name())
+	}
+	return removed, nil
+}

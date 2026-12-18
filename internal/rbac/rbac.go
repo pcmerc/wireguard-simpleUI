@@ -62,11 +62,13 @@ const (
 	GroupsManage   Permission = "groups:manage"
 	SettingsManage Permission = "settings:manage"
 	AuditView      Permission = "audit:view"
+	// BackupDownload covers backups, which hold every secret of the server.
+	BackupDownload Permission = "backup:download"
 )
 
 var matrix = map[string][]Permission{
 	RoleAdmin: {ClientsView, ClientsCreate, ClientsEdit, ClientsDelete, ClientsSecrets, ClientsState,
-		ClientsNetwork, ClientsImport, UsersManage, GroupsManage, SettingsManage, AuditView},
+		ClientsNetwork, ClientsImport, UsersManage, GroupsManage, SettingsManage, AuditView, BackupDownload},
 	RoleOperator: {ClientsView, ClientsCreate, ClientsEdit, ClientsDelete, ClientsSecrets, ClientsState, ClientsNetwork},
 	RoleViewer:   {ClientsView},
 	RoleUser:     {ClientsView, ClientsCreate, ClientsEdit, ClientsDelete, ClientsSecrets},

@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-18
+
+Encrypted backup and restore. No database changes; the new backup settings are optional, and scheduled backups stay off until a passphrase is set.
+
+### Added
+- **Backup and restore**: a backup is one file holding the whole database and the secret key, so it restores on a new server, also one with another database (SQLite, MySQL or PostgreSQL). It is gzip-compressed JSON encrypted with AES-256-GCM under a key derived from a passphrase (12 to 1024 characters) with Argon2id; the header is authenticated and every size and parameter is bounded before a file is read. Sessions, one-time links and invitation or reset tokens are never included.
+- **Scheduled backups**: with `WGSUI_BACKUP_PASSPHRASE(_FILE)` set, the service writes a backup every day to `backups/` in the data directory (mode 0700, files 0600) and keeps the newest 7. `WGSUI_BACKUP_DIR`, `WGSUI_BACKUP_KEEP` and `WGSUI_BACKUP_INTERVAL` change that. Failures are logged and audited, and retried hourly.
+- **Backup page** for administrators: download a backup with a passphrase typed twice and their password or authentication code (a recent sign-in for SSO-only accounts), at most 5 an hour; and see the scheduled backups and their last error. New permission `backup:download`, held only by administrators.
+- **`wireguard-simpleui backup FILE`** writes a backup while the service runs, without creating or upgrading the database, and refuses a key that does not decrypt the data.
+- **`wireguard-simpleui restore FILE`** replaces all data in one transaction and installs the backup's key. It refuses while the service runs, asks for confirmation, saves the current data and key first, and never overwrites a key set with `WGSUI_SECRET_KEY(_FILE)` (`-key-out` writes the backup's key elsewhere instead). Everyone has to sign in again afterwards.
+
+### Changed
+- The service locks its data directory while it runs; a second instance on the same directory refuses to start.
+- CI runs the core tests against MySQL and PostgreSQL too.
+
 ## [0.5.1] - 2026-12-15
 
 A layout fix for the audit log. No configuration or database changes.

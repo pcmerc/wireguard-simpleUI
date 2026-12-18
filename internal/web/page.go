@@ -92,6 +92,9 @@ func (p *Page) Can(perm string) bool {
 	return p.rc.subject.Can(rbac.Permission(perm))
 }
 
+// Distributed reports whether this server manages worker locations.
+func (p *Page) Distributed() bool { return p.s.svc.Distributed() }
+
 // Role returns the user's role.
 func (p *Page) Role() string { return p.rc.subject.Role }
 

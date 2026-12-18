@@ -355,40 +355,90 @@ func (s *Server) handleOTLPage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	configs, err := s.svc.ClientConfigs(r.Context(), c)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	if len(configs) == 0 {
+		s.errorPage(w, r, http.StatusNotFound, "otl.no_location")
+		return
+	}
 	// Viewing the page does not consume the link (link previews would
 	// otherwise burn it); only the POST actions do.
 	s.render(w, r, http.StatusOK, "otl", &Page{Title: "otl.title", Data: map[string]any{
 		"Name": c.Name, "Managed": c.Managed(), "Expires": l.ExpiresAt, "Token": r.PathValue("token"),
+		"Locations": otlLocations(configs),
 	}})
 }
 
-func (s *Server) consumeOTL(w http.ResponseWriter, r *http.Request) (*store.Client, string, bool) {
+// otlQR is one QR code on the one-time link page; Named when the client
+// has several locations.
+type otlQR struct {
+	Named bool
+	Name  string // "" for an unnamed main server
+	Image template.URL
+}
+
+// otlLocations names the locations of configs ("" for an unnamed main
+// server), or none for one location.
+func otlLocations(configs []core.LocationConfig) []string {
+	if len(configs) < 2 {
+		return nil
+	}
+	var out []string
+	for _, lc := range configs {
+		out = append(out, lc.Location.Name)
+	}
+	return out
+}
+
+// consumeOTL uses up the link and returns the client's configs at all its
+// locations. A client without any keeps its link.
+func (s *Server) consumeOTL(w http.ResponseWriter, r *http.Request) (*store.Client, []core.LocationConfig, bool) {
 	l, c, ok := s.loadOTL(w, r)
 	if !ok {
-		return nil, "", false
+		return nil, nil, false
+	}
+	configs, err := s.svc.ClientConfigs(r.Context(), c)
+	if err != nil {
+		s.serverError(w, r, err)
+		return nil, nil, false
+	}
+	if len(configs) == 0 {
+		s.errorPage(w, r, http.StatusNotFound, "otl.no_location")
+		return nil, nil, false
 	}
 	used, err := s.svc.Store.ConsumeOneTimeLink(r.Context(), l.TokenHash, time.Now().Unix())
 	if err != nil || !used {
 		s.errorPage(w, r, http.StatusGone, "otl.invalid")
-		return nil, "", false
+		return nil, nil, false
 	}
-	text, err := s.svc.ClientConfig(r.Context(), c)
-	if err != nil {
-		s.serverError(w, r, err)
-		return nil, "", false
+	details := "one-time link consumed"
+	if len(configs) > 1 {
+		details += fmt.Sprintf("; locations=%d", len(configs))
 	}
-	s.svc.Audit(r.Context(), nil, getRC(r).ip, "otl.used", c.Name, "one-time link consumed")
-	return c, text, true
+	s.svc.Audit(r.Context(), nil, getRC(r).ip, "otl.used", c.Name, details)
+	return c, configs, true
 }
 
 func (s *Server) handleOTLDownload(w http.ResponseWriter, r *http.Request) {
-	c, text, ok := s.consumeOTL(w, r)
+	c, configs, ok := s.consumeOTL(w, r)
 	if !ok {
 		return
 	}
+	if len(configs) > 1 {
+		zipped, err := zipConfigs(configs)
+		if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		writeZip(w, c, zipped)
+		return
+	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, core.ConfigFilename(c)))
-	_, _ = w.Write([]byte(text))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, configs[0].Filename))
+	_, _ = w.Write([]byte(configs[0].Text))
 }
 
 func (s *Server) handleOTLQR(w http.ResponseWriter, r *http.Request) {
@@ -400,17 +450,24 @@ func (s *Server) handleOTLQR(w http.ResponseWriter, r *http.Request) {
 		s.errorPage(w, r, http.StatusBadRequest, "client.qr_unavailable")
 		return
 	}
-	c, text, ok := s.consumeOTL(w, r)
+	c, configs, ok := s.consumeOTL(w, r)
 	if !ok {
 		return
 	}
-	png, err := qrcode.Encode(text, qrcode.Medium, 512)
-	if err != nil {
-		s.serverError(w, r, err)
-		return
+	var codes []otlQR
+	for _, lc := range configs {
+		png, err := qrcode.Encode(lc.Text, qrcode.Medium, 512)
+		if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		codes = append(codes, otlQR{
+			Named: len(configs) > 1, Name: lc.Location.Name,
+			Image: template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(png)),
+		})
 	}
 	s.render(w, r, http.StatusOK, "otl", &Page{Title: "otl.title", Data: map[string]any{
-		"Name": c.Name, "QR": template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(png)), "Used": true,
+		"Name": c.Name, "QRs": codes, "Used": true,
 	}})
 }
 

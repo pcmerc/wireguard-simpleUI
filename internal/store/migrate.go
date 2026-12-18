@@ -150,6 +150,43 @@ var migrations = [][]string{
 		`UPDATE app_users SET email_verified = TRUE WHERE last_login_at = 0 AND email <> ''`,
 		`CREATE INDEX idx_users_email ON app_users (email)`,
 	},
+	// 4: locations of a distributed setup. The main server is the location
+	// "main"; every existing group, and the clients without a group
+	// (group_id ''), may use it.
+	{
+		`CREATE TABLE locations (
+			id VARCHAR(64) NOT NULL PRIMARY KEY,
+			name VARCHAR(128) NOT NULL UNIQUE,
+			enabled BOOLEAN NOT NULL,
+			settings TEXT NOT NULL,
+			public_key VARCHAR(64) NOT NULL,
+			tls_pin VARCHAR(64) NOT NULL,
+			join_hash VARCHAR(64) NOT NULL,
+			join_expires BIGINT NOT NULL,
+			implementation VARCHAR(32) NOT NULL,
+			app_version VARCHAR(64) NOT NULL,
+			joined_at BIGINT NOT NULL,
+			last_seen BIGINT NOT NULL,
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX idx_locations_pin ON locations (tls_pin)`,
+		`CREATE INDEX idx_locations_join ON locations (join_hash)`,
+		`CREATE TABLE group_locations (
+			group_id VARCHAR(64) NOT NULL,
+			location_id VARCHAR(64) NOT NULL,
+			PRIMARY KEY (group_id, location_id)
+		)`,
+		`CREATE INDEX idx_group_locations_location ON group_locations (location_id)`,
+		`CREATE TABLE client_locations (
+			client_id VARCHAR(64) NOT NULL,
+			location_id VARCHAR(64) NOT NULL,
+			PRIMARY KEY (client_id, location_id)
+		)`,
+		`CREATE INDEX idx_client_locations_location ON client_locations (location_id)`,
+		`INSERT INTO group_locations (group_id, location_id) SELECT id, 'main' FROM app_groups`,
+		`INSERT INTO group_locations (group_id, location_id) VALUES ('', 'main')`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

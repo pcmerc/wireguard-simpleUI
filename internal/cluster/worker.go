@@ -1,0 +1,593 @@
+package cluster
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
+)
+
+// StateFile holds a worker's identity and last snapshot in its data
+// directory, sealed with the worker's own secret key.
+const StateFile = "worker.state"
+
+const aadState = "worker:state"
+
+// Worker runs a worker server: it joins its location once, then keeps
+// applying the snapshots the main server sends and reports back.
+type Worker struct {
+	DataDir        string
+	Box            *secure.Box
+	Device         wg.Device
+	Applier        *core.Applier
+	Implementation string
+	Version        string
+	// JoinToken joins the worker; a token it has not used before replaces
+	// its current location.
+	JoinToken string
+	// Main replaces the main server's address from the token.
+	Main          string
+	StatsInterval time.Duration
+	Log           *slog.Logger
+
+	// Test hooks.
+	now   func() time.Time
+	retry time.Duration
+	tick  time.Duration
+
+	mu          sync.Mutex
+	st          *workerState
+	client      *http.Client
+	lastKey     string // what was applied last
+	serving     bool   // whether that served clients
+	applied     string // hash of the snapshot applied, when it serves it
+	applyErr    error
+	savedAt     int64 // LastContact as last saved
+	failingFrom time.Time
+	lastLog     time.Time
+	// kick asks for a status report now, after a change was applied.
+	kick chan struct{}
+}
+
+type workerState struct {
+	Location    string         `json:"location"`
+	Name        string         `json:"name"`
+	Main        string         `json:"main"`
+	MainCert    []byte         `json:"main_cert"`
+	TLSKey      []byte         `json:"tls_key"` // Ed25519 seed
+	TLSCert     []byte         `json:"tls_cert"`
+	WGKey       string         `json:"wg_key"`
+	Token       string         `json:"token"` // SHA-256 of the join token used
+	LastContact int64          `json:"last_contact"`
+	Snapshot    *core.Snapshot `json:"snapshot,omitempty"`
+	Hash        string         `json:"hash,omitempty"`
+	Revoked     bool           `json:"revoked,omitempty"`
+}
+
+func (w *Worker) clock() time.Time {
+	if w.now != nil {
+		return w.now()
+	}
+	return time.Now()
+}
+
+func tokenHash(t string) string {
+	h := sha256.Sum256([]byte(strings.TrimSpace(t)))
+	return hex.EncodeToString(h[:])
+}
+
+func (w *Worker) statePath() string { return filepath.Join(w.DataDir, StateFile) }
+
+func (w *Worker) load() (*workerState, error) {
+	b, err := os.ReadFile(w.statePath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	plain, err := w.Box.Open(strings.TrimSpace(string(b)), aadState)
+	if err != nil {
+		return nil, errors.New("cluster: cannot decrypt the worker state; is the secret key correct?")
+	}
+	st := &workerState{}
+	if err := json.Unmarshal(plain, st); err != nil {
+		return nil, fmt.Errorf("cluster: invalid worker state: %w", err)
+	}
+	if len(st.TLSKey) != ed25519.SeedSize || !wg.ValidKey(st.WGKey) {
+		return nil, errors.New("cluster: invalid worker state")
+	}
+	return st, nil
+}
+
+// save writes the state atomically (call with mu held).
+func (w *Worker) save() error {
+	b, err := json.Marshal(w.st)
+	if err != nil {
+		return err
+	}
+	sealed, err := w.Box.Seal(b, aadState)
+	if err != nil {
+		return err
+	}
+	tmp := w.statePath() + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(sealed + "\n"); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, w.statePath()); err != nil {
+		return err
+	}
+	w.savedAt = w.st.LastContact
+	return nil
+}
+
+func (w *Worker) mainAddress(st *workerState) string {
+	if w.Main != "" {
+		return w.Main
+	}
+	return st.Main
+}
+
+func newClient(mainCert []byte, id *Identity) (*http.Client, error) {
+	cert, err := x509.ParseCertificate(mainCert)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	tr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		TLSClientConfig: &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			RootCAs:      pool,
+			ServerName:   ServerName,
+			Certificates: []tls.Certificate{id.TLSCertificate()},
+		},
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: longPoll + 20*time.Second,
+		IdleConnTimeout:       2 * time.Minute,
+		MaxIdleConnsPerHost:   2,
+	}
+	return &http.Client{Transport: tr, Timeout: longPoll + 40*time.Second}, nil
+}
+
+// errRefused is a refusal by the main server that retrying will not fix.
+type errRefused struct{ msg string }
+
+func (e *errRefused) Error() string { return "the main server refused: " + e.msg }
+
+func readError(resp *http.Response) string {
+	var e errorResponse
+	if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&e) == nil && e.Error != "" {
+		return e.Error
+	}
+	return resp.Status
+}
+
+// join uses the join token. A worker that joined before keeps its
+// WireGuard key, so it can rejoin without changing it.
+func (w *Worker) join(ctx context.Context, old *workerState) (*workerState, error) {
+	t, err := DecodeToken(w.JoinToken)
+	if err != nil {
+		return nil, &errRefused{err.Error()}
+	}
+	id, err := NewIdentity(false)
+	if err != nil {
+		return nil, err
+	}
+	st := &workerState{Main: t.Address, MainCert: t.Cert, TLSKey: id.Key.Seed(), TLSCert: id.Cert, Token: tokenHash(w.JoinToken)}
+	if old != nil {
+		st.WGKey = old.WGKey
+	} else {
+		kp, err := wg.GenerateKeyPair()
+		if err != nil {
+			return nil, err
+		}
+		st.WGKey = kp.Private
+	}
+	pub, err := wg.PublicKey(st.WGKey)
+	if err != nil {
+		return nil, err
+	}
+	client, err := newClient(t.Cert, id)
+	if err != nil {
+		return nil, err
+	}
+	body, _ := json.Marshal(joinRequest{Secret: t.Secret, PublicKey: pub, Implementation: w.Implementation, Version: w.Version})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+w.mainAddress(st)+pathJoin, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusForbidden, http.StatusBadRequest:
+		return nil, &errRefused{readError(resp)}
+	default:
+		return nil, errors.New(readError(resp))
+	}
+	var jr joinResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxJoinBody)).Decode(&jr); err != nil {
+		return nil, err
+	}
+	st.Location, st.Name, st.LastContact = jr.Location, jr.Name, w.clock().Unix()
+	return st, nil
+}
+
+// Run joins if needed and serves until ctx is done.
+func (w *Worker) Run(ctx context.Context) error {
+	if w.retry == 0 {
+		w.retry = time.Second
+	}
+	if w.tick == 0 {
+		w.tick = 30 * time.Second
+	}
+	if w.StatsInterval <= 0 {
+		w.StatsInterval = 10 * time.Second
+	}
+	w.kick = make(chan struct{}, 1)
+	st, err := w.load()
+	if err != nil {
+		return err
+	}
+	if w.JoinToken != "" && (st == nil || st.Token != tokenHash(w.JoinToken)) {
+		for {
+			nst, err := w.join(ctx, st)
+			if err == nil {
+				w.Log.Info("joined the location", "location", nst.Name, "main", w.mainAddress(nst))
+				st = nst
+				break
+			}
+			var refused *errRefused
+			if errors.As(err, &refused) {
+				if st == nil {
+					return fmt.Errorf("cluster: joining failed: %w", err)
+				}
+				w.Log.Error("joining with the new token failed; this worker stays in its location", "err", err)
+				break
+			}
+			w.Log.Warn("cannot reach the main server to join; retrying", "err", err)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(5 * w.retry):
+			}
+		}
+	}
+	if st == nil {
+		return errors.New("cluster: this worker has not joined a location yet: set WGSUI_CLUSTER_JOIN_TOKEN to a join token from the main server")
+	}
+	id := &Identity{Key: ed25519.NewKeyFromSeed(st.TLSKey), Cert: st.TLSCert}
+	if err := id.check(); err != nil {
+		return err
+	}
+	client, err := newClient(st.MainCert, id)
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	w.st, w.client = st, client
+	if err := w.save(); err != nil {
+		w.mu.Unlock()
+		return fmt.Errorf("cluster: save the worker state: %w", err)
+	}
+	w.reconcile(ctx, true)
+	w.mu.Unlock()
+
+	var loops sync.WaitGroup
+	loops.Add(2)
+	go func() { defer loops.Done(); w.statusLoop(ctx) }()
+	go func() { defer loops.Done(); w.watchdog(ctx) }()
+	w.configLoop(ctx)
+	loops.Wait()
+	return nil
+}
+
+// desired returns the snapshot to run now: the main server's, without
+// clients once the worker was removed or has not reached the main server
+// for longer than its offline limit (call with mu held).
+func (w *Worker) desired() (*core.Snapshot, bool) {
+	if w.st.Snapshot == nil {
+		return nil, false
+	}
+	snap := *w.st.Snapshot
+	limit := snap.OfflineLimit
+	if limit <= 0 {
+		limit = 24 * 3600
+	}
+	cut := w.st.Revoked || w.clock().Unix()-w.st.LastContact > limit
+	if cut {
+		snap.Enabled = false
+		snap.Peers = nil
+	}
+	return &snap, !cut
+}
+
+// reconcile applies the desired snapshot when it differs from what runs,
+// or always with force (call with mu held).
+func (w *Worker) reconcile(ctx context.Context, force bool) {
+	snap, serving := w.desired()
+	if snap == nil {
+		return
+	}
+	plan, err := core.PlanFromSnapshot(snap, w.Implementation, w.clock(), w.Log)
+	if err != nil {
+		w.applyErr = fmt.Errorf("the main server sent an invalid configuration: %w", err)
+		w.Log.Error("not applying the configuration", "err", err)
+		return
+	}
+	key := fmt.Sprint(w.st.Hash, serving, plan.PeerIDs)
+	if key == w.lastKey && !force && w.applyErr == nil {
+		return
+	}
+	if !serving && w.serving {
+		if w.st.Revoked {
+			w.Log.Error("the main server no longer knows this worker; its clients were disconnected")
+		} else {
+			w.Log.Error("no contact with the main server for longer than the offline limit; clients were disconnected", "limit", time.Duration(snap.OfflineLimit)*time.Second)
+		}
+	}
+	w.applyErr = w.Applier.Apply(ctx, plan, w.st.WGKey)
+	w.lastKey, w.serving = key, serving
+	select {
+	case w.kick <- struct{}{}:
+	default:
+	}
+	if w.applyErr != nil {
+		w.Log.Error("applying the configuration failed", "err", w.applyErr)
+		w.applied = ""
+	} else if serving {
+		w.applied = w.st.Hash
+	} else {
+		w.applied = ""
+	}
+}
+
+// contact records a successful exchange with the main server (mu held).
+func (w *Worker) contact(ctx context.Context) {
+	w.st.LastContact = w.clock().Unix()
+	if !w.failingFrom.IsZero() {
+		w.Log.Info("the main server is reachable again")
+		w.failingFrom = time.Time{}
+	}
+	if w.st.Revoked {
+		w.st.Revoked = false
+		_ = w.save()
+	}
+	// The contact time is saved at most every ten minutes.
+	if w.st.LastContact-w.savedAt >= 600 {
+		if err := w.save(); err != nil {
+			w.Log.Warn("saving the worker state failed", "err", err)
+		}
+	}
+	w.reconcile(ctx, false)
+}
+
+// failed logs a failed exchange, at most every ten minutes.
+func (w *Worker) failed(err error) {
+	now := w.clock()
+	if w.failingFrom.IsZero() {
+		w.failingFrom = now
+	}
+	if now.Sub(w.lastLog) >= 10*time.Minute {
+		w.lastLog = now
+		w.Log.Warn("cannot reach the main server; clients keep their connection for the offline limit", "err", err, "since", w.failingFrom)
+	}
+}
+
+// revoke disconnects every client: the main server says this worker is not
+// part of the setup any more (mu held).
+func (w *Worker) revoke(ctx context.Context) {
+	if !w.st.Revoked {
+		w.st.Revoked = true
+		_ = w.save()
+	}
+	w.reconcile(ctx, false)
+}
+
+func (w *Worker) sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (w *Worker) configLoop(ctx context.Context) {
+	backoff := w.retry
+	for ctx.Err() == nil {
+		w.mu.Lock()
+		have, client, addr := w.st.Hash, w.client, w.mainAddress(w.st)
+		w.mu.Unlock()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+pathConfig+"?have="+url.QueryEscape(have), nil)
+		if err != nil {
+			w.Log.Error("invalid main server address", "err", err)
+			return
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			w.mu.Lock()
+			w.failed(err)
+			w.mu.Unlock()
+			if !w.sleep(ctx, backoff) {
+				return
+			}
+			backoff = min(backoff*2, 60*w.retry)
+			continue
+		}
+		w.handleConfig(ctx, resp)
+		resp.Body.Close()
+		switch resp.StatusCode {
+		case http.StatusOK, http.StatusNoContent:
+			backoff = w.retry
+		case http.StatusUnauthorized:
+			if !w.sleep(ctx, 300*w.retry) {
+				return
+			}
+		default:
+			if !w.sleep(ctx, backoff) {
+				return
+			}
+			backoff = min(backoff*2, 60*w.retry)
+		}
+	}
+}
+
+// maxConfigBody bounds a snapshot from the main server.
+const maxConfigBody = 64 << 20
+
+func (w *Worker) handleConfig(ctx context.Context, resp *http.Response) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var cr configResponse
+		if err := json.NewDecoder(io.LimitReader(resp.Body, maxConfigBody)).Decode(&cr); err != nil || cr.Snapshot == nil || cr.Hash == "" {
+			w.failed(fmt.Errorf("invalid configuration response: %v", err))
+			return
+		}
+		w.st.Snapshot, w.st.Hash = cr.Snapshot, cr.Hash
+		w.st.LastContact = w.clock().Unix()
+		w.st.Revoked = false
+		if err := w.save(); err != nil {
+			w.Log.Warn("saving the worker state failed", "err", err)
+		}
+		w.contact(ctx)
+	case http.StatusNoContent:
+		w.contact(ctx)
+	case http.StatusUnauthorized:
+		w.Log.Error("the main server refused this worker", "reason", readError(resp))
+		w.revoke(ctx)
+	default:
+		w.failed(errors.New(readError(resp)))
+	}
+}
+
+// statusLoop reports at the start, after each change it applied, and
+// every StatsInterval.
+func (w *Worker) statusLoop(ctx context.Context) {
+	t := time.NewTicker(w.StatsInterval)
+	defer t.Stop()
+	for {
+		w.report(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		case <-w.kick:
+		}
+	}
+}
+
+func (w *Worker) report(ctx context.Context) {
+	var peers []peerStat
+	if stats, err := w.Device.Peers(ctx); err == nil {
+		for _, s := range stats {
+			p := peerStat{PublicKey: s.PublicKey, Endpoint: s.Endpoint, Rx: s.RxBytes, Tx: s.TxBytes}
+			if !s.LatestHandshake.IsZero() {
+				p.Handshake = s.LatestHandshake.Unix()
+			}
+			peers = append(peers, p)
+		}
+	}
+	w.mu.Lock()
+	sr := statusRequest{Version: w.Version, Implementation: w.Implementation, Applied: w.applied, Peers: peers}
+	if w.applyErr != nil {
+		sr.Error = w.applyErr.Error()
+	}
+	client, addr := w.client, w.mainAddress(w.st)
+	w.mu.Unlock()
+	if sr.Peers == nil {
+		sr.Peers = []peerStat{}
+	}
+	body, _ := json.Marshal(sr)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+pathStatus, bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() == nil {
+			w.mu.Lock()
+			w.failed(err)
+			w.mu.Unlock()
+		}
+		return
+	}
+	defer resp.Body.Close()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	switch resp.StatusCode {
+	case http.StatusNoContent:
+		w.contact(ctx)
+	case http.StatusUnauthorized:
+		w.revoke(ctx)
+	default:
+		w.failed(errors.New(readError(resp)))
+	}
+}
+
+// watchdog applies the offline limit and client expiry, and re-asserts the
+// configuration every five minutes in case something else changed it.
+func (w *Worker) watchdog(ctx context.Context) {
+	n := 0
+	for w.sleep(ctx, w.tick) {
+		n++
+		w.mu.Lock()
+		w.reconcile(ctx, n%10 == 0)
+		w.mu.Unlock()
+	}
+}
+
+// Health returns the last error applying the configuration, or nil.
+func (w *Worker) Health() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.st == nil {
+		return errors.New("not started")
+	}
+	return w.applyErr
+}

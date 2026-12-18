@@ -15,6 +15,21 @@
   </dl>
 </section>
 {{end}}
+{{if $d.Locations}}
+<section class="card">
+  <div class="card-head"><h2>{{.T "locations.title"}}</h2><a class="btn btn-sm" href="/locations">{{.T "nav.locations"}}</a></div>
+  <div class="table-wrap">
+  <table class="table">
+    <thead><tr><th>{{.T "location.name"}}</th><th>{{.T "location.status"}}</th><th class="num">{{.T "nav.clients"}}</th><th class="num">{{.T "status.connected"}}</th></tr></thead>
+    <tbody>
+    {{range $d.Locations}}
+    <tr><td><a href="/locations/{{.ID}}">{{if .Name}}{{.Name}}{{else}}{{$.T "location.main"}}{{end}}</a></td><td>{{template "location_badge" (locBadge $ .)}}</td><td class="num">{{.Clients}}</td><td class="num">{{.Connected}}</td></tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+</section>
+{{end}}
 {{end}}
 
 {{define "dashboard_live"}}

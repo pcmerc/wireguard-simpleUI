@@ -453,3 +453,16 @@ func TestParseArgs(t *testing.T) {
 		t.Fatalf("unknown flag: %d", code)
 	}
 }
+
+// A worker has no database: backing it up or restoring onto it would
+// mislead, so both refuse.
+func TestWorkerBackupRefused(t *testing.T) {
+	t.Setenv("WGSUI_DATA_DIR", t.TempDir())
+	t.Setenv("WGSUI_CLUSTER_MODE", "worker")
+	if err := runBackup("", passFile(t, testPass), filepath.Join(t.TempDir(), "x.wgsbk")); !errors.Is(err, errWorkerBackup) {
+		t.Fatalf("backup: %v", err)
+	}
+	if err := runRestore(restoreOptions{passFile: passFile(t, testPass), yes: true, file: "x.wgsbk"}); !errors.Is(err, errWorkerBackup) {
+		t.Fatalf("restore: %v", err)
+	}
+}

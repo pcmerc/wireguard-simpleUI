@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -40,6 +41,7 @@ type Config struct {
 	Metrics        MetricsConfig   `yaml:"metrics"`
 	SMTP           SMTPConfig      `yaml:"smtp"`
 	Backup         BackupConfig    `yaml:"backup"`
+	Cluster        ClusterConfig   `yaml:"cluster"`
 	Bootstrap      BootstrapConfig `yaml:"bootstrap"`
 
 	trustedPrefixes []netip.Prefix
@@ -183,6 +185,39 @@ type BackupConfig struct {
 	Interval time.Duration `yaml:"interval"`
 }
 
+// Cluster modes.
+const (
+	ModeStandalone = "standalone"
+	ModeMain       = "main"
+	ModeWorker     = "worker"
+)
+
+// ClusterConfig sets up a distributed setup: a main server that manages
+// worker servers in other locations. A standalone server is neither.
+type ClusterConfig struct {
+	// Mode is standalone (default), main or worker.
+	Mode string `yaml:"mode"`
+	// Listen is where a main server accepts its workers; default :5001.
+	Listen string `yaml:"listen"`
+	// Address is the host:port at which workers reach the main server; join
+	// tokens carry it. Default: the WireGuard endpoint's host with the port
+	// of Listen.
+	Address string `yaml:"address"`
+	// Main replaces the address in the join token on a worker, for a worker
+	// that reaches the main server at another address.
+	Main string `yaml:"main"`
+	// JoinToken (or JoinTokenFile) joins a worker to its location. It is
+	// used once; afterwards the worker is known by its own key.
+	JoinToken     string `yaml:"join_token"`
+	JoinTokenFile string `yaml:"join_token_file"`
+}
+
+// Main reports whether this server manages workers.
+func (c *Config) Main() bool { return c.Cluster.Mode == ModeMain }
+
+// Worker reports whether this server is managed by a main server.
+func (c *Config) Worker() bool { return c.Cluster.Mode == ModeWorker }
+
 // Passphrase length limits, in characters (see internal/backup).
 const (
 	MinBackupPassphrase = 12
@@ -223,6 +258,7 @@ func Default() *Config {
 			LockoutThreshold: 5,
 		},
 		Backup:    BackupConfig{Keep: 7, Interval: 24 * time.Hour},
+		Cluster:   ClusterConfig{Mode: ModeStandalone, Listen: ":5001"},
 		Bootstrap: BootstrapConfig{AdminUsername: "admin"},
 	}
 }
@@ -341,6 +377,12 @@ func (c *Config) applyEnv() error {
 	str("WGSUI_BACKUP_DIR", &c.Backup.Dir)
 	integer("WGSUI_BACKUP_KEEP", &c.Backup.Keep)
 	dur("WGSUI_BACKUP_INTERVAL", &c.Backup.Interval)
+	str("WGSUI_CLUSTER_MODE", &c.Cluster.Mode)
+	str("WGSUI_CLUSTER_LISTEN", &c.Cluster.Listen)
+	str("WGSUI_CLUSTER_ADDRESS", &c.Cluster.Address)
+	str("WGSUI_CLUSTER_MAIN", &c.Cluster.Main)
+	str("WGSUI_CLUSTER_JOIN_TOKEN", &c.Cluster.JoinToken)
+	str("WGSUI_CLUSTER_JOIN_TOKEN_FILE", &c.Cluster.JoinTokenFile)
 	str("WGSUI_ADMIN_USERNAME", &c.Bootstrap.AdminUsername)
 	str("WGSUI_ADMIN_PASSWORD", &c.Bootstrap.AdminPassword)
 	str("WGSUI_ADMIN_PASSWORD_FILE", &c.Bootstrap.AdminPasswordFile)
@@ -385,6 +427,9 @@ func (c *Config) resolveFiles() error {
 	if err := read(c.SMTP.PasswordFile, &c.SMTP.Password); err != nil {
 		return err
 	}
+	if err := read(c.Cluster.JoinTokenFile, &c.Cluster.JoinToken); err != nil {
+		return err
+	}
 	if c.Backup.PassphraseFile != "" {
 		// Spaces may be part of a passphrase: drop only the line break.
 		p, err := ReadFirstLine(c.Backup.PassphraseFile)
@@ -425,6 +470,28 @@ func ReadFirstLine(path string) (string, error) {
 	}
 	line, _, _ := strings.Cut(string(b), "\n")
 	return strings.TrimSuffix(line, "\r"), nil
+}
+
+var hostRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?)*\.?$`)
+
+// ValidHostPort reports whether s is host:port with a hostname or an IP
+// address (IPv6 in brackets) and a port from 1 to 65535. With emptyHost the
+// host may be left out (":5001", to listen on every address).
+func ValidHostPort(s string, emptyHost bool) bool {
+	host, port, err := net.SplitHostPort(s)
+	if err != nil {
+		return false
+	}
+	if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 || strconv.Itoa(p) != port {
+		return false
+	}
+	if host == "" {
+		return emptyHost
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	return len(host) <= 253 && hostRe.MatchString(host)
 }
 
 // ValidInterfaceName reports whether s is a safe Linux interface name.
@@ -588,6 +655,33 @@ func (c *Config) Validate() error {
 	}
 	if c.Backup.Interval < time.Hour {
 		add("backup.interval must be at least 1h")
+	}
+	switch c.Cluster.Mode {
+	case "", ModeStandalone:
+		c.Cluster.Mode = ModeStandalone
+	case ModeMain, ModeWorker:
+	default:
+		add("cluster.mode must be standalone, main or worker")
+	}
+	if c.Cluster.Mode == ModeMain {
+		if !ValidHostPort(c.Cluster.Listen, true) {
+			add("cluster.listen must be [host]:port")
+		}
+		if c.Cluster.Address != "" && !ValidHostPort(c.Cluster.Address, false) {
+			add("cluster.address must be host:port")
+		}
+		_, web, _ := net.SplitHostPort(c.Listen)
+		if _, port, err := net.SplitHostPort(c.Cluster.Listen); err == nil && port == web {
+			add("cluster.listen must use another port than listen")
+		}
+	}
+	if c.Cluster.Mode == ModeWorker {
+		if c.Cluster.Main != "" && !ValidHostPort(c.Cluster.Main, false) {
+			add("cluster.main must be host:port")
+		}
+		if c.Cluster.JoinToken != "" && len(c.Cluster.JoinToken) > 8192 {
+			add("cluster.join_token is too long")
+		}
 	}
 	c.trustedPrefixes = nil
 	for _, s := range c.TrustedProxies {

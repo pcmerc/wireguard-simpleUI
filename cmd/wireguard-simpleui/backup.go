@@ -88,11 +88,18 @@ Flags:
 	return 0
 }
 
+// errWorkerBackup: a worker has no database; everything it serves comes from
+// the main server, which is the one to back up.
+var errWorkerBackup = errors.New("this is a worker: it has no database to back up or restore; back up the main server instead")
+
 func runBackup(configPath, passFile, out string) error {
 	syscall.Umask(0o077)
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return err
+	}
+	if cfg.Worker() {
+		return errWorkerBackup
 	}
 	if out != "-" {
 		if _, err := os.Lstat(out); err == nil {
@@ -188,6 +195,9 @@ func runRestore(o restoreOptions) error {
 	cfg, err := config.Load(o.configPath)
 	if err != nil {
 		return err
+	}
+	if cfg.Worker() {
+		return errWorkerBackup
 	}
 	if o.passFile == "-" && !o.yes {
 		return errors.New("-passphrase-file - reads standard input, so the confirmation cannot: add -yes")

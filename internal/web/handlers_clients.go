@@ -1,6 +1,8 @@
 package web
 
 import (
+	"archive/zip"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -115,7 +117,7 @@ func (s *Server) nameMaps(r *http.Request) (map[string]string, map[string]string
 
 func (s *Server) rows(r *http.Request, clients []*store.Client) []clientRow {
 	gm, um, _ := s.nameMaps(r)
-	stats := s.svc.Collector.All()
+	stats := s.svc.PeerStats()
 	now := time.Now()
 	out := make([]clientRow, 0, len(clients))
 	for _, c := range clients {
@@ -354,6 +356,17 @@ type clientDetail struct {
 	Amnezia       bool
 	MailReady     bool
 	CanEmail      bool
+	// Distributed lists the client's locations with its state at each.
+	Distributed bool
+	Locations   []clientLocationRow
+}
+
+// clientLocationRow is one location of a client on its detail page.
+type clientLocationRow struct {
+	core.LocationInfo
+	Stat      wg.PeerStat
+	HasStat   bool
+	Connected bool
 }
 
 // Daily caps on one-time link emails, so the server cannot be used to send
@@ -400,6 +413,24 @@ func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *sto
 	d.Amnezia = s.cfg.WireGuard.Implementation == "amneziawg"
 	d.MailReady = s.svc.MailReady(r.Context())
 	d.CanEmail = s.canEmailClient(rc, c)
+	if d.Distributed = s.svc.Distributed(); d.Distributed {
+		locs, err := s.svc.ClientLocations(r.Context(), c)
+		if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		stats := map[string]wg.PeerStat{}
+		for _, st := range s.svc.PeerStatsAt(c.PublicKey) {
+			stats[st.Location] = st.Stat
+		}
+		now := time.Now()
+		for _, li := range locs {
+			row := clientLocationRow{LocationInfo: li}
+			row.Stat, row.HasStat = stats[li.ID]
+			row.Connected = row.HasStat && c.Enabled && wg.IsConnected(row.Stat, now)
+			d.Locations = append(d.Locations, row)
+		}
+	}
 	p.Title, p.Active, p.Data = "client.title", "clients", d
 	s.render(w, r, status, "client_detail", p)
 }
@@ -429,6 +460,10 @@ type clientForm struct {
 	Settings   core.Settings
 	Quota      int64
 	Used       int64
+	// Locations are offered on a main server to those who may change a
+	// client's network; LocationIDs are ticked.
+	Locations   []core.LocationInfo
+	LocationIDs []string
 }
 
 // ExpiresLocal returns the UTC value for <input type=datetime-local>.
@@ -445,6 +480,19 @@ func (s *Server) formOptions(r *http.Request, f *clientForm) {
 	f.CanState = rc.subject.Can(rbac.ClientsState)
 	f.CanNetwork = rc.subject.Can(rbac.ClientsNetwork)
 	f.Settings, _ = s.svc.Settings(ctx)
+	if f.CanNetwork && s.svc.Distributed() {
+		f.Locations, _ = s.svc.Locations(ctx)
+		ids := f.In.Locations
+		if !f.In.SetLocations && f.ID != "" {
+			ids, _ = s.svc.Store.ClientLocationIDs(ctx, f.ID)
+		}
+		f.LocationIDs = ids
+		if len(ids) == 0 { // not narrowed: every location of its group
+			for _, l := range f.Locations {
+				f.LocationIDs = append(f.LocationIDs, l.ID)
+			}
+		}
+	}
 	if !f.CanState {
 		return
 	}
@@ -576,6 +624,31 @@ func (s *Server) applyForm(r *http.Request, in *core.ClientInput, errs *[]string
 		}
 		in.FilterEnabled = r.PostFormValue("filter_enabled") == "on"
 		in.FilterRules = splitLines(r.PostFormValue("filter_rules"))
+		if s.svc.Distributed() && r.PostFormValue("locations_shown") == "1" {
+			s.applyLocations(r, in, errs)
+		}
+	}
+}
+
+// applyLocations narrows a client to the ticked locations. All of them
+// means no narrowing, so locations added later are offered too.
+func (s *Server) applyLocations(r *http.Request, in *core.ClientInput, errs *[]string) {
+	all, err := s.svc.Locations(r.Context())
+	if err != nil {
+		*errs = append(*errs, "unknown location")
+		return
+	}
+	ticked := r.PostForm["locations"]
+	in.SetLocations, in.Locations = true, nil
+	if len(ticked) == 0 {
+		*errs = append(*errs, "client.err_no_location")
+		return
+	}
+	for _, l := range all {
+		if !slices.Contains(ticked, l.ID) {
+			in.Locations = ticked
+			return
+		}
 	}
 }
 
@@ -660,7 +733,7 @@ func (s *Server) handleClientCreate(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, http.StatusUnprocessableEntity, "client_form", &Page{Title: "client.new", Active: "clients", Data: f, Errors: errs})
 		return
 	}
-	s.audit(r, "client.created", c.Name, fmt.Sprintf("id=%s managed_key=%t psk=%t", c.ID, c.Managed(), c.HasPSK()))
+	s.audit(r, "client.created", c.Name, fmt.Sprintf("id=%s managed_key=%t psk=%t", c.ID, c.Managed(), c.HasPSK())+locationsDetail(in))
 	redirect(w, r, "/clients/"+c.ID+"?flash=flash.client_created")
 }
 
@@ -702,8 +775,19 @@ func (s *Server) handleClientUpdate(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, http.StatusUnprocessableEntity, "client_form", &Page{Title: "client.edit", Active: "clients", Data: f, Errors: errs})
 		return
 	}
-	s.audit(r, "client.updated", c.Name, diffInputs(before, core.InputFromClient(c)))
+	s.audit(r, "client.updated", c.Name, diffInputs(before, core.InputFromClient(c))+locationsDetail(in))
 	redirect(w, r, "/clients/"+c.ID+"?flash=flash.client_updated")
+}
+
+// locationsDetail records the locations a form set, for the audit log.
+func locationsDetail(in core.ClientInput) string {
+	switch {
+	case !in.SetLocations:
+		return ""
+	case len(in.Locations) == 0:
+		return " locations=all"
+	}
+	return " locations=" + strings.Join(in.Locations, ",")
 }
 
 func diffInputs(a, b core.ClientInput) string {
@@ -836,29 +920,123 @@ func addFlash(u, key string) string {
 
 // ---- secrets ----
 
+// configLocation returns the location whose config is asked for: the
+// ?location= one, or else the client's first. A location the client may not
+// use, or whose worker has not joined, is not found.
+func (s *Server) configLocation(w http.ResponseWriter, r *http.Request, c *store.Client) (core.LocationInfo, bool) {
+	ctx := r.Context()
+	id := r.URL.Query().Get("location")
+	if id == "" {
+		locs, err := s.svc.ClientLocations(ctx, c)
+		if err != nil {
+			s.serverError(w, r, err)
+			return core.LocationInfo{}, false
+		}
+		for _, l := range locs {
+			if l.Ready {
+				id = l.ID
+				break
+			}
+		}
+	}
+	li, err := s.svc.ClientLocation(ctx, c, id)
+	if errors.Is(err, core.ErrLocation) || errors.Is(err, core.ErrLocationNotReady) {
+		s.notFound(w, r)
+		return core.LocationInfo{}, false
+	} else if err != nil {
+		s.serverError(w, r, err)
+		return core.LocationInfo{}, false
+	}
+	return li, true
+}
+
+// locationDetail names the location of a config in the audit log.
+func (s *Server) locationDetail(li core.LocationInfo) string {
+	if !s.svc.Distributed() {
+		return ""
+	}
+	if li.Main {
+		return "; location=main"
+	}
+	return "; location=" + li.Name
+}
+
 func (s *Server) handleClientConfig(w http.ResponseWriter, r *http.Request) {
 	c, ok := s.loadClient(w, r, rbac.ClientsSecrets)
 	if !ok {
-		return
-	}
-	text, err := s.svc.ClientConfig(r.Context(), c)
-	if err != nil {
-		s.serverError(w, r, err)
 		return
 	}
 	kind := "config"
 	if !c.Managed() {
 		kind = "template"
 	}
+	if r.URL.Query().Get("location") == "all" {
+		s.serveConfigZip(w, r, c, kind)
+		return
+	}
+	li, ok := s.configLocation(w, r, c)
+	if !ok {
+		return
+	}
+	text, err := s.svc.ClientConfig(r.Context(), c, li.ID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
 	if r.URL.Query().Get("view") == "1" {
-		s.audit(r, "client.config_viewed", c.Name, kind)
+		s.audit(r, "client.config_viewed", c.Name, kind+s.locationDetail(li))
 		s.render(w, r, http.StatusOK, "client_detail", &Page{Partial: "config_view", Data: map[string]any{"Config": text, "Managed": c.Managed()}})
 		return
 	}
-	s.audit(r, "client.config_downloaded", c.Name, kind)
+	s.audit(r, "client.config_downloaded", c.Name, kind+s.locationDetail(li))
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, core.ConfigFilename(c)))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, core.ConfigFilenameAt(c, li)))
 	_, _ = w.Write([]byte(text))
+}
+
+// serveConfigZip sends the client's configs at all its locations.
+func (s *Server) serveConfigZip(w http.ResponseWriter, r *http.Request, c *store.Client, kind string) {
+	configs, err := s.svc.ClientConfigs(r.Context(), c)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	if len(configs) == 0 {
+		s.notFound(w, r)
+		return
+	}
+	zipped, err := zipConfigs(configs)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.audit(r, "client.config_downloaded", c.Name, fmt.Sprintf("%s; locations=%d", kind, len(configs)))
+	writeZip(w, c, zipped)
+}
+
+func writeZip(w http.ResponseWriter, c *store.Client, zipped []byte) {
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.zip"`, strings.TrimSuffix(core.ConfigFilename(c), ".conf")))
+	_, _ = w.Write(zipped)
+}
+
+// zipConfigs packs configs into a ZIP archive, one file per location.
+func zipConfigs(configs []core.LocationConfig) ([]byte, error) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, lc := range configs {
+		f, err := zw.CreateHeader(&zip.FileHeader{Name: lc.Filename, Method: zip.Deflate, Modified: time.Now()})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := f.Write([]byte(lc.Text)); err != nil {
+			return nil, err
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func (s *Server) handleClientQR(w http.ResponseWriter, r *http.Request) {
@@ -870,7 +1048,11 @@ func (s *Server) handleClientQR(w http.ResponseWriter, r *http.Request) {
 		s.errorPage(w, r, http.StatusBadRequest, "client.qr_unavailable")
 		return
 	}
-	text, err := s.svc.ClientConfig(r.Context(), c)
+	li, ok := s.configLocation(w, r, c)
+	if !ok {
+		return
+	}
+	text, err := s.svc.ClientConfig(r.Context(), c, li.ID)
 	if err != nil {
 		s.serverError(w, r, err)
 		return
@@ -882,10 +1064,10 @@ func (s *Server) handleClientQR(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "image/png")
 	if r.URL.Query().Get("download") == "1" {
-		s.audit(r, "client.qr_downloaded", c.Name, "")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.png"`, strings.TrimSuffix(core.ConfigFilename(c), ".conf")))
+		s.audit(r, "client.qr_downloaded", c.Name, strings.TrimPrefix(s.locationDetail(li), "; "))
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.png"`, strings.TrimSuffix(core.ConfigFilenameAt(c, li), ".conf")))
 	} else {
-		s.audit(r, "client.qr_viewed", c.Name, "")
+		s.audit(r, "client.qr_viewed", c.Name, strings.TrimPrefix(s.locationDetail(li), "; "))
 	}
 	_, _ = w.Write(png)
 }
@@ -1001,8 +1183,8 @@ func (s *Server) handleClientStats(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	st, has := s.svc.Collector.Stat(c.PublicKey)
-	samples := s.svc.Collector.History(c.PublicKey)
+	st, has := s.svc.PeerStat(c.PublicKey)
+	samples := s.svc.PeerHistory(c.PublicKey)
 	if samples == nil {
 		samples = []wg.Sample{} // encode as [], not null
 	}

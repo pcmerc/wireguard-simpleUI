@@ -144,6 +144,9 @@ func (s *Store) DeleteClient(ctx context.Context, id string) error {
 		if _, err := s.exec(ctx, tx, `DELETE FROM one_time_links WHERE client_id = ?`, id); err != nil {
 			return err
 		}
+		if _, err := s.exec(ctx, tx, `DELETE FROM client_locations WHERE client_id = ?`, id); err != nil {
+			return err
+		}
 		res, err := s.exec(ctx, tx, `DELETE FROM clients WHERE id = ?`, id)
 		if err != nil {
 			return err

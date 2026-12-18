@@ -13,3 +13,13 @@
 {{else if not .Enabled}}<span class="badge badge-muted">{{.P.T "status.disabled"}}</span>
 {{else}}<span class="badge badge-idle"><span class="dot"></span>{{.P.T "status.offline"}}</span>{{end}}
 {{end}}
+
+{{define "location_badge"}}{{$p := .P}}{{with .L}}
+{{if not .Enabled}}<span class="badge badge-muted">{{$p.T "status.disabled"}}</span>
+{{else if not .Ready}}<span class="badge badge-warn">{{$p.T "location.waiting"}}</span>
+{{else if .SyncErr}}<span class="badge badge-warn" title="{{.SyncErr}}">{{$p.T "location.error"}}</span>
+{{else if not .Online}}<span class="badge badge-idle"><span class="dot"></span>{{$p.T "status.offline"}}</span>
+{{else if .Status.Error}}<span class="badge badge-warn" title="{{.Status.Error}}">{{$p.T "location.error"}}</span>
+{{else if not .Current}}<span class="badge badge-warn">{{$p.T "location.updating"}}</span>
+{{else}}<span class="badge badge-ok"><span class="dot"></span>{{$p.T "location.online"}}</span>{{end}}
+{{end}}{{end}}

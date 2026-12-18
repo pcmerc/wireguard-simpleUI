@@ -46,21 +46,22 @@ type Service struct {
 	Master []byte
 	// Version is the version of this program.
 	Version string
+	// ClusterCert is the main server's certificate (DER), which join tokens
+	// carry; nil when not distributed.
+	ClusterCert []byte
 
 	backups backupState
+	statsState
 
 	caOnce sync.Once
 	caPool *x509.CertPool
 	caErr  error
 
-	syncMu sync.Mutex
-	lastUp string
-	// fwApplied is the last firewall spec that was applied successfully
-	// (guarded by syncMu).
-	fwApplied *firewall.Spec
-	statusMu  sync.RWMutex
-	wgErr     error
-	syncedAt  time.Time
+	syncMu   sync.Mutex
+	applier  Applier
+	statusMu sync.RWMutex
+	wgErr    error
+	syncedAt time.Time
 }
 
 const (
@@ -186,6 +187,8 @@ func (svc *Service) Sync(ctx context.Context) error {
 	svc.wgErr = err
 	svc.syncedAt = time.Now()
 	svc.statusMu.Unlock()
+	// Workers fetch their snapshots again after every change.
+	svc.notifyChange()
 	if err != nil {
 		svc.Log.Error("synchronising WireGuard failed", "err", err)
 	}
@@ -208,88 +211,20 @@ func (svc *Service) sync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	nets := s.ServerNetworks()
-	upKey := fmt.Sprint(s.Addresses, s.MTU)
-	if upKey != svc.lastUp {
-		if err := svc.Device.Up(ctx, nets, s.MTU); err != nil {
-			return fmt.Errorf("bring up interface: %w", err)
-		}
-		svc.lastUp = upKey
-	}
-	clients, err := svc.Store.ListClients(ctx, storeAll)
+	groups, err := svc.Store.LocationGroups(ctx)
 	if err != nil {
 		return err
 	}
-	devCfg := wg.DeviceConfig{PrivateKey: priv, ListenPort: s.ListenPort}
-	if svc.Cfg.WireGuard.Implementation == "amneziawg" {
-		a := s.Amnezia
-		devCfg.Amnezia = &a
+	snap, err := svc.buildSnapshot(ctx, s, svc.mainInfo(s, groups))
+	if err != nil {
+		return err
 	}
-	spec := &firewall.Spec{
-		Interface:       svc.Device.Name(),
-		ListenPort:      s.ListenPort,
-		Networks:        maskAll(nets),
-		NAT:             s.NAT,
-		WANInterface:    s.WANInterface,
-		ClientIsolation: s.ClientIsolation,
-		OpenListenPort:  s.OpenListenPort,
+	plan, err := PlanFromSnapshot(snap, svc.Cfg.WireGuard.Implementation, time.Now(), svc.Log)
+	if err != nil {
+		return err
 	}
-	nowT := time.Now()
-	var peerIDs []string // client ID of each devCfg.Peers entry
-	for _, c := range clients {
-		if !c.Enabled || c.Expired(nowT) {
-			continue
-		}
-		addrs, err := wg.ParsePrefixes(c.Addresses)
-		if err != nil {
-			svc.Log.Warn("skipping client with invalid address", "client", c.ID, "err", err)
-			continue
-		}
-		routed, _ := wg.ParsePrefixes(c.RoutedIPs)
-		peer := wg.ServerPeer{PublicKey: c.PublicKey, AllowedIPs: append(append([]netip.Prefix{}, addrs...), routed...)}
-		if c.PresharedKey != "" {
-			psk, err := svc.Box.OpenString(c.PresharedKey, aadPSK(c.ID))
-			if err != nil {
-				svc.Log.Error("cannot decrypt preshared key; skipping client", "client", c.ID)
-				continue
-			}
-			peer.PresharedKey = psk
-		}
-		devCfg.Peers = append(devCfg.Peers, peer)
-		peerIDs = append(peerIDs, c.ID)
-		fc := firewall.Client{ID: c.ID, Sources: peer.AllowedIPs, Filter: c.FilterEnabled}
-		if c.FilterEnabled {
-			dns := c.DNS
-			if len(dns) == 0 {
-				dns = s.DNS
-			}
-			fc.HostDNS = hostResolvers(dns, nets)
-			for _, r := range c.FilterRules {
-				rule, err := firewall.ParseRule(r)
-				if err == nil {
-					fc.Allow = append(fc.Allow, rule)
-				}
-			}
-		}
-		spec.Clients = append(spec.Clients, fc)
-	}
-	// The firewall goes first and fails closed: a peer only goes live once
-	// the rules that restrict it are in place. If the firewall cannot be
-	// applied, peers whose rules are not already active are left out, so
-	// they are disconnected rather than unrestricted.
-	fwErr := svc.Firewall.Apply(ctx, s.FirewallBackend, spec)
-	if fwErr == nil {
-		svc.fwApplied = spec
-	} else {
-		devCfg.Peers = safePeers(devCfg.Peers, peerIDs, spec, svc.fwApplied)
-	}
-	if err := svc.Device.Sync(ctx, devCfg); err != nil {
-		return fmt.Errorf("apply WireGuard configuration: %w", err)
-	}
-	if fwErr != nil {
-		return fmt.Errorf("apply firewall (clients whose rules are not active were disconnected): %w", fwErr)
-	}
-	return nil
+	svc.applier.Device, svc.applier.Firewall = svc.Device, svc.Firewall
+	return svc.applier.Apply(ctx, plan, priv)
 }
 
 // safePeers returns the peers that are safe to keep while the firewall spec

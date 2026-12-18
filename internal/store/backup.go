@@ -32,10 +32,14 @@ var backupTables = []string{
 	"clients",
 	"notifications_sent",
 	"audit_log",
+	"locations",
+	"group_locations",
+	"client_locations",
 }
 
 // wipeTables are emptied by a restore: every table of the schema.
 var wipeTables = []string{
+	"client_locations", "group_locations", "locations",
 	"sessions", "one_time_links", "account_tokens",
 	"audit_log", "notifications_sent", "clients", "recovery_codes",
 	"sso_identities", "group_members", "app_groups", "app_users", "app_settings",
@@ -103,7 +107,24 @@ const minBackupSchema = 3
 // database: add new columns to every row and change data like its UPDATE
 // statements do. Every migration after minBackupSchema needs an entry, even
 // one that does nothing; TestDumpUpgrades checks that.
-var dumpUpgrades = map[int64]func(*Dump) error{}
+var dumpUpgrades = map[int64]func(*Dump) error{
+	// 4: locations. Like the migration, every group and the clients without
+	// a group may use the main location.
+	4: func(d *Dump) error {
+		rows := []map[string]any{{"group_id": "", "location_id": MainLocation}}
+		for _, g := range d.Tables["app_groups"] {
+			id, ok := g["id"].(string)
+			if !ok {
+				return errors.New("app_groups: a row has no id")
+			}
+			rows = append(rows, map[string]any{"group_id": id, "location_id": MainLocation})
+		}
+		d.Tables["group_locations"] = rows
+		d.Tables["locations"] = []map[string]any{}
+		d.Tables["client_locations"] = []map[string]any{}
+		return nil
+	},
+}
 
 // Export reads every backed-up table in one read-only transaction, so the
 // dump is consistent even while the server keeps running.

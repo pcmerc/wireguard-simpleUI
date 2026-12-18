@@ -102,7 +102,14 @@ func seedBackup(t *testing.T, s *Store, tag string) {
 		GroupID: g.ID, OwnerID: u.ID, MTU: 1420, Keepalive: 25,
 	}
 	must(s.CreateClient(ctx, c))
-	_, err := s.MarkNotified(ctx, "expiry", c.ID)
+	l := &Location{Name: "fra" + tag, Enabled: true, Settings: `{"endpoint":"fra.example.com"}`}
+	must(s.CreateLocation(ctx, l))
+	must(s.SetLocationJoin(ctx, l.ID, "join"+tag, 1<<40))
+	_, err := s.JoinLocation(ctx, "join"+tag, 1, "pin"+tag, "wgpub"+tag, "wireguard", "0.7.0")
+	must(err)
+	must(s.SetLocationGroups(ctx, l.ID, []string{g.ID}))
+	must(s.SetClientLocations(ctx, c.ID, []string{l.ID}))
+	_, err = s.MarkNotified(ctx, "expiry", c.ID)
 	must(err)
 	must(s.AddAudit(ctx, &AuditEntry{ActorID: u.ID, Actor: u.Username, Action: "client.create", Target: c.Name, Details: "x", IP: "192.0.2.1"}))
 	must(s.SetSetting(ctx, "server"+tag, `{"endpoint":"vpn.example.com"}`))
@@ -170,7 +177,8 @@ func TestExportImportRoundTrip(t *testing.T) {
 	if before.SchemaVersion != SchemaVersion() {
 		t.Fatalf("schema version %d", before.SchemaVersion)
 	}
-	for _, tbl := range []string{"app_users", "app_groups", "group_members", "sso_identities", "clients", "notifications_sent", "audit_log", "app_settings"} {
+	for _, tbl := range []string{"app_users", "app_groups", "group_members", "sso_identities", "clients", "notifications_sent", "audit_log", "app_settings",
+		"locations", "group_locations", "client_locations"} {
 		if len(before.Tables[tbl]) == 0 {
 			t.Errorf("%s was not exported", tbl)
 		}
@@ -218,6 +226,47 @@ func TestExportImportRoundTrip(t *testing.T) {
 	}
 	if _, err := s.GetUserByUsername(ctx, "alice2"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("data added after the backup survived the restore: %v", err)
+	}
+}
+
+// A backup from schema 3 (0.6.x) gets the locations of the migration: its
+// groups and the clients without a group use the main location.
+func TestImportSchema3(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	seedBackup(t, s, "1")
+	raw, _ := exportJSON(t, s)
+	d := reload(t, raw)
+	d.SchemaVersion = 3
+	for _, tbl := range []string{"locations", "group_locations", "client_locations"} {
+		delete(d.Tables, tbl)
+	}
+	if err := s.Import(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	g, err := s.GetGroupByName(ctx, "staff1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.LocationGroups(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(m[g.ID], []string{MainLocation}) || !slices.Equal(m[""], []string{MainLocation}) || len(m) != 2 {
+		t.Fatalf("locations after a schema 3 restore: %v", m)
+	}
+	if l, _ := s.ListLocations(ctx); len(l) != 0 {
+		t.Fatalf("locations: %v", l)
+	}
+	if cl, _ := s.ClientLocations(ctx); len(cl) != 0 {
+		t.Fatalf("client locations: %v", cl)
+	}
+
+	d = reload(t, raw)
+	d.SchemaVersion = 3
+	d.Tables["app_groups"][0]["id"] = json.Number("1")
+	if err := s.Import(ctx, d); err == nil {
+		t.Fatal("a group without a string id was accepted")
 	}
 }
 

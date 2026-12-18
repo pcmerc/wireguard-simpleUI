@@ -73,6 +73,38 @@
 <section class="card">
   <h3>{{.T "client.configuration"}}</h3>
   {{if not $c.Managed}}<p class="hint">{{.T "client.template_hint"}}</p>{{end}}
+  {{if $d.Distributed}}
+  {{if $d.Locations}}
+  <p class="hint">{{.T "client.locations_config_hint"}}</p>
+  <div class="table-wrap">
+  <table class="table">
+    <thead><tr><th>{{.T "location.name"}}</th><th>{{.T "settings.endpoint"}}</th><th>{{.T "location.status"}}</th><th class="num">{{.T "client.rx"}} / {{.T "client.tx"}}</th><th></th></tr></thead>
+    <tbody>
+    {{range $d.Locations}}
+    <tr>
+      <td><b>{{if .Name}}{{.Name}}{{else}}{{$.T "location.main"}}{{end}}</b></td>
+      <td class="nowrap"><code>{{.Endpoint}}</code></td>
+      <td>{{if not .Ready}}<span class="badge badge-warn">{{$.T "location.waiting"}}</span>{{else if .Connected}}<span class="badge badge-ok"><span class="dot"></span>{{$.T "status.connected"}}</span>{{else if .HasStat}}{{if .Stat.LatestHandshake.IsZero}}{{$.T "time.never"}}{{else}}{{$.Ago .Stat.LatestHandshake}}{{end}}{{else}}—{{end}}</td>
+      <td class="num">{{if .HasStat}}{{bytes .Stat.RxBytes}} / {{bytes .Stat.TxBytes}}{{else}}—{{end}}</td>
+      <td><div class="btn-row">{{if .Ready}}
+        <a class="btn btn-sm" href="/clients/{{$c.ID}}/config?location={{.ID}}" title="{{$.T "client.download"}}"><span class="ico ico-download"></span>{{$.T "client.download_short"}}</a>
+        <button type="button" class="btn btn-sm" hx-get="/clients/{{$c.ID}}/config?view=1&amp;location={{.ID}}" hx-target="#config-view" hx-swap="innerHTML">{{$.T "client.show_config"}}</button>
+        {{if $c.Managed}}<button type="button" class="btn btn-sm" data-toggle-target="#qr-{{.ID}}"><span class="ico ico-qr"></span>{{$.T "client.qr"}}</button>{{end}}
+      {{end}}</div></td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  <div class="btn-row"><a class="btn btn-primary" href="/clients/{{$c.ID}}/config?location=all"><span class="ico ico-download"></span>{{.T "client.download_all"}}</a></div>
+  <div id="config-view"></div>
+  {{if $c.Managed}}{{range $d.Locations}}{{if .Ready}}
+  <div id="qr-{{.ID}}" class="qr-wrap" hidden data-qr-src="/clients/{{$c.ID}}/qr.png?location={{.ID}}"><h4 class="qr-title">{{if .Name}}{{.Name}}{{else}}{{$.T "location.main"}}{{end}}</h4><div class="qr-box"><img alt="{{$.T "client.qr"}}" width="320" height="320"></div></div>
+  {{end}}{{end}}{{end}}
+  {{else}}
+  <p class="hint">{{.T "client.no_locations"}}</p>
+  {{end}}
+  {{else}}
   <div class="btn-row">
     <a class="btn btn-primary" href="/clients/{{$c.ID}}/config"><span class="ico ico-download"></span>{{if $c.Managed}}{{.T "client.download"}}{{else}}{{.T "client.download_template"}}{{end}}</a>
     <button type="button" class="btn" hx-get="/clients/{{$c.ID}}/config?view=1" hx-target="#config-view" hx-swap="innerHTML">{{.T "client.show_config"}}</button>
@@ -84,6 +116,7 @@
   <div id="config-view"></div>
   {{if $c.Managed}}
   <div id="qr-box" class="qr-box" hidden data-qr-src="/clients/{{$c.ID}}/qr.png"><img alt="{{.T "client.qr"}}" width="320" height="320"></div>
+  {{end}}
   {{end}}
 
   <div class="sub-grid">

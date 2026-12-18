@@ -1,0 +1,33 @@
+{{define "content"}}
+{{$d := .Data}}
+<div class="toolbar">
+  <p class="muted">{{.T "locations.intro"}}</p>
+  <a class="btn btn-primary" href="/locations/new"><span class="ico ico-plus"></span>{{.T "location.new"}}</a>
+</div>
+{{if $d.AddressMissing}}<div class="alert alert-warn">{{.T "location.err_no_address"}}</div>{{else}}<p class="hint">{{.T "locations.address"}} <code>{{$d.Address}}</code></p>{{end}}
+<div class="card card-flush">
+<div class="table-wrap">
+<table class="table table-hover">
+  <thead><tr>
+    <th>{{.T "location.name"}}</th><th>{{.T "location.status"}}</th><th>{{.T "settings.endpoint"}}</th><th>{{.T "location.groups"}}</th>
+    <th class="num">{{.T "nav.clients"}}</th><th class="num">{{.T "status.connected"}}</th><th>{{.T "location.worker"}}</th>
+  </tr></thead>
+  <tbody>
+  {{range $d.Rows}}
+  <tr>
+    <td><a href="/locations/{{.ID}}"><b>{{if .Name}}{{.Name}}{{else}}{{$.T "location.main"}}{{end}}</b></a>{{if .Main}} <span class="tag">{{$.T "location.main_tag"}}</span>{{end}}</td>
+    <td>
+      {{template "location_badge" (locBadge $ .)}}
+    </td>
+    <td class="nowrap"><code>{{.Endpoint}}</code></td>
+    <td>{{if .GroupNames}}{{join .GroupNames ", "}}{{else}}<span class="muted">{{$.T "location.no_groups"}}</span>{{end}}</td>
+    <td class="num">{{.Clients}}</td>
+    <td class="num">{{.Connected}}</td>
+    <td>{{if .Main}}<span class="muted">{{$.T "location.this_server"}}</span>{{else if .HasStatus}}<small>{{.Status.Version}} · {{.Status.Implementation}} · {{$.Ago .Status.LastSeen}}</small>{{else if .Location.LastSeen}}<small>{{$.AgoUnix .Location.LastSeen}}</small>{{else}}—{{end}}</td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+</div>
+</div>
+{{end}}

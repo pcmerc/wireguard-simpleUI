@@ -43,3 +43,37 @@ func TestMigrateEmailVerified(t *testing.T) {
 		}
 	}
 }
+
+// Upgrading from schema 3 lets every existing group, and the clients
+// without a group, use the main location, so nothing changes for them.
+func TestMigrateLocations(t *testing.T) {
+	ctx := context.Background()
+	all := migrations
+	migrations = all[:3]
+	s, err := Open(ctx, "sqlite", "", t.TempDir())
+	migrations = all
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, id := range []string{"g1", "g2"} {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO app_groups (id, name, description, client_quota, created_at) VALUES (?, ?, '', -1, 0)`, id, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LocationGroups(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range []string{"", "g1", "g2"} {
+		if len(got[g]) != 1 || got[g][0] != MainLocation {
+			t.Errorf("group %q: locations %v, want [main]", g, got[g])
+		}
+	}
+	if len(got) != 3 {
+		t.Errorf("assignments %v", got)
+	}
+}

@@ -1,0 +1,92 @@
+{{define "content"}}
+{{$f := .Data}}{{$s := $f.S}}
+{{if $f.Token}}
+<div class="alert alert-success">
+  <p><b>{{.T "location.token_created"}}</b> {{.T "location.token_once"}}</p>
+  <div class="copy-row">
+    <input type="text" readonly value="{{$f.Token}}" id="join-token" class="mono" aria-label="{{.T "location.token"}}">
+    <button type="button" class="btn btn-sm" data-copy-target="#join-token">{{.T "action.copy"}}</button>
+  </div>
+  <small>{{.T "location.token_expires"}} <time datetime="{{.ISO $f.TokenExp}}" data-local>{{.When $f.TokenExp}}</time></small>
+  <p class="hint">{{.T "location.token_howto" $f.Address}}</p>
+<pre class="code">WGSUI_CLUSTER_MODE=worker
+WGSUI_CLUSTER_JOIN_TOKEN_FILE=/run/secrets/wgsui_join_token</pre>
+</div>
+{{end}}
+<form method="post" action="{{if $f.IsNew}}/locations{{else}}/locations/{{$f.ID}}{{end}}" class="form form-wide">
+  {{template "csrf" .}}
+  <section class="card">
+    <h2>{{if $f.Main}}{{.T "location.main"}}{{else}}{{.T "location.general"}}{{end}}</h2>
+    {{if $f.Main}}<p class="hint">{{.T "location.main_hint"}}</p>{{end}}
+    <div class="grid-2">
+      <label class="field"><span>{{.T "location.name"}}{{if not $f.Main}} *{{end}}</span><input type="text" name="name" value="{{$f.Name}}" maxlength="64" {{if not $f.Main}}required{{end}} placeholder="{{if $f.Main}}{{.T "location.main"}}{{else}}Frankfurt{{end}}"></label>
+      {{if $f.Main}}
+      <label class="field"><span>{{.T "location.offline_hours"}}</span><input type="number" name="worker_offline_hours" value="{{$f.OfflineHours}}" min="1" max="720" required><small>{{.T "location.offline_hint"}}</small></label>
+      {{else}}
+      <label class="field"><span>{{.T "settings.endpoint"}} *</span><input type="text" name="endpoint" value="{{$s.Endpoint}}" placeholder="fra.vpn.example.com" maxlength="255" required><small>{{.T "location.endpoint_hint"}}</small></label>
+      {{end}}
+    </div>
+    <label class="check"><input type="checkbox" name="enabled" {{if $f.Enabled}}checked{{end}}> {{if $f.Main}}{{.T "location.main_enabled"}}{{else}}{{.T "location.enabled"}}{{end}}</label>
+    <fieldset class="field"><legend>{{.T "location.groups"}}</legend>
+      <div class="check-grid">
+        <label class="check"><input type="checkbox" name="groups" value="" {{if contains $f.Groups ""}}checked{{end}}> <span>{{.T "location.no_group"}}</span></label>
+        {{range $f.AllGroups}}<label class="check"><input type="checkbox" name="groups" value="{{.ID}}" {{if contains $f.Groups .ID}}checked{{end}}> <span>{{.Name}}</span></label>{{end}}
+      </div>
+      <small>{{.T "location.groups_hint"}}</small></fieldset>
+  </section>
+
+  {{if not $f.Main}}
+  <section class="card">
+    <h2>{{.T "location.network"}}</h2>
+    <p class="hint">{{.T "location.network_hint"}}</p>
+    <div class="grid-2">
+      <label class="field"><span>{{.T "settings.listen_port"}}</span><input type="number" name="listen_port" value="{{$s.ListenPort}}" min="1" max="65535" required></label>
+      <label class="field"><span>{{.T "settings.mtu"}}</span><input type="number" name="mtu" value="{{if $s.MTU}}{{$s.MTU}}{{end}}" min="1280" max="9000" placeholder="{{if $f.Defaults.MTU}}{{$f.Defaults.MTU}}{{else}}auto{{end}}"></label>
+      <label class="field"><span>{{.T "client.allowed_ips"}}</span><input type="text" name="allowed_ips" value="{{join $s.AllowedIPs ", "}}" class="mono" placeholder="{{join $f.Defaults.AllowedIPs ", "}}"></label>
+      <label class="field"><span>{{.T "settings.dns"}}</span><input type="text" name="dns" value="{{join $s.DNS ", "}}" class="mono" placeholder="{{join $f.Defaults.DNS ", "}}"></label>
+      <label class="field"><span>{{.T "settings.firewall_backend"}}</span>
+        <select name="firewall_backend">
+          {{range $b := (list "auto" "nftables" "iptables" "none")}}<option value="{{$b}}" {{if eq $b $s.FirewallBackend}}selected{{end}}>{{$.T (printf "firewall.%s" $b)}}</option>{{end}}
+        </select></label>
+      <label class="field"><span>{{.T "settings.wan_interface"}}</span><input type="text" name="wan_interface" value="{{$s.WANInterface}}" maxlength="15" placeholder="eth0" class="mono"><small>{{.T "settings.wan_hint"}}</small></label>
+    </div>
+    <label class="check"><input type="checkbox" name="nat" {{if $s.NAT}}checked{{end}}> {{.T "settings.nat"}}</label>
+    <label class="check"><input type="checkbox" name="client_isolation" {{if $s.ClientIsolation}}checked{{end}}> {{.T "settings.isolation"}}</label>
+    <label class="check"><input type="checkbox" name="open_listen_port" {{if $s.OpenListenPort}}checked{{end}}> {{.T "settings.open_port"}}</label>
+  </section>
+  {{end}}
+  <div class="form-actions">
+    <a class="btn" href="/locations">{{.T "action.cancel"}}</a>
+    <button type="submit" class="btn btn-primary">{{.T "action.save"}}</button>
+  </div>
+</form>
+
+{{if and (not $f.IsNew) (not $f.Main)}}
+<section class="card">
+  <div class="card-head">
+    <div>
+      <h3>{{.T "location.worker"}}</h3>
+      {{with $f.Location}}{{if .Joined}}
+      <dl class="kv">
+        <dt>{{$.T "location.joined"}}</dt><dd><time datetime="{{$.ISO .JoinedAt}}" data-local>{{$.When .JoinedAt}}</time></dd>
+        <dt>{{$.T "settings.public_key"}}</dt><dd><code class="break">{{.PublicKey}}</code></dd>
+        {{if $f.Row}}{{if $f.Row.HasStatus}}<dt>{{$.T "location.last_seen"}}</dt><dd>{{$.Ago $f.Row.Status.LastSeen}} · {{$f.Row.Status.Version}} · {{$f.Row.Status.Implementation}}</dd>
+        {{if $f.Row.Status.Error}}<dt>{{$.T "location.error"}}</dt><dd><code class="text-danger">{{$f.Row.Status.Error}}</code></dd>{{end}}{{end}}{{end}}
+      </dl>
+      <p class="hint">{{$.T "location.rejoin_hint"}}</p>
+      {{else}}
+      <p class="hint">{{$.T "location.join_hint"}}</p>
+      {{end}}{{end}}
+      {{if $f.PendingUntil}}<p class="hint">{{.T "location.token_pending"}} <time datetime="{{.ISO $f.PendingUntil}}" data-local>{{.When $f.PendingUntil}}</time></p>{{end}}
+    </div>
+    <form method="post" action="/locations/{{$f.ID}}/token" {{if $f.Location.Joined}}data-confirm="{{.T "location.rejoin_confirm"}}"{{end}}>{{template "csrf" .}}<button class="btn" type="submit">{{.T "location.create_token"}}</button></form>
+  </div>
+</section>
+<section class="card card-danger">
+  <div class="card-head">
+    <div><h3>{{.T "location.delete"}}</h3><p class="hint">{{.T "location.delete_hint"}}</p></div>
+    <form method="post" action="/locations/{{$f.ID}}/delete" data-confirm="{{.T "location.delete_confirm" $f.Name}}">{{template "csrf" .}}<button class="btn btn-danger" type="submit">{{.T "action.delete"}}</button></form>
+  </div>
+</section>
+{{end}}
+{{end}}

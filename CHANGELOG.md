@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-18
+
+Fixes for distributed mode and for backup and restore. No configuration or database changes. `restore` has three new flags.
+
+### Security
+- **Deleting a location or a group** could give clients more locations than they had. A client narrowed to one location got all of its group's locations once that location was deleted, and the clients of a deleted group got the locations of clients without a group. A location is now refused deletion while clients are narrowed to it alone. Deleting a group narrows its clients to the locations they already had, and is refused while they had none. The page names the clients to change first.
+- **Join tokens and restores**: backups no longer hold unused join tokens, and a restore voids any it finds, so a token created before a backup no longer works after the restore.
+- **Restore and running services**: each server now records in the database, every minute, that it runs (its host name and process ID; never in backups) and removes the record when it stops. A restore refuses while a server recorded that in the last 3 minutes, also on another host, which covers MySQL and PostgreSQL shared by several servers. `-force` restores anyway when a running server cannot be ruled out.
+- **Workers fail closed**: a worker checks a configuration before taking it, and keeps the last good one when it cannot apply the new one. When it must stop serving and its configuration cannot be applied, it still disconnects its clients. A worker that joins again serves no clients until it has the configuration of its new token. The offline limit now counts from the last configuration received, not from any answer of the main server.
+- **Worker keys**: a worker key can serve only one location; a join with a key that another location uses is refused.
+- **Worker API limits**: configuration and status requests are limited to 60 a minute per worker, and the cluster port accepts at most 1024 connections, 64 per address. Joins are limited per IPv6 /64, as the web UI's limits are.
+- **Status reports** are checked further: endpoints with a zone or port 0 are dropped, handshake times in the future are capped, traffic totals cannot overflow, and invisible formatting characters are removed from a worker's error message.
+- **Reading backup files** is bounded more tightly: files up to 320 MiB, contents up to 256 MiB once decompressed, 2 million rows and 16 million values, with the nesting checked before decoding, and Argon2id parameters up to 8 passes, 512 MiB and 16 lanes. The version recorded in a backup is checked before it is shown.
+
+### Fixed
+- **Database errors on the main server** no longer make its workers disconnect their clients; the worker retries instead.
+- **Scheduled backups** no longer stop when a backup in the directory is dated in the future (a wrong clock). Such files are neither counted nor removed, and a warning names them.
+- **Shared backup directories**: the service no longer removes group and other access from a backup directory it did not create. It logs a warning once instead; the backups themselves stay readable by their owner only.
+- **`restore -key-out`** refuses an existing file before anything changes, and removes the file it wrote when the restore fails.
+
+### Changed
+- **Restore safety copy**: the copy of the current data is made before the confirmation, encrypted with the configured backup passphrase (else the backup's), and the restore refuses when it cannot be made, for example because the current secret key does not decrypt the data. `-no-safety-copy` replaces the data without it.
+- **Restore and workers**: the restore says how many workers had joined when the backup was made. `-rejoin-workers` makes every worker join again with a new token.
+- `backup`, the Backup page and scheduled backups refuse to write a backup that a restore would refuse as too large, and suggest a shorter audit log retention.
+
 ## [0.7.0] - 2026-12-18
 
 Distributed mode. The database gains three tables (migration 4): every existing group, and the clients without a group, are assigned to the main server, so a standalone server works as before. Distributed mode stays off until `WGSUI_CLUSTER_MODE` is set.

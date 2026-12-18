@@ -8,14 +8,15 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.7.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.0)**, which
-adds [distributed mode](#distributed-mode): one main server manages WireGuard
-servers in other locations, and clients get a configuration for each location
-they may use.
+**Latest release: [v0.7.1](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.1)**, with
+security and reliability fixes for [distributed mode](#distributed-mode) and
+[backup and restore](#backup-and-restore). 0.7.0 added distributed mode: one
+main server manages WireGuard servers in other locations, and clients get a
+configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.7.0`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.7.1`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -122,7 +123,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.7.0` in production so upgrades happen only when
+Pin a release tag such as `0.7.1` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -221,7 +222,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.7.0
+VERSION=0.7.1
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -466,8 +467,8 @@ key; without it they cannot be recovered.
 
 A backup is one encrypted file holding the whole database and the secret key,
 so it restores on a new server, even one that uses another database (SQLite,
-MySQL or PostgreSQL). Sessions, one-time links and invitation links are left
-out. The file is encrypted with AES-256-GCM under a key derived from a
+MySQL or PostgreSQL). Sessions, one-time links, invitation links and join
+tokens are left out. The file is encrypted with AES-256-GCM under a key derived from a
 passphrase with Argon2id. It holds every secret of the server (client keys,
 password hashes, 2FA secrets), so choose a long passphrase and keep it as
 safe as the file, but not next to it: without the passphrase a backup cannot
@@ -480,12 +481,14 @@ directory and keeps the newest 7:
 | Variable | Default | Description |
 |---|---|---|
 | `WGSUI_BACKUP_PASSPHRASE` / `_FILE` | – | Turns scheduled backups on. A file is read up to its first line break |
-| `WGSUI_BACKUP_DIR` | `<data dir>/backups` | Where they are written (created with mode 0700) |
+| `WGSUI_BACKUP_DIR` | `<data dir>/backups` | Where they are written. A new directory is created with mode 0700; an existing one keeps its permissions (a warning is logged once if others can read it) |
 | `WGSUI_BACKUP_KEEP` | `7` | How many are kept; older ones are removed |
 | `WGSUI_BACKUP_INTERVAL` | `24h` | Time between backups, at least `1h` |
 
 These backups are on the same disk as the server, so copy them somewhere else
-too (rsync, restic, object storage). The **Backup** page shows the latest one
+too (rsync, restic, object storage). Only files named like scheduled backups
+are counted and removed, and files dated in the future (after a clock
+error) are left alone and named in a warning. The **Backup** page shows the latest one
 and any error, which is also logged and written to the audit log. With the
 systemd unit, a `WGSUI_BACKUP_DIR` outside `/var/lib/wireguard-simpleui`
 needs `ReadWritePaths=` in a `systemctl edit` override.
@@ -508,6 +511,9 @@ sudo sh -c 'set -a; . /etc/wireguard-simpleui/env; WGSUI_DATA_DIR=/var/lib/wireg
 
 `-passphrase-file FILE` reads the passphrase from a file instead (`-` for
 standard input), and `-` as the output file writes to standard output.
+A backup holds at most 256 MiB of uncompressed data and 2 million rows, and
+one that a restore would refuse is not written; the audit log is usually the
+largest part, so shorten its retention in **Settings** if you reach the limit.
 
 **Restore** on the command line with the service stopped. It replaces all
 data, so it asks you to type `restore` (or pass `-yes`):
@@ -526,19 +532,33 @@ sudo systemctl start wireguard-simpleui
 
 The restore:
 
-- refuses while the service runs: the service locks its data directory. With
-  MySQL or PostgreSQL, stop every server that uses the database first;
-- saves the current data first, with the same passphrase, as
+- refuses while the service runs: the service locks its data directory, and
+  every server records in the database each minute that it runs. A restore
+  refuses while a server did so in the last 3 minutes, also one on another
+  host that shares a MySQL or PostgreSQL database. Stop every server that
+  uses the database first. If the data directory cannot be locked, or a
+  server stopped without removing its record (a crash), wait 3 minutes or
+  pass `-force`;
+- saves the current data first as
   `wireguard-simpleui-before-restore-<time>.wgsbk` in the backup directory,
-  and keeps the current key as `secret.key.replaced-<time>`;
+  encrypted with the configured backup passphrase, or else with the
+  backup's, and keeps the current key as `secret.key.replaced-<time>`. If it
+  cannot (for example because the current secret key does not decrypt the
+  data), it refuses before asking; `-no-safety-copy` replaces the data
+  without saving it;
 - installs the backup's key as `secret.key` and replaces the data in one
   transaction, so a restore that fails changes nothing;
-- signs everyone out; one-time links and invitations no longer work.
+- signs everyone out; one-time links, invitations and join tokens no longer
+  work.
 
 If the secret key comes from `WGSUI_SECRET_KEY(_FILE)` and differs from the
 backup's, the restore never overwrites it: run it with `-key-out FILE`, then
 point `WGSUI_SECRET_KEY_FILE` at that file before starting the service.
-A backup restores on the same or a newer version, not on an older one.
+The file must not exist yet, and is removed again if the restore fails.
+A backup restores on the same or a newer version, not on an older one. With
+[distributed mode](#distributed-mode), the restore says how many workers had
+joined when the backup was made, and `-rejoin-workers` makes every worker
+join again with a new token.
 
 ## Distributed mode
 
@@ -557,7 +577,10 @@ connected to each other.
 - **Assignment**: a location serves the groups ticked on its page, and
   "Clients without a group" is one of them. A new location serves nobody
   until it is assigned. On a client's page, the client can be narrowed to
-  fewer locations.
+  fewer locations. A deletion never gives a client more locations: a
+  location cannot be deleted while clients are narrowed to it alone, and
+  deleting a group narrows its clients to the locations they had (it is
+  refused while they had none). The page names the clients to change.
 - **The main server is a location too**, so existing clients keep working
   when you switch to distributed mode. Turn it off on its location page to
   keep the main server for management only.
@@ -565,9 +588,11 @@ connected to each other.
   on a port of its own (5001). Only WireGuard clients connect to a worker. A
   change on the main server reaches the workers within a second.
 - **While the main server is down**, workers keep serving the last
-  configuration they received, which they keep encrypted on disk. After
-  24 hours they disconnect their clients until the main server is back. The
-  limit is set on the main server's location page (1 to 720 hours).
+  configuration they received, which they keep encrypted on disk. When they
+  have not received their configuration for 24 hours, they disconnect their
+  clients until the main server is back. The limit is set on the main
+  server's location page (1 to 720 hours). A worker never takes a
+  configuration it cannot apply: it keeps the last good one.
 - The dashboard, the client list and the metrics add up traffic across
   locations. The **Locations** page shows whether each worker is online and
   up to date, and its version.
@@ -628,11 +653,14 @@ on `127.0.0.1` at the port of `WGSUI_LISTEN`, which the image's health check
 uses. To replace a worker, create a new join token for its location and start
 the new worker with it: once it joins, the old one is refused. A worker that
 rejoins with a new token keeps its WireGuard key, so client configurations
-stay valid; a worker on a new server has a new key, and its clients need the
-location's configuration again. Deleting a location refuses its worker, which then disconnects
-all its clients. A restored backup keeps the main server's identity, so its
-workers stay joined. Run the same version on the main server and its
-workers, and upgrade them together.
+stay valid, but serves no clients until it has received the configuration of
+its new token; a worker on a new server has a new key, and its clients need the
+location's configuration again. A worker serves one location: a join with a
+key that another location uses is refused. Deleting a location refuses its
+worker, which then disconnects all its clients. A restored backup keeps the
+main server's identity, so the workers that had joined when it was made stay
+joined; see [Backup and restore](#backup-and-restore). Run the same version on
+the main server and its workers, and upgrade them together.
 
 ## Single sign-on
 

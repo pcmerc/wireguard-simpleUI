@@ -101,25 +101,36 @@ private keys, so the web UI is treated as a high-value target.
   parameters, salt, nonce) is authenticated, so any change to the file is
   detected; a wrong passphrase and a damaged file are reported alike.
   Passphrases have 12 to 1024 characters.
-- Reading a file is bounded before any work: at most 512 MiB, 1 GiB once
-  decompressed, and Argon2id parameters up to 10 passes, 1 GiB and 64 lanes.
-  Every table, column and value is checked against the schema, and the
-  backup's key must decrypt its server key, before anything is written.
-- Sessions, one-time links, invitation and reset tokens are never in a
-  backup, and a restore removes them: everyone signs in again.
+- Reading a file is bounded before any work: at most 320 MiB, 256 MiB once
+  decompressed, 2 million rows and 16 million values, with the nesting
+  checked before decoding, and Argon2id parameters up to 8 passes, 512 MiB
+  and 16 lanes. Backups over these limits are not written in the first
+  place. Every table, column and value is checked against the schema, the
+  recorded version is checked before it is shown, and the backup's key must
+  decrypt its server key, before anything is written.
+- Sessions, one-time links, invitation and reset tokens, join tokens and the
+  records of running servers are never in a backup, and a restore removes or
+  voids them: everyone signs in again, and a join token made before the
+  backup does not work after the restore.
 - Downloads need the `backup:download` permission (administrators only), the
   passphrase typed twice and the administrator's password or authentication
   code (a recent sign-in for SSO-only accounts). They are limited to 5 an
   hour per administrator, sent with `Cache-Control: no-store`, and audited.
 - Restores happen only on the command line, which needs access to the server
   and its data. A restore refuses while the service holds its data directory
-  lock, saves the current data and key first, and replaces the database in
-  one transaction. It never overwrites a key set with
-  `WGSUI_SECRET_KEY(_FILE)`.
-- Scheduled backups are written with mode 0600 in a 0700 directory, and
-  pruning removes only files named like scheduled backups. They sit on the
-  server's disk, so they protect against mistakes rather than the loss of
-  the server: copy them elsewhere.
+  lock, and while any server recorded in the database in the last 3 minutes
+  that it runs (each does so every minute, so this covers a MySQL or
+  PostgreSQL database shared by servers on other hosts), unless `-force` is
+  given. It saves the current data and key first, before asking, and refuses
+  if it cannot (`-no-safety-copy` skips this). It replaces the database in
+  one transaction and never overwrites a key set with
+  `WGSUI_SECRET_KEY(_FILE)`; `-key-out` writes only a new file.
+- Scheduled backups are written with mode 0600 in a directory the service
+  creates with mode 0700; an existing directory keeps its permissions, and a
+  warning is logged once if others can access it. Pruning removes only files
+  named like scheduled backups and ignores files dated in the future. They
+  sit on the server's disk, so they protect against mistakes rather than the
+  loss of the server: copy them elsewhere.
 
 ### Distributed mode
 - The main server holds every secret; a worker gets only what it needs to
@@ -137,24 +148,35 @@ private keys, so the web UI is treated as a high-value target.
   the join token carries its self-signed certificate, which is the only one a
   worker trusts. Each worker has an Ed25519 key of its own, and the main
   server accepts a worker only by the SHA-256 pin of that key, recorded when
-  it joined. A worker is refused (`401`) once its location is deleted or a new
-  worker joins it, and then removes all its clients.
+  it joined, and a pin can belong to one location only. A worker is refused
+  (`401`) once its location is deleted or a new worker joins it, and then
+  removes all its clients. Other errors of the main server (a database
+  error, for example) never answer `401`, so they do not disconnect anyone.
 - A join token holds 32 random bytes, of which the main server stores only a
   SHA-256 hash. It works once, expires after 24 hours, needs the
   `locations:manage` permission (administrators only) and a recent sign-in to
   create, is shown once and is never written to the audit log. Joins are
-  limited to 10 a minute per address.
+  limited to 10 a minute per address (an IPv6 /64 counts as one).
 - The worker API reads at most 4 KiB for a join and 16 MiB for a status
-  report, allows 4 concurrent requests per worker, and has read, write and
-  idle timeouts. A worker checks every configuration it receives before
-  applying it, as the main server checks its own: invalid settings are
-  refused, and invalid or expired clients are left out.
+  report, allows 4 concurrent requests and 60 configuration and 60 status
+  requests a minute per worker, accepts at most 1024 connections (64 per
+  address), and has read, write and idle timeouts. Status reports are
+  checked: endpoints must be plain addresses with a port, handshake times
+  cannot lie in the future, traffic totals cannot overflow, and control and
+  formatting characters are removed from error messages.
+- A worker checks every configuration it receives before taking it, as the
+  main server checks its own: a configuration with invalid settings is
+  refused and the last good one is kept, and invalid or expired clients are
+  left out. A worker that joins again serves no clients until the
+  configuration of its new token arrives.
 - A worker keeps the last configuration in `worker.state`, mode 0600,
   encrypted with its own master key, so it can keep serving while the main
-  server is down. After the offline limit (24 hours by default, at most 30 days) it
-  removes all its clients until the main server answers again. It applies
-  firewall rules before peers and never removes them while the interface is
-  up, as the main server does.
+  server is down. When it has not received its configuration for longer
+  than the offline limit (24 hours by default, at most 30 days), it removes
+  all its clients until it receives its configuration again, also when the
+  stored configuration cannot be applied. It applies firewall rules before
+  peers and never removes them while the interface is up, as the main server
+  does.
 - A worker has no database, web UI, users, backups or email. Its health
   endpoint listens on the loopback interface only and says only `ok` or
   `unhealthy`.

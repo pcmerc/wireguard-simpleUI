@@ -51,6 +51,7 @@ type Service struct {
 	ClusterCert []byte
 
 	backups backupState
+	running runningState
 	statsState
 
 	caOnce sync.Once
@@ -289,16 +290,21 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	purge := time.NewTicker(time.Hour)
 	resync := time.NewTicker(5 * time.Minute)
 	backups := time.NewTicker(5 * time.Minute)
+	running := time.NewTicker(RunningInterval)
+	defer running.Stop()
 	defer expiry.Stop()
 	defer purge.Stop()
 	defer resync.Stop()
 	defer backups.Stop()
+	svc.markRunning(ctx)
 	svc.purge(ctx)
 	svc.scheduledBackup(ctx, time.Now())
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-running.C:
+			svc.markRunning(ctx)
 		case <-expiry.C:
 			svc.expire(ctx)
 		case <-purge.C:
@@ -347,6 +353,7 @@ func (svc *Service) purge(ctx context.Context) {
 // interface stays up would fail open). The rules are replaced atomically on
 // the next start.
 func (svc *Service) Shutdown(ctx context.Context) {
+	svc.markStopped(ctx)
 	svc.Log.Info("shutting down; WireGuard interface and firewall rules are left in place")
 }
 

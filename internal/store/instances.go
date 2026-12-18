@@ -1,0 +1,83 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+)
+
+// instancePrefix starts the names of the settings in which running
+// services record that they are running. Backups leave them out.
+const instancePrefix = "instance:"
+
+// Instance is a running service using the database.
+type Instance struct {
+	ID   string `json:"-"`
+	Host string `json:"host"`
+	PID  int    `json:"pid"`
+	// At is when it last recorded that it runs (Unix seconds).
+	At int64 `json:"at"`
+}
+
+// MarkRunning records that the service in records runs, at in.At.
+func (s *Store) MarkRunning(ctx context.Context, in *Instance) error {
+	b, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	return s.SetSetting(ctx, instancePrefix+in.ID, string(b))
+}
+
+// MarkStopped removes the record of a service that stops.
+func (s *Store) MarkStopped(ctx context.Context, id string) error {
+	_, err := s.exec(ctx, s.db, `DELETE FROM app_settings WHERE name = ?`, instancePrefix+id)
+	return err
+}
+
+// Instances returns the services that recorded that they run, including
+// ones that stopped without removing their record.
+func (s *Store) Instances(ctx context.Context) ([]*Instance, error) {
+	rows, err := s.query(ctx, s.db, `SELECT name, val FROM app_settings WHERE name LIKE ?`, instancePrefix+"%")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Instance
+	for rows.Next() {
+		var name, val string
+		if err := rows.Scan(&name, &val); err != nil {
+			return nil, err
+		}
+		in := &Instance{}
+		if !strings.HasPrefix(name, instancePrefix) || json.Unmarshal([]byte(val), in) != nil {
+			continue
+		}
+		in.ID = strings.TrimPrefix(name, instancePrefix)
+		out = append(out, in)
+	}
+	return out, rows.Err()
+}
+
+// PurgeInstances removes the records of services that have not recorded
+// that they run since before.
+func (s *Store) PurgeInstances(ctx context.Context, before int64) error {
+	all, err := s.Instances(ctx)
+	if err != nil {
+		return err
+	}
+	for _, in := range all {
+		if in.At < before {
+			if err := s.MarkStopped(ctx, in.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// isInstanceRow reports whether an app_settings row of a dump records a
+// running service.
+func isInstanceRow(row map[string]any) bool {
+	name, _ := row["name"].(string)
+	return strings.HasPrefix(name, instancePrefix)
+}

@@ -350,7 +350,12 @@ func (s *Server) handleLocationDelete(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
-	if err := s.svc.DeleteLocation(r.Context(), f.Location); err != nil {
+	var we *core.WidenError
+	if err := s.svc.DeleteLocation(r.Context(), f.Location); errors.As(err, &we) {
+		msg := s.i18n.T(getRC(r).lang, "location.err_widen", strings.Join(we.Clients, ", "))
+		s.locationFormPage(w, r, http.StatusConflict, f, []string{msg})
+		return
+	} else if err != nil {
 		s.serverError(w, r, err)
 		return
 	}

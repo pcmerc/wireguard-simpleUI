@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
@@ -678,17 +680,66 @@ func (svc *Service) SaveMainLocation(ctx context.Context, name string, enabled b
 	return svc.Sync(ctx)
 }
 
+// WidenError is returned for a change that would let clients use
+// locations they may not use now. Clients names them.
+type WidenError struct{ Clients []string }
+
+func (e *WidenError) Error() string {
+	return fmt.Sprintf("core: the change would let clients use more locations: %s", strings.Join(e.Clients, ", "))
+}
+
+// maxWidenNames bounds the clients a WidenError names.
+const maxWidenNames = 20
+
+// widenErr turns a store.WidenError into a WidenError that names the
+// clients.
+func (svc *Service) widenErr(ctx context.Context, err error) error {
+	var we *store.WidenError
+	if !errors.As(err, &we) {
+		return err
+	}
+	out := &WidenError{}
+	for i, id := range we.ClientIDs {
+		if i == maxWidenNames {
+			out.Clients = append(out.Clients, fmt.Sprintf("+%d", len(we.ClientIDs)-i))
+			break
+		}
+		name := id
+		if c, err := svc.Store.GetClient(ctx, id); err == nil {
+			name = c.Name
+		}
+		out.Clients = append(out.Clients, name)
+	}
+	return out
+}
+
 // DeleteLocation removes a worker location. Its worker is refused from now
-// on and disconnects its clients.
+// on and disconnects its clients. A client narrowed to this location alone
+// would fall back to all of its group's locations, so the location is not
+// deleted while there is one: a *WidenError names them.
 func (svc *Service) DeleteLocation(ctx context.Context, l *store.Location) error {
 	if err := svc.Store.DeleteLocation(ctx, l.ID); err != nil {
-		return err
+		return svc.widenErr(ctx, err)
 	}
 	svc.statsMu.Lock()
 	delete(svc.remote, l.ID)
 	delete(svc.locStatus, l.ID)
 	svc.statsMu.Unlock()
 	return svc.Sync(ctx)
+}
+
+// DeleteGroup removes a group. Its clients become clients without a group,
+// and keep the locations they may use now: a client that could then use
+// another is narrowed to its current ones. A client that may use none
+// would fall back to all of theirs, so the group is not deleted while
+// there is one: a *WidenError names them. The group is deleted even if
+// WireGuard cannot be updated; Sync logs that and the status shows it.
+func (svc *Service) DeleteGroup(ctx context.Context, id string) error {
+	if err := svc.Store.DeleteGroup(ctx, id); err != nil {
+		return svc.widenErr(ctx, err)
+	}
+	_ = svc.Sync(ctx)
+	return nil
 }
 
 // ---- joining ----
@@ -735,6 +786,9 @@ func (svc *Service) JoinLocation(ctx context.Context, r JoinRequest, ip string) 
 	l, err := svc.Store.JoinLocation(ctx, hashSecret(r.Secret), time.Now().Unix(), r.Pin, r.PublicKey, r.Implementation, r.Version)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, ErrJoin
+	}
+	if errors.Is(err, store.ErrConflict) {
+		return nil, &ValidationError{Errs: []string{"this worker already serves another location"}}
 	}
 	if err != nil {
 		return nil, err
@@ -826,7 +880,14 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 		r.Applied = ""
 	}
 	if e, ok := CleanText(r.Error, 500); ok {
-		r.Error = e
+		// Format characters (such as bidirectional overrides) could make
+		// the message read differently than it is.
+		r.Error = strings.Map(func(c rune) rune {
+			if unicode.Is(unicode.Cf, c) {
+				return -1
+			}
+			return c
+		}, e)
 	} else {
 		r.Error = "invalid error message"
 	}
@@ -907,8 +968,8 @@ func (svc *Service) PeerStats() map[string]wg.PeerStat {
 	for _, c := range svc.collectors() {
 		for k, st := range c.All() {
 			if cur, ok := out[k]; ok {
-				st.RxBytes += cur.RxBytes
-				st.TxBytes += cur.TxBytes
+				st.RxBytes = addBytes(st.RxBytes, cur.RxBytes)
+				st.TxBytes = addBytes(st.TxBytes, cur.TxBytes)
 				if cur.LatestHandshake.After(st.LatestHandshake) {
 					st.LatestHandshake, st.Endpoint = cur.LatestHandshake, cur.Endpoint
 				}
@@ -930,11 +991,26 @@ func (svc *Service) PeerStat(pub string) (wg.PeerStat, bool) {
 			out.LatestHandshake, out.Endpoint = st.Stat.LatestHandshake, st.Stat.Endpoint
 		}
 		out.PublicKey = pub
-		out.RxBytes += st.Stat.RxBytes
-		out.TxBytes += st.Stat.TxBytes
+		out.RxBytes = addBytes(out.RxBytes, st.Stat.RxBytes)
+		out.TxBytes = addBytes(out.TxBytes, st.Stat.TxBytes)
 		has = true
 	}
 	return out, has
+}
+
+// addBytes adds traffic counters, stopping at the largest int64: a worker
+// reports its own counters, which must not make a sum wrap around.
+func addBytes(a, b int64) int64 {
+	if a < 0 {
+		a = 0
+	}
+	if b < 0 {
+		b = 0
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }
 
 // PeerStatsAt returns a peer's statistics at each location that has them.

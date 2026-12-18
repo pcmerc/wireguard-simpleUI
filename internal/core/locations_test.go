@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -215,12 +216,108 @@ func TestLocationAssignments(t *testing.T) {
 
 	// Deleting a group moves its clients to the clients without a group,
 	// which may now use no location: the main server has only g2.
-	if err := svc.Store.DeleteGroup(ctx, g1.ID); err != nil {
+	if err := svc.DeleteGroup(ctx, g1.ID); err != nil {
 		t.Fatal(err)
 	}
 	a, _ = svc.Store.GetClient(ctx, a.ID)
 	if locs, err := svc.ClientLocations(ctx, a); err != nil || len(locs) != 0 {
 		t.Fatalf("locations after the group was deleted: %v %v", locIDs(locs), err)
+	}
+}
+
+// Deleting a location or a group never lets a client use a location it
+// may not use now.
+func TestDeleteKeepsLocations(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	g := mkGroup(t, svc, "staff")
+	empty := mkGroup(t, svc, "contractors")
+	fra := mkLocation(t, svc, "Frankfurt", g.ID, "")
+	ams := mkLocation(t, svc, "Amsterdam", "")
+	if err := svc.Store.SetLocationGroups(ctx, store.MainLocation, []string{g.ID, ""}); err != nil {
+		t.Fatal(err)
+	}
+	only := mkClient(t, svc, "only-frankfurt", g.ID)
+	if err := svc.SetClientLocations(ctx, only, []string{fra.ID}); err != nil {
+		t.Fatal(err)
+	}
+	both := mkClient(t, svc, "both", g.ID)
+	if err := svc.SetClientLocations(ctx, both, []string{fra.ID, store.MainLocation}); err != nil {
+		t.Fatal(err)
+	}
+	all := mkClient(t, svc, "group-default", g.ID)
+	stuck := mkClient(t, svc, "no-location", empty.ID)
+	ids := func(c *store.Client) []string {
+		t.Helper()
+		c, err := svc.Store.GetClient(ctx, c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		locs, err := svc.ClientLocations(ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := locIDs(locs)
+		slices.Sort(out)
+		return out
+	}
+	sorted := func(s ...string) []string { slices.Sort(s); return s }
+
+	// A client narrowed to the location alone keeps it from being deleted.
+	var we *WidenError
+	if err := svc.DeleteLocation(ctx, fra); !errors.As(err, &we) || !slices.Equal(we.Clients, []string{"only-frankfurt"}) {
+		t.Fatalf("deleting a location a client is narrowed to: %v", err)
+	}
+	if _, err := svc.Store.GetLocation(ctx, fra.ID); err != nil {
+		t.Fatalf("the location was deleted: %v", err)
+	}
+	if got := ids(only); !slices.Equal(got, []string{fra.ID}) {
+		t.Fatalf("locations of the narrowed client: %v", got)
+	}
+
+	// Deleting a group whose clients may use no location is refused: as
+	// clients without a group they would gain all of its locations.
+	if err := svc.DeleteGroup(ctx, empty.ID); !errors.As(err, &we) || !slices.Equal(we.Clients, []string{"no-location"}) {
+		t.Fatalf("deleting a group without locations: %v", err)
+	}
+	if _, err := svc.Store.GetGroup(ctx, empty.ID); err != nil {
+		t.Fatalf("the group was deleted: %v", err)
+	}
+	if got := ids(stuck); len(got) != 0 {
+		t.Fatalf("locations of a client whose group has none: %v", got)
+	}
+
+	// Deleting the group keeps each client's locations: the clients
+	// without a group may also use Amsterdam, which none of them may now.
+	before := map[string][]string{}
+	for _, c := range []*store.Client{only, both, all} {
+		before[c.ID] = ids(c)
+	}
+	if !slices.Equal(before[all.ID], sorted(store.MainLocation, fra.ID)) {
+		t.Fatalf("locations of the group's clients: %v", before[all.ID])
+	}
+	if err := svc.DeleteGroup(ctx, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []*store.Client{only, both, all} {
+		if got := ids(c); !slices.Equal(got, before[c.ID]) {
+			t.Fatalf("%s: locations %v after the group was deleted, %v before", c.Name, got, before[c.ID])
+		}
+	}
+	snap, err := svc.LocationSnapshot(ctx, ams)
+	if err != nil || len(snap.Peers) != 0 {
+		t.Fatalf("Amsterdam serves %v %v", peerKeys(snap), err)
+	}
+
+	// A location can be deleted once no client is narrowed to it alone.
+	if err := svc.SetClientLocations(ctx, only, []string{fra.ID, store.MainLocation}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DeleteLocation(ctx, fra); err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(only); !slices.Equal(got, []string{store.MainLocation}) {
+		t.Fatalf("locations after the location was deleted: %v", got)
 	}
 }
 
@@ -546,6 +643,53 @@ func TestLocationStats(t *testing.T) {
 	if len(svc.PeerStatsAt(c.PublicKey)) != 1 {
 		t.Fatal("statistics of a deleted location remain")
 	}
+}
+
+// Traffic adds up without wrapping around, and status messages lose
+// characters that could make them read differently.
+func TestLocationStatsBounds(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	g := mkGroup(t, svc, "staff")
+	fra := join(t, svc, mkLocation(t, svc, "Frankfurt", g.ID), pinOf("cd"))
+	ams := join(t, svc, mkLocation(t, svc, "Amsterdam", g.ID), pinOf("ef"))
+	c := mkClient(t, svc, "laptop", g.ID)
+	now := time.Now()
+	for _, l := range []*store.Location{fra, ams} {
+		svc.LocationReport(ctx, l, Report{Version: "0.7.1", Implementation: "wireguard", Error: "apply \u202egnissim\u202c failed\u200b",
+			Peers: []wg.PeerStat{{PublicKey: c.PublicKey, RxBytes: math.MaxInt64, TxBytes: math.MaxInt64 - 1, LatestHandshake: now}}})
+	}
+	if st := svc.PeerStats()[c.PublicKey]; st.RxBytes != math.MaxInt64 || st.TxBytes != math.MaxInt64 {
+		t.Fatalf("sums %+v", st)
+	}
+	if st, _ := svc.PeerStat(c.PublicKey); st.RxBytes != math.MaxInt64 || st.TxBytes != math.MaxInt64 {
+		t.Fatalf("sum %+v", st)
+	}
+	if st, _ := svc.LocationStatusOf(fra.ID); st.Error != "apply gnissim failed" {
+		t.Fatalf("error %q", st.Error)
+	}
+}
+
+// One worker serves one location: a worker that joined one cannot join
+// another with the same identity.
+func TestJoinUniquePin(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	join(t, svc, mkLocation(t, svc, "Frankfurt"), pinOf("ab"))
+	ams := mkLocation(t, svc, "Amsterdam")
+	secret, _, err := svc.CreateJoinToken(ctx, ams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kp, _ := wg.GenerateKeyPair()
+	var ve *ValidationError
+	if _, err := svc.JoinLocation(ctx, JoinRequest{Secret: secret, Pin: pinOf("ab"), PublicKey: kp.Public, Implementation: "wireguard", Version: "0.7.1"}, "192.0.2.1"); !errors.As(err, &ve) {
+		t.Fatalf("second location with the same pin: %v", err)
+	}
+	if l, _ := svc.Store.GetLocation(ctx, ams.ID); l.Joined() || l.JoinHash == "" {
+		t.Fatalf("the token was spent: %+v", l)
+	}
+	join(t, svc, ams, pinOf("cd"))
 }
 
 func TestChanges(t *testing.T) {

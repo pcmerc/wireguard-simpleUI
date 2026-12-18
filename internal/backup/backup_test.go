@@ -202,6 +202,75 @@ func TestSizeLimits(t *testing.T) {
 	}
 }
 
+// Rows and values are bounded both when a backup is made and when it is
+// read, and so is the nesting of the contents.
+func TestShapeLimits(t *testing.T) {
+	savedRows, savedValues := rowLimit, valueLimit
+	t.Cleanup(func() { rowLimit, valueLimit = savedRows, savedValues })
+	rowLimit, valueLimit = 3, 10
+	big := sample()
+	big.Tables["audit_log"] = []map[string]any{{"id": "1"}, {"id": "2"}, {"id": "3"}}
+	if err := Encrypt(&bytes.Buffer{}, big, pass); !errors.Is(err, ErrContentsTooLarge) {
+		t.Fatalf("rows over the limit: %v", err)
+	}
+	wide := sample()
+	wide.Tables["app_users"][0]["a"], wide.Tables["app_users"][0]["b"], wide.Tables["app_users"][0]["c"] = 1, 2, 3
+	wide.Tables["app_users"][0]["d"], wide.Tables["app_users"][0]["e"], wide.Tables["app_users"][0]["f"] = 4, 5, 6
+	if err := Encrypt(&bytes.Buffer{}, wide, pass); !errors.Is(err, ErrContentsTooLarge) {
+		t.Fatalf("values over the limit: %v", err)
+	}
+	data := encrypt(t, sample())
+	if _, err := Decrypt(bytes.NewReader(data), pass); err != nil {
+		t.Fatalf("within the limits: %v", err)
+	}
+
+	sealRaw := func(raw string) []byte {
+		var zipped bytes.Buffer
+		zw := gzip.NewWriter(&zipped)
+		zw.Write([]byte(raw))
+		zw.Close()
+		var file bytes.Buffer
+		if err := seal(&file, zipped.Bytes(), pass); err != nil {
+			t.Fatal(err)
+		}
+		return file.Bytes()
+	}
+	key := `"master_key":"` + strings.Repeat("A", 43) + `="`
+	rows := strings.Repeat(`{"id":"x"},`, 5)
+	cells := `{` + strings.Repeat(`"a":1,`, 100) + `"b":2}`
+	for name, raw := range map[string]string{
+		"rows":   `{"format":1,` + key + `,"schema_version":3,"tables":{"audit_log":[` + rows + `{}]}}`,
+		"values": `{"format":1,` + key + `,"schema_version":3,"tables":{"audit_log":[` + cells + `]}}`,
+		"nested": `{"format":1,` + key + `,"schema_version":3,"tables":{"audit_log":[{"id":[[1]]}]}}`,
+		"empty":  `{"format":1,` + key + `,"schema_version":3,"tables":{"audit_log":[{},{},{},{},{}]}}`,
+	} {
+		if _, err := Decrypt(bytes.NewReader(sealRaw(raw)), pass); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// Brackets and quotes inside strings do not count.
+	rowLimit, valueLimit = 3, 3
+	str := `{"format":1,` + key + `,"schema_version":3,"tables":{"audit_log":[{"id":"{[{[\"::::\\}]"}]}}`
+	if _, err := Decrypt(bytes.NewReader(sealRaw(str)), pass); err != nil {
+		t.Fatalf("brackets in a string: %v", err)
+	}
+}
+
+// A version that could not come from a release is not shown as it is.
+func TestVersionChecked(t *testing.T) {
+	for v, want := range map[string]string{
+		"0.7.1": "0.7.1", "0.7.0-e2e": "0.7.0-e2e", "dev": "dev",
+		"\x1b[2J0.7.1": "unknown", "0.7.1 (patched)": "unknown", "": "unknown", strings.Repeat("1", 65): "unknown",
+	} {
+		c := sample()
+		c.AppVersion = v
+		got, err := Decrypt(bytes.NewReader(encrypt(t, c)), pass)
+		if err != nil || got.AppVersion != want {
+			t.Errorf("%q: %q %v", v, got.AppVersion, err)
+		}
+	}
+}
+
 // Contents are checked after decryption.
 func TestContentsChecks(t *testing.T) {
 	sealJSON := func(raw string, compress bool) []byte {
@@ -323,19 +392,35 @@ func TestPrune(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, FileName(base.Add(-time.Hour))), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	removed, err := Prune(dir, 7)
+	// So are backups dated in the future: they neither count nor go.
+	now := base.Add(9 * 24 * time.Hour)
+	future := []string{FileName(now.Add(FutureSlack + time.Minute)), FileName(now.AddDate(1, 0, 0)), "wireguard-simpleui-backup-99991231-235959.wgsbk"}
+	for _, n := range future {
+		if err := os.WriteFile(filepath.Join(dir, n), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	others = append(others, future...)
+	soon := FileName(now.Add(FutureSlack))
+	if err := os.WriteFile(filepath.Join(dir, soon), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := Prune(dir, 8, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(removed, []string{names[2], names[1], names[0]}) {
 		t.Fatalf("removed %v", removed)
 	}
-	left, err := List(dir)
+	left, err := List(dir, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(left) != 7 || left[0].Name() != names[9] {
+	if len(left) != 8 || left[0].Name() != soon || left[1].Name() != names[9] {
 		t.Fatalf("left %d, newest %s", len(left), left[0].Name())
+	}
+	if got, _ := Future(dir, now); len(got) != 3 {
+		t.Fatalf("future: %v", got)
 	}
 	for _, n := range others {
 		if _, err := os.Stat(filepath.Join(dir, n)); err != nil {

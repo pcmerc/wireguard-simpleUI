@@ -390,3 +390,92 @@ func TestOpenExisting(t *testing.T) {
 		t.Fatalf("older schema: %v", err)
 	}
 }
+
+// A backup holds no pending join tokens and no records of running
+// services, and a restore takes none from older backups either.
+func TestBackupLeavesOutTokensAndInstances(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	if has, err := s.HasData(ctx); err != nil || has {
+		t.Fatalf("a new database has data: %v %v", has, err)
+	}
+	if err := s.MarkRunning(ctx, &Instance{ID: "a", Host: "vpn", PID: 1, At: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := s.HasData(ctx); err != nil || has {
+		t.Fatalf("a running service counts as data: %v %v", has, err)
+	}
+	l := &Location{Name: "fra", Enabled: true, Settings: "{}"}
+	if err := s.CreateLocation(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := s.HasData(ctx); err != nil || !has {
+		t.Fatalf("a location is not data: %v %v", has, err)
+	}
+	if err := s.SetLocationJoin(ctx, l.ID, "pending-hash", 1<<40); err != nil {
+		t.Fatal(err)
+	}
+	raw, d := exportJSON(t, s)
+	for _, row := range d.Tables["locations"] {
+		if row["join_hash"] != "" || row["join_expires"] != int64(0) {
+			t.Fatalf("exported a join token: %v", row)
+		}
+	}
+	for _, row := range d.Tables["app_settings"] {
+		if name, _ := row["name"].(string); strings.HasPrefix(name, "instance:") {
+			t.Fatalf("exported a running service: %v", row)
+		}
+	}
+
+	// A backup made before join tokens were left out.
+	old := reload(t, raw)
+	old.Tables["locations"][0]["join_hash"] = "pending-hash"
+	old.Tables["locations"][0]["join_expires"] = json.Number("1099511627776")
+	old.Tables["app_settings"] = append(old.Tables["app_settings"], map[string]any{"name": "instance:b", "val": `{"host":"x","pid":2,"at":200}`})
+	if err := s.Import(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetLocation(ctx, l.ID)
+	if err != nil || got.JoinHash != "" || got.JoinExpires != 0 {
+		t.Fatalf("restored a join token: %+v %v", got, err)
+	}
+	if _, err := s.JoinLocation(ctx, "pending-hash", 1, "pin", "pub", "wireguard", "0.7.1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a restored join token works: %v", err)
+	}
+	if all, err := s.Instances(ctx); err != nil || len(all) != 0 {
+		t.Fatalf("running services after a restore: %v %v", all, err)
+	}
+}
+
+func TestInstances(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	for _, in := range []*Instance{{ID: "a", Host: "one", PID: 1, At: 100}, {ID: "b", Host: "two", PID: 2, At: 300}} {
+		if err := s.MarkRunning(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.MarkRunning(ctx, &Instance{ID: "a", Host: "one", PID: 1, At: 400}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSetting(ctx, "instance:bad", "not json"); err != nil {
+		t.Fatal(err)
+	}
+	all, err := s.Instances(ctx)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("instances: %v %v", all, err)
+	}
+	if err := s.PurgeInstances(ctx, 350); err != nil {
+		t.Fatal(err)
+	}
+	all, _ = s.Instances(ctx)
+	if len(all) != 1 || all[0].ID != "a" || all[0].At != 400 || all[0].Host != "one" {
+		t.Fatalf("after purge: %+v", all)
+	}
+	if err := s.MarkStopped(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if all, _ := s.Instances(ctx); len(all) != 0 {
+		t.Fatalf("after stop: %+v", all)
+	}
+}

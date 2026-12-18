@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
@@ -80,6 +81,8 @@ func newMain(t *testing.T) *mainSetup {
 	}
 	srv := NewServer(svc, quiet)
 	srv.LongPoll = 300 * time.Millisecond
+	// The test workers poll and report far more often than real ones.
+	srv.requests = auth.NewRateLimiter(1 << 20)
 	ts := httptest.NewUnstartedServer(srv.Handler())
 	ts.TLS = TLSConfig(id)
 	ts.StartTLS()

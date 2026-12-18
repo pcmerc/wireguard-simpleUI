@@ -21,7 +21,8 @@ const (
 // backupTables are the tables a backup holds, in restore order. Sessions,
 // one-time links and account tokens are left out on purpose: a restored
 // server starts with everyone signed out and no outstanding links or
-// invitations.
+// invitations. So are pending join tokens of locations (see voidColumns)
+// and the records of running services.
 var backupTables = []string{
 	"app_settings",
 	"app_users",
@@ -35,6 +36,23 @@ var backupTables = []string{
 	"locations",
 	"group_locations",
 	"client_locations",
+}
+
+// voidColumns are columns a backup does not keep, with the values it
+// holds instead: a join token is spent or void after a restore, like a
+// one-time link. Backups made before they were left out hold them, so a
+// restore voids them too.
+var voidColumns = map[string]map[string]any{
+	"locations": {"join_hash": "", "join_expires": int64(0)},
+}
+
+// voidRow sets the void columns of a row of table.
+func voidRow(table string, row map[string]any) {
+	for col, v := range voidColumns[table] {
+		if _, ok := row[col]; ok {
+			row[col] = v
+		}
+	}
 }
 
 // wipeTables are emptied by a restore: every table of the schema.
@@ -181,6 +199,10 @@ func (s *Store) Export(ctx context.Context) (*Dump, error) {
 					row[c.Name] = *v
 				}
 			}
+			if table == "app_settings" && isInstanceRow(row) {
+				continue
+			}
+			voidRow(table, row)
 			out = append(out, row)
 		}
 		if err := rows.Err(); err != nil {
@@ -191,6 +213,24 @@ func (s *Store) Export(ctx context.Context) (*Dump, error) {
 		d.Tables[table] = out
 	}
 	return d, nil
+}
+
+// HasData reports whether the database holds anything a backup keeps,
+// beyond what a new database starts with.
+func (s *Store) HasData(ctx context.Context) (bool, error) {
+	for _, q := range []string{
+		`SELECT 1 FROM app_settings WHERE name NOT LIKE '` + instancePrefix + `%'`,
+		`SELECT 1 FROM app_users`, `SELECT 1 FROM app_groups`, `SELECT 1 FROM clients`,
+		`SELECT 1 FROM locations`, `SELECT 1 FROM audit_log`,
+	} {
+		var one int
+		err := s.queryRow(ctx, s.db, q+` LIMIT 1`).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		return err == nil, err
+	}
+	return false, nil
 }
 
 // ErrBackupSchema is returned when a backup comes from a newer version.
@@ -239,6 +279,10 @@ func (s *Store) Import(ctx context.Context, d *Dump) error {
 			kinds[c.Name] = c.Kind
 		}
 		for i, row := range d.Tables[table] {
+			if table == "app_settings" && isInstanceRow(row) {
+				continue
+			}
+			voidRow(table, row)
 			names := make([]string, 0, len(row))
 			for name := range row {
 				if _, ok := kinds[name]; !ok {

@@ -3,9 +3,20 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 )
+
+// WidenError is returned for a change that would let clients use locations
+// they may not use now. ClientIDs names them; nothing was changed.
+type WidenError struct{ ClientIDs []string }
+
+func (e *WidenError) Error() string {
+	return fmt.Sprintf("store: the change would let %d clients use more locations", len(e.ClientIDs))
+}
 
 const locationColumns = `id, name, enabled, settings, public_key, tls_pin, join_hash, join_expires,
 	implementation, app_version, joined_at, last_seen, created_at, updated_at`
@@ -87,8 +98,24 @@ func (s *Store) ListLocations(ctx context.Context) ([]*Location, error) {
 }
 
 // DeleteLocation removes a location and its group and client assignments.
+// A client narrowed to this location alone would fall back to all of its
+// group's locations, so the location is not deleted while there is one: a
+// *WidenError names them.
 func (s *Store) DeleteLocation(ctx context.Context, id string) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
+		rows, err := s.query(ctx, tx, `SELECT c.client_id FROM client_locations c WHERE c.location_id = ?
+			AND NOT EXISTS (SELECT 1 FROM client_locations o WHERE o.client_id = c.client_id AND o.location_id <> ?)
+			ORDER BY c.client_id`, id, id)
+		if err != nil {
+			return err
+		}
+		only, err := scanStrings(rows)
+		if err != nil {
+			return err
+		}
+		if len(only) > 0 {
+			return &WidenError{ClientIDs: only}
+		}
 		if _, err := s.exec(ctx, tx, `DELETE FROM group_locations WHERE location_id = ?`, id); err != nil {
 			return err
 		}
@@ -119,8 +146,9 @@ func (s *Store) SetLocationJoin(ctx context.Context, id, hash string, expires in
 // JoinLocation uses the join token with the given secret hash: if it is
 // pending and unexpired at time at, the location takes the worker's TLS
 // pin, WireGuard key, implementation and version, and the token is spent.
-// It returns ErrNotFound for an unknown, used or expired token. The update
-// is conditional, so a token works once even when used concurrently.
+// It returns ErrNotFound for an unknown, used or expired token, and
+// ErrConflict for a worker that serves another location. The update is
+// conditional, so a token works once even when used concurrently.
 func (s *Store) JoinLocation(ctx context.Context, hash string, at int64, pin, publicKey, implementation, version string) (*Location, error) {
 	if hash == "" || pin == "" {
 		return nil, ErrNotFound
@@ -133,6 +161,14 @@ func (s *Store) JoinLocation(ctx context.Context, hash string, at int64, pin, pu
 		}
 		if l.JoinExpires <= at {
 			return ErrNotFound
+		}
+		// One worker serves one location: its pin finds it.
+		var other string
+		err = s.queryRow(ctx, tx, `SELECT id FROM locations WHERE tls_pin = ? AND id <> ?`, pin, l.ID).Scan(&other)
+		if err == nil {
+			return ErrConflict
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
 		}
 		res, err := s.exec(ctx, tx, `UPDATE locations SET tls_pin = ?, public_key = ?, implementation = ?, app_version = ?,
 			join_hash = '', join_expires = 0, joined_at = ?, last_seen = ?, updated_at = ?
@@ -177,8 +213,41 @@ func (s *Store) ClientLocationIDs(ctx context.Context, clientID string) ([]strin
 	return m[clientID], err
 }
 
+// scanStrings reads and closes rows of one text column.
+func scanStrings(rows *sql.Rows) ([]string, error) {
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// effectiveLocations returns the locations a client may use: its group's,
+// narrowed to its own if it has any.
+func effectiveLocations(group, narrowed []string) []string {
+	if len(narrowed) == 0 {
+		return group
+	}
+	var out []string
+	for _, l := range group {
+		if slices.Contains(narrowed, l) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
 func (s *Store) pairs(ctx context.Context, q string, args ...any) (map[string][]string, error) {
-	rows, err := s.query(ctx, s.db, q, args...)
+	return s.pairsIn(ctx, s.db, q, args...)
+}
+
+func (s *Store) pairsIn(ctx context.Context, db querier, q string, args ...any) (map[string][]string, error) {
+	rows, err := s.query(ctx, db, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -213,15 +282,17 @@ func (s *Store) SetLocationGroups(ctx context.Context, locationID string, groupI
 // SetClientLocations narrows a client to the given locations; none means
 // all of its group's locations.
 func (s *Store) SetClientLocations(ctx context.Context, clientID string, locationIDs []string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		if _, err := s.exec(ctx, tx, `DELETE FROM client_locations WHERE client_id = ?`, clientID); err != nil {
-			return err
+	return s.tx(ctx, func(tx *sql.Tx) error { return s.setClientLocations(ctx, tx, clientID, locationIDs) })
+}
+
+func (s *Store) setClientLocations(ctx context.Context, tx *sql.Tx, clientID string, locationIDs []string) error {
+	if _, err := s.exec(ctx, tx, `DELETE FROM client_locations WHERE client_id = ?`, clientID); err != nil {
+		return err
+	}
+	for _, l := range locationIDs {
+		if _, err := s.exec(ctx, tx, `INSERT INTO client_locations (client_id, location_id) VALUES (?, ?)`, clientID, l); err != nil {
+			return wrapErr(err)
 		}
-		for _, l := range locationIDs {
-			if _, err := s.exec(ctx, tx, `INSERT INTO client_locations (client_id, location_id) VALUES (?, ?)`, clientID, l); err != nil {
-				return wrapErr(err)
-			}
-		}
-		return nil
-	})
+	}
+	return nil
 }

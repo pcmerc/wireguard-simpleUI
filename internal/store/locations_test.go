@@ -148,6 +148,19 @@ func TestLocationAssignments(t *testing.T) {
 		t.Fatalf("groups %v", m)
 	}
 
+	// A client narrowed to the location alone would fall back to all of
+	// its group's locations, so the location stays.
+	var we *WidenError
+	if err := s.DeleteLocation(ctx, l.ID); !errors.As(err, &we) || !slices.Equal(we.ClientIDs, []string{c.ID}) {
+		t.Fatalf("deleting the only location of a client: %v", err)
+	}
+	if _, err := s.GetLocation(ctx, l.ID); err != nil {
+		t.Fatalf("location deleted: %v", err)
+	}
+	if err := s.SetClientLocations(ctx, c.ID, []string{l.ID, MainLocation}); err != nil {
+		t.Fatal(err)
+	}
+
 	// Deleting the location removes its assignments.
 	if err := s.DeleteLocation(ctx, l.ID); err != nil {
 		t.Fatal(err)
@@ -157,7 +170,7 @@ func TestLocationAssignments(t *testing.T) {
 	}
 	m, _ = s.LocationGroups(ctx)
 	cl, _ := s.ClientLocations(ctx)
-	if slices.Contains(m[g.ID], l.ID) || slices.Contains(m[""], l.ID) || len(cl) != 0 {
+	if slices.Contains(m[g.ID], l.ID) || slices.Contains(m[""], l.ID) || !slices.Equal(cl[c.ID], []string{MainLocation}) {
 		t.Fatalf("assignments left: %v %v", m, cl)
 	}
 

@@ -640,7 +640,13 @@ func (s *Server) handleGroupDelete(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
-	if err := s.svc.Store.DeleteGroup(r.Context(), g.ID); err != nil {
+	var we *core.WidenError
+	if err := s.svc.DeleteGroup(r.Context(), g.ID); errors.As(err, &we) {
+		members, _ := s.svc.Store.GroupMemberIDs(r.Context(), g.ID)
+		msg := s.i18n.T(getRC(r).lang, "group.err_widen", strings.Join(we.Clients, ", "))
+		s.groupFormPage(w, r, http.StatusConflict, &groupForm{G: g, Members: members}, []string{msg})
+		return
+	} else if err != nil {
 		s.serverError(w, r, err)
 		return
 	}

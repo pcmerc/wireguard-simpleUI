@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/backup"
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
@@ -289,7 +291,7 @@ func TestRestoreExistingServer(t *testing.T) {
 		t.Fatalf("safety backup holds %s", summary(&c.Dump))
 	}
 	// Scheduled backups are pruned by name; the safety backup is not theirs.
-	if files, _ := backup.List(filepath.Join(dst, "backups")); len(files) != 0 {
+	if files, _ := backup.List(filepath.Join(dst, "backups"), time.Now()); len(files) != 0 {
 		t.Fatalf("safety backup counts as a scheduled one: %v", files)
 	}
 	cfg, err := config.Load("")
@@ -464,5 +466,215 @@ func TestWorkerBackupRefused(t *testing.T) {
 	}
 	if err := runRestore(restoreOptions{passFile: passFile(t, testPass), yes: true, file: "x.wgsbk"}); !errors.Is(err, errWorkerBackup) {
 		t.Fatalf("restore: %v", err)
+	}
+}
+
+// The current data is saved before a restore whenever there is any, with
+// a key that opens it; if it cannot be, the restore stops before it asks.
+func TestRestoreSafetyCopy(t *testing.T) {
+	src := t.TempDir()
+	startServer(t, src, "laptop")
+	file := makeBackup(t, src)
+	opts := func() restoreOptions {
+		return restoreOptions{passFile: passFile(t, testPass), yes: true, file: file}
+	}
+	copies := func(dir string) []string {
+		m, _ := filepath.Glob(filepath.Join(dir, "backups", "wireguard-simpleui-before-restore-*.wgsbk"))
+		return m
+	}
+
+	// No users, but clients: saved, with the configured backup passphrase.
+	dst := t.TempDir()
+	startServer(t, dst, "phone")
+	cli(t, dst)
+	ctx := context.Background()
+	st, err := store.Open(ctx, "sqlite", "", dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	users, _ := st.ListUsers(ctx)
+	for _, u := range users {
+		if err := st.DeleteUser(ctx, u.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st.Close()
+	t.Setenv("WGSUI_BACKUP_PASSPHRASE", "configured passphrase")
+	if err := runRestore(opts()); err != nil {
+		t.Fatal(err)
+	}
+	saved := copies(dst)
+	if len(saved) != 1 {
+		t.Fatalf("safety copies: %v", saved)
+	}
+	c, err := backup.ReadFile(saved[0], "configured passphrase")
+	if err != nil || len(c.Tables["clients"]) != 1 || c.Tables["clients"][0]["name"] != "phone" {
+		t.Fatalf("safety copy: %v", err)
+	}
+
+	// The key of the current data cannot be read.
+	dst = t.TempDir()
+	startServer(t, dst, "phone")
+	out := cli(t, dst)
+	if err := os.Rename(filepath.Join(dst, "secret.key"), filepath.Join(dst, "elsewhere.key")); err != nil {
+		t.Fatal(err)
+	}
+	if err := runRestore(opts()); err == nil || !strings.Contains(err.Error(), "-no-safety-copy") {
+		t.Fatalf("no key for the current data: %v", err)
+	}
+	if _, clients, _ := state(t, dst); len(clients) != 1 || clients[0] != "phone" || len(copies(dst)) != 0 {
+		t.Fatalf("changed: %v", clients)
+	}
+	// The key does not open the current data.
+	os.WriteFile(filepath.Join(dst, "secret.key"), []byte(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{5}, 32))+"\n"), 0o600)
+	if err := runRestore(opts()); err == nil || !strings.Contains(err.Error(), "-no-safety-copy") {
+		t.Fatalf("wrong key for the current data: %v", err)
+	}
+	if _, clients, _ := state(t, dst); len(clients) != 1 || clients[0] != "phone" {
+		t.Fatalf("changed: %v", clients)
+	}
+	o := opts()
+	o.noSafetyCopy = true
+	if err := runRestore(o); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if _, clients, _ := state(t, dst); len(clients) != 1 || clients[0] != "laptop" || len(copies(dst)) != 0 {
+		t.Fatalf("restore without a copy: %v %v", clients, copies(dst))
+	}
+	if !strings.Contains(out.String(), "NOT saved first") {
+		t.Fatalf("output: %s", out)
+	}
+}
+
+// A service that recorded recently that it uses the database stops a
+// restore, unless forced.
+func TestRestoreRunningElsewhere(t *testing.T) {
+	src := t.TempDir()
+	startServer(t, src, "laptop")
+	file := makeBackup(t, src)
+	dst := t.TempDir()
+	startServer(t, dst, "phone")
+	cli(t, dst)
+	// A DSN, as for a database another host can use too.
+	t.Setenv("WGSUI_DB_DSN", "file:"+filepath.Join(dst, "wireguard-simpleui.db"))
+	ctx := context.Background()
+	st, err := store.Open(ctx, "sqlite", "", dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkRunning(ctx, &store.Instance{ID: "other", Host: "vpn2.example.com", PID: 42, At: time.Now().Add(-time.Minute).Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkRunning(ctx, &store.Instance{ID: "old", Host: "vpn3", PID: 7, At: time.Now().Add(-time.Hour).Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	o := restoreOptions{passFile: passFile(t, testPass), yes: true, file: file}
+	if err := runRestore(o); err == nil || !strings.Contains(err.Error(), "vpn2.example.com, process 42") || !strings.Contains(err.Error(), "-force") {
+		t.Fatalf("restored under a service elsewhere: %v", err)
+	}
+	if _, clients, _ := state(t, dst); clients[0] != "phone" {
+		t.Fatalf("changed: %v", clients)
+	}
+	o.force = true
+	if err := runRestore(o); err != nil {
+		t.Fatal(err)
+	}
+	if _, clients, _ := state(t, dst); clients[0] != "laptop" {
+		t.Fatalf("not restored: %v", clients)
+	}
+}
+
+// Join tokens are void after a restore; workers stay trusted unless
+// -rejoin-workers is given.
+func TestRestoreWorkers(t *testing.T) {
+	src := t.TempDir()
+	startServer(t, src, "laptop")
+	cli(t, src)
+	ctx := context.Background()
+	st, err := store.Open(ctx, "sqlite", "", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := &store.Location{Name: "fra", Enabled: true, Settings: "{}", TLSPin: strings.Repeat("a", 64)}
+	pending := &store.Location{Name: "ams", Enabled: true, Settings: "{}", JoinHash: strings.Repeat("b", 64), JoinExpires: time.Now().Add(time.Hour).Unix()}
+	for _, l := range []*store.Location{joined, pending} {
+		if err := st.CreateLocation(ctx, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st.Close()
+	file := makeBackup(t, src)
+	c, err := backup.ReadFile(file, testPass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range c.Tables["locations"] {
+		if row["join_hash"] != "" || row["join_expires"] != json.Number("0") {
+			t.Fatalf("a join token was backed up: %v", row)
+		}
+	}
+
+	restore := func(rejoin bool) (*bytes.Buffer, map[string]*store.Location) {
+		t.Helper()
+		dst := t.TempDir()
+		out := cli(t, dst)
+		if err := runRestore(restoreOptions{passFile: passFile(t, testPass), yes: true, file: file, rejoinWorkers: rejoin}); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		st, err := store.Open(ctx, "sqlite", "", dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		ls, _ := st.ListLocations(ctx)
+		m := map[string]*store.Location{}
+		for _, l := range ls {
+			m[l.Name] = l
+		}
+		return out, m
+	}
+	out, ls := restore(false)
+	if ls["fra"].TLSPin != joined.TLSPin || ls["ams"].JoinHash != "" || ls["ams"].JoinExpires != 0 {
+		t.Fatalf("restored: %+v %+v", ls["fra"], ls["ams"])
+	}
+	if !strings.Contains(out.String(), "1 worker(s) joined") {
+		t.Fatalf("output: %s", out)
+	}
+	out, ls = restore(true)
+	if ls["fra"].TLSPin != "" || ls["fra"].Joined() {
+		t.Fatalf("worker still trusted: %+v", ls["fra"])
+	}
+	if !strings.Contains(out.String(), "Every worker (1) will have to join again") {
+		t.Fatalf("output: %s", out)
+	}
+}
+
+// -key-out is not left behind when the restore fails.
+func TestRestoreKeyOutCleanedUp(t *testing.T) {
+	src := t.TempDir()
+	startServer(t, src, "laptop")
+	file := makeBackup(t, src)
+	c, err := backup.ReadFile(file, testPass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Tables["clients"][0]["no_such_column"] = "x"
+	bad := filepath.Join(t.TempDir(), "bad.wgsbk")
+	if err := backup.WriteFile(bad, c, testPass); err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	cli(t, dst)
+	keyOut := filepath.Join(t.TempDir(), "restored.key")
+	err = runRestore(restoreOptions{passFile: passFile(t, testPass), yes: true, file: bad, keyOut: keyOut})
+	if err == nil || !strings.Contains(err.Error(), "nothing was changed") {
+		t.Fatalf("bad backup: %v", err)
+	}
+	if _, err := os.Stat(keyOut); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("-key-out left behind: %v", err)
+	}
+	if m, _ := filepath.Glob(filepath.Join(dst, "secret.key*")); len(m) != 0 {
+		t.Fatalf("key files left behind: %v", m)
 	}
 }

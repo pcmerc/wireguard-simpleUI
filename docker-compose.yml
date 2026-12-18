@@ -35,6 +35,9 @@ services:
     # (`docker compose logs`) and must be changed at first sign-in.
     # Optional: keep the master encryption key outside the data volume:
     #   secrets: [wgsui_secret_key]   and   WGSUI_SECRET_KEY_FILE=/run/secrets/wgsui_secret_key
+    # Scheduled backups (to /data/backups) need a passphrase:
+    #   secrets: [wgsui_backup_passphrase]   and
+    #   WGSUI_BACKUP_PASSPHRASE_FILE=/run/secrets/wgsui_backup_passphrase
     ports:
       - "${WGSUI_WG_PORT:-51820}:51820/udp"
       - "${WGSUI_UI_BIND:-127.0.0.1}:${WGSUI_UI_PORT:-5000}:5000/tcp"
@@ -76,5 +79,7 @@ volumes:
 # secrets:
 #   wgsui_secret_key:
 #     file: ./secrets/secret.key   # `openssl rand -base64 32 > secrets/secret.key`
+#   wgsui_backup_passphrase:
+#     file: ./secrets/backup_passphrase   # one line, 12 to 1024 characters
 #   wgsui_oidc_secret:
 #     file: ./secrets/oidc_client_secret

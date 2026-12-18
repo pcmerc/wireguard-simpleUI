@@ -49,6 +49,7 @@ may still change.
 - Local accounts (Argon2id), TOTP two-factor authentication with recovery codes, mandatory 2FA per role.
 - Sign-in with Google, GitHub or any OpenID Connect provider (Authelia, Authentik, Keycloak, …), with allowlists and claim-to-role/group mapping.
 - Audit log of every change.
+- Encrypted backups of the database and the secret key: scheduled, downloaded by administrators or made on the command line, and restored with one command, also onto a new server or another database.
 
 **Email (SMTP)**
 - Invite users by email: they choose their own password through a single-use link.
@@ -157,7 +158,8 @@ version argument shows `dev`. Always start with `--no-build` when you use a
 published image, so compose never builds one in its place.
 
 The database schema is migrated automatically at start. Data lives in the
-`wgsui-data` volume; back it up before upgrading.
+`wgsui-data` volume; make a backup before upgrading (see
+[Backup and restore](#backup-and-restore)).
 
 ### Other deployments
 
@@ -451,9 +453,89 @@ edited on the **Settings** page.
 | `WGSUI_SMTP_USERNAME`, `WGSUI_SMTP_PASSWORD` / `_FILE` | – | SMTP credentials |
 | `WGSUI_SMTP_FROM`, `WGSUI_SMTP_FROM_NAME` | – | Sender address and name |
 | `WGSUI_SMTP_CA_FILE` | – | PEM CA bundle for a server with a private certificate |
+| `WGSUI_BACKUP_PASSPHRASE` / `_FILE`, `WGSUI_BACKUP_*` | – | Scheduled backups (see [Backup and restore](#backup-and-restore)) |
 
-**Back up the data directory, including `secret.key`.** Private keys, preshared
-keys and TOTP secrets are encrypted with it; without it they cannot be recovered.
+**Back up regularly** (see [Backup and restore](#backup-and-restore)).
+Private keys, preshared keys and TOTP secrets are encrypted with the secret
+key; without it they cannot be recovered.
+
+## Backup and restore
+
+A backup is one encrypted file holding the whole database and the secret key,
+so it restores on a new server, even one that uses another database (SQLite,
+MySQL or PostgreSQL). Sessions, one-time links and invitation links are left
+out. The file is encrypted with AES-256-GCM under a key derived from a
+passphrase with Argon2id. It holds every secret of the server (client keys,
+password hashes, 2FA secrets), so choose a long passphrase and keep it as
+safe as the file, but not next to it: without the passphrase a backup cannot
+be restored.
+
+**Scheduled backups** are on once the service has a passphrase (12 to 1024
+characters). It then writes a backup every day to `backups/` in the data
+directory and keeps the newest 7:
+
+| Variable | Default | Description |
+|---|---|---|
+| `WGSUI_BACKUP_PASSPHRASE` / `_FILE` | – | Turns scheduled backups on. A file is read up to its first line break |
+| `WGSUI_BACKUP_DIR` | `<data dir>/backups` | Where they are written (created with mode 0700) |
+| `WGSUI_BACKUP_KEEP` | `7` | How many are kept; older ones are removed |
+| `WGSUI_BACKUP_INTERVAL` | `24h` | Time between backups, at least `1h` |
+
+These backups are on the same disk as the server, so copy them somewhere else
+too (rsync, restic, object storage). The **Backup** page shows the latest one
+and any error, which is also logged and written to the audit log. With the
+systemd unit, a `WGSUI_BACKUP_DIR` outside `/var/lib/wireguard-simpleui`
+needs `ReadWritePaths=` in a `systemctl edit` override.
+
+**On demand**, administrators download a backup from the **Backup** page:
+they choose a passphrase and confirm their password or authentication code.
+Downloads are limited to 5 an hour and recorded in the audit log. From the
+command line, while the service keeps running:
+
+```bash
+# Docker: the passphrase is asked (or taken from WGSUI_BACKUP_PASSPHRASE)
+docker exec -it wireguard-simpleui wireguard-simpleui backup /data/wgsui.wgsbk
+docker cp wireguard-simpleui:/data/wgsui.wgsbk .
+```
+
+```bash
+# systemd: with the service's settings
+sudo sh -c 'set -a; . /etc/wireguard-simpleui/env; WGSUI_DATA_DIR=/var/lib/wireguard-simpleui exec wireguard-simpleui backup /root/wgsui.wgsbk'
+```
+
+`-passphrase-file FILE` reads the passphrase from a file instead (`-` for
+standard input), and `-` as the output file writes to standard output.
+
+**Restore** on the command line with the service stopped. It replaces all
+data, so it asks you to type `restore` (or pass `-yes`):
+
+```bash
+docker compose stop wireguard-simpleui
+docker compose run --rm --no-deps -v "$PWD/wgsui.wgsbk:/restore.wgsbk:ro" wireguard-simpleui restore /restore.wgsbk
+docker compose up -d --no-build
+```
+
+```bash
+sudo systemctl stop wireguard-simpleui
+sudo sh -c 'set -a; . /etc/wireguard-simpleui/env; WGSUI_DATA_DIR=/var/lib/wireguard-simpleui exec wireguard-simpleui restore /root/wgsui.wgsbk'
+sudo systemctl start wireguard-simpleui
+```
+
+The restore:
+
+- refuses while the service runs: the service locks its data directory. With
+  MySQL or PostgreSQL, stop every server that uses the database first;
+- saves the current data first, with the same passphrase, as
+  `wireguard-simpleui-before-restore-<time>.wgsbk` in the backup directory,
+  and keeps the current key as `secret.key.replaced-<time>`;
+- installs the backup's key as `secret.key` and replaces the data in one
+  transaction, so a restore that fails changes nothing;
+- signs everyone out; one-time links and invitations no longer work.
+
+If the secret key comes from `WGSUI_SECRET_KEY(_FILE)` and differs from the
+backup's, the restore never overwrites it: run it with `-key-out FILE`, then
+point `WGSUI_SECRET_KEY_FILE` at that file before starting the service.
+A backup restores on the same or a newer version, not on an older one.
 
 ## Single sign-on
 

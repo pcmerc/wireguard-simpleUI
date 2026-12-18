@@ -237,7 +237,11 @@ func runRestore(o restoreOptions) error {
 		fmt.Fprintf(stderr, "  It holds %d user(s) now. ALL its data will be replaced.\n", users)
 	}
 	if !configured && !sameKey {
-		fmt.Fprintf(stderr, "The secret key %s will be replaced by the backup's key.\n", keyPath)
+		if errors.Is(keyErr, os.ErrNotExist) {
+			fmt.Fprintf(stderr, "The backup's secret key will be installed as %s.\n", keyPath)
+		} else {
+			fmt.Fprintf(stderr, "The secret key %s will be replaced by the backup's key.\n", keyPath)
+		}
 	}
 	fmt.Fprintln(stderr, "Everyone will have to sign in again; one-time links and invitations become void.")
 	if !o.yes {

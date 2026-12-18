@@ -84,12 +84,42 @@ private keys, so the web UI is treated as a high-value target.
   between rows.
 - The master key comes from `WGSUI_SECRET_KEY(_FILE)` or a generated
   `secret.key` (mode 0600) in the data directory. Keep it out of database
-  backups if you can (use the `_FILE` option with a Docker secret).
+  dumps and volume snapshots if you can (use the `_FILE` option with a Docker
+  secret). The application's own backups do include it, encrypted (see
+  Backups).
 - One-time link tokens are 256-bit random values stored as SHA-256 hashes.
   They expire, and they are consumed atomically, only on an explicit download
   or QR request (link previews do not consume them).
 - Devices can keep their own private key (*register device key*); the server
   then never sees it.
+
+### Backups
+- A backup holds the database and the master key, so whoever can decrypt it
+  has every secret of the server. It is gzip-compressed JSON encrypted with
+  **AES-256-GCM** under a key derived from the passphrase with **Argon2id**
+  (3 passes, 64 MiB, 4 lanes, 16-byte random salt). The header (format,
+  parameters, salt, nonce) is authenticated, so any change to the file is
+  detected; a wrong passphrase and a damaged file are reported alike.
+  Passphrases have 12 to 1024 characters.
+- Reading a file is bounded before any work: at most 512 MiB, 1 GiB once
+  decompressed, and Argon2id parameters up to 10 passes, 1 GiB and 64 lanes.
+  Every table, column and value is checked against the schema, and the
+  backup's key must decrypt its server key, before anything is written.
+- Sessions, one-time links, invitation and reset tokens are never in a
+  backup, and a restore removes them: everyone signs in again.
+- Downloads need the `backup:download` permission (administrators only), the
+  passphrase typed twice and the administrator's password or authentication
+  code (a recent sign-in for SSO-only accounts). They are limited to 5 an
+  hour per administrator, sent with `Cache-Control: no-store`, and audited.
+- Restores happen only on the command line, which needs access to the server
+  and its data. A restore refuses while the service holds its data directory
+  lock, saves the current data and key first, and replaces the database in
+  one transaction. It never overwrites a key set with
+  `WGSUI_SECRET_KEY(_FILE)`.
+- Scheduled backups are written with mode 0600 in a 0700 directory, and
+  pruning removes only files named like scheduled backups. They sit on the
+  server's disk, so they protect against mistakes rather than the loss of
+  the server: copy them elsewhere.
 
 ### Email
 - SMTP uses STARTTLS by default and never falls back to plaintext; implicit
@@ -153,6 +183,7 @@ target and a description (never secrets).
 - [ ] Keep 2FA mandatory for admins (and consider operators).
 - [ ] Use SSO allowlists and a low `default_role` for auto-provisioned users.
 - [ ] Store `WGSUI_SECRET_KEY` as a secret separate from the data volume, and back it up.
+- [ ] Turn on scheduled backups with a long passphrase stored apart from them, and copy the backups off the server.
 - [ ] Use a dedicated metrics token, and scrape over TLS or a private network.
 - [ ] If you enable email, use `starttls` or `tls`, a dedicated SMTP account, and keep security notifications on.
 - [ ] Prefer device-held keys for high-value clients.

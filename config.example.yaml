@@ -20,9 +20,18 @@ log_level: info            # debug, info, warn, error
 trusted_proxies: ["127.0.0.1/32", "::1/128"]
 
 # Master key protecting private keys, preshared keys and TOTP secrets at rest
-# (AES-256-GCM). Default: generated once at <data_dir>/secret.key. Keep a
-# backup: without it the stored keys cannot be decrypted.
+# (AES-256-GCM). Default: generated once at <data_dir>/secret.key. Backups
+# include it; without it the stored keys cannot be decrypted.
 # secret_key_file: /run/secrets/wgsui_secret_key
+
+# Scheduled backups: on once a passphrase (12 to 1024 characters) is set.
+# Each backup holds the database and the secret key, encrypted with the
+# passphrase. Restore with `wireguard-simpleui restore FILE`, service stopped.
+backup:
+  passphrase_file: /run/secrets/wgsui_backup_passphrase   # first line is used
+  # dir: /data/backups     # default: <data_dir>/backups
+  keep: 7                  # newest backups kept
+  interval: 24h            # at least 1h
 
 tls:
   mode: none               # none (reverse proxy), file, acme

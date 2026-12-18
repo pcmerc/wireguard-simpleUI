@@ -230,7 +230,8 @@ func TestImportLimits(t *testing.T) {
 	d := reload(t, raw)
 	d.Tables["audit_log"][0]["at"] = json.Number("9223372036854775807")
 	d.Tables["app_users"][0]["locked_until"] = json.Number("-9223372036854775808")
-	d.Tables["app_settings"][0]["val"] = strings.Repeat("ü", 70_000)
+	// 60,000 bytes: MySQL's TEXT holds 65,535.
+	d.Tables["app_settings"][0]["val"] = strings.Repeat("ü", 30_000)
 	if err := s.Import(ctx, d); err != nil {
 		t.Fatal(err)
 	}

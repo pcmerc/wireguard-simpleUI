@@ -28,16 +28,16 @@ test: ## Run unit and integration tests (SQLite)
 	go test -race -count=1 ./...
 
 .PHONY: test-db
-test-db: ## Run store/web tests against PostgreSQL and MySQL in Docker
+test-db: ## Run store/core/web tests against PostgreSQL and MySQL in Docker
 	docker run -d --rm --name wgsui-test-pg -e POSTGRES_USER=wgsui -e POSTGRES_PASSWORD=wgsui -e POSTGRES_DB=wgsui -p 127.0.0.1:55432:5432 postgres:17-alpine
 	docker run -d --rm --name wgsui-test-my -e MYSQL_USER=wgsui -e MYSQL_PASSWORD=wgsui -e MYSQL_DATABASE=wgsui -e MYSQL_RANDOM_ROOT_PASSWORD=yes -p 127.0.0.1:53306:3306 mysql:8.4
 	@echo "waiting for databases..."; \
 	until docker exec wgsui-test-pg pg_isready -U wgsui >/dev/null 2>&1 && \
 	      docker exec wgsui-test-my mysqladmin ping -h 127.0.0.1 -uwgsui -pwgsui >/dev/null 2>&1; do sleep 2; done
 	WGSUI_TEST_DB_DRIVER=postgres WGSUI_TEST_DB_DSN='postgres://wgsui:wgsui@127.0.0.1:55432/wgsui?sslmode=disable' \
-		go test -count=1 -p 1 ./internal/store/... ./internal/web/... ; s1=$$?; \
+		go test -count=1 -p 1 ./internal/store/... ./internal/core/... ./internal/web/... ; s1=$$?; \
 	WGSUI_TEST_DB_DRIVER=mysql WGSUI_TEST_DB_DSN='wgsui:wgsui@tcp(127.0.0.1:53306)/wgsui' \
-		go test -count=1 -p 1 ./internal/store/... ./internal/web/... ; s2=$$?; \
+		go test -count=1 -p 1 ./internal/store/... ./internal/core/... ./internal/web/... ; s2=$$?; \
 	docker stop wgsui-test-pg wgsui-test-my >/dev/null; exit $$((s1+s2))
 
 .PHONY: cover

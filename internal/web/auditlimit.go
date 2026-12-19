@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 )
 
@@ -192,8 +193,8 @@ func (f *failureLimit) expire(start time.Time) {
 }
 
 // close stops the timer and returns the summary of the open window, if any,
-// after any summary that report is writing has been written. Later events
-// are still counted, but no timer reports them.
+// after any summary that report is writing has been written or given up.
+// Later events are still counted, but no timer reports them.
 func (f *failureLimit) close() *failureSummary {
 	f.mu.Lock()
 	f.closed = true
@@ -265,14 +266,20 @@ const summaryMinTime = time.Second
 // stops. Call it after the HTTP server stopped and before the store closes.
 // It returns within ctx's deadline, or summaryMinTime when that is later.
 func (s *Server) Close(ctx context.Context) {
-	sum := s.failures.close()
-	if sum == nil {
-		return
-	}
+	ctx = core.BoundAudit(ctx)
 	if dl, ok := ctx.Deadline(); ok && time.Until(dl) < summaryMinTime {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), summaryMinTime)
 		defer cancel()
+	}
+	// A summary the timer is writing ends with Close's time, not its own.
+	if s.endReports != nil {
+		stop := context.AfterFunc(ctx, s.endReports)
+		defer stop()
+	}
+	sum := s.failures.close()
+	if sum == nil {
+		return
 	}
 	s.auditSummary(ctx, sum)
 }

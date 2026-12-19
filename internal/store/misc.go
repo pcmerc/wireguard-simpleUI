@@ -16,7 +16,7 @@ import (
 func (s *Store) CreateSession(ctx context.Context, ss *Session) error {
 	_, err := s.exec(ctx, s.db, `INSERT INTO sessions (id_hash, user_id, mfa_pending, created_at, last_seen, expires_at, ip, user_agent)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		ss.IDHash, ss.UserID, ss.MFAPending, ss.CreatedAt, ss.LastSeen, ss.ExpiresAt, ss.IP, truncate(ss.UserAgent, 500))
+		ss.IDHash, ss.UserID, ss.MFAPending, ss.CreatedAt, ss.LastSeen, ss.ExpiresAt, clean(ss.IP, 64), clean(ss.UserAgent, 500))
 	return wrapErr(err)
 }
 
@@ -121,9 +121,25 @@ func (s *Store) CountActiveOneTimeLinks(ctx context.Context, clientID string, at
 	return n, err
 }
 
-// RevokeOneTimeLinks expires all active links for a client.
+// RevokeOneTimeLinks deletes every link of the client clientID. It locks
+// the client's row first, as link creation does, so that the two take
+// turns rather than deadlock, and it tries again when the database aborts
+// it as a deadlock or a serialization failure all the same.
 func (s *Store) RevokeOneTimeLinks(ctx context.Context, clientID string) error {
-	_, err := s.exec(ctx, s.db, `DELETE FROM one_time_links WHERE client_id = ?`, clientID)
+	return s.retryTx(ctx, func(tx *sql.Tx) error {
+		var one int
+		err := s.queryRow(ctx, tx, `SELECT 1 FROM clients WHERE id = ?`+s.forUpdate(), clientID).Scan(&one)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		_, err = s.exec(ctx, tx, `DELETE FROM one_time_links WHERE client_id = ?`, clientID)
+		return err
+	})
+}
+
+// DeleteOneTimeLink deletes the link with tokenHash, used or not.
+func (s *Store) DeleteOneTimeLink(ctx context.Context, tokenHash string) error {
+	_, err := s.exec(ctx, s.db, `DELETE FROM one_time_links WHERE token_hash = ?`, tokenHash)
 	return err
 }
 
@@ -151,8 +167,11 @@ func (s *Store) addAudit(ctx context.Context, q querier, e *AuditEntry) error {
 	if e.At == 0 {
 		e.At = time.Now().UnixNano()
 	}
+	// Text from requests may be any bytes, which PostgreSQL and MySQL
+	// refuse when they are not UTF-8 or hold a NUL: the entry would be
+	// lost.
 	_, err := s.exec(ctx, q, `INSERT INTO audit_log (id, at, actor_id, actor, action, target, details, ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		e.ID, e.At, e.ActorID, truncate(e.Actor, 250), e.Action, truncate(e.Target, 250), truncate(e.Details, 4000), truncate(e.IP, 64))
+		e.ID, e.At, clean(e.ActorID, 64), clean(e.Actor, 250), clean(e.Action, 64), clean(e.Target, 250), clean(e.Details, 4000), clean(e.IP, 64))
 	return err
 }
 
@@ -230,6 +249,14 @@ func (s *Store) setSetting(ctx context.Context, tx *sql.Tx, name, val string) er
 		_, err = s.exec(ctx, tx, `INSERT INTO app_settings (name, val) VALUES (?, ?)`, name, val)
 	}
 	return err
+}
+
+// clean returns s as valid UTF-8 without NUL, at most n bytes long: each
+// invalid byte sequence and each NUL becomes U+FFFD.
+func clean(s string, n int) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	s = strings.ReplaceAll(s, "\x00", "\uFFFD")
+	return truncate(s, n)
 }
 
 func truncate(s string, n int) string {

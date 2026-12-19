@@ -3,9 +3,12 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	. "github.com/pcmerc/wireguard-simpleui/internal/store"
 )
@@ -67,5 +70,145 @@ func TestAuditLongIP(t *testing.T) {
 	all, _, err := s.ListAudit(ctx, "", 10, 0)
 	if err != nil || len(all) != 1 || len(all[0].IP) != 64 {
 		t.Fatalf("entries %v %v", all, err)
+	}
+}
+
+// A change of a client's keys or preshared key revokes its one-time links
+// with the change, since they would hand out the new key; enabling it
+// does not.
+func TestKeyChangesRevokeLinks(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	c := &Client{Name: "c", PublicKey: "pk"}
+	if err := s.CreateClient(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	for i, change := range []func() error{
+		func() error { return s.SetClientKeys(ctx, c, "pk2", "") },
+		func() error { return s.SetClientPresharedKey(ctx, c, "psk") },
+	} {
+		h := "k" + string(rune('a'+i))
+		if err := s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: h, ExpiresAt: now + 60}, c, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := change(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.GetOneTimeLink(ctx, h, now); !errors.Is(err, ErrNotFound) {
+			t.Errorf("change %d left the link: %v", i, err)
+		}
+	}
+	if err := s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: "e", ExpiresAt: now + 60}, c, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetClientEnabled(ctx, c, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetOneTimeLink(ctx, "e", now); err != nil {
+		t.Errorf("enabling the client revoked its link: %v", err)
+	}
+}
+
+// Revocations and link creations for the same client run side by side
+// without errors, also on MySQL, and a revocation removes every link that
+// was created before it. At each step, half the workers revoke and half
+// create links for the same client.
+func TestRevokeWhileCreatingLinks(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	var clients []*Client
+	for i := range 4 {
+		c := &Client{Name: "c" + string(rune('a'+i)), PublicKey: "pk" + string(rune('a'+i))}
+		if err := s.CreateClient(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		clients = append(clients, c)
+	}
+	now := time.Now().Unix()
+	var wg sync.WaitGroup
+	errs := make(chan error, 1000)
+	for w := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 25 {
+				c := clients[i%len(clients)]
+				var err error
+				if w%2 == 0 {
+					err = s.RevokeOneTimeLinks(ctx, c.ID)
+				} else {
+					err = s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: fmt.Sprintf("r%d-%d", w, i), ExpiresAt: now + 60}, c, &AuditEntry{Action: "client.link_created"})
+				}
+				if err != nil {
+					errs <- err
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	for _, c := range clients {
+		if err := s.RevokeOneTimeLinks(ctx, c.ID); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := s.CountActiveOneTimeLinks(ctx, c.ID, now); err != nil || n != 0 {
+			t.Errorf("%s: %d links left after a revocation (%v)", c.Name, n, err)
+		}
+	}
+}
+
+// DeleteOneTimeLink removes one link and leaves the client's others.
+func TestDeleteOneTimeLink(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	c := &Client{Name: "c", PublicKey: "pk"}
+	if err := s.CreateClient(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	for _, h := range []string{"x", "y"} {
+		if err := s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: h, ExpiresAt: now + 60}, c, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.DeleteOneTimeLink(ctx, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetOneTimeLink(ctx, "x", now); !errors.Is(err, ErrNotFound) {
+		t.Errorf("deleted link: %v", err)
+	}
+	if _, err := s.GetOneTimeLink(ctx, "y", now); err != nil {
+		t.Errorf("the other link: %v", err)
+	}
+}
+
+// Text that is not UTF-8 or holds a NUL is written cleaned, not refused:
+// PostgreSQL and MySQL refuse it as it is.
+func TestAuditCleansText(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	e := &AuditEntry{Actor: "a\x00b", Action: "login.failed", Target: strings.Repeat("x", 249) + "é", Details: "bad\xff\xfe", IP: "192.0.2.1\x00"}
+	if err := s.AddAudit(ctx, e); err != nil {
+		t.Fatalf("entry refused: %v", err)
+	}
+	if err := s.CreateSession(ctx, &Session{IDHash: "h", UserID: "u", CreatedAt: 1, LastSeen: 1, ExpiresAt: 2, IP: "192.0.2.1", UserAgent: "agent\xc3"}); err != nil {
+		t.Fatalf("session refused: %v", err)
+	}
+	all, _, err := s.ListAudit(ctx, "", 10, 0)
+	if err != nil || len(all) != 1 {
+		t.Fatalf("%d entries (%v)", len(all), err)
+	}
+	got := all[0]
+	for _, v := range []string{got.Actor, got.Target, got.Details, got.IP} {
+		if !utf8.ValidString(v) || strings.ContainsRune(v, 0) {
+			t.Errorf("stored %q", v)
+		}
+	}
+	if got.Actor != "a\uFFFDb" || got.Details != "bad\uFFFD" || got.Target != strings.Repeat("x", 249) {
+		t.Errorf("stored %q / %q / %q", got.Actor, got.Details, got.Target)
 	}
 }

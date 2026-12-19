@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -219,5 +220,53 @@ func TestReadFirstLine(t *testing.T) {
 	}
 	if _, err := ReadFirstLine(filepath.Join(dir, "missing")); err == nil {
 		t.Error("missing file accepted")
+	}
+}
+
+// A trusted proxy given with a zone matches only that address on that
+// interface; ranges match only senders without a zone.
+func TestTrustedProxyZones(t *testing.T) {
+	c := Default()
+	c.TrustedProxies = []string{"fe80::1%eth0", "10.0.0.0/8", "::ffff:192.0.2.1"}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		addr string
+		want bool
+	}{
+		{"fe80::1%eth0", true},
+		{"fe80::1%eth1", false},
+		{"fe80::1", false},
+		{"fe80::2%eth0", false},
+		{"10.1.2.3", true},
+		{"::ffff:10.1.2.3", true},
+		{"192.0.2.1", true},
+		{"192.0.2.2", false},
+	} {
+		if got := c.TrustedProxy(netip.MustParseAddr(tc.addr)); got != tc.want {
+			t.Errorf("%s: %t, want %t", tc.addr, got, tc.want)
+		}
+	}
+	if !c.HasTrustedProxies() {
+		t.Error("no trusted proxies")
+	}
+	c.TrustedProxies = []string{"fe80::1%eth0"}
+	if err := c.Validate(); err != nil || !c.HasTrustedProxies() || len(c.TrustedProxyPrefixes()) != 0 {
+		t.Errorf("a zoned proxy alone: %v, %d prefixes", err, len(c.TrustedProxyPrefixes()))
+	}
+	// A link-local range or address without an interface trusts no
+	// link-local sender, with or without a zone; IPv4 is unaffected.
+	c.TrustedProxies = []string{"fe80::/10", "fe80::7", "169.254.0.0/16"}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"fe80::1", "fe80::7", "fe80::1%eth0", "fe80::7%eth0"} {
+		if c.TrustedProxy(netip.MustParseAddr(s)) {
+			t.Errorf("%s trusted through a link-local range", s)
+		}
+	}
+	if !c.TrustedProxy(netip.MustParseAddr("169.254.1.1")) {
+		t.Error("an IPv4 link-local proxy is not trusted")
 	}
 }

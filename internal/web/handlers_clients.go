@@ -1226,7 +1226,11 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.PostFormValue("action") == "revoke" {
-		_ = s.svc.Store.RevokeOneTimeLinks(r.Context(), c.ID)
+		// Only a revocation that took place is reported and recorded.
+		if err := s.svc.Store.RevokeOneTimeLinks(r.Context(), c.ID); err != nil {
+			s.serverError(w, r, err)
+			return
+		}
 		s.audit(r, "client.links_revoked", c.Name, "")
 		redirect(w, r, "/clients/"+c.ID+"?flash=flash.links_revoked")
 		return

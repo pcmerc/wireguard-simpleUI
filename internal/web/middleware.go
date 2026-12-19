@@ -193,22 +193,17 @@ func (s *Server) clientIP(r *http.Request) string {
 	if err != nil {
 		return host
 	}
-	// A zone names an interface of the host that wrote it and can be of
-	// any length: it is dropped, from forwarded addresses too.
-	addr = addr.Unmap().WithZone("")
-	trusted := s.cfg.TrustedProxyPrefixes()
-	isTrusted := func(a netip.Addr) bool {
-		for _, p := range trusted {
-			if p.Contains(a) {
-				return true
-			}
-		}
-		return false
+	// Trust is decided on the address with its zone: a link-local address
+	// names a host only together with its interface. The zone names an
+	// interface of the host that wrote it and can be of any length, so the
+	// address returned never carries one.
+	addr = addr.Unmap()
+	if !s.cfg.HasTrustedProxies() || !s.cfg.TrustedProxy(addr) {
+		return addr.WithZone("").String()
 	}
-	if len(trusted) == 0 || !isTrusted(addr) {
-		return addr.String()
-	}
-	// Walk X-Forwarded-For from the right, skipping trusted proxies.
+	// Walk X-Forwarded-For from the right, skipping trusted proxies. A
+	// forwarded address with a zone names an interface of another host:
+	// it is never a trusted proxy.
 	xff := r.Header.Values("X-Forwarded-For")
 	parts := strings.Split(strings.Join(xff, ","), ",")
 	for i := len(parts) - 1; i >= 0; i-- {
@@ -216,13 +211,13 @@ func (s *Server) clientIP(r *http.Request) string {
 		if err != nil {
 			break
 		}
-		a = a.Unmap().WithZone("")
-		if !isTrusted(a) {
-			return a.String()
+		a = a.Unmap()
+		if a.Zone() != "" || !s.cfg.TrustedProxy(a) {
+			return a.WithZone("").String()
 		}
 		addr = a
 	}
-	return addr.String()
+	return addr.WithZone("").String()
 }
 
 // securityHeaders sets strict browser security headers on every response.

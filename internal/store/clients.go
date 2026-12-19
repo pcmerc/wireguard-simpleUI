@@ -169,36 +169,45 @@ func (s *Store) forUpdate() string {
 }
 
 // SetClientKeys replaces the key pair of the client c (private is "" when
-// the device holds it) and nothing else. It returns ErrNotFound when the
-// client does not exist, ErrChanged when its group or owner, which decide
-// who may change it, are no longer those of c, and ErrConflict when the
-// public key is in use.
+// the device holds it) and nothing else, and revokes its one-time links in
+// the same transaction: they would hand out the new key. It returns
+// ErrNotFound when the client does not exist, ErrChanged when its group or
+// owner, which decide who may change it, are no longer those of c, and
+// ErrConflict when the public key is in use.
 func (s *Store) SetClientKeys(ctx context.Context, c *Client, public, private string) error {
-	return s.setClientColumns(ctx, c, `public_key = ?, private_key = ?`, public, private)
+	return s.setClientColumns(ctx, c, true, `public_key = ?, private_key = ?`, public, private)
 }
 
 // SetClientPresharedKey replaces the preshared key of the client c ("" for
-// none) and nothing else, with the errors of SetClientKeys.
+// none) and nothing else, and revokes its one-time links, as SetClientKeys
+// does and with its errors.
 func (s *Store) SetClientPresharedKey(ctx context.Context, c *Client, psk string) error {
-	return s.setClientColumns(ctx, c, `preshared_key = ?`, psk)
+	return s.setClientColumns(ctx, c, true, `preshared_key = ?`, psk)
 }
 
 // SetClientEnabled enables or disables the client c and changes nothing
 // else, with the errors of SetClientKeys.
 func (s *Store) SetClientEnabled(ctx context.Context, c *Client, enabled bool) error {
-	return s.setClientColumns(ctx, c, `enabled = ?`, enabled)
+	return s.setClientColumns(ctx, c, false, `enabled = ?`, enabled)
 }
 
 // setClientColumns updates the columns of set (from the code, never from
 // input) of the client c, if its group and owner are still those of c: the
-// access to c was checked with them.
-func (s *Store) setClientColumns(ctx context.Context, c *Client, set string, args ...any) error {
+// access to c was checked with them. With revokeLinks, the client's
+// one-time links are deleted in the same transaction.
+func (s *Store) setClientColumns(ctx context.Context, c *Client, revokeLinks bool, set string, args ...any) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		if err := s.checkClientScope(ctx, tx, c); err != nil {
 			return err
 		}
-		_, err := s.exec(ctx, tx, `UPDATE clients SET `+set+`, updated_at = ? WHERE id = ?`, append(args, now(), c.ID)...) //nolint:gosec // set is a constant
-		return wrapErr(err)
+		if _, err := s.exec(ctx, tx, `UPDATE clients SET `+set+`, updated_at = ? WHERE id = ?`, append(args, now(), c.ID)...); err != nil { //nolint:gosec // set is a constant
+			return wrapErr(err)
+		}
+		if revokeLinks {
+			_, err := s.exec(ctx, tx, `DELETE FROM one_time_links WHERE client_id = ?`, c.ID)
+			return err
+		}
+		return nil
 	})
 }
 

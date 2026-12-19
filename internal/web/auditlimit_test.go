@@ -9,8 +9,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 func TestFailureLimit(t *testing.T) {
@@ -357,5 +359,71 @@ func TestFailureLimitCloseWaitsForReport(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("close did not return")
+	}
+}
+
+// Failed sign-ins and reset requests with names that are cut mid-character
+// or hold a NUL are still recorded: PostgreSQL and MySQL refuse such text.
+func TestMalformedNamesRecorded(t *testing.T) {
+	e := newEnv(t)
+	e.enableMail()
+	cut := strings.Repeat("a", 127) + "é"  // cut at 128 bytes
+	reset := strings.Repeat("b", 99) + "é" // cut at 100 bytes
+	for i, name := range []string{"plain-unknown", cut, "nobody\x00", "bad\xffname"} {
+		e.rawPost("192.0.2."+string(rune('1'+i))+":1000", "/login", url.Values{"username": {name}, "password": {"x"}})
+	}
+	e.rawPost("192.0.2.9:1000", "/login/forgot", url.Values{"identifier": {reset}})
+	got := map[string]bool{}
+	deadline := time.Now().Add(5 * time.Second) // the reset request is processed in the background
+	for len(got) < 5 && time.Now().Before(deadline) {
+		all, _, err := e.svc.Store.ListAudit(t.Context(), "", 1000, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range all {
+			if !utf8.ValidString(a.Target) || strings.ContainsRune(a.Target, 0) || len(a.Target) > 128 {
+				t.Fatalf("entry target %q", a.Target)
+			}
+			switch {
+			case a.Action == "login.failed" && a.Target == "plain-unknown":
+				got["plain"] = true
+			case a.Action == "login.failed" && a.Target == strings.Repeat("a", 127):
+				got["cut"] = true
+			case a.Action == "login.failed" && strings.HasPrefix(a.Target, "nobody"):
+				got["nul"] = true
+			case a.Action == "login.failed" && strings.HasPrefix(a.Target, "bad"):
+				got["invalid"] = true
+			case a.Action == "password.reset_requested" && a.Target == strings.Repeat("b", 99):
+				got["reset"] = true
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	for _, k := range []string{"plain", "cut", "nul", "invalid", "reset"} {
+		if !got[k] {
+			t.Errorf("the %s failed sign-in or reset request left no audit entry", k)
+		}
+	}
+}
+
+// Close bounds a summary that the window's timer is writing by its own
+// deadline: a stalled database does not hold the shutdown up for the
+// timer's 10 s.
+func TestCloseBoundsTimerSummary(t *testing.T) {
+	e := newEnv(t)
+	release := storetest.StallAudit(t, e.svc.Store)
+	at := time.Now().Add(-failureWindow + 200*time.Millisecond)
+	for range failuresPerSource + 2 { // the timer reports what was left out at the window's end
+		e.srv.failures.allow(at, "login.failed", "192.0.2.1", "")
+	}
+	time.Sleep(500 * time.Millisecond) // the timer fired; its insert waits
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	t0 := time.Now()
+	e.srv.Close(ctx)
+	took := time.Since(t0)
+	release()
+	if took > 3*time.Second {
+		t.Errorf("Close with a 1 s context took %v while the timer's summary waited", took.Round(100*time.Millisecond))
 	}
 }

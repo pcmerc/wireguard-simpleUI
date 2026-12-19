@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +46,7 @@ type Config struct {
 	Bootstrap      BootstrapConfig `yaml:"bootstrap"`
 
 	trustedPrefixes []netip.Prefix
+	trustedZoned    []netip.Addr
 }
 
 type TLSConfig struct {
@@ -683,8 +685,14 @@ func (c *Config) Validate() error {
 			add("cluster.join_token is too long")
 		}
 	}
-	c.trustedPrefixes = nil
+	c.trustedPrefixes, c.trustedZoned = nil, nil
 	for _, s := range c.TrustedProxies {
+		// An address with a zone is a proxy on one interface, as a
+		// link-local address needs: it is kept with its zone.
+		if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil && a.Unmap().Zone() != "" {
+			c.trustedZoned = append(c.trustedZoned, a)
+			continue
+		}
 		p, err := parsePrefixOrAddr(s)
 		if err != nil {
 			add("trusted_proxies: %q: %v", s, err)
@@ -697,6 +705,34 @@ func (c *Config) Validate() error {
 
 // TrustedProxyPrefixes returns parsed trusted proxy networks.
 func (c *Config) TrustedProxyPrefixes() []netip.Prefix { return c.trustedPrefixes }
+
+// TrustedProxyZoned returns the trusted proxies given with a zone (an
+// interface), such as fe80::1%eth0.
+func (c *Config) TrustedProxyZoned() []netip.Addr { return c.trustedZoned }
+
+// TrustedProxy reports whether a sender is a trusted proxy. A sender with
+// a zone, such as a link-local address, is one only with the same address
+// and zone as a proxy given with one: the same address on another
+// interface is another host. An IPv6 link-local address without a zone,
+// as a proxy writes it in X-Forwarded-For, names no host and is never one.
+func (c *Config) TrustedProxy(a netip.Addr) bool {
+	a = a.Unmap()
+	if a.Zone() != "" {
+		return slices.Contains(c.trustedZoned, a)
+	}
+	if a.Is6() && a.IsLinkLocalUnicast() {
+		return false
+	}
+	for _, p := range c.trustedPrefixes {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasTrustedProxies reports whether any trusted proxy is set.
+func (c *Config) HasTrustedProxies() bool { return len(c.trustedPrefixes)+len(c.trustedZoned) > 0 }
 
 // SecureCookies reports whether cookies should carry the Secure attribute.
 func (c *Config) SecureCookies() bool {

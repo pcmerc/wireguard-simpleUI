@@ -50,7 +50,9 @@ may still change.
 - CSV import of clients, with or without an owner, and optional emailed one-time links.
 - Local accounts (Argon2id), TOTP two-factor authentication with recovery codes, mandatory 2FA per role.
 - Sign-in with Google, GitHub or any OpenID Connect provider (Authelia, Authentik, Keycloak, …), with allowlists and claim-to-role/group mapping.
-- Audit log of every change.
+- Audit log of every change, failed sign-in and password reset request; those
+  from the public pages are recorded within limits, so nobody can fill the
+  database through them.
 - Encrypted backups of the database and the secret key: scheduled, downloaded by administrators or made on the command line, and restored with one command, also onto a new server or another database.
 
 **Email (SMTP)**
@@ -337,6 +339,10 @@ build, test, lint and the dev server.
 - **Groups** scope access. A client belongs to at most one group and may have an
   owner. Operators and viewers see their groups' clients and clients they own.
   Operators can only assign clients to groups they belong to.
+- **Concurrent changes**: saving a client's form is refused when the client
+  changed after the form was opened, for example by another user: reload
+  the page and make the changes again. Changing a client's keys or preshared
+  key changes only the keys, so it never undoes another change.
 - **Self-service users** see only clients they own. Their limit comes from the
   user, else the highest group limit, else the default (Settings, default 3).
 - Out-of-scope objects return *404 Not Found*, so existence is not revealed.
@@ -476,7 +482,9 @@ be restored.
 
 **Scheduled backups** are on once the service has a passphrase (12 to 1024
 characters). It then writes a backup every day to `backups/` in the data
-directory and keeps the newest 7:
+directory, named `wireguard-simpleui-backup-<time>-<random>.wgsbk` (names
+without the random part, from earlier versions, still count), and keeps the
+newest 7:
 
 | Variable | Default | Description |
 |---|---|---|
@@ -540,8 +548,9 @@ The restore:
   anything else, and removes the record when it stops. A restore refuses
   while there is such a record, also one of a server on another host that
   shares a MySQL or PostgreSQL database, and checks again as it replaces the
-  data. Stop every server that uses the database first. The record of a
-  process of the same host that no longer runs does not count. If the data
+  data. A server that starts during a restore waits for it to finish before
+  it reads anything. Stop every server that uses the database first. The
+  record of a process of the same host that no longer runs does not count. If the data
   directory cannot be locked, or a server was killed or its host is gone
   and left its record, pass `-force`;
 - saves the current data first as
@@ -597,10 +606,10 @@ connected to each other.
   configuration they received, which they keep encrypted on disk. When they
   have not received their configuration for 24 hours, they disconnect their
   clients until the main server is back. The limit is set on the main
-  server's location page (1 to 720 hours). Setting the worker's system
-  clock back does not extend it, and a last contact dated in the future
-  (after a clock error) counts as none: the worker serves no clients until
-  the main server answers. A worker never takes a configuration it cannot
+  server's location page (1 to 720 hours). Restarting the worker or setting
+  its system clock back does not extend it, and a last contact dated in the
+  future (after a clock error) counts as none: the worker serves no clients
+  until the main server answers. A worker never takes a configuration it cannot
   apply: it keeps the last good one.
 - The dashboard, the client list and the metrics add up traffic across
   locations. The **Locations** page shows whether each worker is online and
@@ -666,10 +675,11 @@ stay valid, but serves no clients until it has received the configuration of
 its new token; a worker on a new server has a new key, and its clients need the
 location's configuration again. A worker serves one location: a join with a
 key that another location uses is refused. Deleting a location refuses its
-worker, which then disconnects all its clients. A worker that cannot read or
-save its state when it starts (for example because its secret key changed)
-disconnects its clients and stops with an error, as on any error that stops
-it; its firewall rules stay in place. A restored backup keeps the
+worker, which then disconnects all its clients and keeps them disconnected,
+also after a restart. A worker that cannot read or save its state when it
+starts (for example because its secret key changed) disconnects its clients
+and stops with an error, as on any error that stops it; its firewall rules
+stay in place. A restored backup keeps the
 main server's identity, so the workers that had joined when it was made stay
 joined; see [Backup and restore](#backup-and-restore). Run the same version on
 the main server and its workers, and upgrade them together.
@@ -795,8 +805,11 @@ stay intact:
 - **auto**: nftables if `nft` works, else iptables, else none.
 - **Fail closed**: rules are applied before WireGuard peers. If they cannot be
   applied, clients whose rules are not already active are disconnected, and
-  the error is shown on the dashboard. A backend switch removes the old rules
-  only after the new ones are in place. Per-client filtering and client
+  the error is shown on the dashboard. Clients that may no longer connect, or
+  whose addresses change, are disconnected before the rules change, also when
+  the WireGuard configuration cannot be applied (for example because its
+  listen port is in use), on the main server and on workers. A backend switch
+  removes the old rules only after the new ones are in place. Per-client filtering and client
   isolation need a backend: with `none`, the affected clients are not
   connected.
 - Rules stay in place when the service stops, so filtering is still enforced

@@ -240,11 +240,12 @@ private keys, so the web UI is treated as a high-value target.
   stored configuration cannot be applied. The limit is counted on a clock
   that does not jump with the system time, a restart does not reset it, the
   time without contact is saved when the worker starts and stops (a
-  stopping worker waits up to 5 seconds for that) and every 30 seconds
-  once it exceeds 2 minutes, so that a clock set back before a restart
-  does not either, however short the runs (a worker killed rather than
-  stopped loses the time since the last save), and a last contact recorded
-  in the future counts as none. A new configuration and a refusal by the main
+  stopping worker waits up to 5 seconds for that) and, once it exceeds 2
+  minutes, every 30 seconds. The time saved counts 30 seconds ahead, so a
+  clock set back before a restart does not extend the limit either,
+  however short the runs and also when the worker is killed (each restart
+  without contact can bring the limit forward by up to 30 seconds). A last
+  contact recorded in the future counts as none. A new configuration and a refusal by the main
   server are saved, and saved again later if that fails. It applies firewall rules before
   peers and never removes them while the interface is up, as the main server
   does.

@@ -371,9 +371,10 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 	if st.LastContact > 0 {
 		ago := max(w.clock().Unix()-st.LastContact, st.OfflineFor, 0)
 		w.contactMono, w.haveContact = w.monotonic()-time.Duration(ago)*time.Second, true
-		// Saved below, and again when the worker stops, so that runs too
-		// short for saveOffline still count.
-		st.OfflineFor = ago
+		// Saved below offlineSaveEvery ahead, as saveOffline does, so that
+		// a run that ends before the next save, even by a kill, still
+		// counts.
+		st.OfflineFor = ago + offlineSaveEvery
 	}
 	w.reconcile(ctx, applyForce)
 	err = w.save()
@@ -560,7 +561,9 @@ func (w *Worker) revoke(ctx context.Context) {
 
 // offlineSaveAfter is how long without its configuration the worker runs
 // before it saves that time, then every offlineSaveEvery: a long poll ends
-// well before. It is also saved when the worker starts and stops.
+// well before. It is also saved when the worker starts and stops. The time
+// saved at start and by saveOffline counts offlineSaveEvery ahead, so a
+// worker that is killed loses none of it.
 const (
 	offlineSaveAfter = 2 * 60
 	offlineSaveEvery = 30
@@ -582,8 +585,8 @@ func (w *Worker) saveOffline() {
 		return
 	}
 	off := w.offline()
-	if off >= offlineSaveAfter && off-w.st.OfflineFor >= offlineSaveEvery {
-		w.st.OfflineFor = off
+	if off >= offlineSaveAfter && off >= w.st.OfflineFor {
+		w.st.OfflineFor = off + offlineSaveEvery
 		w.persist()
 	}
 }

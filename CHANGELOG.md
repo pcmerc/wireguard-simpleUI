@@ -13,7 +13,7 @@ Security and reliability fixes for one-time links, the audit log and distributed
 ### Security
 - **One-time links are always recorded**: creating, emailing and using a one-time link is recorded in the audit log in the same step as the link change, and refused when it cannot be recorded. A link whose use is refused keeps working.
 - **Client addresses**: IPv6 zones are dropped from client addresses, also from those a trusted proxy forwards, so an address always fits the audit log.
-- **Workers**: a worker that is stopped waits up to 5 seconds for the time spent without the main server to be saved, so short restarts do not extend the offline limit.
+- **Workers**: the time spent without the main server is saved 30 seconds ahead, and a worker that is stopped waits up to 5 seconds for it to be saved, so short restarts, also after a crash or kill, do not extend the offline limit. Each restart without contact can bring the limit forward by up to 30 seconds.
 - **Joining**: join attempts with a join token not used yet are limited per token instead of per address, so others at a new worker's address cannot keep it from joining.
 
 ### Fixed

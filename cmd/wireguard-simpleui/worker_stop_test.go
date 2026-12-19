@@ -60,11 +60,11 @@ func TestWaitRunWaitsAfterCancel(t *testing.T) {
 	}
 }
 
-// TestWorkerProcess is the worker process of TestWorkerStopSavesOffline:
+// TestWorkerProcess is the worker process of TestWorkerStopKeepsOfflineTime:
 // it runs runWorker as run() does, and exits when it returns, as main does.
 func TestWorkerProcess(t *testing.T) {
 	if os.Getenv("WGSUI_TEST_WORKER_PROCESS") != "1" {
-		t.Skip("started by TestWorkerStopSavesOffline")
+		t.Skip("started by TestWorkerStopKeepsOfflineTime")
 	}
 	dir := os.Getenv("WGSUI_TEST_WORKER_DIR")
 	master, err := secure.LoadOrCreateMasterKey(filepath.Join(dir, "secret.key"), "")
@@ -93,10 +93,10 @@ type workerState struct {
 	Hash        string `json:"hash"`
 }
 
-// TestWorkerStopSavesOffline stops a worker process with SIGTERM, as
-// systemd and Docker do, while the main server is down: the time it ran
-// without its configuration must be saved before the process exits.
-func TestWorkerStopSavesOffline(t *testing.T) {
+// TestWorkerStopKeepsOfflineTime stops a worker process with SIGTERM, as
+// systemd and Docker do, while the main server is down: the time saved
+// without configuration must cover the time it ran without it.
+func TestWorkerStopKeepsOfflineTime(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts worker processes")
 	}
@@ -215,7 +215,7 @@ func TestWorkerStopSavesOffline(t *testing.T) {
 		t.Error("the worker did not save its state at start")
 	})
 	end, _ := read()
-	if end.OfflineFor < atStart.OfflineFor+3 {
-		t.Fatalf("time without configuration saved at start %ds, after 4 s more and SIGTERM %ds: the stop did not save it", atStart.OfflineFor, end.OfflineFor)
+	if offline := time.Now().Unix() - end.LastContact; end.OfflineFor < offline-2 || end.OfflineFor < atStart.OfflineFor {
+		t.Fatalf("time without configuration saved at start %ds, after 4 s more and SIGTERM %ds, %ds since the last contact", atStart.OfflineFor, end.OfflineFor, offline)
 	}
 }

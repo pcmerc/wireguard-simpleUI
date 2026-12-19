@@ -619,10 +619,10 @@ connected to each other.
   have not received their configuration for 24 hours, they disconnect their
   clients until the main server is back. The limit is set on the main
   server's location page (1 to 720 hours). Restarting the worker or setting
-  its system clock back does not extend it, nor both together: the worker
-  saves how long it has been without its configuration when it starts and
-  stops, and every 30 seconds. A
-  last contact dated in the
+  its system clock back does not extend it, nor both together, even when
+  the worker is killed: it saves how long it has been without its
+  configuration, 30 seconds ahead, when it starts and stops and, after two
+  minutes, every 30 seconds. A last contact dated in the
   future (after a clock error) counts as none: the worker serves no clients
   until the main server answers. A worker never takes a configuration it cannot
   apply: it keeps the last good one.

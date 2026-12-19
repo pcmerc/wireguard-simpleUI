@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -135,6 +136,81 @@ func TestSyncFailsClosedWhenFirewallFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := livePeers(t, svc, open, filtered, newFiltered, newOpen); slices.Contains(got, false) {
+		t.Fatalf("peers after recovery: %v", got)
+	}
+}
+
+// failSyncDev is a device whose full configuration cannot be applied
+// while fail is set, as when the listen port is taken or the run
+// directory cannot be written; removing peers still works.
+type failSyncDev struct {
+	wg.Device
+	fail *atomic.Bool
+}
+
+func (d failSyncDev) Sync(ctx context.Context, cfg wg.DeviceConfig) error {
+	if d.fail.Load() {
+		return errors.New("wg syncconf: Address already in use")
+	}
+	return d.Device.Sync(ctx, cfg)
+}
+
+func TestSyncFailsClosedWhenDeviceFails(t *testing.T) {
+	ctx := context.Background()
+	var fwFail, devFail atomic.Bool
+	svc := syncService(t, &fwFail)
+	svc.Device = failSyncDev{Device: svc.Device, fail: &devFail}
+	// The rules are applied with the departing clients already gone.
+	var leftDuringRules atomic.Bool
+	var watch atomic.Pointer[string]
+	svc.Firewall = firewall.NewManager(func(_ context.Context, _, name string, _ ...string) (string, error) {
+		if k := watch.Load(); k != nil && name == "nft" {
+			peers, _ := svc.Device.Peers(ctx)
+			if slices.ContainsFunc(peers, func(p wg.PeerStat) bool { return p.PublicKey == *k }) {
+				leftDuringRules.Store(true)
+			}
+		}
+		return "", nil
+	}, svc.Log)
+	mk := func(name string, filter bool) *store.Client {
+		in := ClientInput{Name: name, Enabled: true, Keepalive: -1, FilterEnabled: filter}
+		if filter {
+			in.FilterRules = []string{"192.168.1.10 tcp 443"}
+		}
+		c, err := svc.CreateClient(ctx, in, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	open, filtered, other := mk("open", false), mk("filtered", true), mk("other", true)
+	if got := livePeers(t, svc, open, filtered, other); !slices.Equal(got, []bool{true, true, true}) {
+		t.Fatalf("peers before failure: %v", got)
+	}
+
+	devFail.Store(true)
+	watch.Store(&filtered.PublicKey)
+	in := InputFromClient(filtered)
+	in.Enabled = false
+	// Both changes are saved; applying them fails, which the status shows.
+	_ = svc.UpdateClient(ctx, filtered, in)
+	_ = svc.DeleteClients(ctx, []*store.Client{open})
+	if _, err := svc.Status(); err == nil || !strings.Contains(err.Error(), "Address already in use") {
+		t.Fatal("device failure not reported")
+	}
+	if got := livePeers(t, svc, open, filtered, other); !slices.Equal(got, []bool{false, false, true}) {
+		t.Fatalf("peers after the device failed: %v (want only other)", got)
+	}
+	if leftDuringRules.Load() {
+		t.Fatal("a disabled client was still connected when its rules were removed")
+	}
+
+	devFail.Store(false)
+	in.Enabled = true
+	if err := svc.UpdateClient(ctx, filtered, in); err != nil {
+		t.Fatal(err)
+	}
+	if got := livePeers(t, svc, filtered, other); slices.Contains(got, false) {
 		t.Fatalf("peers after recovery: %v", got)
 	}
 }

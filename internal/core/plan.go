@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -161,36 +163,46 @@ type Applier struct {
 	lastUp string
 	// applied is the last firewall spec that was applied successfully.
 	applied *firewall.Spec
-	// lastDev is the last device configuration applied, without the
-	// private key.
-	lastDev *wg.DeviceConfig
 }
 
-// Apply brings the interface up, then the firewall, then the peers. The
-// firewall goes first and fails closed: a peer only goes live once the
-// rules that restrict it are in place. If the firewall cannot be applied,
-// peers whose rules are not already active are left out, so they are
-// disconnected rather than unrestricted. If the interface cannot be
-// brought up, the peers it still has are reduced to those of the plan
-// whose rules are active, and none are added.
+// Apply brings the interface up, then the firewall, then the peers, and
+// fails closed at every step:
+//
+//   - Clients that leave, or whose addresses change, are removed before
+//     the rules change, since the new rules no longer restrict them.
+//   - A peer only goes live once the rules that restrict it are in place:
+//     if the firewall cannot be applied, peers whose rules are not already
+//     active are left out, so they are disconnected rather than
+//     unrestricted.
+//   - If the interface cannot be brought up, or the peers cannot be
+//     applied, the peers it still has are reduced to those of the plan
+//     whose rules are active, and none are added.
+//
+// Removing peers writes no file, so it also works when applying the full
+// configuration fails; if even that fails, every peer is removed.
 func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	spec := *p.Spec
+	spec.Interface = a.Device.Name()
 	upKey := fmt.Sprint(p.Networks, p.MTU)
 	if upKey != a.lastUp {
 		if err := a.Device.Up(ctx, p.Networks, p.MTU); err != nil {
 			upErr := fmt.Errorf("bring up interface: %w", err)
-			if err := a.keepOnly(ctx, p, privateKey); err != nil {
+			if err := a.prune(ctx, safePeers(p.Device.Peers, p.PeerIDs, &spec, a.applied)); err != nil {
 				return fmt.Errorf("%w; removing clients that must go failed: %v", upErr, err)
 			}
 			return upErr
 		}
 		a.lastUp = upKey
 	}
-	spec := *p.Spec
-	spec.Interface = a.Device.Name()
 	dev := p.Device
 	dev.PrivateKey = privateKey
+	if err := a.prune(ctx, dev.Peers); err != nil {
+		// The rules stay as they are: the clients still connected keep
+		// the rules that restrict them.
+		return fmt.Errorf("remove clients that must go: %w", err)
+	}
 	fwErr := a.Firewall.Apply(ctx, p.Backend, &spec)
 	if fwErr == nil {
 		a.applied = &spec
@@ -198,49 +210,56 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 		dev.Peers = safePeers(dev.Peers, p.PeerIDs, &spec, a.applied)
 	}
 	if err := a.Device.Sync(ctx, dev); err != nil {
-		return fmt.Errorf("apply WireGuard configuration: %w", err)
+		syncErr := fmt.Errorf("apply WireGuard configuration: %w", err)
+		if err := a.prune(ctx, dev.Peers); err != nil {
+			return fmt.Errorf("%w; removing clients that must go failed: %v", syncErr, err)
+		}
+		if fwErr != nil {
+			return fmt.Errorf("%w; apply firewall: %v", syncErr, fwErr)
+		}
+		return syncErr
 	}
-	last := dev
-	last.PrivateKey = ""
-	a.lastDev = &last
 	if fwErr != nil {
 		return fmt.Errorf("apply firewall (clients whose rules are not active were disconnected): %w", fwErr)
 	}
 	return nil
 }
 
-// keepOnly removes the peers of the interface that p does not keep with
-// active rules, without adding any (a.mu held). An interface whose peers
-// cannot be listed loses all of them.
-func (a *Applier) keepOnly(ctx context.Context, p *Plan, privateKey string) error {
+// prune removes the peers of the interface that keep does not have with
+// the same addresses, without adding or changing any (a.mu held). If the
+// peers cannot be listed or removed one by one, all of them are removed.
+func (a *Applier) prune(ctx context.Context, keep []wg.ServerPeer) error {
 	current, err := a.Device.Peers(ctx)
 	if err != nil {
 		return a.clearPeers(ctx)
 	}
-	has := map[string]bool{}
-	for _, c := range current {
-		has[c.PublicKey] = true
+	want := make(map[string]string, len(keep))
+	for _, p := range keep {
+		want[p.PublicKey] = prefixesKey(p.AllowedIPs)
 	}
-	spec := *p.Spec
-	spec.Interface = a.Device.Name()
-	dev := p.Device
-	dev.PrivateKey = privateKey
-	dev.Peers = nil
-	for _, peer := range safePeers(p.Device.Peers, p.PeerIDs, &spec, a.applied) {
-		if has[peer.PublicKey] {
-			dev.Peers = append(dev.Peers, peer)
+	var drop []string
+	for _, c := range current {
+		if ips, ok := want[c.PublicKey]; !ok || ips != prefixesKey(c.AllowedIPs) {
+			drop = append(drop, c.PublicKey)
 		}
 	}
-	if len(dev.Peers) == 0 {
+	if len(drop) == 0 {
+		return nil
+	}
+	if err := a.Device.RemovePeers(ctx, drop); err != nil {
 		return a.clearPeers(ctx)
 	}
-	if err := a.Device.Sync(ctx, dev); err != nil {
-		return a.clearPeers(ctx)
-	}
-	last := dev
-	last.PrivateKey = ""
-	a.lastDev = &last
 	return nil
+}
+
+// prefixesKey identifies a set of addresses, whatever their order.
+func prefixesKey(ps []netip.Prefix) string {
+	s := make([]string, len(ps))
+	for i, p := range ps {
+		s[i] = p.Masked().String()
+	}
+	slices.Sort(s)
+	return strings.Join(slices.Compact(s), ",")
 }
 
 // clearPeers removes every peer and checks that none is left (a.mu held).
@@ -250,11 +269,6 @@ func (a *Applier) clearPeers(ctx context.Context) error {
 	}
 	if ps, err := a.Device.Peers(ctx); err == nil && len(ps) > 0 {
 		return fmt.Errorf("%d clients are still connected", len(ps))
-	}
-	if a.lastDev != nil {
-		last := *a.lastDev
-		last.Peers = nil
-		a.lastDev = &last
 	}
 	return nil
 }

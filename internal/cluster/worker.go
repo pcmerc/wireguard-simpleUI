@@ -465,6 +465,13 @@ func (w *Worker) reconcile(ctx context.Context, how int) {
 	if w.applyErr != nil {
 		w.Log.Error("applying the configuration failed", "err", w.applyErr)
 		w.applied = ""
+		// Apply removes the clients that must go even when it fails; a
+		// worker that must not serve makes sure none is left.
+		if !serving {
+			if err := w.Applier.DropPeers(ctx); err != nil {
+				w.Log.Error("disconnecting the clients failed", "err", err)
+			}
+		}
 	} else if serving {
 		w.applied = w.st.Hash
 	} else {

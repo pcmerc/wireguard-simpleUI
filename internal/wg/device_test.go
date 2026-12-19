@@ -54,6 +54,25 @@ func TestClearPeersUnmanaged(t *testing.T) {
 	}
 }
 
+func TestRemovePeers(t *testing.T) {
+	a, b := testPublicKey(t), testPublicKey(t)
+	calls := fakeTools(t, nil, false)
+	d, err := NewDevice("wireguard", "wg0", filepath.Join(t.TempDir(), "missing", "run"), false, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RemovePeers(context.Background(), []string{a}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(calls)
+	if string(got) != "set wg0 peer "+a+" remove\n" {
+		t.Fatalf("calls:\n%s", got)
+	}
+	if err := d.RemovePeers(context.Background(), []string{b, "-x"}); err == nil {
+		t.Fatal("an invalid key was passed to wg")
+	}
+}
+
 func TestClearPeersNoInterface(t *testing.T) {
 	fakeTools(t, nil, true)
 	d, _ := NewDevice("wireguard", "wg0", t.TempDir(), true, slog.New(slog.NewTextHandler(io.Discard, nil)))

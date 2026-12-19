@@ -8,15 +8,15 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.7.2](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.2)**, with
-security and reliability fixes for [distributed mode](#distributed-mode),
-locations, sign-in records and [backup and restore](#backup-and-restore). 0.7.0 added distributed mode: one
+**Latest release: [v0.7.3](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.3)**, with
+security and reliability fixes for WireGuard changes, [distributed mode](#distributed-mode),
+client changes, sign-in records and [backups](#backup-and-restore). 0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.7.2`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.7.3`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -123,7 +123,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.7.2` in production so upgrades happen only when
+Pin a release tag such as `0.7.3` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -222,7 +222,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.7.2
+VERSION=0.7.3
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -487,8 +487,8 @@ directory and keeps the newest 7:
 
 These backups are on the same disk as the server, so copy them somewhere else
 too (rsync, restic, object storage). Only files named like scheduled backups
-that belong to the service's user and that nobody else may read or write
-(as the service writes them) are counted and removed, and files dated in
+that belong to the service's user, that nobody else may read or write and
+that have no other hard link (as the service writes them) are counted and removed, and files dated in
 the future (after a clock error) are left alone and named in a warning. The **Backup** page shows the latest one
 and any error, which is also logged and written to the audit log. With the
 systemd unit, a `WGSUI_BACKUP_DIR` outside `/var/lib/wireguard-simpleui`
@@ -581,8 +581,9 @@ connected to each other.
   location uses its own preshared key, derived from the client's.
 - **Assignment**: a location serves the groups ticked on its page, and
   "Clients without a group" is one of them. A new location serves nobody
-  until it is assigned. On a client's page, the client can be narrowed to
-  fewer locations. A deletion never gives a client more locations: a
+  until it is assigned. On a client's page, *All locations* lets the client
+  follow its group, including locations added later; otherwise it can use
+  only the ticked ones, even when every one is ticked. A deletion never gives a client more locations: a
   location cannot be deleted while clients are narrowed to it alone, and
   deleting a group narrows its clients to the locations they had (it is
   refused while they had none). The page names the clients to change.

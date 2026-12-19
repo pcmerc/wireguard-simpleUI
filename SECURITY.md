@@ -62,6 +62,9 @@ private keys, so the web UI is treated as a high-value target.
 - Objects outside the subject's scope return 404, not 403.
 - Form fields the role may not change (state, group, owner, network,
   firewall rules) are ignored server-side, not just hidden in the UI.
+- A request never undoes a change made while it ran: key and preshared key
+  changes write only the keys, and saving a client's form is refused when the
+  client changed after the form's data was read.
 - The last active administrator cannot be removed, disabled or demoted.
 
 ### Request protection
@@ -106,7 +109,8 @@ private keys, so the web UI is treated as a high-value target.
   million values, with the nesting checked before decoding, and Argon2id
   parameters up to 8 passes, 512 MiB and 16 lanes. A backup over these
   limits leaves out the oldest audit log entries until it fits, and says
-  how many; one that does not fit without them is not written. Every table, column and value is checked against the schema, the
+  how many (only the newest entries that can fit are read from the
+  database); one that does not fit without them is not written. Every table, column and value is checked against the schema, the
   recorded version is checked before it is shown, and the backup's key must
   decrypt its server key, before anything is written.
 - Sessions, one-time links, invitation and reset tokens, join tokens and the
@@ -126,18 +130,23 @@ private keys, so the web UI is treated as a high-value target.
   judged by its age, as the hosts' clocks may differ, and only the record of
   a process of the same host that no longer runs is ignored. The restore
   checks again in the transaction that replaces the data, and a server that
-  starts meanwhile waits for it, so the server either stops the restore or
-  reads the restored data. It saves the current data and key first, before asking, and refuses
+  starts meanwhile waits for it, also past the database's lock wait timeout
+  (it reads nothing before its record is written), so the server either
+  stops the restore or reads the restored data. This assumes that servers
+  sharing a database have different host names, and that a restore on the
+  server's host sees its processes (it runs in the same container, or both
+  on the host, as with the shipped Docker and systemd setups). It saves the current data and key first, before asking, and refuses
   if it cannot (`-no-safety-copy` skips this). It replaces the database in
   one transaction and never overwrites a key set with
   `WGSUI_SECRET_KEY(_FILE)`; `-key-out` writes only a new file.
 - Scheduled backups are written with mode 0600 in a directory the service
   creates with mode 0700; an existing directory keeps its permissions, and a
-  warning is logged once if others can access it. Only files named like
-  scheduled backups, owned by the service's user and accessible to nobody
-  else count as backups, so files others put in a shared directory neither
-  delay backups nor make pruning remove real ones; files dated in the
-  future are ignored. They
+  warning is logged once if others can access it. Their names have a random
+  part, so nobody can take them ahead. Only files named like scheduled
+  backups, owned by the service's user, accessible to nobody else and with
+  no other hard link count as backups, so files others put in a shared
+  directory neither delay backups nor make pruning remove real ones; files
+  dated in the future are ignored. They
   sit on the server's disk, so they protect against mistakes rather than the
   loss of the server: copy them elsewhere.
 
@@ -157,7 +166,10 @@ private keys, so the web UI is treated as a high-value target.
   which locations a client may use (assignments, client groups and
   narrowing, deletions, joins) run one at a time, with a database lock on
   MySQL and PostgreSQL (SQLite writes one at a time anyway), and a client is
-  saved together with its locations.
+  saved together with its locations. A configuration reads clients, groups
+  and narrowing in one consistent snapshot. A client follows its group's
+  locations, including ones added later, only when *All locations* is
+  chosen; ticking every location narrows it to those.
 - Workers connect out to the main server, over HTTPS with **TLS 1.3 only**
   and client certificates on both sides. The main server has an Ed25519
   identity, stored encrypted with the master key and included in backups;
@@ -177,10 +189,12 @@ private keys, so the web UI is treated as a high-value target.
 - The worker API reads at most 4 KiB for a join and 16 MiB for a status
   report, allows 4 concurrent requests and 60 configuration and 60 status
   requests a minute per worker, and 1200 requests a minute per address
-  before the worker is looked up. Connections whose worker is not known yet
-  are limited to 1024 in all and 32 per address, and the oldest is closed
-  to make room for a new one, so accepting never blocks; once its key is
-  known, each location's worker has 8 connections of its own. A refused
+  from anyone but a known worker, and it speaks HTTP/1.1 only. Connections
+  whose worker is not known yet are limited to 1024 in all and 32 per
+  address, and the oldest of the address with the most is closed to make
+  room for a new one, so accepting never blocks and a flood from some
+  addresses does not keep others out; once its key is known, each
+  location's worker has 8 connections of its own. A refused
   worker's connection is closed, status from a worker that was replaced is
   refused, and there are read, write and idle timeouts. Status reports are
   checked: endpoints must be plain addresses with a port, handshake times
@@ -200,8 +214,9 @@ private keys, so the web UI is treated as a high-value target.
   than the offline limit (24 hours by default, at most 30 days), it removes
   all its clients until it receives its configuration again, also when the
   stored configuration cannot be applied. The limit is counted on a clock
-  that does not jump with the system time, and a last contact recorded in
-  the future counts as none. It applies firewall rules before
+  that does not jump with the system time, a restart does not reset it, and
+  a last contact recorded in the future counts as none. A refusal by the
+  main server is saved, and saved again later if that fails. It applies firewall rules before
   peers and never removes them while the interface is up, as the main server
   does.
 - A worker has no database, web UI, users, backups or email. Its health
@@ -246,7 +261,11 @@ private keys, so the web UI is treated as a high-value target.
 - Firewall rules are applied atomically and stay in place while the service is
   stopped, so per-client filtering does not fail open during restarts.
 - Firewall rules are applied before WireGuard peers, and a peer whose rules
-  could not be applied is not connected. Switching backends keeps the old
+  could not be applied is not connected. Peers that go, or whose addresses
+  change, are removed before the rules change, and when the WireGuard
+  configuration cannot be applied, those peers are removed anyway (every
+  peer, if the interface cannot be read), so no peer stays connected without
+  its rules. This holds on the main server and on workers. Switching backends keeps the old
   rules until the new ones are in place, and filtering or isolation without
   a firewall backend is refused rather than ignored.
 - Per-client filters apply to traffic addressed to the server itself as well
@@ -260,11 +279,14 @@ private keys, so the web UI is treated as a high-value target.
 
 ### Auditing
 Every security-relevant action is written to the audit log with actor, IP,
-target and a description (never secrets). Failed and refused sign-ins that
-need no account are written at most 3 times a minute per address and
-action and 30 times a minute in all, so nobody can fill the database
-through the sign-in page; the rest are logged, and one entry says how many
-were left out.
+target and a description (never secrets). Anyone can cause failed and
+refused sign-ins and password reset requests, so they are written within
+limits, and nobody can fill the database through the public pages: those
+that name no existing account at most 3 times a minute per address and
+action and 30 times a minute in all, and those against an existing account
+at most 10 times a minute per account and 60 in all, so the others cannot
+crowd them out. The rest are logged, and when the minute ends one entry
+says how many were left out, and for which accounts.
 
 ## Hardening checklist
 

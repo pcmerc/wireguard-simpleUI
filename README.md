@@ -10,8 +10,9 @@ image) that runs the VPN interface, the firewall rules and a modern web UI.
 
 **Latest release: [v0.7.8](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.8)**, with
 security and reliability fixes for [distributed mode](#distributed-mode),
-trusted proxies, restores and the audit log. A trusted proxy given with an
-interface must now be an IPv6 link-local address (see
+trusted proxies, restores and the audit log. Workers now count the time
+their host is suspended toward the offline limit, and a trusted proxy given
+with an interface must be an IPv6 link-local address (see
 [Upgrading](#upgrading)). 0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
@@ -175,7 +176,11 @@ The database schema is migrated automatically at start. Data lives in the
 **Upgrading to 0.7.8.** An entry of `WGSUI_TRUSTED_PROXIES` with an
 interface (`%name`) must be a single IPv6 link-local address, such as
 `fe80::1%eth0`. The server now refuses to start with any other entry that
-has one and names it; remove the interface from that entry.
+has one and names it; remove the interface from that entry. A
+[worker](#distributed-mode) whose clock starts behind its last contact with
+the main server, such as a board without a real-time clock that starts in
+1970, serves no clients until its clock is set and the main server answers:
+let such a host set its clock at boot, before the worker starts.
 
 **Upgrading to 0.7.7.** A [worker](#distributed-mode) now disconnects its
 clients while it restarts, so upgrading it interrupts them for a few seconds;
@@ -642,16 +647,19 @@ connected to each other.
   also runs while the worker is stopped or killed and while the host is
   suspended. Across a reboot it uses
   the time it saved, 30 seconds ahead, when it started and stopped and,
-  after two minutes, every 30 seconds. A worker that stops disconnects its
+  after two minutes, every 30 seconds. Where the host's boot clock cannot be
+  read, the worker says so in a warning at start, and every start counts as
+  one after a reboot. A worker that stops disconnects its
   clients and leaves its interface and firewall rules in place; it serves
   them again when it starts. A worker that has not received its
   configuration yet serves no clients, and removes any that an earlier
   server left on its interface. A worker that is killed keeps serving them
   until it starts again, so keep it restarted automatically (the systemd
   unit and the compose files do). A last contact dated in the
-  future (after a clock error) counts as none: the worker serves no clients
-  until the main server answers. A worker never takes a configuration it cannot
-  apply: it keeps the last good one.
+  future, after a clock error or on a host that starts with its clock behind,
+  counts as none: the worker serves no clients until the main server answers.
+  A worker never takes a configuration it cannot apply: it keeps the last
+  good one.
 - The dashboard, the client list and the metrics add up traffic across
   locations. The **Locations** page shows whether each worker is online and
   up to date, and its version.

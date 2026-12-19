@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
@@ -425,5 +426,69 @@ func TestCloseBoundsTimerSummary(t *testing.T) {
 	release()
 	if took > 3*time.Second {
 		t.Errorf("Close with a 1 s context took %v while the timer's summary waited", took.Round(100*time.Millisecond))
+	}
+}
+
+// Close's own summary gets summaryMinTime after it waited for the one the
+// window's timer was writing, also when that wait used up its time: the
+// database may answer again by then.
+func TestCloseOwnSummaryAfterTimerWait(t *testing.T) {
+	for _, left := range []time.Duration{-time.Second, 1500 * time.Millisecond} {
+		e := newEnv(t)
+		release := storetest.StallAudit(t, e.svc.Store)
+		at := time.Now().Add(-failureWindow + 200*time.Millisecond)
+		for range failuresPerSource + 2 { // the timer's window
+			e.srv.failures.allow(at, "login.failed", "192.0.2.1", "")
+		}
+		time.Sleep(500 * time.Millisecond) // the timer fired; its insert waits
+		now := time.Now()
+		for range failuresPerSource + 4 { // the window open when Close runs
+			e.srv.failures.allow(now, "login.failed", "192.0.2.2", "")
+		}
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(left))
+		wait := max(left, summaryMinTime)
+		go func() { time.Sleep(wait + 100*time.Millisecond); release() }()
+		t0 := time.Now()
+		e.srv.Close(ctx)
+		took := time.Since(t0)
+		cancel()
+		release()
+		if took > wait+summaryMinTime+time.Second {
+			t.Errorf("deadline %v: Close took %v", left, took.Round(10*time.Millisecond))
+		}
+		n := 0
+		all, _, err := e.svc.Store.ListAudit(context.Background(), "audit.failures_dropped", 100, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range all {
+			if strings.Contains(a.Details, "4 failed sign-ins") && strings.Contains(a.Details, now.UTC().Format(time.RFC3339)) {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("deadline %v: Close's own summary written %d times, want 1 (Close took %v)", left, n, took.Round(10*time.Millisecond))
+		}
+	}
+}
+
+// A sign-in name is trimmed again after it is cut: MySQL compares names
+// ignoring trailing spaces, so the name cut from "admin", spaces and more
+// would find the account under a rate-limit key of its own.
+func TestLoginNameTrimmedAfterCut(t *testing.T) {
+	e := newEnv(t)
+	e.srv.loginUser = auth.NewRateLimiter(2)
+	name := "admin" + strings.Repeat(" ", 126) + "xyz" // cut at 128 bytes: "admin" and spaces
+	for i := range 2 {
+		e.rawPost(fmt.Sprintf("192.0.2.%d:1000", i+1), "/login", url.Values{"username": {name}, "password": {"x"}})
+	}
+	if e.srv.loginUser.Allow("admin") {
+		t.Error("attempts with the cut name did not count for the account's own name")
+	}
+	e.srv.resetIdent = auth.NewRateLimiter(1)
+	e.enableMail()
+	e.rawPost("192.0.2.9:1000", "/login/forgot", url.Values{"identifier": {"admin" + strings.Repeat(" ", 250) + "xyz"}})
+	if e.srv.resetIdent.Allow("admin") {
+		t.Error("a reset request with the cut name did not count for the account's own name")
 	}
 }

@@ -270,3 +270,40 @@ func TestTrustedProxyZones(t *testing.T) {
 		t.Error("an IPv4 link-local proxy is not trusted")
 	}
 }
+
+// A zone names an interface, which only an IPv6 link-local address needs:
+// a zone anywhere else, on a prefix or an invalid one is refused, rather
+// than dropped (an IPv4-mapped address would then be trusted on every
+// interface) or kept where it never matches.
+func TestTrustedProxyZoneRefused(t *testing.T) {
+	for _, s := range []string{
+		"::ffff:10.0.0.2%eth0", "2001:db8::1%eth0", "fd00::1%eth0", "ff02::1%eth0",
+		"fe80::1%eth0/64", "fe80::%eth0/10", "fe80::1%", "fe80::1%eth:0",
+		"fe80::1%" + strings.Repeat("e", 16), "10.0.0.2%eth0",
+	} {
+		c := Default()
+		c.TrustedProxies = []string{s}
+		if err := c.Validate(); err == nil {
+			t.Errorf("%q accepted: %d prefixes, %v zoned", s, len(c.TrustedProxyPrefixes()), c.TrustedProxyZoned())
+		}
+	}
+	for _, s := range []string{"fe80::1%eth0", "FE80::0001%wg-proxy.1", "fe80::1%2", "fe80::1%" + strings.Repeat("e", 15)} {
+		c := Default()
+		c.TrustedProxies = []string{s}
+		if err := c.Validate(); err != nil || len(c.TrustedProxyZoned()) != 1 {
+			t.Errorf("%q: %v", s, err)
+		}
+	}
+	// A sender or hop with a zone is trusted only by an equal zoned
+	// entry, also when it is IPv4-mapped: the zone is not dropped first.
+	c := Default()
+	c.TrustedProxies = []string{"10.0.0.0/8", "fe80::1%eth0"}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"::ffff:10.0.0.2%eth0", "fe80::1%eth1"} {
+		if c.TrustedProxy(netip.MustParseAddr(s)) {
+			t.Errorf("%s trusted", s)
+		}
+	}
+}

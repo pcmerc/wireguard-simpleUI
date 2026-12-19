@@ -55,7 +55,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	username := core.NormalizeUsername(r.PostFormValue("username"))
 	password := r.PostFormValue("password")
-	username = truncateStr(username, 128)
+	// Trimmed again after the cut: MySQL compares names ignoring trailing
+	// spaces, which would give one account many rate-limit keys.
+	username = core.NormalizeUsername(truncateStr(username, 128))
 	if !s.loginIP.Allow(ipKey(rc.ip)) || !s.loginUser.Allow(username) {
 		// Counted in the summary, by account, whether the account
 		// exists or not: the same work either way.

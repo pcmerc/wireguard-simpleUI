@@ -422,8 +422,11 @@ func convert(v any, kind string) (any, error) {
 		}
 		return nil, errors.New("not a boolean")
 	default:
+		// Text is restored as valid UTF-8 without NUL characters, as it is
+		// stored since 0.7.7: SQLite kept such text before, and PostgreSQL
+		// and MySQL refuse it.
 		if s, ok := v.(string); ok {
-			return s, nil
+			return validText(s), nil
 		}
 		return nil, errors.New("not a string")
 	}

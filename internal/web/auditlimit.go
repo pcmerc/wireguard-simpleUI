@@ -264,22 +264,34 @@ const summaryMinTime = time.Second
 // Close writes the summary of the failed sign-ins left out of the audit log
 // in the current window, which would otherwise be lost when the server
 // stops. Call it after the HTTP server stopped and before the store closes.
-// It returns within ctx's deadline, or summaryMinTime when that is later.
+// It first waits for a summary the window's timer is writing, until ctx's
+// deadline or for summaryMinTime when that is later, then gives its own
+// summary what is left of ctx, or summaryMinTime when that is more: it
+// returns within the later of ctx's deadline and summaryMinTime, plus at
+// most summaryMinTime.
 func (s *Server) Close(ctx context.Context) {
 	ctx = core.BoundAudit(ctx)
-	if dl, ok := ctx.Deadline(); ok && time.Until(dl) < summaryMinTime {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), summaryMinTime)
-		defer cancel()
-	}
+	wait, cancel := atLeast(ctx, summaryMinTime)
+	defer cancel()
 	// A summary the timer is writing ends with Close's time, not its own.
 	if s.endReports != nil {
-		stop := context.AfterFunc(ctx, s.endReports)
+		stop := context.AfterFunc(wait, s.endReports)
 		defer stop()
 	}
 	sum := s.failures.close()
 	if sum == nil {
 		return
 	}
-	s.auditSummary(ctx, sum)
+	own, cancelOwn := atLeast(ctx, summaryMinTime)
+	defer cancelOwn()
+	s.auditSummary(own, sum)
+}
+
+// atLeast returns ctx, or, when it has less than d left or has ended, a
+// context with ctx's values that ends d from now.
+func atLeast(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if dl, ok := ctx.Deadline(); ctx.Err() != nil || ok && time.Until(dl) < d {
+		return context.WithTimeout(context.WithoutCancel(ctx), d)
+	}
+	return ctx, func() {}
 }

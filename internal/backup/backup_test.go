@@ -449,15 +449,23 @@ func TestPrune(t *testing.T) {
 	}
 	// So are backups dated in the future: they neither count nor go.
 	now := base.Add(9 * 24 * time.Hour)
-	future := []string{FileName(now.Add(FutureSlack + time.Minute)), FileName(now.AddDate(1, 0, 0)), "wireguard-simpleui-backup-99991231-235959.wgsbk"}
+	future := []string{FileName(now.Add(FutureSlack + time.Minute)), FileName(now.AddDate(1, 0, 0)), "wireguard-simpleui-backup-20371231-235959.wgsbk"}
+	// Written while the clock was ahead: last written then, too.
 	for _, n := range future {
 		if err := os.WriteFile(filepath.Join(dir, n), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		at, _ := FileTime(n)
+		if err := os.Chtimes(filepath.Join(dir, n), at, at); err != nil {
 			t.Fatal(err)
 		}
 	}
 	others = append(others, future...)
 	soon := FileName(now.Add(FutureSlack))
 	if err := os.WriteFile(filepath.Join(dir, soon), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(dir, soon), now.Add(FutureSlack), now.Add(FutureSlack)); err != nil {
 		t.Fatal(err)
 	}
 	removed, err := Prune(dir, 8, now)
@@ -571,5 +579,93 @@ func TestListOwnFilesOnly(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, n)); err != nil {
 			t.Fatalf("%s: %v", n, err)
 		}
+	}
+}
+
+// writeAt writes a file that begins like a backup, named and last
+// written at t.
+func writeAt(t *testing.T, dir string, at time.Time) string {
+	t.Helper()
+	name := FileName(at)
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(magic+"rest of a backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, at, at.Add(30*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
+// A backup with a further hard link, made elsewhere, still counts and is
+// pruned. A link to another file of this user, or to an older backup under
+// a newer name, does not count and is never removed; a backup with several
+// names counts once, by the oldest, and all its names are pruned.
+func TestListLinkedFiles(t *testing.T) {
+	dir, elsewhere := t.TempDir(), t.TempDir()
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	link := func(from, to string) {
+		t.Helper()
+		if err := os.Link(from, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := writeAt(t, dir, now.Add(-72*time.Hour))
+	linked := writeAt(t, dir, now.Add(-48*time.Hour))
+	link(filepath.Join(dir, linked), filepath.Join(elsewhere, "copy"))
+	twice := writeAt(t, dir, now.Add(-24*time.Hour))
+	second := FileName(now.Add(-24*time.Hour + time.Minute))
+	link(filepath.Join(dir, twice), filepath.Join(dir, second))
+
+	victim := filepath.Join(elsewhere, "secret.key")
+	if err := os.WriteFile(victim, []byte("key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(victim, now.Add(-time.Hour), now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	planted := FileName(now.Add(-time.Hour))
+	link(victim, filepath.Join(dir, planted))
+	renamed := FileName(now.Add(-30 * time.Minute)) // the oldest backup, as a new one
+	link(filepath.Join(dir, old), filepath.Join(dir, renamed))
+
+	files, err := List(dir, now)
+	var names []string
+	for _, fi := range files {
+		names = append(names, fi.Name())
+	}
+	if err != nil || !slices.Equal(names, []string{twice, linked, old}) {
+		t.Fatalf("list: %v %v", names, err)
+	}
+	ignored, _ := Ignored(dir)
+	slices.Sort(ignored)
+	want := []string{planted, renamed}
+	slices.Sort(want)
+	if !slices.Equal(ignored, want) {
+		t.Fatalf("ignored: %v", ignored)
+	}
+	removed, err := Prune(dir, 1, now)
+	slices.Sort(removed)
+	want = []string{linked, old}
+	slices.Sort(want)
+	if err != nil || !slices.Equal(removed, want) {
+		t.Fatalf("prune: %v %v", removed, err)
+	}
+	if _, err := Prune(dir, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	left, _ := os.ReadDir(dir)
+	var leftNames []string
+	for _, e := range left {
+		leftNames = append(leftNames, e.Name())
+	}
+	slices.Sort(leftNames)
+	want = []string{planted, renamed}
+	slices.Sort(want)
+	if !slices.Equal(leftNames, want) {
+		t.Fatalf("left: %v", leftNames)
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatal(err)
 	}
 }

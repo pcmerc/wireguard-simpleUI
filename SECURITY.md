@@ -143,9 +143,12 @@ private keys, so the web UI is treated as a high-value target.
   creates with mode 0700; an existing directory keeps its permissions, and a
   warning is logged once if others can access it. Their names have a random
   part, so nobody can take them ahead. Only files named like scheduled
-  backups, owned by the service's user, accessible to nobody else and with
-  no other hard link count as backups, so files others put in a shared
-  directory neither delay backups nor make pruning remove real ones; files
+  backups, owned by the service's user, accessible to nobody else and last
+  written after the time in their name count as backups; a file with
+  another hard link must also begin like a backup, and a file with several
+  names counts once. So files others put in a shared directory, or links
+  they make to the service's files, neither delay backups nor make pruning
+  remove real ones, and a link made elsewhere does not hide a backup; files
   dated in the future are ignored. They
   sit on the server's disk, so they protect against mistakes rather than the
   loss of the server: copy them elsewhere.

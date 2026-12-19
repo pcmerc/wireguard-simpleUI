@@ -73,6 +73,11 @@ type backupState struct {
 	// warnedLoose is set once the loose permissions of the backup
 	// directory were logged.
 	warnedLoose atomic.Bool
+	// last and lastSize describe the last backup this service wrote, which
+	// counts even if List leaves it out (someone linked it elsewhere), so
+	// that it is not written again at every check.
+	last     time.Time
+	lastSize int64
 }
 
 // backupRetry is how long a failed scheduled backup waits before the next
@@ -89,6 +94,9 @@ func (svc *Service) BackupStatus() BackupStatus {
 		st.LastSize = files[0].Size()
 	}
 	svc.backups.mu.Lock()
+	if svc.backups.last.After(st.Last) {
+		st.Last, st.LastSize = svc.backups.last, svc.backups.lastSize
+	}
 	if svc.backups.err != nil {
 		st.Err, st.ErrAt = svc.backups.err.Error(), svc.backups.errAt
 	}
@@ -104,25 +112,32 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 		return
 	}
 	svc.backups.mu.Lock()
-	failed, errAt := svc.backups.err != nil, svc.backups.errAt
+	failed, errAt, last := svc.backups.err != nil, svc.backups.errAt, svc.backups.last
 	svc.backups.mu.Unlock()
 	if failed && now.Sub(errAt) < backupRetry {
 		return
 	}
+	if last.After(now.Add(backup.FutureSlack)) {
+		last = time.Time{} // the clock was set back, as List does
+	}
 	if files, err := backup.List(b.Dir, now); err == nil && len(files) > 0 {
-		// A few minutes of slack keep the time of day from drifting by
-		// the check interval.
-		if last, ok := backup.FileTime(files[0].Name()); ok && now.Sub(last) < b.Interval-5*time.Minute {
-			return
+		if t, ok := backup.FileTime(files[0].Name()); ok && t.After(last) {
+			last = t
 		}
 	}
-	name, note, err := svc.writeBackup(ctx, now)
+	// A few minutes of slack keep the time of day from drifting by the
+	// check interval.
+	if !last.IsZero() && now.Sub(last) < b.Interval-5*time.Minute {
+		return
+	}
+	name, size, note, err := svc.writeBackup(ctx, now)
 	svc.backups.mu.Lock()
 	wasFailing := svc.backups.err != nil
 	if err != nil {
 		svc.backups.err, svc.backups.errAt = err, now
 	} else {
 		svc.backups.err = nil
+		svc.backups.last, svc.backups.lastSize = now.UTC().Truncate(time.Second), size
 	}
 	svc.backups.mu.Unlock()
 	if err != nil {
@@ -142,6 +157,9 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 	if future, _ := backup.Future(b.Dir, now); len(future) > 0 {
 		svc.Log.Warn("ignoring backups dated in the future; check the clock, or move them away", "dir", b.Dir, "files", strings.Join(future, ", "))
 	}
+	if ignored, _ := backup.Ignored(b.Dir); len(ignored) > 0 {
+		svc.Log.Warn("ignoring files named like backups that do not look like the backup their name says (last written before that time, or further hard links to another file); they are not counted or removed, check who made them", "dir", b.Dir, "files", strings.Join(ignored, ", "))
+	}
 	removed, err := backup.Prune(b.Dir, b.Keep, now)
 	if err != nil {
 		svc.Log.Error("removing old backups failed", "dir", b.Dir, "err", err)
@@ -151,23 +169,23 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 	}
 }
 
-func (svc *Service) writeBackup(ctx context.Context, now time.Time) (name, note string, err error) {
+func (svc *Service) writeBackup(ctx context.Context, now time.Time) (name string, size int64, note string, err error) {
 	dir := svc.Cfg.Backup.Dir
 	// A directory this server did not create may be shared on purpose, so
 	// its permissions are left alone; the backups in it are readable by
 	// their owner only, and encrypted.
 	if _, err := os.Stat(dir); err == nil {
 		if loose, err := secure.RestrictPermissions(dir, false); err != nil {
-			return "", "", err
+			return "", 0, "", err
 		} else if loose && !svc.backups.warnedLoose.Swap(true) {
 			svc.Log.Warn("the backup directory is accessible by other users; the backups are encrypted, but consider restricting it", "path", dir)
 		}
 	} else if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", "", err
+		return "", 0, "", err
 	}
 	c, err := MakeBackup(ctx, svc.Store, svc.Master, svc.Version)
 	if err != nil {
-		return "", "", err
+		return "", 0, "", err
 	}
 	c.CreatedAt = now.UTC()
 	// A name that is taken (by chance, or by someone else in a shared
@@ -180,7 +198,10 @@ func (svc *Service) writeBackup(ctx context.Context, now time.Time) (name, note 
 		}
 	}
 	if err != nil {
-		return "", "", fmt.Errorf("write %s: %w", name, err)
+		return "", 0, "", fmt.Errorf("write %s: %w", name, err)
 	}
-	return name, c.OmittedNote(), nil
+	if fi, err := os.Stat(filepath.Join(dir, name)); err == nil {
+		size = fi.Size()
+	}
+	return name, size, c.OmittedNote(), nil
 }

@@ -496,8 +496,10 @@ newest 7:
 These backups are on the same disk as the server, so copy them somewhere else
 too (rsync, restic, object storage). Only files named like scheduled backups
 that belong to the service's user, that nobody else may read or write and
-that have no other hard link (as the service writes them) are counted and removed, and files dated in
-the future (after a clock error) are left alone and named in a warning. The **Backup** page shows the latest one
+that were last written after the time in their name (as the service writes them) are counted and
+removed. A file with another hard link must also begin like a backup, and a file with several names
+counts once. Other files, and files dated in the future (after a clock error), are left alone and
+named in a warning. The **Backup** page shows the latest one
 and any error, which is also logged and written to the audit log. With the
 systemd unit, a `WGSUI_BACKUP_DIR` outside `/var/lib/wireguard-simpleui`
 needs `ReadWritePaths=` in a `systemctl edit` override.

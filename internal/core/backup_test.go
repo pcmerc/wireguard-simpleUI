@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -257,5 +258,53 @@ func TestScheduledBackupsIgnoreHardLinks(t *testing.T) {
 	}
 	if _, err := os.Stat(victim); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Links made elsewhere to the service's backups do not hide them: they are
+// written once per interval and pruned to the number to keep. A backup that
+// is hidden all the same is not written again at every check.
+func TestScheduledBackupsWithLinksElsewhere(t *testing.T) {
+	ctx := context.Background()
+	svc := backupService(t)
+	svc.Cfg.Backup.Keep = 2
+	dir := svc.Cfg.Backup.Dir
+	elsewhere := t.TempDir()
+	start := time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC)
+	linkAll := func(tag string) {
+		entries, _ := os.ReadDir(dir)
+		for i, e := range entries {
+			_ = os.Link(filepath.Join(dir, e.Name()), filepath.Join(elsewhere, fmt.Sprintf("%s-%d", tag, i)))
+		}
+	}
+	for day := range 4 {
+		for tick := range 12 { // an hour of checks
+			now := start.Add(time.Duration(day)*24*time.Hour + time.Duration(tick)*5*time.Minute)
+			svc.scheduledBackup(ctx, now)
+			linkAll(fmt.Sprintf("%d-%d", day, tick))
+		}
+	}
+	entries, _ := os.ReadDir(dir)
+	if st := svc.BackupStatus(); len(entries) != 2 || st.Count != 2 || !st.Last.Equal(start.Add(72*time.Hour)) {
+		t.Fatalf("%d files, status %+v", len(entries), st)
+	}
+
+	// Hide the newest: it reads as last written before its name.
+	newest := filepath.Join(dir, entries[len(entries)-1].Name())
+	old := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(newest, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if ignored, _ := backup.Ignored(dir); len(ignored) != 1 {
+		t.Fatalf("ignored: %v", ignored)
+	}
+	for tick := range 12 {
+		svc.scheduledBackup(ctx, start.Add(72*time.Hour+time.Duration(12+tick)*5*time.Minute))
+	}
+	if after, _ := os.ReadDir(dir); len(after) != 2 {
+		t.Fatalf("%d files after the newest was hidden", len(after))
+	}
+	if st := svc.BackupStatus(); !st.Last.Equal(start.Add(72 * time.Hour)) {
+		t.Fatalf("status: %+v", st)
 	}
 }

@@ -251,6 +251,14 @@ func (s *Server) gravatarEnabled(r *http.Request) bool {
 	return st != nil && st.Gravatar
 }
 
+// requires2FA reports whether users with role must use a second factor.
+// Settings that cannot be read require it of everyone: a database error or
+// an unreadable value must not switch mandatory 2FA off.
+func (s *Server) requires2FA(r *http.Request, role string) bool {
+	st := s.settings(r)
+	return st == nil || st.Requires2FA(role)
+}
+
 // settings returns cached runtime settings for the request.
 func (s *Server) settings(r *http.Request) *core.Settings {
 	rc := getRC(r)
@@ -333,7 +341,7 @@ func (s *Server) authed(h http.HandlerFunc) http.Handler {
 				http.Redirect(w, r, "/profile/password", http.StatusSeeOther)
 				return
 			}
-			if st := s.settings(r); st != nil && st.Requires2FA(rc.user.Role) && !rc.user.TOTPEnabled {
+			if !rc.user.TOTPEnabled && s.requires2FA(r, rc.user.Role) {
 				http.Redirect(w, r, "/profile/2fa", http.StatusSeeOther)
 				return
 			}

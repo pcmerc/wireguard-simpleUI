@@ -323,7 +323,7 @@ func (svc *Service) SendClientLink(ctx context.Context, c *store.Client, by *sto
 		return time.Time{}, err
 	}
 	if c.OwnerID != "" {
-		if owner, err := svc.Store.GetUser(ctx, c.OwnerID); err == nil && strings.EqualFold(owner.Email, c.Email) {
+		if owner, err := svc.Store.GetUser(ctx, c.OwnerID); err == nil && mail.SameAddress(owner.Email, c.Email) {
 			lang = svc.LangFor(owner, lang)
 		}
 	}
@@ -383,6 +383,15 @@ func (svc *Service) NotifySecurity(ctx context.Context, u *store.User, to, event
 	if err := svc.enqueue(ctx, m); err != nil {
 		svc.Log.Warn("security notification not sent", "event", event, "err", err)
 	}
+}
+
+// NormalizeEmail trims and lower-cases an email address entered in a form
+// and reports whether it is a valid one (an empty address is valid). It
+// refuses an address whose lower-cased spelling is another mailbox's, such as
+// "ceo@fİntech.example" (see mail.NormalizeAddress).
+func NormalizeEmail(s string) (string, bool) {
+	e, ok := mail.NormalizeAddress(s)
+	return e, ok && (e == "" || ValidEmail(e))
 }
 
 // MaskEmail shortens the local part of an address ("a***@example.com").

@@ -76,6 +76,11 @@ type Worker struct {
 	contactBoot   time.Duration
 	contactBootID string
 	haveContact   bool
+	// answer is when that configuration arrived (with haveContact). The
+	// offline time counts from when its request was sent, but is saved
+	// only once no answer came for offlineSaveAfter, so answers that are
+	// slow on the way do not make every poll save it.
+	answer stamp
 	// revokedMono is when this run was last refused by the main server,
 	// on the monotonic clock (haveRevoked): the answer to a request sent
 	// before does not undo the refusal.
@@ -389,26 +394,22 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 		return err
 	}
 	if w.JoinToken != "" && (st == nil || st.Token != tokenHash(w.JoinToken)) {
-		if st != nil {
-			// A new token moves this worker: it serves none of its
-			// clients while it joins.
-			w.mu.Lock()
-			w.st = st
-			pending := st.Pending
-			st.Pending = true
-			w.reconcile(ctx, applyForce)
-			st.Pending = pending
-			w.mu.Unlock()
-		}
 		for {
+			// A worker that has not joined serves no clients, and a new
+			// token moves a worker that has: it serves none of its clients
+			// while it joins. Before each attempt, so that clients added
+			// to its interface since the last one are disconnected too.
+			w.mu.Lock()
 			if st == nil {
-				// A worker that has not joined serves no clients: any on
-				// its interface were left by an earlier server or worker,
-				// or added since the last attempt.
-				w.mu.Lock()
 				w.dropUnconfigured(ctx, applyForce)
-				w.mu.Unlock()
+			} else {
+				w.st = st
+				pending := st.Pending
+				st.Pending = true
+				w.reconcile(ctx, applyForce)
+				st.Pending = pending
 			}
+			w.mu.Unlock()
 			nst, err := w.join(ctx, st)
 			if err == nil {
 				w.Log.Info("joined the location", "location", nst.Name, "main", w.mainAddress(nst))
@@ -693,7 +694,8 @@ func (w *Worker) contact(ctx context.Context, config bool, at stamp) {
 func (w *Worker) noteContact(at stamp) bool {
 	w.st.LastContact = at.wall.Unix()
 	w.markContactAt(at)
-	revoked := w.st.Revoked && w.haveRevoked && at.mono < w.revokedMono
+	w.answer = w.stampNow()
+	revoked := w.st.Revoked && w.haveRevoked && at.mono <= w.revokedMono
 	if w.st.Revoked != revoked || w.st.OfflineFor != 0 {
 		w.st.Revoked, w.st.OfflineFor = revoked, 0
 		return true
@@ -724,11 +726,12 @@ func (w *Worker) revoke(ctx context.Context) {
 	w.reconcile(ctx, applyChanged)
 }
 
-// offlineSaveAfter is how long without its configuration the worker runs
-// before it saves that time, then every offlineSaveEvery: while the main
-// server answers, the time since the last answered request was sent stays
-// below, at most two long polls. Once saved, also by a start without
-// contact, it is saved whenever the time saved ahead is reached. It is
+// offlineSaveAfter is how long the worker runs without an answer with its
+// configuration before it saves the time it has run without it, then every
+// offlineSaveEvery: while the main server answers, the time since the last
+// answer stays below, at most one long poll and the time an answer takes.
+// Once saved, also by a start without contact, it is saved whenever the
+// time saved ahead is reached. It is
 // also saved when the worker starts and stops. Within a boot, a worker
 // that is killed loses none of it: the boot clock counts the time since
 // the last save. After a reboot the time saved ahead counts, which loses
@@ -770,6 +773,7 @@ func (w *Worker) markContact(ago time.Duration) {
 func (w *Worker) markContactAt(at stamp) {
 	w.contactMono, w.haveContact = at.mono, true
 	w.contactBootID, w.contactBoot = at.bootID, at.boot
+	w.answer = at
 }
 
 // offlineTime returns how long the worker has run without its
@@ -780,13 +784,19 @@ func (w *Worker) offlineTime() time.Duration {
 	if !w.haveContact {
 		return 0
 	}
-	off := w.monotonic() - w.contactMono
-	if w.contactBootID != "" {
-		if id, now, ok := w.bootClock(); ok && id == w.contactBootID {
-			off = max(off, now-w.contactBoot)
+	return w.since(stamp{mono: w.contactMono, boot: w.contactBoot, bootID: w.contactBootID})
+}
+
+// since returns the time since at by the monotonic clock, or by the boot
+// clock where at has one of this boot and it says more (mu held).
+func (w *Worker) since(at stamp) time.Duration {
+	d := w.monotonic() - at.mono
+	if at.bootID != "" {
+		if id, now, ok := w.bootClock(); ok && id == at.bootID {
+			d = max(d, now-at.boot)
 		}
 	}
-	return off
+	return d
 }
 
 // offline returns offlineTime in seconds (mu held).
@@ -799,7 +809,8 @@ func (w *Worker) saveOffline() {
 		return
 	}
 	off := w.offline()
-	if off >= w.st.OfflineFor && (w.st.OfflineFor > 0 || off >= offlineSaveAfter) {
+	quiet := int64(w.since(w.answer) / time.Second)
+	if off >= w.st.OfflineFor && (w.st.OfflineFor > 0 || quiet >= offlineSaveAfter) {
 		w.st.OfflineFor = off + offlineSaveEvery
 		w.persist()
 	}

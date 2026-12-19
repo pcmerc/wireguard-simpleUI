@@ -35,3 +35,39 @@ func TestFinishIdentityBounds(t *testing.T) {
 		}
 	}
 }
+
+// Accounts are found by subject, and linked by email address: a subject or
+// an address that compares equal to another identity's must not get past
+// finishIdentity.
+func TestFinishIdentityComparesSafely(t *testing.T) {
+	cases := []struct {
+		name    string
+		subject string
+		email   string
+		want    string // the stored address; "" when refused
+	}{
+		{"upper case", "12345", " Jane@Example.COM ", "jane@example.com"},
+		{"IDN domain", "12345", "jane@BÜCHER.example", "jane@bücher.example"},
+		{"dotted capital I in the domain", "12345", "ceo@f\u0130ntech.example", ""},
+		{"dotted capital I in the local part", "12345", "c\u0130o@fintech.example", ""},
+		{"Kelvin sign", "12345", "\u212Aate@example.com", ""},
+		{"fullwidth domain", "12345", "ceo@\uff46intech.example", ""},
+		{"control character in the email", "12345", "jane@exa\x00mple.com", ""},
+		{"trailing space in the subject", "jdoe ", "jane@example.com", ""},
+		{"leading space in the subject", " jdoe", "jane@example.com", ""},
+		{"no-break space in the subject", "jdoe\u00a0", "jane@example.com", ""},
+		{"control character in the subject", "jd\x00oe", "jane@example.com", ""},
+		{"inner space in the subject", "j doe", "jane@example.com", "jane@example.com"},
+	}
+	for _, c := range cases {
+		id, err := finishIdentity(&Identity{Subject: c.subject, Email: c.email, EmailVerified: true})
+		switch {
+		case c.want == "" && (err == nil || !errors.Is(err, ErrSSO)):
+			t.Errorf("%s: got %+v, %v; want ErrSSO", c.name, id, err)
+		case c.want != "" && err != nil:
+			t.Errorf("%s: %v", c.name, err)
+		case c.want != "" && id.Email != c.want:
+			t.Errorf("%s: email %q, want %q", c.name, id.Email, c.want)
+		}
+	}
+}

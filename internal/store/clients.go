@@ -307,26 +307,24 @@ func (s *Store) CountClientsOwnedBy(ctx context.Context, userID string) (int64, 
 // of SetClientKeys.
 func (s *Store) DeleteClient(ctx context.Context, c *Client) error {
 	id := c.ID
-	return retry(ctx, func() error {
-		return s.lockedTx(ctx, func(tx *sql.Tx) error {
-			if err := s.checkClientScope(ctx, tx, c); err != nil {
-				return err
-			}
-			if _, err := s.exec(ctx, tx, `DELETE FROM one_time_links WHERE client_id = ?`, id); err != nil {
-				return err
-			}
-			if _, err := s.exec(ctx, tx, `DELETE FROM client_locations WHERE client_id = ?`, id); err != nil {
-				return err
-			}
-			res, err := s.exec(ctx, tx, `DELETE FROM clients WHERE id = ?`, id)
-			if err != nil {
-				return err
-			}
-			if n, _ := res.RowsAffected(); n == 0 {
-				return ErrNotFound
-			}
-			return nil
-		})
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		if err := s.checkClientScope(ctx, tx, c); err != nil {
+			return err
+		}
+		if _, err := s.exec(ctx, tx, `DELETE FROM one_time_links WHERE client_id = ?`, id); err != nil {
+			return err
+		}
+		if _, err := s.exec(ctx, tx, `DELETE FROM client_locations WHERE client_id = ?`, id); err != nil {
+			return err
+		}
+		res, err := s.exec(ctx, tx, `DELETE FROM clients WHERE id = ?`, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
 	})
 }
 

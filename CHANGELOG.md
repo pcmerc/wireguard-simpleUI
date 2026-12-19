@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.10] - 2026-12-19
+
+Security and reliability fixes for email addresses, single sign-on, mandatory 2FA, settings, MySQL and distributed mode. No database schema changes. MySQL and MariaDB connections must now use a strict SQL mode, and some addresses, sign-ins and settings that were accepted before are refused (see the upgrade notes in the README).
+
+### Changed
+- **Strict MySQL and MariaDB connections**: each connection adds `STRICT_ALL_TABLES` to the server's SQL mode, so a value too long for its column is refused instead of cut. A DSN that sets `sql_mode` itself must include `STRICT_ALL_TABLES` or `STRICT_TRANS_TABLES`; otherwise the server does not start and says why.
+- **One identity per provider and account**: a single sign-on identity is no longer linked by its email address to an account that already has an identity from the same provider. To move an account to a new identity, an administrator unlinks the old one first. Existing links are kept.
+- **Settings lists**: the server addresses, DNS servers and allowed IPs, also those of a location, hold at most 64 entries each, and all settings together at most 32 KiB. Existing settings keep working; a longer list is refused when the settings are saved.
+
+### Security
+- **Email addresses**: addresses are lower-cased and their domain is checked as an internationalized domain name, then compared exactly, in forms, imports and single sign-on. An address with a character that lower-cases to an ASCII letter, a domain that is not in its normal form, invalid UTF-8 or a control character is refused, so the single sign-on allowlist and account links always see the address that was checked. Checks whether an address is a user's own, for confirmation, notifications and one-time link emails, compare it exactly instead of ignoring case.
+- **One account per email address**: two accounts can no longer get the same address, also when they are created or changed at the same time or by single sign-on. Accounts that already share one keep it.
+- **Single sign-on**: a subject with surrounding white space or control characters is refused. A disabled account is refused before it is linked or changed. A display name from the provider is cut to fit and cleaned of control characters, so the account is still created. Two first sign-ins of the same person at once create one account.
+- **Mandatory 2FA fails closed**: when the settings cannot be read, every role must use 2FA, and 2FA cannot be turned off.
+- **Workers**: a worker moved to another location with a new token removes the clients put on its interface before each attempt to join, not only before the first. An answer to a request that reads the same as a refusal on the worker's clock no longer undoes the refusal. While the main server answers slowly, the offline time is no longer saved at every poll; it is saved once the main server has not answered for 2 minutes.
+- The SMTP username is limited to 256 bytes.
+
+### Fixed
+- On MySQL, MariaDB and PostgreSQL, saving and deleting clients and users, changing group and location assignments, joins and restores are tried again when the database aborts them as a deadlock or a serialization failure, up to 6 times with a growing, randomized wait, instead of failing. Some of these were tried 3 times before, others not at all.
+
 ## [0.7.9] - 2026-12-19
 
 Security and reliability fixes for distributed mode, single sign-on and trusted proxies. No configuration or database changes.

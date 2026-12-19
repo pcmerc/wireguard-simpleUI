@@ -117,11 +117,11 @@ func (svc *Service) Init(ctx context.Context) error {
 
 // SaveSettingsRaw stores settings without applying them.
 func (svc *Service) SaveSettingsRaw(ctx context.Context, s Settings) error {
-	b, err := jsonMarshal(s)
+	b, err := encodeSettings(s)
 	if err != nil {
 		return err
 	}
-	return svc.Store.SetSetting(ctx, settingsKey, string(b))
+	return svc.Store.SetSetting(ctx, settingsKey, b)
 }
 
 func (svc *Service) bootstrapAdmin(ctx context.Context) error {

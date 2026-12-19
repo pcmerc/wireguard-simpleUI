@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/mail"
@@ -17,8 +16,6 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
-
-func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }
 
 func aadPrivate(id string) string { return "client:" + id + ":private_key" }
 func aadPSK(id string) string     { return "client:" + id + ":preshared_key" }
@@ -115,8 +112,7 @@ func (in *ClientInput) normalize(v *ValidationError) {
 	if in.Name, ok = CleanText(in.Name, 64); !ok || in.Name == "" {
 		v.add("name is required (max 64 characters, no control characters)")
 	}
-	in.Email = strings.ToLower(strings.TrimSpace(in.Email))
-	if in.Email != "" && !ValidEmail(in.Email) {
+	if in.Email, ok = NormalizeEmail(in.Email); !ok {
 		v.add("email address is invalid")
 	}
 	if in.Notes, ok = CleanMultiline(in.Notes, 1000); !ok {

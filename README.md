@@ -53,7 +53,9 @@ may still change.
 - Audit log of every change, failed sign-in and password reset request; those
   from the public pages are recorded within limits, so nobody can fill the
   database through them. A failed sign-in is recorded and counts towards the
-  lockout even when the browser closes the connection early.
+  lockout even when the browser closes the connection early. Viewing or
+  downloading a client configuration, QR code or backup is always recorded,
+  and refused when it cannot be.
 - Encrypted backups of the database and the secret key: scheduled, downloaded by administrators or made on the command line, and restored with one command, also onto a new server or another database.
 
 **Email (SMTP)**
@@ -344,7 +346,9 @@ build, test, lint and the dev server.
   or its locations, changed in any way after the form was opened, for example
   by another user: reload the page and make the changes again. Changing a
   client's keys or preshared key changes only the keys, so it never undoes
-  another change.
+  another change. When a client was moved to another group or owner
+  meanwhile, deleting, enabling or disabling it checks your access to it
+  again, and a one-time link for it is refused.
 - **Self-service users** see only clients they own. Their limit comes from the
   user, else the highest group limit, else the default (Settings, default 3).
 - Out-of-scope objects return *404 Not Found*, so existence is not revealed.
@@ -500,7 +504,7 @@ too (rsync, restic, object storage). Only files named like scheduled backups
 that belong to the service's user, that nobody else may read or write and
 that were last written after the time in their name (as the service writes them) are counted and
 removed. A file with another hard link must also begin like a backup, and a file with several names
-counts once. Other files, and files dated in the future (after a clock error), are left alone and
+counts once, by its newest name, and is removed under all of them. Other files, and files dated in the future (after a clock error), are left alone and
 named in a warning. The **Backup** page shows the latest one
 and any error, which is also logged and written to the audit log. With the
 systemd unit, a `WGSUI_BACKUP_DIR` outside `/var/lib/wireguard-simpleui`
@@ -607,8 +611,9 @@ connected to each other.
   on a port of its own (5001). Only WireGuard clients connect to a worker. A
   change on the main server reaches the workers within a second. Other hosts
   that reach the port get one request per connection, and when they open too
-  many, the connection closed to make room is chosen at random, so they
-  cannot keep a worker out, even from the same address.
+  many, the connection closed to make room is chosen at random, so it takes
+  a very large flood to keep a worker out, even from the same address. Open
+  the port only to your workers.
 - **While the main server is down**, workers keep serving the last
   configuration they received, which they keep encrypted on disk. When they
   have not received their configuration for 24 hours, they disconnect their

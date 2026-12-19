@@ -215,15 +215,18 @@ type assignments struct {
 }
 
 func (svc *Service) assignments(ctx context.Context) (*assignments, error) {
-	groups, err := svc.Store.LocationGroups(ctx)
+	_, a, err := svc.clientAssignments(ctx, false)
+	return a, err
+}
+
+// clientAssignments returns the assignments and, withClients, every client,
+// read in one snapshot so that they agree.
+func (svc *Service) clientAssignments(ctx context.Context, withClients bool) ([]*store.Client, *assignments, error) {
+	r, err := svc.Store.ReadAssignments(ctx, withClients)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	clients, err := svc.Store.ClientLocations(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &assignments{groups: groups, clients: clients}, nil
+	return r.Clients, &assignments{groups: r.Groups, clients: r.Narrowed}, nil
 }
 
 // allows reports whether a client may use a location: its group may, and
@@ -394,11 +397,7 @@ func (svc *Service) locationPSK(c *store.Client, loc string) (string, error) {
 // buildSnapshot returns the snapshot of a location. The main server's
 // network settings are the defaults of every location.
 func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationInfo) (*Snapshot, error) {
-	clients, err := svc.Store.ListClients(ctx, storeAll)
-	if err != nil {
-		return nil, err
-	}
-	a, err := svc.assignments(ctx)
+	clients, a, err := svc.clientAssignments(ctx, true)
 	if err != nil {
 		return nil, err
 	}
@@ -478,11 +477,7 @@ func (svc *Service) servedKeys(ctx context.Context, l *store.Location) (map[stri
 	if !l.Enabled {
 		return keys, nil
 	}
-	clients, err := svc.Store.ListClients(ctx, storeAll)
-	if err != nil {
-		return nil, err
-	}
-	a, err := svc.assignments(ctx)
+	clients, a, err := svc.clientAssignments(ctx, true)
 	if err != nil {
 		return nil, err
 	}

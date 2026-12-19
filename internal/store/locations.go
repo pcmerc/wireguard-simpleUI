@@ -205,16 +205,59 @@ func (s *Store) TouchLocation(ctx context.Context, id, pin string, at int64, imp
 	return err
 }
 
+const (
+	groupLocationsQuery  = `SELECT group_id, location_id FROM group_locations ORDER BY group_id, location_id`
+	clientLocationsQuery = `SELECT client_id, location_id FROM client_locations ORDER BY client_id, location_id`
+)
+
 // LocationGroups maps each group ID ("" for clients without a group) to the
 // IDs of the locations its clients may use (MainLocation included).
 func (s *Store) LocationGroups(ctx context.Context) (map[string][]string, error) {
-	return s.pairs(ctx, `SELECT group_id, location_id FROM group_locations ORDER BY group_id, location_id`)
+	return s.pairs(ctx, groupLocationsQuery)
 }
 
 // ClientLocations maps each client ID to the locations it was narrowed to.
 // A client that is not in the map may use all of its group's locations.
 func (s *Store) ClientLocations(ctx context.Context) (map[string][]string, error) {
-	return s.pairs(ctx, `SELECT client_id, location_id FROM client_locations ORDER BY client_id, location_id`)
+	return s.pairs(ctx, clientLocationsQuery)
+}
+
+// Assignments is one consistent reading of which clients may use which
+// locations.
+type Assignments struct {
+	Clients  []*Client           // every client, when asked for
+	Groups   map[string][]string // as LocationGroups returns them
+	Narrowed map[string][]string // as ClientLocations returns them
+}
+
+// ReadAssignments reads the locations of the groups, the narrowing of the
+// clients and, withClients, every client, in one snapshot: a change to a
+// client's group and its narrowing that commits together is seen together,
+// never half of it.
+func (s *Store) ReadAssignments(ctx context.Context, withClients bool) (*Assignments, error) {
+	opts := &sql.TxOptions{ReadOnly: true}
+	if s.d != dialectSQLite {
+		// A snapshot across the tables; SQLite transactions already are.
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	tx, err := s.db.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck // read-only
+	a := &Assignments{}
+	if withClients {
+		if a.Clients, err = s.listClients(ctx, tx, ClientScope{All: true}); err != nil {
+			return nil, err
+		}
+	}
+	if a.Groups, err = s.pairsIn(ctx, tx, groupLocationsQuery); err != nil {
+		return nil, err
+	}
+	if a.Narrowed, err = s.pairsIn(ctx, tx, clientLocationsQuery); err != nil {
+		return nil, err
+	}
+	return a, nil
 }
 
 // ClientLocationIDs returns the locations one client was narrowed to.

@@ -400,10 +400,9 @@ func TestSecurityNotificationsCanBeDisabled(t *testing.T) {
 func TestClientLinkEmail(t *testing.T) {
 	e := newEnv(t)
 	rec := e.enableMail()
-	ctx := context.Background()
 	c := e.client("laptop", "", "")
 	c.Email = "laptop@example.test"
-	if err := e.svc.Store.UpdateClient(ctx, c); err != nil {
+	if err := e.save(c); err != nil {
 		t.Fatal(err)
 	}
 	admin := e.login("admin")
@@ -431,7 +430,7 @@ func TestClientLinkEmail(t *testing.T) {
 	// Disabled clients get no link.
 	c = e.reload(c)
 	c.Enabled = false
-	if err := e.svc.Store.UpdateClient(ctx, c); err != nil {
+	if err := e.save(c); err != nil {
 		t.Fatal(err)
 	}
 	r = admin.post("/clients/"+c.ID+"/otl", url.Values{"action": {"email"}})
@@ -448,7 +447,7 @@ func TestEmailPagesRender(t *testing.T) {
 	e.setEmail(bob, "bob@example.test")
 	c := e.client("laptop", "", bob.ID)
 	c.Email = "laptop@example.test"
-	if err := e.svc.Store.UpdateClient(context.Background(), c); err != nil {
+	if err := e.save(c); err != nil {
 		t.Fatal(err)
 	}
 	admin := e.login("admin")
@@ -475,7 +474,7 @@ func TestUserCanOnlyEmailLinksToOwnConfirmedAddress(t *testing.T) {
 	alice := e.user("alice", rbac.RoleUser)
 	c := e.client("phone", "", alice.ID)
 	c.Email = "victim@example.test"
-	if err := e.svc.Store.UpdateClient(ctx, c); err != nil {
+	if err := e.save(c); err != nil {
 		t.Fatal(err)
 	}
 	b := e.login("alice")

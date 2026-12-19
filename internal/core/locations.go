@@ -716,10 +716,7 @@ func (svc *Service) DeleteLocation(ctx context.Context, l *store.Location) error
 	if err := svc.Store.DeleteLocation(ctx, l.ID); err != nil {
 		return svc.widenErr(ctx, err)
 	}
-	svc.statsMu.Lock()
-	delete(svc.remote, l.ID)
-	delete(svc.locStatus, l.ID)
-	svc.statsMu.Unlock()
+	svc.resetLocationStats(l.ID)
 	return svc.Sync(ctx)
 }
 
@@ -789,12 +786,23 @@ func (svc *Service) JoinLocation(ctx context.Context, r JoinRequest, ip string) 
 		return nil, err
 	}
 	svc.Audit(ctx, nil, ip, "location.joined", l.Name, fmt.Sprintf("worker %s (%s), WireGuard key %s", r.Version, r.Implementation, r.PublicKey))
-	svc.statsMu.Lock()
-	delete(svc.remote, l.ID)
-	delete(svc.locStatus, l.ID)
-	svc.statsMu.Unlock()
+	svc.resetLocationStats(l.ID)
 	svc.notifyChange()
 	return l, nil
+}
+
+// resetLocationStats forgets the status and statistics of location id,
+// after its worker was replaced or the location deleted in the database.
+// A report read before then no longer counts.
+func (svc *Service) resetLocationStats(id string) {
+	svc.statsMu.Lock()
+	defer svc.statsMu.Unlock()
+	delete(svc.remote, id)
+	delete(svc.locStatus, id)
+	if svc.statsGen == nil {
+		svc.statsGen = map[string]uint64{}
+	}
+	svc.statsGen[id]++
 }
 
 func validImplementation(s string) bool { return s == "wireguard" || s == "amneziawg" || s == "mock" }
@@ -908,16 +916,24 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 		}
 	}
 	r.Peers = peers
+	// A join changes the key, then resets the status: the report counts
+	// only if its worker is still the location's after this reading and
+	// no reset came in between. The database is read without the lock,
+	// so a slow database does not hold up the statistics of the others.
 	svc.statsMu.Lock()
-	// A join changes the key, then resets the status under this lock: the
-	// report counts only if its worker is still the location's now.
+	gen := svc.statsGen[l.ID]
+	svc.statsMu.Unlock()
 	cur, err := svc.Store.GetLocation(ctx, l.ID)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && (l.TLSPin == "" || cur.TLSPin != l.TLSPin)) {
 		err = ErrWorkerReplaced
 	}
 	if err != nil {
-		svc.statsMu.Unlock()
 		return err
+	}
+	svc.statsMu.Lock()
+	if svc.statsGen[l.ID] != gen {
+		svc.statsMu.Unlock()
+		return ErrWorkerReplaced
 	}
 	if svc.locStatus == nil {
 		svc.locStatus = map[string]*LocationStatus{}
@@ -1067,6 +1083,7 @@ type statsState struct {
 	statsMu   sync.Mutex
 	remote    map[string]*wg.Collector
 	locStatus map[string]*LocationStatus
+	statsGen  map[string]uint64 // per location, counts the resets
 
 	changeMu sync.Mutex
 	changed  chan struct{}

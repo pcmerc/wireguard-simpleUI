@@ -328,7 +328,8 @@ lockout even when the browser closes its side of the connection early.
 Viewing or downloading a client configuration, QR code or backup, also
 through a one-time link, is recorded however the request ends, and refused
 when the record cannot be written. These writes still end with the
-caller's deadline, such as the shutdown's.
+caller's deadline, such as the shutdown's; the summary written when the
+server stops gets at least a second even when that deadline has passed.
 
 ## Hardening checklist
 

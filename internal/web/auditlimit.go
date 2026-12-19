@@ -256,11 +256,23 @@ func (s *Server) auditSummary(ctx context.Context, sum *failureSummary) {
 	}
 }
 
+// summaryMinTime is the least time Close gives the summary, even when ctx
+// has less left or none, such as when stopping the HTTP server used it up.
+const summaryMinTime = time.Second
+
 // Close writes the summary of the failed sign-ins left out of the audit log
 // in the current window, which would otherwise be lost when the server
 // stops. Call it after the HTTP server stopped and before the store closes.
+// It returns within ctx's deadline, or summaryMinTime when that is later.
 func (s *Server) Close(ctx context.Context) {
-	if sum := s.failures.close(); sum != nil {
-		s.auditSummary(ctx, sum)
+	sum := s.failures.close()
+	if sum == nil {
+		return
 	}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) < summaryMinTime {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), summaryMinTime)
+		defer cancel()
+	}
+	s.auditSummary(ctx, sum)
 }

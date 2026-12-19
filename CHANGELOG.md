@@ -17,7 +17,7 @@ Security and reliability fixes for one-time links, the audit log and distributed
 - **Joining**: join attempts with a join token not used yet are limited per token instead of per address, so others at a new worker's address cannot keep it from joining.
 
 ### Fixed
-- Audit log entries are written within the caller's deadline, so stopping the server is not held up by a database that does not answer.
+- Audit log entries are written within the caller's deadline, so stopping the server is not held up by a database that does not answer. The summary of sign-ins left out of the log still gets a second of its own when that deadline has passed.
 - While the database fails, the worker API keeps the worker keys it read last and tries to read them again every five seconds.
 
 ## [0.7.5] - 2026-12-19

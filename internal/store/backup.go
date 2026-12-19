@@ -112,6 +112,9 @@ func schemaColumns() map[string][]column {
 type Dump struct {
 	SchemaVersion int64                       `json:"schema_version"`
 	Tables        map[string][]map[string]any `json:"tables"`
+	// AuditLeftOut is how many of the oldest audit log entries Export left
+	// out to stay within its limits.
+	AuditLeftOut int `json:"-"`
 }
 
 // SchemaVersion returns the schema version this binary creates.
@@ -144,9 +147,41 @@ var dumpUpgrades = map[int64]func(*Dump) error{
 	},
 }
 
+// ExportLimits bound the audit log entries Export holds: once it has read
+// the other tables, it reads the newest entries while the rows, values and
+// bytes (of the values, roughly as JSON) of the whole dump stay within
+// them. 0 is no limit.
+type ExportLimits struct {
+	Rows, Values int
+	Bytes        int64
+}
+
+func (l ExportLimits) over(rows, values int, size int64) bool {
+	return (l.Rows > 0 && rows > l.Rows) || (l.Values > 0 && values > l.Values) || (l.Bytes > 0 && size > l.Bytes)
+}
+
+// rowSize is about the size of a row as JSON.
+func rowSize(row map[string]any) int64 {
+	n := int64(2)
+	for k, v := range row {
+		n += int64(len(k)) + 4
+		switch v := v.(type) {
+		case string:
+			n += int64(len(v)) + 2
+		case bool:
+			n += 5
+		default:
+			n += 20
+		}
+	}
+	return n
+}
+
 // Export reads every backed-up table in one read-only transaction, so the
-// dump is consistent even while the server keeps running.
-func (s *Store) Export(ctx context.Context) (*Dump, error) {
+// dump is consistent even while the server keeps running. Of the audit log
+// it reads what lim leaves room for, newest first, and counts the entries
+// it leaves out in AuditLeftOut.
+func (s *Store) Export(ctx context.Context, lim ExportLimits) (*Dump, error) {
 	schema := schemaColumns()
 	opts := &sql.TxOptions{ReadOnly: true}
 	if s.d != dialectSQLite {
@@ -160,14 +195,28 @@ func (s *Store) Export(ctx context.Context) (*Dump, error) {
 	defer tx.Rollback() //nolint:errcheck // read-only
 
 	d := &Dump{SchemaVersion: SchemaVersion(), Tables: map[string][]map[string]any{}}
-	for _, table := range backupTables {
+	// The audit log last, with the room the other tables leave.
+	tables := slices.DeleteFunc(slices.Clone(backupTables), func(t string) bool { return t == "audit_log" })
+	tables = append(tables, "audit_log")
+	nRows, nValues, size := 0, 0, int64(0)
+	for _, table := range tables {
 		cols := schema[table]
 		names := make([]string, len(cols))
 		for i, c := range cols {
 			names[i] = c.Name
 		}
+		audit := table == "audit_log"
 		// Table and column names come from the migrations, never from input.
-		rows, err := s.query(ctx, tx, "SELECT "+strings.Join(names, ", ")+" FROM "+table) //nolint:gosec
+		q := "SELECT " + strings.Join(names, ", ") + " FROM " + table
+		var args []any
+		if audit {
+			q += " ORDER BY at DESC"
+			if lim.Rows > 0 {
+				q += " LIMIT ?"
+				args = append(args, max(lim.Rows-nRows, 0))
+			}
+		}
+		rows, err := s.query(ctx, tx, q, args...) //nolint:gosec
 		if err != nil {
 			return nil, fmt.Errorf("store: export %s: %w", table, err)
 		}
@@ -203,6 +252,11 @@ func (s *Store) Export(ctx context.Context) (*Dump, error) {
 				continue
 			}
 			voidRow(table, row)
+			n := rowSize(row)
+			if audit && lim.over(nRows+1, nValues+len(row), size+n) {
+				break // the older entries are left out
+			}
+			nRows, nValues, size = nRows+1, nValues+len(row), size+n
 			out = append(out, row)
 		}
 		if err := rows.Err(); err != nil {
@@ -210,6 +264,14 @@ func (s *Store) Export(ctx context.Context) (*Dump, error) {
 			return nil, fmt.Errorf("store: export %s: %w", table, err)
 		}
 		rows.Close()
+		if audit {
+			slices.Reverse(out) // oldest first, as in the log
+			var total int
+			if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM audit_log`).Scan(&total); err != nil {
+				return nil, fmt.Errorf("store: export %s: %w", table, err)
+			}
+			d.AuditLeftOut = max(total-len(out), 0)
+		}
 		d.Tables[table] = out
 	}
 	return d, nil

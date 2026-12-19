@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"sync"
 	"time"
@@ -29,10 +30,14 @@ type runningState struct {
 // before the service reads anything else from it, and then every
 // RunningInterval in its own goroutine until ctx ends or Shutdown. The first
 // record waits for a restore in progress, so the service reads the restored
-// data. The returned function removes the record, for a service that stops
-// before Shutdown.
-func (svc *Service) RecordRunning(ctx context.Context) (stop func()) {
-	svc.markRunning(ctx)
+// data: it is tried again until it is written, also after the database gave
+// up waiting for the restore's lock, and RecordRunning returns an error only
+// when ctx ends first. The returned function removes the record, for a
+// service that stops before Shutdown.
+func (svc *Service) RecordRunning(ctx context.Context) (stop func(), err error) {
+	if err := svc.firstRecord(ctx); err != nil {
+		return nil, err
+	}
 	go func() {
 		t := time.NewTicker(RunningInterval)
 		defer t.Stop()
@@ -41,7 +46,9 @@ func (svc *Service) RecordRunning(ctx context.Context) (stop func()) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				svc.markRunning(ctx)
+				if err := svc.markRunning(ctx); err != nil {
+					svc.Log.Warn("recording that the service runs failed; a restore cannot tell", "err", err)
+				}
 			}
 		}
 	}()
@@ -49,16 +56,37 @@ func (svc *Service) RecordRunning(ctx context.Context) (stop func()) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		svc.markStopped(ctx)
+	}, nil
+}
+
+// firstRecordRetry is the longest wait between tries of the first record.
+var firstRecordRetry = 30 * time.Second
+
+func (svc *Service) firstRecord(ctx context.Context) error {
+	wait := time.Second
+	for {
+		err := svc.markRunning(ctx)
+		if err == nil {
+			return nil
+		}
+		svc.Log.Warn("recording that the service runs failed; trying again before reading the database (a restore may be in progress)",
+			"err", err, "retry_in", wait)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("core: recording that the service runs: %w", err)
+		case <-time.After(wait):
+		}
+		wait = min(2*wait, firstRecordRetry)
 	}
 }
 
 // markRunning records that this service uses the database.
-func (svc *Service) markRunning(ctx context.Context) {
+func (svc *Service) markRunning(ctx context.Context) error {
 	r := &svc.running
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.stopped {
-		return
+		return nil
 	}
 	now := time.Now()
 	if r.id == "" {
@@ -68,9 +96,7 @@ func (svc *Service) markRunning(ctx context.Context) {
 		}
 	}
 	host, _ := os.Hostname()
-	if err := svc.Store.MarkRunning(ctx, &store.Instance{ID: r.id, Host: host, PID: os.Getpid(), At: now.Unix()}); err != nil {
-		svc.Log.Warn("recording that the service runs failed; a restore cannot tell", "err", err)
-	}
+	return svc.Store.MarkRunning(ctx, &store.Instance{ID: r.id, Host: host, PID: os.Getpid(), At: now.Unix()})
 }
 
 // markStopped removes the record of this service; it records no more.

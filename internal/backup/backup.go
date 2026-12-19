@@ -116,11 +116,14 @@ type Contents struct {
 
 // New makes the contents of a backup of st.
 func New(ctx context.Context, st *store.Store, masterKey []byte, appVersion string) (*Contents, error) {
-	d, err := st.Export(ctx)
+	// Only the newest audit log entries that can fit are read: Encrypt
+	// would leave the others out anyway.
+	d, err := st.Export(ctx, store.ExportLimits{Rows: rowLimit, Values: valueLimit, Bytes: plainLimit})
 	if err != nil {
 		return nil, err
 	}
-	return &Contents{Format: Format, CreatedAt: time.Now().UTC(), AppVersion: appVersion, MasterKey: masterKey, Dump: *d}, nil
+	return &Contents{Format: Format, CreatedAt: time.Now().UTC(), AppVersion: appVersion, MasterKey: masterKey,
+		Dump: *d, AuditOmitted: d.AuditLeftOut}, nil
 }
 
 // CheckPassphrase reports whether p is acceptable for a new backup.
@@ -456,21 +459,25 @@ func Decrypt(r io.Reader, passphrase string) (*Contents, error) {
 // versionRe matches the versions a backup can name; others are not shown.
 var versionRe = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$`)
 
-// fileRe matches the names of scheduled and downloaded backups.
-var fileRe = regexp.MustCompile(`^wireguard-simpleui-backup-\d{8}-\d{6}\.wgsbk$`)
+// fileRe matches the names of scheduled and downloaded backups: the time,
+// and a random part (not in the names of backups made before 0.7.3).
+var fileRe = regexp.MustCompile(`^wireguard-simpleui-backup-(\d{8}-\d{6})(-[0-9a-f]{8})?\.wgsbk$`)
 
-// FileName returns the name for a backup made at t.
+// FileName returns a new name for a backup made at t. A random part makes
+// it unpredictable, so no one can take it ahead in a shared directory.
 func FileName(t time.Time) string {
-	return "wireguard-simpleui-backup-" + t.UTC().Format("20060102-150405") + Ext
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("wireguard-simpleui-backup-%s-%x%s", t.UTC().Format("20060102-150405"), b, Ext)
 }
 
 // FileTime returns the time in the name of a backup made by FileName.
 func FileTime(name string) (time.Time, bool) {
-	if !fileRe.MatchString(name) {
+	m := fileRe.FindStringSubmatch(name)
+	if m == nil {
 		return time.Time{}, false
 	}
-	ts := strings.TrimSuffix(strings.TrimPrefix(name, "wireguard-simpleui-backup-"), Ext)
-	t, err := time.Parse("20060102-150405", ts)
+	t, err := time.Parse("20060102-150405", m[1])
 	return t, err == nil
 }
 
@@ -566,16 +573,22 @@ func list(dir string) ([]os.FileInfo, error) {
 			out = append(out, fi)
 		}
 	}
-	// The name holds the time, so it sorts by age.
-	slices.SortFunc(out, func(a, b os.FileInfo) int { return strings.Compare(b.Name(), a.Name()) })
+	// Newest first, by the time in the name.
+	slices.SortFunc(out, func(a, b os.FileInfo) int {
+		ta, _ := FileTime(a.Name())
+		tb, _ := FileTime(b.Name())
+		return cmp.Or(tb.Compare(ta), strings.Compare(b.Name(), a.Name()))
+	})
 	return out, nil
 }
 
 // own reports whether fi is a regular file of this process's user that no
-// one else may read or write.
+// one else may read or write, and the only link to its data: a hard link
+// someone made in a shared directory to a file of this user is not one of
+// its backups, and Prune would remove its link only.
 func own(fi os.FileInfo) bool {
 	st, ok := fi.Sys().(*syscall.Stat_t)
-	return ok && fi.Mode().IsRegular() && fi.Mode().Perm()&0o077 == 0 && int(st.Uid) == os.Geteuid()
+	return ok && fi.Mode().IsRegular() && fi.Mode().Perm()&0o077 == 0 && int(st.Uid) == os.Geteuid() && st.Nlink == 1
 }
 
 // Prune removes all but the newest keep backups in dir, as List returns

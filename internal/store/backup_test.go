@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	. "github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
@@ -158,7 +160,7 @@ func reload(t *testing.T, raw []byte) *Dump {
 
 func exportJSON(t *testing.T, s *Store) ([]byte, *Dump) {
 	t.Helper()
-	d, err := s.Export(context.Background())
+	d, err := s.Export(context.Background(), ExportLimits{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -477,5 +479,60 @@ func TestInstances(t *testing.T) {
 	}
 	if all, _ := s.Instances(ctx); len(all) != 0 {
 		t.Fatalf("after stop: %+v", all)
+	}
+}
+
+// Export reads only the newest audit log entries that fit its limits, and
+// counts the others.
+func TestExportLimitsAuditLog(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	seedBackup(t, s, "1")
+	_, full := exportJSON(t, s)
+	others, values := 0, 0
+	var size int64
+	for table, rows := range full.Tables {
+		if table == "audit_log" {
+			continue
+		}
+		others += len(rows)
+		for _, r := range rows {
+			values += len(r)
+			size += RowSize(r)
+		}
+	}
+	before := len(full.Tables["audit_log"])
+	const n = 50
+	for i := range n {
+		if err := s.AddAudit(ctx, &AuditEntry{At: int64(2_000_000_000_000_000_000 + i), Action: fmt.Sprintf("test.%02d", i), Details: strings.Repeat("x", 100)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	row := RowSize(map[string]any{"id": secure.RandomID(), "at": int64(0), "actor_id": "", "actor": "system", "action": "test.00",
+		"target": "", "details": strings.Repeat("x", 100), "ip": ""})
+	for name, lim := range map[string]ExportLimits{
+		"rows":   {Rows: others + 10},
+		"values": {Values: values + 10*8},
+		"bytes":  {Bytes: size + 10*row + row/2},
+	} {
+		d, err := s.Export(ctx, lim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		audit := d.Tables["audit_log"]
+		if len(audit) != 10 || d.AuditLeftOut != n+before-10 {
+			t.Fatalf("%s: %d entries, %d left out", name, len(audit), d.AuditLeftOut)
+		}
+		for i, r := range audit {
+			if want := fmt.Sprintf("test.%02d", n-10+i); r["action"] != want {
+				t.Fatalf("%s: entry %d is %v, not %s", name, i, r["action"], want)
+			}
+		}
+		if len(d.Tables["clients"]) != len(full.Tables["clients"]) {
+			t.Fatalf("%s: clients left out", name)
+		}
+	}
+	if d, err := s.Export(ctx, ExportLimits{}); err != nil || len(d.Tables["audit_log"]) != n+before || d.AuditLeftOut != 0 {
+		t.Fatalf("no limits: %d entries, %d left out (%v)", len(d.Tables["audit_log"]), d.AuditLeftOut, err)
 	}
 }

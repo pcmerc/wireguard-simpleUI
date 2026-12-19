@@ -227,7 +227,7 @@ func TestRaceImportWhileServiceStarts(t *testing.T) {
 	ctx := context.Background()
 	s := open(t)
 	for i := range raceRounds() {
-		d, err := s.Export(ctx)
+		d, err := s.Export(ctx, ExportLimits{})
 		if err != nil {
 			t.Fatal(err)
 		}

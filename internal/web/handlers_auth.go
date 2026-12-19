@@ -95,7 +95,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		s.auditFailure(r, "login.failed", username, reason)
+		s.auditAccountFailure(r, u, "login.failed", reason)
 		// One generic message: never reveal whether the user exists, is
 		// disabled or locked.
 		s.loginPage(w, r, http.StatusUnauthorized, username, "login.err_invalid")

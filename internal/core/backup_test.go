@@ -91,7 +91,7 @@ func TestScheduledBackups(t *testing.T) {
 		svc.scheduledBackup(ctx, start.Add(time.Duration(day)*24*time.Hour))
 	}
 	files, _ = backup.List(svc.Cfg.Backup.Dir, time.Now())
-	if len(files) != 3 || files[0].Name() != backup.FileName(start.Add(5*24*time.Hour)) {
+	if newest, _ := backup.FileTime(files[0].Name()); len(files) != 3 || !newest.Equal(start.Add(5*24*time.Hour)) {
 		t.Fatalf("kept %d, newest %s", len(files), files[0].Name())
 	}
 	if _, err := os.Stat(keepMe); err != nil {
@@ -128,7 +128,7 @@ func TestScheduledBackupsFutureAndShared(t *testing.T) {
 		svc.scheduledBackup(ctx, start.Add(time.Duration(day)*24*time.Hour))
 	}
 	files, _ := backup.List(dir, start.Add(4*24*time.Hour))
-	if len(files) != 3 || files[0].Name() != backup.FileName(start.Add(4*24*time.Hour)) {
+	if newest, _ := backup.FileTime(files[0].Name()); len(files) != 3 || !newest.Equal(start.Add(4*24*time.Hour)) {
 		t.Fatalf("kept %d backups", len(files))
 	}
 	if _, err := os.Stat(future); err != nil {
@@ -196,5 +196,66 @@ func TestMakeBackupChecksKey(t *testing.T) {
 	}
 	if err := CheckBackupKey(&store.Dump{Tables: map[string][]map[string]any{}}, svc.Master); err != nil {
 		t.Fatalf("empty dump: %v", err)
+	}
+}
+
+// Files planted in a shared backup directory under the names the next
+// scheduled backups would have taken before 0.7.3 do not stop them: the
+// names have a random part.
+func TestScheduledBackupsNamesNotPredictable(t *testing.T) {
+	ctx := context.Background()
+	svc := backupService(t)
+	dir := svc.Cfg.Backup.Dir
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC)
+	for _, d := range []time.Duration{-time.Second, 0, time.Second} {
+		old := "wireguard-simpleui-backup-" + start.Add(d).Format("20060102-150405") + backup.Ext
+		if err := os.WriteFile(filepath.Join(dir, old), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc.scheduledBackup(ctx, start)
+	if files, _ := backup.List(dir, start); len(files) != 1 {
+		t.Fatalf("%d backups written; status: %q", len(files), svc.BackupStatus().Err)
+	}
+}
+
+// A hard link to a file of the service's user is not one of its backups:
+// it neither stops the next scheduled backup nor makes Prune remove real
+// ones.
+func TestScheduledBackupsIgnoreHardLinks(t *testing.T) {
+	ctx := context.Background()
+	svc := backupService(t)
+	svc.Cfg.Backup.Keep = 2
+	dir := svc.Cfg.Backup.Dir
+	start := time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC)
+	day1, day2 := start.Add(24*time.Hour), start.Add(48*time.Hour)
+	svc.scheduledBackup(ctx, start)
+	svc.scheduledBackup(ctx, day1)
+	real, _ := backup.List(dir, day1)
+	if len(real) != 2 {
+		t.Fatalf("%d backups", len(real))
+	}
+	victim := filepath.Join(t.TempDir(), "secret.key")
+	if err := os.WriteFile(victim, []byte("key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []time.Time{day1.Add(time.Minute), day1.Add(2 * time.Minute), day2.Add(50 * time.Minute)} {
+		if err := os.Link(victim, filepath.Join(dir, backup.FileName(at))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc.scheduledBackup(ctx, day2)
+	files, _ := backup.List(dir, day2)
+	if newest, _ := backup.FileTime(files[0].Name()); len(files) != 2 || !newest.Equal(day2) {
+		t.Fatalf("%d backups, the newest %s", len(files), files[0].Name())
+	}
+	if files[1].Name() != real[0].Name() {
+		t.Fatalf("the day-1 backup %s is not kept: %s", real[0].Name(), files[1].Name())
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatal(err)
 	}
 }

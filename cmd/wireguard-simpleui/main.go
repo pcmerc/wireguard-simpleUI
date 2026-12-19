@@ -150,7 +150,11 @@ func run(configPath string) error {
 	svc.Mailer = mail.NewMailer(svc.MailConfig, mail.SMTP{}, log)
 	// Before Init reads the database: a restore refuses while the record is
 	// there, and one in progress finishes first.
-	defer svc.RecordRunning(ctx)()
+	stopRecord, err := svc.RecordRunning(ctx)
+	if err != nil {
+		return err
+	}
+	defer stopRecord()
 	if err := svc.Init(ctx); err != nil {
 		return err
 	}

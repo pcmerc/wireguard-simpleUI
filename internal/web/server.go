@@ -4,6 +4,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -100,6 +101,11 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 		linkGlobal: auth.NewRateLimiterPer(linkEmailsPerDayAll, 24*time.Hour),
 		backupDL:   auth.NewRateLimiterPer(backupsPerHour, time.Hour),
 		now:        time.Now,
+	}
+	s.failures.report = func(sum *failureSummary) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		s.auditSummary(ctx, sum)
 	}
 	s.assetVer, err = hashFS(static)
 	if err != nil {

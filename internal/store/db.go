@@ -198,9 +198,14 @@ func (s *Store) tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 // database aborts it as a deadlock or a serialization failure: fn must be
 // safe to run again.
 func (s *Store) retryTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	return retry(ctx, func() error { return s.tx(ctx, fn) })
+}
+
+// retry runs the transaction run, and again, up to twice, as retryTx does.
+func retry(ctx context.Context, run func() error) error {
 	var err error
 	for attempt := range 3 {
-		if err = s.tx(ctx, fn); err == nil || !isTransient(err) {
+		if err = run(); err == nil || !isTransient(err) {
 			return err
 		}
 		t := time.NewTimer(time.Duration(attempt+1) * 25 * time.Millisecond)

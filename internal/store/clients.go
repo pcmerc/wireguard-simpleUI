@@ -196,7 +196,7 @@ func (s *Store) SetClientEnabled(ctx context.Context, c *Client, enabled bool) e
 // access to c was checked with them. With revokeLinks, the client's
 // one-time links are deleted in the same transaction.
 func (s *Store) setClientColumns(ctx context.Context, c *Client, revokeLinks bool, set string, args ...any) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.retryTx(ctx, func(tx *sql.Tx) error {
 		if err := s.checkClientScope(ctx, tx, c); err != nil {
 			return err
 		}
@@ -307,24 +307,26 @@ func (s *Store) CountClientsOwnedBy(ctx context.Context, userID string) (int64, 
 // of SetClientKeys.
 func (s *Store) DeleteClient(ctx context.Context, c *Client) error {
 	id := c.ID
-	return s.lockedTx(ctx, func(tx *sql.Tx) error {
-		if err := s.checkClientScope(ctx, tx, c); err != nil {
-			return err
-		}
-		if _, err := s.exec(ctx, tx, `DELETE FROM one_time_links WHERE client_id = ?`, id); err != nil {
-			return err
-		}
-		if _, err := s.exec(ctx, tx, `DELETE FROM client_locations WHERE client_id = ?`, id); err != nil {
-			return err
-		}
-		res, err := s.exec(ctx, tx, `DELETE FROM clients WHERE id = ?`, id)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrNotFound
-		}
-		return nil
+	return retry(ctx, func() error {
+		return s.lockedTx(ctx, func(tx *sql.Tx) error {
+			if err := s.checkClientScope(ctx, tx, c); err != nil {
+				return err
+			}
+			if _, err := s.exec(ctx, tx, `DELETE FROM one_time_links WHERE client_id = ?`, id); err != nil {
+				return err
+			}
+			if _, err := s.exec(ctx, tx, `DELETE FROM client_locations WHERE client_id = ?`, id); err != nil {
+				return err
+			}
+			res, err := s.exec(ctx, tx, `DELETE FROM clients WHERE id = ?`, id)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return ErrNotFound
+			}
+			return nil
+		})
 	})
 }
 

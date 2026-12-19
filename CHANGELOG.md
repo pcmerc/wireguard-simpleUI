@@ -22,6 +22,7 @@ Security and reliability fixes for distributed mode, one-time links, trusted pro
 ### Fixed
 - An audit entry again gets up to 30 seconds of its own after a request that ran up to its deadline. Only the shutdown's deadline ends it sooner.
 - Stopping the server no longer waits past its deadline for the summary of sign-ins left out of the audit log while the database does not answer.
+- On MySQL and MariaDB, the hourly purge of used and expired one-time links no longer locks every link, and creating, using and revoking links, changing a client's keys and deleting a client are tried again after a deadlock instead of failing.
 
 ## [0.7.6] - 2026-12-19
 

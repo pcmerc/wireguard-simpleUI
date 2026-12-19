@@ -186,6 +186,70 @@ func TestDeleteOneTimeLink(t *testing.T) {
 	}
 }
 
+// The purge deletes the links that expired or were used before its time,
+// over several batches, and keeps the others.
+func TestPurgeOneTimeLinks(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	c := &Client{Name: "c", PublicKey: "pk"}
+	if err := s.CreateClient(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	before := now - 3600
+	add := func(h string, expires int64) {
+		t.Helper()
+		if err := s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: h, ExpiresAt: expires}, c, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	use := func(h string, at int64) {
+		t.Helper()
+		if ok, err := s.ConsumeOneTimeLink(ctx, h, at, nil); err != nil || !ok {
+			t.Fatalf("use %s: %t %v", h, ok, err)
+		}
+	}
+	for i := range 1100 {
+		add(fmt.Sprintf("old%04d", i), before-10) // expired before the purge time
+	}
+	for i := range 30 {
+		h := fmt.Sprintf("usedold%02d", i)
+		add(h, now+3600)
+		use(h, before-10)
+	}
+	var active []string
+	for i := range 20 {
+		h := fmt.Sprintf("active%02d", i)
+		active = append(active, h)
+		add(h, now+3600)
+	}
+	for i := range 10 {
+		h := fmt.Sprintf("usednew%02d", i)
+		add(h, now+3600)
+		use(h, now)
+	}
+	for i := range 5 {
+		add(fmt.Sprintf("expirednew%d", i), now-10) // expired after the purge time
+	}
+	if err := s.PurgeOneTimeLinks(ctx, before); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.CountRows(ctx, "one_time_links"); err != nil || n != 35 {
+		t.Errorf("%d links left (%v), want 35", n, err)
+	}
+	for _, h := range active {
+		if _, err := s.GetOneTimeLink(ctx, h, now); err != nil {
+			t.Errorf("active link %s: %v", h, err)
+		}
+	}
+	if err := s.PurgeOneTimeLinks(ctx, before); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := s.CountRows(ctx, "one_time_links"); n != 35 {
+		t.Errorf("a second purge left %d links", n)
+	}
+}
+
 // Text that is not UTF-8 or holds a NUL is written cleaned, not refused:
 // PostgreSQL and MySQL refuse it as it is.
 func TestAuditCleansText(t *testing.T) {

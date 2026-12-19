@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -60,10 +61,11 @@ func (s *Store) PurgeSessions(ctx context.Context, at int64, idleBefore int64) e
 
 // CreateOneTimeLink stores a link to the client c, with the errors of
 // SetClientKeys, and writes e (when not nil) in the same transaction: a
-// link whose creation cannot be recorded is not created.
+// link whose creation cannot be recorded is not created. Like every
+// change to one-time links, it is run again after a deadlock.
 func (s *Store) CreateOneTimeLink(ctx context.Context, l *OneTimeLink, c *Client, e *AuditEntry) error {
 	l.CreatedAt, l.ClientID = now(), c.ID
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.retryTx(ctx, func(tx *sql.Tx) error {
 		if err := s.checkClientScope(ctx, tx, c); err != nil {
 			return err
 		}
@@ -94,7 +96,7 @@ func (s *Store) GetOneTimeLink(ctx context.Context, tokenHash string, at int64) 
 // expired.
 func (s *Store) ConsumeOneTimeLink(ctx context.Context, tokenHash string, at int64, e *AuditEntry) (bool, error) {
 	used := false
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.retryTx(ctx, func(tx *sql.Tx) error {
 		res, err := s.exec(ctx, tx, `UPDATE one_time_links SET used_at = ? WHERE token_hash = ? AND used_at = 0 AND expires_at > ?`, at, tokenHash, at)
 		if err != nil {
 			return err
@@ -143,10 +145,50 @@ func (s *Store) DeleteOneTimeLink(ctx context.Context, tokenHash string) error {
 	return err
 }
 
-// PurgeOneTimeLinks deletes used or expired links older than before.
+// purgeBatch bounds how many links PurgeOneTimeLinks deletes at once.
+const purgeBatch = 500
+
+// PurgeOneTimeLinks deletes used or expired links older than before. The
+// links are found without locks and deleted by their key, the condition
+// checked again: a delete that scans the table would lock every link on
+// MySQL, and deadlock with their creation and use.
 func (s *Store) PurgeOneTimeLinks(ctx context.Context, before int64) error {
-	_, err := s.exec(ctx, s.db, `DELETE FROM one_time_links WHERE expires_at < ? OR (used_at > 0 AND used_at < ?)`, before, before)
-	return err
+	const cond = `(expires_at < ? OR (used_at > 0 AND used_at < ?))`
+	for {
+		rows, err := s.query(ctx, s.db, `SELECT token_hash FROM one_time_links WHERE `+cond+` ORDER BY token_hash LIMIT `+strconv.Itoa(purgeBatch), before, before)
+		if err != nil {
+			return err
+		}
+		var args []any
+		for rows.Next() {
+			var h string
+			if err := rows.Scan(&h); err != nil {
+				rows.Close()
+				return err
+			}
+			args = append(args, h)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		if len(args) == 0 {
+			return nil
+		}
+		var n int64
+		err = s.retryTx(ctx, func(tx *sql.Tx) error {
+			res, err := s.exec(ctx, tx, `DELETE FROM one_time_links WHERE token_hash IN (`+placeholders(len(args))+`) AND `+cond, append(args, before, before)...)
+			if err != nil {
+				return err
+			}
+			n, err = res.RowsAffected()
+			return err
+		})
+		// A batch that deleted nothing changed meanwhile; the next purge
+		// takes it.
+		if err != nil || len(args) < purgeBatch || n == 0 {
+			return err
+		}
+	}
 }
 
 // ---- audit ----

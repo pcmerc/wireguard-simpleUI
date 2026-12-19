@@ -648,17 +648,44 @@ func ConfigFilenameAt(c *store.Client, li LocationInfo) string {
 	return name + "-" + loc + ".conf"
 }
 
-// CreateOneTimeLink creates a single-use download link and returns the raw
-// token (shown once).
-func (svc *Service) CreateOneTimeLink(ctx context.Context, c *store.Client, createdBy string) (string, time.Time, error) {
+// CreateOneTimeLink creates a single-use download link for by and returns
+// the raw token (shown once). It is recorded as client.link_created in the
+// same step: a link that cannot be recorded is not created.
+func (svc *Service) CreateOneTimeLink(ctx context.Context, c *store.Client, by *store.User, ip string) (string, time.Time, error) {
+	return svc.createOneTimeLink(ctx, c, by, ip, "client.link_created", func(exp time.Time) string {
+		return "expires " + exp.UTC().Format(time.RFC3339)
+	})
+}
+
+// createOneTimeLink creates a link recorded as action, with the details
+// details returns for its expiry.
+func (svc *Service) createOneTimeLink(ctx context.Context, c *store.Client, by *store.User, ip, action string, details func(time.Time) string) (string, time.Time, error) {
 	s, err := svc.Settings(ctx)
 	if err != nil {
 		return "", time.Time{}, err
 	}
 	token := secure.RandomToken(32)
 	exp := time.Now().Add(time.Duration(s.OneTimeLinkHours) * time.Hour)
+	e := auditEntry(by, ip, action, c.Name, details(exp))
 	err = svc.Store.CreateOneTimeLink(ctx, &store.OneTimeLink{
-		TokenHash: secure.HashToken(token), CreatedBy: createdBy, ExpiresAt: exp.Unix(),
-	}, c)
-	return token, exp, err
+		TokenHash: secure.HashToken(token), CreatedBy: by.ID, ExpiresAt: exp.Unix(),
+	}, c, e)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	svc.logAudit(e)
+	return token, exp, nil
+}
+
+// ConsumeOneTimeLink uses up the link with tokenHash to c, recorded as
+// otl.used with details in the same step: a link whose use cannot be
+// recorded stays unused. It returns false when the link was used or has
+// expired.
+func (svc *Service) ConsumeOneTimeLink(ctx context.Context, tokenHash string, c *store.Client, ip, details string) (bool, error) {
+	e := auditEntry(nil, ip, "otl.used", c.Name, details)
+	used, err := svc.Store.ConsumeOneTimeLink(ctx, tokenHash, time.Now().Unix(), e)
+	if err == nil && used {
+		svc.logAudit(e)
+	}
+	return used, err
 }

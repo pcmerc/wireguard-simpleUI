@@ -9,6 +9,8 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -21,17 +23,22 @@ var Tables = []string{
 	"group_members", "clients", "app_groups", "app_users", "app_settings", "schema_migrations",
 }
 
+// raw holds the driver and DSN of each store opened by Open, for Exec.
+var raw sync.Map // *store.Store -> [2]string
+
 // Open returns an empty, migrated store that is closed when the test ends.
 func Open(t testing.TB) *store.Store {
 	t.Helper()
 	ctx := context.Background()
 	driver, dsn := os.Getenv("WGSUI_TEST_DB_DRIVER"), os.Getenv("WGSUI_TEST_DB_DSN")
 	if driver == "" || driver == "sqlite" {
-		s, err := store.Open(ctx, "sqlite", "", t.TempDir())
+		dir := t.TempDir()
+		s, err := store.Open(ctx, "sqlite", "", dir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { s.Close() })
+		raw.Store(s, [2]string{"sqlite", "file:" + filepath.Join(dir, "wireguard-simpleui.db") + "?_pragma=busy_timeout(10000)"})
+		t.Cleanup(func() { raw.Delete(s); s.Close() })
 		return s
 	}
 	sqlDriver := driver
@@ -52,6 +59,27 @@ func Open(t testing.TB) *store.Store {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { s.Close() })
+	raw.Store(s, [2]string{sqlDriver, dsn})
+	t.Cleanup(func() { raw.Delete(s); s.Close() })
 	return s
+}
+
+// Exec runs query on the database of s, a store opened by Open, over a
+// connection of its own: tests use it to break the database under a
+// running store.
+func Exec(t testing.TB, s *store.Store, query string) {
+	t.Helper()
+	v, ok := raw.Load(s)
+	if !ok {
+		t.Fatal("storetest.Exec: the store was not opened by storetest.Open")
+	}
+	d := v.([2]string)
+	db, err := sql.Open(d[0], d[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(context.Background(), query); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
 }

@@ -362,20 +362,36 @@ const auditTimeout = 30 * time.Second
 
 // AuditErr is Audit, returning whether the entry was written. The entry is
 // written whatever happens to ctx meanwhile, so that a request whose
-// client goes away is still recorded.
+// client goes away is still recorded, but within ctx's deadline when it
+// has one, such as the shutdown's.
 func (svc *Service) AuditErr(ctx context.Context, actor *store.User, ip, action, target, details string) error {
-	e := &store.AuditEntry{Action: action, Target: target, Details: details, IP: ip, Actor: "system"}
-	if actor != nil {
-		e.ActorID, e.Actor = actor.ID, actor.Username
+	e := auditEntry(actor, ip, action, target, details)
+	timeout := auditTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(dl))
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	err := svc.Store.AddAudit(ctx, e)
 	if err != nil {
 		svc.Log.Error("writing audit log failed", "err", err, "action", action)
 	}
-	svc.Log.Info("audit", "actor", e.Actor, "action", action, "target", target, "ip", ip)
+	svc.logAudit(e)
 	return err
+}
+
+// auditEntry returns the audit entry of an action; actor may be nil.
+func auditEntry(actor *store.User, ip, action, target, details string) *store.AuditEntry {
+	e := &store.AuditEntry{Action: action, Target: target, Details: details, IP: ip, Actor: "system"}
+	if actor != nil {
+		e.ActorID, e.Actor = actor.ID, actor.Username
+	}
+	return e
+}
+
+// logAudit writes e to the log too.
+func (svc *Service) logAudit(e *store.AuditEntry) {
+	svc.Log.Info("audit", "actor", e.Actor, "action", e.Action, "target", e.Target, "ip", e.IP)
 }
 
 // forwardingSysctls are the sysctls that must be 1 for clients to reach

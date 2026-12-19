@@ -82,7 +82,7 @@ func TestOneTimeLinkSingleUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().Unix()
-	if err := s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: "h", ExpiresAt: now + 60}, c); err != nil {
+	if err := s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: "h", ExpiresAt: now + 60}, c, nil); err != nil {
 		t.Fatal(err)
 	}
 	var wins atomic.Int32
@@ -91,7 +91,7 @@ func TestOneTimeLinkSingleUse(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if ok, err := s.ConsumeOneTimeLink(ctx, "h", now); err == nil && ok {
+			if ok, err := s.ConsumeOneTimeLink(ctx, "h", now, nil); err == nil && ok {
 				wins.Add(1)
 			}
 		}()
@@ -100,10 +100,10 @@ func TestOneTimeLinkSingleUse(t *testing.T) {
 	if wins.Load() != 1 {
 		t.Fatalf("link consumed %d times", wins.Load())
 	}
-	if err := s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: "old", ExpiresAt: now - 1}, c); err != nil {
+	if err := s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: "old", ExpiresAt: now - 1}, c, nil); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := s.ConsumeOneTimeLink(ctx, "old", now); ok {
+	if ok, _ := s.ConsumeOneTimeLink(ctx, "old", now, nil); ok {
 		t.Fatal("expired link consumed")
 	}
 }

@@ -527,9 +527,10 @@ const FutureSlack = time.Hour
 // no one else may read or write (WriteFile makes them so), and that were
 // last written after the time in their name. A file with further hard
 // links counts only if it also begins like a backup, and a file with
-// several names in dir counts once, by the oldest. Files others put in a shared directory, by linking
-// files of this user, neither delay the next backup nor make Prune remove
-// real ones.
+// several names in dir counts once, by the newest of them that passes
+// these checks. Files others put in a shared directory, by linking files
+// of this user, neither delay the next backup nor make Prune remove real
+// ones.
 func List(dir string, now time.Time) ([]os.FileInfo, error) {
 	l, err := list(dir)
 	if err != nil {
@@ -564,7 +565,7 @@ func Future(dir string, now time.Time) ([]string, error) {
 // and belong to this process's user, but that List leaves out because they
 // do not look like the backup their name says: they were last written
 // before that time, or have further hard links and do not begin like a
-// backup. Prune never removes them.
+// backup. Prune removes them only as further names of a backup it removes.
 func Ignored(dir string) ([]string, error) {
 	l, err := list(dir)
 	if err != nil {

@@ -59,8 +59,9 @@ func (s *Store) PurgeSessions(ctx context.Context, at int64, idleBefore int64) e
 // ---- one-time links ----
 
 // CreateOneTimeLink stores a link to the client c, with the errors of
-// SetClientKeys.
-func (s *Store) CreateOneTimeLink(ctx context.Context, l *OneTimeLink, c *Client) error {
+// SetClientKeys, and writes e (when not nil) in the same transaction: a
+// link whose creation cannot be recorded is not created.
+func (s *Store) CreateOneTimeLink(ctx context.Context, l *OneTimeLink, c *Client, e *AuditEntry) error {
 	l.CreatedAt, l.ClientID = now(), c.ID
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		if err := s.checkClientScope(ctx, tx, c); err != nil {
@@ -68,7 +69,10 @@ func (s *Store) CreateOneTimeLink(ctx context.Context, l *OneTimeLink, c *Client
 		}
 		_, err := s.exec(ctx, tx, `INSERT INTO one_time_links (token_hash, client_id, created_by, created_at, expires_at, used_at)
 		VALUES (?, ?, ?, ?, ?, 0)`, l.TokenHash, l.ClientID, l.CreatedBy, l.CreatedAt, l.ExpiresAt)
-		return wrapErr(err)
+		if err != nil {
+			return wrapErr(err)
+		}
+		return s.addAudit(ctx, tx, e)
 	})
 }
 
@@ -84,15 +88,30 @@ func (s *Store) GetOneTimeLink(ctx context.Context, tokenHash string, at int64) 
 	return l, nil
 }
 
-// ConsumeOneTimeLink atomically marks a link as used. It returns false when
-// the link was already used or has expired.
-func (s *Store) ConsumeOneTimeLink(ctx context.Context, tokenHash string, at int64) (bool, error) {
-	res, err := s.exec(ctx, s.db, `UPDATE one_time_links SET used_at = ? WHERE token_hash = ? AND used_at = 0 AND expires_at > ?`, at, tokenHash, at)
+// ConsumeOneTimeLink atomically marks a link as used, and writes e (when
+// not nil) in the same transaction: a link whose use cannot be recorded
+// stays unused. It returns false when the link was already used or has
+// expired.
+func (s *Store) ConsumeOneTimeLink(ctx context.Context, tokenHash string, at int64, e *AuditEntry) (bool, error) {
+	used := false
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		res, err := s.exec(ctx, tx, `UPDATE one_time_links SET used_at = ? WHERE token_hash = ? AND used_at = 0 AND expires_at > ?`, at, tokenHash, at)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if used = n == 1; !used {
+			return nil
+		}
+		return s.addAudit(ctx, tx, e)
+	})
 	if err != nil {
 		return false, err
 	}
-	n, err := res.RowsAffected()
-	return n == 1, err
+	return used, nil
 }
 
 // ListActiveOneTimeLinks returns the number of active links for a client.
@@ -118,14 +137,22 @@ func (s *Store) PurgeOneTimeLinks(ctx context.Context, before int64) error {
 
 // AddAudit appends an audit entry.
 func (s *Store) AddAudit(ctx context.Context, e *AuditEntry) error {
+	return s.addAudit(ctx, s.db, e)
+}
+
+// addAudit appends e, if not nil, on q.
+func (s *Store) addAudit(ctx context.Context, q querier, e *AuditEntry) error {
+	if e == nil {
+		return nil
+	}
 	if e.ID == "" {
 		e.ID = secure.RandomID()
 	}
 	if e.At == 0 {
 		e.At = time.Now().UnixNano()
 	}
-	_, err := s.exec(ctx, s.db, `INSERT INTO audit_log (id, at, actor_id, actor, action, target, details, ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		e.ID, e.At, e.ActorID, truncate(e.Actor, 250), e.Action, truncate(e.Target, 250), truncate(e.Details, 4000), e.IP)
+	_, err := s.exec(ctx, q, `INSERT INTO audit_log (id, at, actor_id, actor, action, target, details, ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.ID, e.At, e.ActorID, truncate(e.Actor, 250), e.Action, truncate(e.Target, 250), truncate(e.Details, 4000), truncate(e.IP, 64))
 	return err
 }
 

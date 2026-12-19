@@ -176,3 +176,50 @@ func TestClockSetBackBeforeRestart(t *testing.T) {
 		t.Errorf("still serving 1h58m after the last contact (limit 1h): the clock was set back before the restart")
 	}
 }
+
+// Runs too short for the time without configuration to be saved while
+// they run still count: a worker that restarts again and again, with its
+// clock set back to the last contact each time, does not serve past its
+// offline limit.
+func TestShortRunsCountOffline(t *testing.T) {
+	f := newFakeMain(t)
+	dir, box := t.TempDir(), newBox(t)
+	dev := mockDevice(t, "wgk")
+	mk := sharedDev(t, dir, box, dev)
+	tok := f.token(t)
+	t0 := time.Now()
+	run := func(offline time.Duration, first bool) {
+		t.Helper()
+		clock, mono := &testClock{now: t0}, &monoClock{}
+		w := mk(tok)
+		w.now, w.mono = clock.Now, mono.Now
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- w.Run(ctx) }()
+		if first {
+			eventually(t, "serves", func() bool { return slices.Equal(peersOf(t, dev), []string{f.peer}) })
+			f.phase.Store(phaseDown)
+			time.Sleep(500 * time.Millisecond) // in-flight long polls end
+		} else {
+			time.Sleep(50 * time.Millisecond)
+		}
+		mono.Add(offline)
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+		<-done
+	}
+	run(59*time.Minute, true)
+	// 24 runs of 25 s each, too short to be saved while they run: 69
+	// minutes without configuration in all, limit 1h.
+	for range 24 {
+		run(25*time.Second, false)
+	}
+	w := mk(tok)
+	clock := &testClock{now: t0}
+	w.now, w.mono = clock.Now, (&monoClock{}).Now
+	start(t, w)
+	time.Sleep(500 * time.Millisecond)
+	if slices.Equal(peersOf(t, dev), []string{f.peer}) {
+		t.Errorf("still serving 69 minutes after the last contact (limit 1h), over short runs with the clock set back")
+	}
+}

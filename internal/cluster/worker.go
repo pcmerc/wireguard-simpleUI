@@ -70,10 +70,14 @@ type Worker struct {
 	// contactMono is when the worker last got its configuration, on the
 	// monotonic clock (haveContact), so a clock set back does not extend
 	// the offline limit. At start it is the saved last contact.
-	contactMono time.Duration
-	haveContact bool
-	failingFrom time.Time
-	lastLog     time.Time
+	// contactBoot is the same on the boot clock of boot contactBootID,
+	// which also runs while the host is suspended; "" where there is none.
+	contactMono   time.Duration
+	contactBoot   time.Duration
+	contactBootID string
+	haveContact   bool
+	failingFrom   time.Time
+	lastLog       time.Time
 	// kick asks for a status report now, after a change was applied.
 	kick chan struct{}
 }
@@ -91,8 +95,9 @@ type workerState struct {
 	// main server (Unix seconds); the offline limit counts from it.
 	LastContact int64 `json:"last_contact"`
 	// OfflineFor is how long the worker had run without its configuration
-	// when it last saved the state (seconds, on the monotonic clock), so a
-	// clock set back before a restart does not extend the offline limit.
+	// when it last saved the state (seconds, by the monotonic and the boot
+	// clock), so a clock set back before a restart does not extend the
+	// offline limit.
 	// It is saved ahead (offlineSaveEvery) and counts after a reboot.
 	OfflineFor int64 `json:"offline_for,omitempty"`
 	// BootID and BootTime say when the state was saved, by the kernel's
@@ -391,6 +396,13 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 			w.mu.Unlock()
 		}
 		for {
+			if st == nil {
+				// A worker that has not joined serves no clients: any on
+				// its interface were left by an earlier server or worker.
+				w.mu.Lock()
+				w.dropUnconfigured(ctx, applyRetry)
+				w.mu.Unlock()
+			}
 			nst, err := w.join(ctx, st)
 			if err == nil {
 				w.Log.Info("joined the location", "location", nst.Name, "main", w.mainAddress(nst))
@@ -408,9 +420,7 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 			w.Log.Warn("cannot reach the main server to join; retrying", "err", err)
 			select {
 			case <-ctx.Done():
-				if st != nil {
-					w.dropOnStop()
-				}
+				w.dropOnStop()
 				return nil
 			case <-time.After(5 * w.retry):
 			}
@@ -426,6 +436,9 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 	client, err := newClient(st.MainCert, id)
 	if err != nil {
 		return err
+	}
+	if _, _, ok := w.bootClock(); !ok {
+		w.Log.Warn("the host's boot clock cannot be read: the time this worker is stopped or killed counts toward its offline limit only by the time it saved and the system clock")
 	}
 	w.mu.Lock()
 	w.st, w.client = st, client
@@ -485,7 +498,7 @@ func (w *Worker) startOffline() {
 	default:
 		ago = max(ago, time.Duration(st.OfflineAt)+now-time.Duration(st.BootTime))
 	}
-	w.contactMono, w.haveContact = w.monotonic()-ago, true
+	w.markContact(ago)
 	// Saved offlineSaveEvery ahead, as saveOffline does, for a start after
 	// a reboot: a run that ends before the next save, even by a power cut,
 	// still counts.
@@ -498,15 +511,10 @@ const stopDropTimeout = 3 * time.Second
 
 // dropOnStop disconnects every client of a worker that stops: with no
 // process left to enforce the offline limit or a removal on the main
-// server, the interface must not go on serving them. The interface and
-// its firewall rules stay, as for a worker that serves no clients.
+// server, the interface must not go on serving them, whoever added them.
+// The interface and its firewall rules stay, as for a worker that serves
+// no clients.
 func (w *Worker) dropOnStop() {
-	w.mu.Lock()
-	served := w.st != nil && w.st.Snapshot != nil
-	w.mu.Unlock()
-	if !served {
-		return
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), stopDropTimeout)
 	defer cancel()
 	if err := w.Applier.DropPeers(ctx); err != nil {
@@ -543,9 +551,12 @@ func (w *Worker) desired() (*core.Snapshot, bool) {
 	}
 	since := w.clock().Unix() - w.st.LastContact
 	if w.haveContact {
-		since = max(since, int64((w.monotonic()-w.contactMono)/time.Second))
+		since = max(since, int64(w.offlineTime()/time.Second))
 	}
-	cut := w.st.Revoked || w.st.Pending || since > limit
+	// A last contact that is not known (0: dated in the future, or saved
+	// on a boot clock that is now behind) counts as past the limit
+	// whatever the clock says, also one near 1970.
+	cut := w.st.Revoked || w.st.Pending || w.st.LastContact <= 0 || since > limit
 	if cut {
 		snap.Enabled = false
 		snap.Peers = nil
@@ -568,6 +579,7 @@ const (
 func (w *Worker) reconcile(ctx context.Context, how int) {
 	snap, serving := w.desired()
 	if snap == nil {
+		w.dropUnconfigured(ctx, how)
 		return
 	}
 	plan, err := core.PlanFromSnapshot(snap, w.Implementation, w.clock(), w.Log)
@@ -622,6 +634,22 @@ func (w *Worker) reconcile(ctx context.Context, how int) {
 	}
 }
 
+// dropUnconfigured makes sure a worker without a configuration serves no
+// clients, also none that an earlier server or worker left on the
+// interface, as reconcile does with how (mu held). A failure is retried by
+// the watchdog and reported by Health.
+func (w *Worker) dropUnconfigured(ctx context.Context, how int) {
+	if w.lastKey == keyDropped && w.applyErr == nil && how != applyForce {
+		return
+	}
+	if err := w.Applier.DropPeers(ctx); err != nil {
+		w.applyErr = fmt.Errorf("disconnecting the clients failed: %w", err)
+		w.Log.Error("the worker has no configuration yet and could not disconnect the clients on its interface", "err", err)
+		return
+	}
+	w.lastKey, w.serving, w.applied, w.applyErr = keyDropped, false, "", nil
+}
+
 func errText(err error) string {
 	if err == nil {
 		return ""
@@ -642,7 +670,7 @@ func (w *Worker) contact(ctx context.Context, config bool) {
 	}
 	if config {
 		w.st.LastContact = w.clock().Unix()
-		w.contactMono, w.haveContact = w.monotonic(), true
+		w.markContact(0)
 		if w.st.Revoked || w.st.OfflineFor != 0 {
 			w.st.Revoked, w.st.OfflineFor = false, 0
 			w.persist()
@@ -690,13 +718,31 @@ const (
 	offlineSaveEvery = 30
 )
 
+// markContact records that the worker got its configuration ago, on the
+// monotonic clock and, where there is one, on the boot clock (mu held).
+func (w *Worker) markContact(ago time.Duration) {
+	w.contactMono, w.haveContact = w.monotonic()-ago, true
+	w.contactBootID = ""
+	if id, now, ok := w.bootClock(); ok {
+		w.contactBootID, w.contactBoot = id, now-ago
+	}
+}
+
 // offlineTime returns how long the worker has run without its
-// configuration, by the monotonic clock (mu held).
+// configuration (mu held): by the monotonic clock, which a clock set back
+// does not move, and by the boot clock where there is one, which also
+// counts the time the host was suspended.
 func (w *Worker) offlineTime() time.Duration {
 	if !w.haveContact {
 		return 0
 	}
-	return w.monotonic() - w.contactMono
+	off := w.monotonic() - w.contactMono
+	if w.contactBootID != "" {
+		if id, now, ok := w.bootClock(); ok && id == w.contactBootID {
+			off = max(off, now-w.contactBoot)
+		}
+	}
+	return off
 }
 
 // offline returns offlineTime in seconds (mu held).

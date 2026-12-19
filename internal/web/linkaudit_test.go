@@ -116,6 +116,10 @@ func TestClientIPZonedProxy(t *testing.T) {
 		{[]string{"fe80::/10"}, "[fe80::1%eth0]:4000", "203.0.113.99", "fe80::1"},
 		{[]string{"fe80::1"}, "[fe80::1%eth0]:4000", "203.0.113.99", "fe80::1"},
 		{[]string{"127.0.0.1/32", "fe80::/10"}, "127.0.0.1:4000", "203.0.113.9, fe80::5", "fe80::5"},
+		// A forwarded hop with a zone is never a trusted proxy, also when
+		// it is an IPv4-mapped address of one.
+		{[]string{"127.0.0.0/8", "10.0.0.0/8"}, "127.0.0.1:4000", "203.0.113.9, ::ffff:10.0.0.2%eth0", "10.0.0.2"},
+		{[]string{"127.0.0.0/8", "10.0.0.0/8"}, "127.0.0.1:4000", "203.0.113.9, ::ffff:10.0.0.2", "203.0.113.9"},
 	} {
 		e := newEnv(t)
 		e.srv.cfg.TrustedProxies = tc.trusted

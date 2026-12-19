@@ -687,9 +687,14 @@ func (c *Config) Validate() error {
 	}
 	c.trustedPrefixes, c.trustedZoned = nil, nil
 	for _, s := range c.TrustedProxies {
-		// An address with a zone is a proxy on one interface, as a
+		// An address with a zone is a proxy on one interface, as only a
 		// link-local address needs: it is kept with its zone.
-		if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil && a.Unmap().Zone() != "" {
+		if strings.Contains(s, "%") {
+			a, err := netip.ParseAddr(strings.TrimSpace(s))
+			if err != nil || !a.Is6() || a.Is4In6() || !a.IsLinkLocalUnicast() || !validZone(a.Zone()) {
+				add("trusted_proxies: %q: an interface (%%name) is allowed only on a single IPv6 link-local address, such as fe80::1%%eth0", s)
+				continue
+			}
 			c.trustedZoned = append(c.trustedZoned, a)
 			continue
 		}
@@ -716,10 +721,10 @@ func (c *Config) TrustedProxyZoned() []netip.Addr { return c.trustedZoned }
 // interface is another host. An IPv6 link-local address without a zone,
 // as a proxy writes it in X-Forwarded-For, names no host and is never one.
 func (c *Config) TrustedProxy(a netip.Addr) bool {
-	a = a.Unmap()
 	if a.Zone() != "" {
 		return slices.Contains(c.trustedZoned, a)
 	}
+	a = a.Unmap()
 	if a.Is6() && a.IsLinkLocalUnicast() {
 		return false
 	}
@@ -729,6 +734,12 @@ func (c *Config) TrustedProxy(a netip.Addr) bool {
 		}
 	}
 	return false
+}
+
+// validZone reports whether z can name a network interface: 1 to 15
+// bytes, without '/', ':', '%' or white space.
+func validZone(z string) bool {
+	return len(z) > 0 && len(z) < 16 && !strings.ContainsAny(z, "/:% \t\n\r\v\f")
 }
 
 // HasTrustedProxies reports whether any trusted proxy is set.

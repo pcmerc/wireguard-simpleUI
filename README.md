@@ -8,17 +8,17 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.7.7](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.7)**, with
+**Latest release: [v0.7.8](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.8)**, with
 security and reliability fixes for [distributed mode](#distributed-mode),
-one-time links, trusted proxies and the audit log. Workers now disconnect
-their clients when they stop, and a link-local trusted proxy must be given
-with its interface (see [Upgrading](#upgrading)). 0.7.0 added distributed mode: one
+trusted proxies, restores and the audit log. A trusted proxy given with an
+interface must now be an IPv6 link-local address (see
+[Upgrading](#upgrading)). 0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.7.7`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.7.8`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -131,7 +131,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.7.7` in production so upgrades happen only when
+Pin a release tag such as `0.7.8` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -171,6 +171,11 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.7.8.** An entry of `WGSUI_TRUSTED_PROXIES` with an
+interface (`%name`) must be a single IPv6 link-local address, such as
+`fe80::1%eth0`. The server now refuses to start with any other entry that
+has one and names it; remove the interface from that entry.
 
 **Upgrading to 0.7.7.** A [worker](#distributed-mode) now disconnects its
 clients while it restarts, so upgrading it interrupts them for a few seconds;
@@ -237,7 +242,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.7.7
+VERSION=0.7.8
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -450,7 +455,7 @@ edited on the **Settings** page.
 | `WGSUI_BASE_URL` | – | Public URL of the UI (SSO callbacks, one-time links, secure cookies) |
 | `WGSUI_DATA_DIR` | `/data` | Database, master key, runtime files |
 | `WGSUI_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
-| `WGSUI_TRUSTED_PROXIES` | – | CIDRs allowed to set `X-Forwarded-For`; a link-local proxy with its interface, such as `fe80::1%eth0` |
+| `WGSUI_TRUSTED_PROXIES` | – | CIDRs allowed to set `X-Forwarded-For`; a link-local proxy with its interface, such as `fe80::1%eth0` (no other entry may have one) |
 | `WGSUI_SECRET_KEY` / `_FILE` | generated | Base64 master key (≥ 32 bytes) for encryption at rest |
 | `WGSUI_TLS_MODE` | `none` | `none`, `file`, `acme` |
 | `WGSUI_TLS_CERT_FILE`, `WGSUI_TLS_KEY_FILE` | – | Certificate files for `file` mode |
@@ -490,7 +495,9 @@ key; without it they cannot be recovered.
 
 A backup is one encrypted file holding the whole database and the secret key,
 so it restores on a new server, even one that uses another database (SQLite,
-MySQL or PostgreSQL). Sessions, one-time links, invitation links and join
+MySQL or PostgreSQL); text that the other database would refuse, such as a
+NUL character SQLite kept in an old audit entry, is restored as valid
+text. Sessions, one-time links, invitation links and join
 tokens are left out. The file is encrypted with AES-256-GCM under a key derived from a
 passphrase with Argon2id. It holds every secret of the server (client keys,
 password hashes, 2FA secrets), so choose a long passphrase and keep it as
@@ -632,11 +639,14 @@ connected to each other.
   server's location page (1 to 720 hours). Restarting the worker or setting
   its system clock back does not extend it, nor both together: until the
   host reboots, the worker counts the time on the host's boot clock, which
-  also runs while the worker is stopped or killed. Across a reboot it uses
+  also runs while the worker is stopped or killed and while the host is
+  suspended. Across a reboot it uses
   the time it saved, 30 seconds ahead, when it started and stopped and,
   after two minutes, every 30 seconds. A worker that stops disconnects its
   clients and leaves its interface and firewall rules in place; it serves
-  them again when it starts. A worker that is killed keeps serving them
+  them again when it starts. A worker that has not received its
+  configuration yet serves no clients, and removes any that an earlier
+  server left on its interface. A worker that is killed keeps serving them
   until it starts again, so keep it restarted automatically (the systemd
   unit and the compose files do). A last contact dated in the
   future (after a clock error) counts as none: the worker serves no clients

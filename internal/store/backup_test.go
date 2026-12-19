@@ -536,3 +536,26 @@ func TestExportLimitsAuditLog(t *testing.T) {
 		t.Fatalf("no limits: %d entries, %d left out (%v)", len(d.Tables["audit_log"]), d.AuditLeftOut, err)
 	}
 }
+
+// Text a backup holds is restored as valid UTF-8 without NUL characters,
+// as entries are stored since 0.7.7: up to 0.7.6, SQLite kept the NUL of a
+// failed sign-in's name, and PostgreSQL and MySQL refuse it.
+func TestImportCleansText(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	seedBackup(t, s, "1")
+	raw, _ := exportJSON(t, s)
+	d := reload(t, raw)
+	d.Tables["audit_log"][0]["target"] = "nobody\x00"
+	d.Tables["audit_log"][0]["details"] = "bad\xffname\x00\x00"
+	if err := s.Import(ctx, d, nil); err != nil {
+		t.Fatalf("a backup with a NUL in an audit entry was not restored: %v", err)
+	}
+	entries, _, err := s.ListAudit(ctx, "", 10, 0)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("audit: %v %v", entries, err)
+	}
+	if e := entries[0]; e.Target != "nobody\uFFFD" || e.Details != "bad\uFFFDname\uFFFD\uFFFD" {
+		t.Errorf("restored as %q / %q", e.Target, e.Details)
+	}
+}

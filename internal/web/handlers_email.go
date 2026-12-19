@@ -40,10 +40,9 @@ func (s *Server) handleForgot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rc := getRC(r)
-	ident := strings.ToLower(strings.TrimSpace(r.PostFormValue("identifier")))
-	if len(ident) > 254 {
-		ident = ident[:254]
-	}
+	// Cut without splitting a character and trimmed again after the cut,
+	// as the sign-in name is.
+	ident := strings.TrimSpace(truncateStr(strings.ToLower(strings.TrimSpace(r.PostFormValue("identifier"))), 254))
 	if !s.resetIP.Allow(ipKey(rc.ip)) || !s.resetIdent.Allow(ident) {
 		s.render(w, r, http.StatusTooManyRequests, "forgot", &Page{Title: "forgot.title", Errors: []string{"login.err_rate_limited"}, Data: map[string]any{}})
 		return

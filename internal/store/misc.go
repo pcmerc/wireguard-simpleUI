@@ -295,10 +295,13 @@ func (s *Store) setSetting(ctx context.Context, tx *sql.Tx, name, val string) er
 
 // clean returns s as valid UTF-8 without NUL, at most n bytes long: each
 // invalid byte sequence and each NUL becomes U+FFFD.
-func clean(s string, n int) string {
+func clean(s string, n int) string { return truncate(validText(s), n) }
+
+// validText returns s as valid UTF-8 without NUL characters, which
+// PostgreSQL and MySQL refuse: invalid bytes and NULs become U+FFFD.
+func validText(s string) string {
 	s = strings.ToValidUTF8(s, "\uFFFD")
-	s = strings.ReplaceAll(s, "\x00", "\uFFFD")
-	return truncate(s, n)
+	return strings.ReplaceAll(s, "\x00", "\uFFFD")
 }
 
 func truncate(s string, n int) string {

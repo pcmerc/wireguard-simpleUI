@@ -211,11 +211,10 @@ func (s *Server) clientIP(r *http.Request) string {
 		if err != nil {
 			break
 		}
-		a = a.Unmap()
 		if a.Zone() != "" || !s.cfg.TrustedProxy(a) {
-			return a.WithZone("").String()
+			return a.Unmap().WithZone("").String()
 		}
-		addr = a
+		addr = a.Unmap()
 	}
 	return addr.WithZone("").String()
 }

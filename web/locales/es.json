@@ -609,6 +609,7 @@
   "user.edit": "Editar usuario",
   "user.email_hint": "Se usa para Gravatar y para vincular cuentas de inicio de sesión único con la misma dirección verificada.",
   "user.email_verified": "Dirección de correo confirmada por un administrador (permite vincular una cuenta de inicio de sesión único con esta dirección)",
+  "user.err_changed": "La cuenta se modificó mientras la editaba. Recargue la página y vuelva a hacer sus cambios.",
   "user.err_email_in_use": "Otra cuenta ya usa esta dirección de correo.",
   "user.err_invite_email": "Se necesita una dirección de correo para enviar una invitación.",
   "user.err_last_admin": "Este cambio eliminaría al último administrador activo.",

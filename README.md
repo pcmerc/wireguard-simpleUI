@@ -8,18 +8,18 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.7.10](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.10)**, with
-security and reliability fixes for email addresses, single sign-on,
-mandatory 2FA and [distributed mode](#distributed-mode). Email addresses are
-normalized and compared exactly, each account has at most one identity per
-sign-in provider, and MySQL and MariaDB connections use a strict SQL mode (see
-[Upgrading](#upgrading)). 0.7.0 added distributed mode: one
+**Latest release: [v0.7.11](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.11)**, with
+security and reliability fixes for accounts, single sign-on and
+[distributed mode](#distributed-mode). A user's own changes no longer undo an
+administrator's change made at the same time, the user form saves only over
+the account it showed, and single sign-on allowlist entries are checked at
+start (see [Upgrading](#upgrading)). 0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.7.10`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.7.11`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -132,7 +132,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.7.10` in production so upgrades happen only when
+Pin a release tag such as `0.7.11` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -172,6 +172,24 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.7.11.** No database schema changes.
+
+- An `allowed_emails` or `allowed_domains` entry of a sign-in provider that
+  lower-casing would turn into another address or domain (such as one with
+  `İ`, U+0130, or fullwidth letters) now stops the server at start, with an
+  error that names it; correct or remove the entry. Entries are otherwise
+  normalized like the addresses they are compared with (`@Example.COM`
+  becomes `example.com`), and an internationalized domain matches in either
+  spelling (`bücher.example` or `xn--bcher-kva.example`).
+- A user form that was open in a browser during the upgrade cannot be
+  saved: reload it and make the change again. The same happens when the
+  account or its groups changed after the form was opened.
+- A sign-in whose provider sends an email address that is not a single
+  plain address is refused.
+- Accounts whose addresses differ only in the spelling of an
+  internationalized domain keep them, but no other account can take either
+  spelling.
 
 **Upgrading to 0.7.10.** No database schema changes. Some values that
 were accepted before are now refused:
@@ -276,7 +294,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.7.10
+VERSION=0.7.11
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -680,7 +698,8 @@ connected to each other.
   its request, so one delayed on the way does not count as newer. Across a
   reboot it uses
   the time it saved, 30 seconds ahead, when it started and stopped and,
-  once the main server has not answered for two minutes, every 30 seconds. Where the host's boot clock cannot be
+  once the main server has not answered for two minutes, every 30 seconds,
+  so an unclean reboot loses at most about 4 minutes. Where the host's boot clock cannot be
   read, the worker says so in a warning at start, and every start counts as
   one after a reboot. A worker that stops disconnects its
   clients and leaves its interface and firewall rules in place; it serves
@@ -843,7 +862,7 @@ doesn't start, and `docker compose logs` says why.
   themselves are never used for linking. To move an account to a new identity
   at the provider, remove the old one with *Unlink SSO* on the user's page
   first. Email addresses are unique, and a disabled account is refused before
-  anything about it changes.
+  anything about it changes, also when it is disabled during the sign-in.
 - **Claim mapping**: `role_mappings` maps group-claim values to roles (the
   highest match wins); `group_mappings` maps them to application groups.
   `sync_on_login` re-applies the mappings on every sign-in.

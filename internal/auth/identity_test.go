@@ -58,6 +58,12 @@ func TestFinishIdentityComparesSafely(t *testing.T) {
 		{"no-break space in the subject", "jdoe\u00a0", "jane@example.com", ""},
 		{"control character in the subject", "jd\x00oe", "jane@example.com", ""},
 		{"inner space in the subject", "j doe", "jane@example.com", "jane@example.com"},
+		{"two @ signs", "12345", "a@b@corp.example", ""},
+		{"quoted @ in the local part", "12345", `"a@b"@corp.example`, ""},
+		{"display name", "12345", "Jane <jane@corp.example>", ""},
+		{"no domain", "12345", "jane@", ""},
+		{"no @", "12345", "jane", ""},
+		{"space in the local part", "12345", "ja ne@corp.example", ""},
 	}
 	for _, c := range cases {
 		id, err := finishIdentity(&Identity{Subject: c.subject, Email: c.email, EmailVerified: true})

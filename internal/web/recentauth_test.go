@@ -152,7 +152,7 @@ func TestAccountChangesNeedRecentAuth(t *testing.T) {
 		t.Fatalf("email changed: %q %t", u.Email, u.EmailVerified)
 	}
 	// Other changes to non-admin accounts don't ask.
-	if r := admin.post("/users/"+bob.ID, url.Values{"username": {"bob"}, "role": {rbac.RoleOperator}, "email": {"bob@corp.test"}, "display_name": {"Bob"}}); strings.HasPrefix(r.Header.Get("Location"), "/reauth") {
-		t.Fatal("display name change asked for re-authentication")
+	if r := admin.saveUser(bob.ID, url.Values{"username": {"bob"}, "role": {rbac.RoleOperator}, "email": {"bob@corp.test"}, "display_name": {"Bob"}}); r.StatusCode != http.StatusSeeOther || strings.HasPrefix(r.Header.Get("Location"), "/reauth") {
+		t.Fatalf("display name change: %d %s", r.StatusCode, r.Header.Get("Location"))
 	}
 }

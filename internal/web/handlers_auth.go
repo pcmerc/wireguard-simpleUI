@@ -308,7 +308,12 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if u.Disabled { // resolveSSOUser refuses first; kept as a backstop
+	// Read again: an administrator may have disabled the account or reset
+	// its 2FA while the sign-in was running.
+	if fresh, err := s.svc.Store.GetUser(ctx, u.ID); err != nil {
+		failFor(u, "account no longer exists: "+u.Username, err)
+		return
+	} else if u = fresh; u.Disabled {
 		failFor(u, "account disabled: "+u.Username, nil)
 		return
 	}
@@ -395,10 +400,18 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 			u = matches[0]
 			// An account the provider already links is not linked again
 			// by address: the address may now belong to someone else.
-			err := s.svc.Store.LinkSSOIdentity(ctx, &store.SSOIdentity{Provider: p.Cfg.ID, Subject: id.Subject, UserID: u.ID, Email: id.Email})
-			if errors.Is(err, store.ErrProviderLinked) {
+			// The address is checked again under the account's lock: an
+			// administrator may have disabled the account, or withdrawn or
+			// changed its address, since it was found.
+			err := s.svc.Store.LinkSSOIdentityByEmail(ctx, &store.SSOIdentity{Provider: p.Cfg.ID, Subject: id.Subject, UserID: u.ID, Email: id.Email}, u.Email)
+			switch {
+			case errors.Is(err, store.ErrProviderLinked):
 				return nil, &ssoAccountError{u, "account " + u.Username + " is already linked to another " + p.Cfg.ID + " identity; an administrator must unlink it first"}
-			} else if err != nil {
+			case errors.Is(err, store.ErrUserChanged):
+				return nil, &ssoAccountError{u, "account " + u.Username + " was changed during the sign-in; try again"}
+			case errors.Is(err, store.ErrNotFound):
+				return nil, errors.New("account " + u.Username + " no longer exists")
+			case err != nil:
 				return nil, err
 			}
 			s.audit(r, "user.sso_linked", u.Username, fmt.Sprintf("sso %s, subject %s", p.Cfg.ID, id.Subject))
@@ -453,11 +466,19 @@ func (s *Server) applySSOMappings(r *http.Request, u *store.User, d auth.Decisio
 			}
 		}
 		if d.Role != u.Role {
-			s.audit(r, "user.role_synced", u.Username, u.Role+" -> "+d.Role)
-			u.Role = d.Role
-			if err := s.svc.Store.UpdateUser(ctx, u); err != nil {
+			// Only the role is written, and only while the account still
+			// has the role read and is enabled: an administrator's change
+			// meanwhile is kept, and the sign-in is refused.
+			switch err := s.svc.Store.SetUserRole(ctx, u.ID, u.Role, d.Role); {
+			case errors.Is(err, store.ErrUserChanged):
+				return &ssoAccountError{u, "account " + u.Username + " was changed during the sign-in; try again"}
+			case errors.Is(err, store.ErrNotFound):
+				return errors.New("account " + u.Username + " no longer exists")
+			case err != nil:
 				return err
 			}
+			s.audit(r, "user.role_synced", u.Username, u.Role+" -> "+d.Role)
+			u.Role = d.Role
 		}
 	}
 	var ids []string
@@ -478,7 +499,14 @@ func (s *Server) applySSOMappings(r *http.Request, u *store.User, d auth.Decisio
 		ids = append(ids, g.ID)
 	}
 	if hasGroupMappings {
-		return s.svc.Store.SetUserGroups(ctx, u.ID, ids)
+		switch err := s.svc.Store.SyncUserGroups(ctx, u.ID, ids); {
+		case errors.Is(err, store.ErrUserChanged):
+			return ssoDisabled(u)
+		case errors.Is(err, store.ErrNotFound):
+			return errors.New("account " + u.Username + " no longer exists")
+		default:
+			return err
+		}
 	}
 	return nil
 }

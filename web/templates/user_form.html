@@ -8,6 +8,7 @@
 {{end}}
 <form method="post" action="{{if $f.IsNew}}/users{{else}}/users/{{$u.ID}}{{end}}" class="form form-wide" autocomplete="off">
   {{template "csrf" .}}
+  {{if and (not $f.IsNew) $f.Version}}<input type="hidden" name="version" value="{{$f.Version}}">{{end}}
   <section class="card">
     <h2>{{.T "user.account"}}</h2>
     <div class="grid-2">

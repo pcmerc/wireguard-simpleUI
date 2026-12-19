@@ -325,6 +325,7 @@ const (
 )
 
 func finishIdentity(id *Identity) (*Identity, error) {
+	raw := id.Email
 	email, emailOK := mail.NormalizeAddress(id.Email)
 	id.Email = email
 	if id.Subject == "" {
@@ -347,7 +348,12 @@ func finishIdentity(id *Identity) (*Identity, error) {
 	// Accounts link by email address, so an address that lower-cases to
 	// another mailbox's spelling ("İ" to "i") must not reach the lookup.
 	if !emailOK {
-		return nil, fmt.Errorf("%w: email address %q does not compare safely", ErrSSO, id.Email)
+		return nil, fmt.Errorf("%w: email address %q does not compare safely", ErrSSO, raw)
+	}
+	// The allowlist matches the part after the last "@": "a@b@corp.example"
+	// is no address at corp.example, and no address at all.
+	if !mail.ValidAddress(id.Email) {
+		return nil, fmt.Errorf("%w: email address %q is not a valid address", ErrSSO, raw)
 	}
 	return id, nil
 }
@@ -374,14 +380,19 @@ func (p *Provider) Authorize(id *Identity) Decision {
 	if at := strings.LastIndexByte(id.Email, '@'); at >= 0 {
 		domain = id.Email[at+1:]
 	}
-	domainOK := domain != "" && slices.Contains(c.AllowedDomains, domain)
+	// Internationalized domains match in either spelling, as the accounts'
+	// addresses do.
+	allowedDomain := func(d string) bool {
+		return d != "" && slices.ContainsFunc(c.AllowedDomains, func(a string) bool { return mail.SameDomain(a, d) })
+	}
+	domainOK := allowedDomain(domain)
 	if p.isGoogle() && domainOK {
 		// Anyone can create a personal Google account for an address they
 		// receive mail at. Only accounts managed by an allowed Google
 		// Workspace domain ("hd" claim) match by domain.
-		domainOK = id.HostedDomain != "" && slices.Contains(c.AllowedDomains, id.HostedDomain)
+		domainOK = allowedDomain(id.HostedDomain)
 	}
-	if slices.Contains(c.AllowedEmails, id.Email) || domainOK {
+	if slices.ContainsFunc(c.AllowedEmails, func(a string) bool { return mail.SameAddress(a, id.Email) }) || domainOK {
 		d.Allowed = true
 	}
 	for _, o := range c.AllowedOrgs {

@@ -603,11 +603,23 @@ func (c *Config) Validate() error {
 		if len(p.AllowedEmails) == 0 && len(p.AllowedDomains) == 0 && len(p.RoleMappings) == 0 && len(p.GroupMappings) == 0 && len(p.AllowedOrgs) == 0 {
 			add("auth.providers[%s]: an allowlist (allowed_emails, allowed_domains, allowed_orgs or claim mappings) is required", p.ID)
 		}
-		for j := range p.AllowedEmails {
-			p.AllowedEmails[j] = strings.ToLower(strings.TrimSpace(p.AllowedEmails[j]))
+		// Entries are normalized like the addresses they are compared
+		// with. One that lower-casing would turn into another mailbox's or
+		// domain's spelling ("fİntech.example" into "fintech.example") is
+		// refused rather than allowing someone else.
+		for j, e := range p.AllowedEmails {
+			if n, ok := mail.NormalizeAddress(e); ok {
+				p.AllowedEmails[j] = n
+			} else {
+				add("auth.providers[%s]: allowed_emails entry %q does not compare safely", p.ID, e)
+			}
 		}
-		for j := range p.AllowedDomains {
-			p.AllowedDomains[j] = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(p.AllowedDomains[j]), "@"))
+		for j, d := range p.AllowedDomains {
+			if n, ok := mail.NormalizeDomain(strings.TrimPrefix(strings.TrimSpace(d), "@")); ok {
+				p.AllowedDomains[j] = n
+			} else {
+				add("auth.providers[%s]: allowed_domains entry %q does not compare safely", p.ID, d)
+			}
 		}
 	}
 	if len(c.Auth.Providers) > 0 && c.BaseURL == "" {

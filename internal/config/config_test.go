@@ -307,3 +307,38 @@ func TestTrustedProxyZoneRefused(t *testing.T) {
 		}
 	}
 }
+
+// Provider allowlist entries are normalized like the addresses they are
+// compared with; an entry that lower-casing would turn into another
+// mailbox's or domain's spelling is refused.
+func TestProviderAllowlistNormalized(t *testing.T) {
+	provider := func(emails, domains []string) *Config {
+		c := Default()
+		c.BaseURL = "https://vpn.example.com"
+		c.Auth.Providers = []ProviderConfig{{ID: "corp", Type: "oidc", IssuerURL: "https://sso.example.com",
+			ClientID: "id", ClientSecret: "secret", AllowedEmails: emails, AllowedDomains: domains}}
+		return c
+	}
+	c := provider([]string{" Jane@BÜCHER.example "}, []string{"@Corp.EXAMPLE ", "BÜCHER.example"})
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	p := c.Auth.Providers[0]
+	if p.AllowedEmails[0] != "jane@bücher.example" || p.AllowedDomains[0] != "corp.example" || p.AllowedDomains[1] != "bücher.example" {
+		t.Fatalf("entries: %q %q", p.AllowedEmails, p.AllowedDomains)
+	}
+	for _, c := range []struct {
+		name            string
+		emails, domains []string
+	}{
+		{"dotted capital I in a domain", nil, []string{"f\u0130ntech.example"}},
+		{"fullwidth domain", nil, []string{"\uff46intech.example"}},
+		{"dotted capital I in an address", []string{"ceo@f\u0130ntech.example"}, []string{"corp.example"}},
+		{"Kelvin sign in an address", []string{"\u212Aate@example.com"}, []string{"corp.example"}},
+	} {
+		err := provider(c.emails, c.domains).Validate()
+		if err == nil || !strings.Contains(err.Error(), "does not compare safely") {
+			t.Errorf("%s: %v", c.name, err)
+		}
+	}
+}

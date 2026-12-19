@@ -42,3 +42,44 @@ func TestAuthorizeGoogleDomainNeedsHostedDomain(t *testing.T) {
 		t.Error("oidc: domain match refused")
 	}
 }
+
+// Internationalized domains match the allowlist in either spelling, as the
+// accounts' addresses do; nothing else is folded together.
+func TestAuthorizeMatchesDomainSpellings(t *testing.T) {
+	p := &Provider{Cfg: config.ProviderConfig{ID: "corp", Type: "oidc", IssuerURL: "https://sso.corp.example", DefaultRole: "user",
+		AllowedDomains: []string{"bücher.example"}, AllowedEmails: []string{"jo@xn--mller-kva.example"}}}
+	for _, c := range []struct {
+		email string
+		allow bool
+	}{
+		{"a@bücher.example", true},
+		{"a@xn--bcher-kva.example", true},
+		{"a@bucher.example", false},
+		{"a@sub.bücher.example", false},
+		{"jo@müller.example", true},
+		{"jo@xn--mller-kva.example", true},
+		{"jo@muller.example", false},
+		{"other@müller.example", false},
+	} {
+		if got := p.Authorize(&Identity{Email: c.email}).Allowed; got != c.allow {
+			t.Errorf("%s: allowed = %v, want %v", c.email, got, c.allow)
+		}
+	}
+	// Google's hosted domain too.
+	g := &Provider{Cfg: config.ProviderConfig{ID: "google", Type: "google", DefaultRole: "user", AllowedDomains: []string{"xn--bcher-kva.example"}}}
+	if !g.Authorize(&Identity{Email: "a@bücher.example", HostedDomain: "bücher.example"}).Allowed {
+		t.Error("google: hosted domain in the other spelling refused")
+	}
+}
+
+// An allowlist entry that does not compare safely matches nothing, also if
+// it reached Authorize without the check at start.
+func TestAuthorizeUnsafeEntriesMatchNothing(t *testing.T) {
+	p := &Provider{Cfg: config.ProviderConfig{ID: "corp", Type: "oidc", IssuerURL: "https://sso.corp.example", DefaultRole: "user",
+		AllowedDomains: []string{"f\u0130ntech.example"}, AllowedEmails: []string{"\u212Aate@corp.example"}}}
+	for _, email := range []string{"mallory@fintech.example", "kate@corp.example", "x@xn--fintech-7he.example"} {
+		if p.Authorize(&Identity{Email: email}).Allowed {
+			t.Errorf("%s allowed", email)
+		}
+	}
+}

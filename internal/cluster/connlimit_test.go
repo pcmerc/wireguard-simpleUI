@@ -223,14 +223,14 @@ func TestSilentFloodLetsWorkerIn(t *testing.T) {
 // key is looked up, and a refusal closes the connection.
 func TestKnownKeyRequestsLimited(t *testing.T) {
 	m := newMain(t)
-	m.srv.pinned = auth.NewRateLimiter(addressRequestsPerMinute)
+	// A small limit that does not refill during the test, however slow.
+	const limit = 20
+	m.srv.pinned = auth.NewRateLimiterPer(limit, 24*time.Hour)
 	m.srv.requests = auth.NewRateLimiter(1 << 30) // only the key's limit
 	l := m.location(t, "fra")
 	worker := joinedClient(t, m, m.token(t, l))
-	n := addressRequestsPerMinute + 200
 	ok, refused := 0, 0
-	t0 := time.Now()
-	for range n {
+	for range limit + 10 {
 		resp, err := worker.Post("https://"+m.addr+pathStatus, "application/json", strings.NewReader("{}"))
 		if err != nil {
 			t.Fatal(err)
@@ -249,8 +249,7 @@ func TestKnownKeyRequestsLimited(t *testing.T) {
 			t.Fatalf("status %d", resp.StatusCode)
 		}
 	}
-	// The bucket refills by one every 50 ms meanwhile.
-	if refill := int(time.Since(t0) / (time.Minute / addressRequestsPerMinute)); ok > addressRequestsPerMinute+refill+1 || refused == 0 {
-		t.Fatalf("%d of %d requests with a known key served (limit %d, refilled %d), %d refused", ok, n, addressRequestsPerMinute, refill, refused)
+	if ok != limit || refused != 10 {
+		t.Fatalf("%d requests with a known key served (limit %d), %d refused", ok, limit, refused)
 	}
 }

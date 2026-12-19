@@ -89,7 +89,8 @@ private keys, so the web UI is treated as a high-value target.
   link-local address names a host only with its interface, so a link-local
   proxy is trusted only when given with one (`fe80::1%eth0`), and a
   link-local range, or a link-local address forwarded without an interface,
-  trusts nobody.
+  trusts nobody. No other entry may have an interface, and a forwarded
+  address with one is never a trusted proxy.
 
 ### Secrets at rest
 - WireGuard private keys, preshared keys and TOTP secrets are encrypted with
@@ -248,17 +249,22 @@ private keys, so the web UI is treated as a high-value target.
   that does not jump with the system time, and a restart does not reset
   it: each save of the state records the host's boot ID and boot clock, so
   a start within the same boot counts all the time since, also while the
-  worker was stopped or killed. A boot clock behind the last save counts as
-  past the limit until the configuration arrives. For a start after a
+  worker was stopped or killed. While it runs, the time also counts on the
+  boot clock, which runs on while the host is suspended. A boot clock
+  behind the last save counts as past the limit until the configuration
+  arrives. For a start after a
   reboot, the time without contact is saved when the worker starts and
   stops (a stopping worker waits up to 5 seconds for that) and, once it
   exceeds 2 minutes, every 30 seconds, counting 30 seconds ahead, so a
   clock set back before a restart does not extend the limit either,
   however short the runs (each reboot without contact can bring the limit
   forward by up to 30 seconds). A last contact recorded in the future
-  counts as none. A starting worker asks for its configuration at once,
-  without waiting for a change. A worker that stops removes all its
-  clients, keeping its interface and firewall rules, since no process is
+  counts as none, so the worker serves no clients until the main server
+  answers, whatever its clock says. A starting worker asks for its configuration at once,
+  without waiting for a change. A worker that has not joined or has not
+  received its configuration yet serves no clients, and removes any that
+  an earlier server left on its interface. A worker that stops removes all
+  its clients, keeping its interface and firewall rules, since no process is
   left to enforce the limit or a removal; a worker that is killed cannot,
   and its clients stay connected until it starts again. A new
   configuration and a refusal by the main server are saved, and saved
@@ -347,7 +353,7 @@ when the record cannot be written. An entry gets up to 30 seconds of its
 own, also when the request that writes it has gone or run up to its
 deadline; only the shutdown's deadline ends it sooner, and the summary
 written when the server stops gets at least a second even when that
-deadline has passed. Names, addresses and other text are stored as valid
+deadline has passed, also after waiting for an earlier summary. Names, addresses and other text are stored as valid
 UTF-8 without NUL characters and cut to the column's length, so a
 malformed name is recorded rather than refused by the database.
 

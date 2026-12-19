@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.8] - 2026-12-19
+
+Security and reliability fixes for distributed mode, trusted proxies, restores and the audit log. No database changes. A trusted proxy given with an interface must now be an IPv6 link-local address.
+
+### Changed
+- **Trusted proxies with an interface**: only a single IPv6 link-local address may be given with an interface, such as `fe80::1%eth0`. Any other address or range with one is now refused at start, instead of being trusted on every interface or never matching.
+
+### Security
+- **Workers**: a worker whose saved last contact with the main server cannot be dated, because its clock is behind it, serves no clients until the main server answers, whatever its clock says. Time the host spends suspended while a worker runs now counts toward the offline limit, also after a restart. A worker that has not joined or has not received its configuration yet removes any clients an earlier server left on its interface, and a stopping worker removes all of them. A warning at start says when the host's boot clock cannot be read.
+- **Client addresses**: an address forwarded with an interface is never taken for a trusted proxy, also when it is an IPv4-mapped address.
+
+### Fixed
+- Stopping the server gives the summary of sign-ins left out of the audit log at least a second after it waited for an earlier summary, also when that wait used up its time.
+- A backup holding text that PostgreSQL or MySQL refuse, such as audit entries recorded on SQLite up to 0.7.6, is restored with that text made valid instead of failing.
+- Sign-in and password reset names are trimmed again after they are cut to length, so on MySQL and MariaDB such a name counts toward the rate limit of the account it names.
+
 ## [0.7.7] - 2026-12-19
 
 Security and reliability fixes for distributed mode, one-time links, trusted proxies and the audit log. No database changes. Workers now disconnect their clients when they stop, and a link-local trusted proxy must be given with its interface.

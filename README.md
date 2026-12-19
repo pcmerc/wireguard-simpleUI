@@ -10,8 +10,9 @@ image) that runs the VPN interface, the firewall rules and a modern web UI.
 
 **Latest release: [v0.7.7](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.7)**, with
 security and reliability fixes for [distributed mode](#distributed-mode),
-one-time links, trusted proxies and the audit log; workers now disconnect
-their clients when they stop. 0.7.0 added distributed mode: one
+one-time links, trusted proxies and the audit log. Workers now disconnect
+their clients when they stop, and a link-local trusted proxy must be given
+with its interface (see [Upgrading](#upgrading)). 0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
 Upgrading from 0.1.x?
@@ -36,7 +37,7 @@ may still change.
 - Download or copy the full configuration, or a template when the device holds the key.
 - QR code and PNG export when the app manages the private key.
 - Rotate key pairs; add, rotate or remove preshared keys.
-- One-time download links with expiry. Opening a link does not consume it, so link-preview bots cannot burn it.
+- One-time download links with expiry. Opening a link does not consume it, so link-preview bots cannot burn it. New keys or a new preshared key revoke a client's links.
 - Client expiry with date and time; expired clients are disabled automatically.
 - IPv4 and IPv6 dual stack, CIDR addressing with automatic allocation, site-to-site routed networks.
 - **Per-client firewall filtering**: allowed destinations by CIDR, protocol and port.
@@ -171,6 +172,13 @@ The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
 
+**Upgrading to 0.7.7.** A [worker](#distributed-mode) now disconnects its
+clients while it restarts, so upgrading it interrupts them for a few seconds;
+they reconnect on their own when it is back. A link-local address in
+`WGSUI_TRUSTED_PROXIES` must now carry its interface, such as
+`fe80::1%eth0`; without one it trusts nobody, and the server says so in a
+warning at start.
+
 ### Other deployments
 
 PostgreSQL or MySQL instead of SQLite: download the matching override file,
@@ -292,7 +300,8 @@ To upgrade, verify and install the new binary, then
 `sudo systemctl restart wireguard-simpleui`. Stopping or restarting the
 service leaves the firewall rules in place. With the kernel module the
 interface stays up too; with `wireguard-go` it stops with the service and
-clients reconnect when it is back.
+clients reconnect when it is back. A worker disconnects its clients when it
+stops, whichever WireGuard it uses, and they reconnect when it is back.
 
 **The sandbox.** The service runs as root, because it manages the interface
 and the firewall, but only with `CAP_NET_ADMIN`, `CAP_NET_RAW` and

@@ -309,13 +309,27 @@ func (p *Provider) githubIdentity(ctx context.Context, tok *oauth2.Token) (*Iden
 	return finishIdentity(id)
 }
 
+// maxSSOSubject and maxSSOEmail bound what a provider returns, as every
+// database keeps it: OpenID Connect allows at most 255 characters for a
+// subject, and an email address has at most 254 (RFC 5321).
+const (
+	maxSSOSubject = 255
+	maxSSOEmail   = 254
+)
+
 func finishIdentity(id *Identity) (*Identity, error) {
 	id.Email = strings.ToLower(strings.TrimSpace(id.Email))
 	if id.Subject == "" {
 		return nil, fmt.Errorf("%w: missing subject", ErrSSO)
 	}
+	if len(id.Subject) > maxSSOSubject {
+		return nil, fmt.Errorf("%w: subject longer than %d bytes", ErrSSO, maxSSOSubject)
+	}
 	if id.Email == "" || !id.EmailVerified {
 		return nil, fmt.Errorf("%w: provider did not return a verified email address", ErrSSO)
+	}
+	if len(id.Email) > maxSSOEmail {
+		return nil, fmt.Errorf("%w: email address longer than %d bytes", ErrSSO, maxSSOEmail)
 	}
 	return id, nil
 }

@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.9] - 2026-12-19
+
+Security and reliability fixes for distributed mode, single sign-on and trusted proxies. No configuration or database changes.
+
+### Security
+- **Workers**: an answer of the main server counts as contact from when the worker sent its request, not from when the answer arrived, so an answer delayed on the way, also while the host was suspended, no longer extends the offline limit. An answer to a request sent before the main server refused the worker no longer undoes the refusal. A new configuration is saved together with its contact, so a restart right after it does not count the time before it. A worker that cannot join removes the clients put on its interface while it keeps trying, not only those there at its first attempt. A worker that could not read the host's boot ID tries again later instead of doing without it until it restarts.
+- **Single sign-on**: a sign-in whose provider returns a subject longer than 255 bytes or an email address longer than 254 bytes is refused, so every account fits PostgreSQL and MySQL and a backup made on SQLite restores onto them.
+
+### Fixed
+- A warning at start names each trusted proxy whose interface this host does not have by that name, such as one with a stray character or an interface number: such an entry trusts nobody.
+
 ## [0.7.8] - 2026-12-19
 
 Security and reliability fixes for distributed mode, trusted proxies, restores and the audit log. No database changes. A trusted proxy given with an interface must now be an IPv6 link-local address.

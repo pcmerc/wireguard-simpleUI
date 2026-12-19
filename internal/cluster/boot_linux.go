@@ -11,9 +11,31 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// bootID is the ID the kernel gives the running boot, or "".
-var bootID = sync.OnceValue(func() string {
-	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+// bootIDPath is where the kernel gives the ID of the running boot.
+var bootIDPath = "/proc/sys/kernel/random/boot_id"
+
+// bootIDCache holds the boot ID once it was read: it does not change while
+// the process runs.
+var bootIDCache struct {
+	sync.Mutex
+	id string
+}
+
+// bootID returns the ID the kernel gives the running boot, or "" when it
+// cannot be read. A failed read, for example while no file descriptor is
+// left, is tried again at the next call rather than kept for the life of
+// the process.
+func bootID() string {
+	bootIDCache.Lock()
+	defer bootIDCache.Unlock()
+	if bootIDCache.id == "" {
+		bootIDCache.id = readBootID(bootIDPath)
+	}
+	return bootIDCache.id
+}
+
+func readBootID(path string) string {
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return ""
 	}
@@ -22,7 +44,7 @@ var bootID = sync.OnceValue(func() string {
 		return ""
 	}
 	return id
-})
+}
 
 // systemBoot returns the ID of the running boot and the time since it
 // started by CLOCK_BOOTTIME, which counts suspend and which neither

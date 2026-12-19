@@ -76,8 +76,13 @@ type Worker struct {
 	contactBoot   time.Duration
 	contactBootID string
 	haveContact   bool
-	failingFrom   time.Time
-	lastLog       time.Time
+	// revokedMono is when this run was last refused by the main server,
+	// on the monotonic clock (haveRevoked): the answer to a request sent
+	// before does not undo the refusal.
+	revokedMono time.Duration
+	haveRevoked bool
+	failingFrom time.Time
+	lastLog     time.Time
 	// kick asks for a status report now, after a change was applied.
 	kick chan struct{}
 }
@@ -398,9 +403,10 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 		for {
 			if st == nil {
 				// A worker that has not joined serves no clients: any on
-				// its interface were left by an earlier server or worker.
+				// its interface were left by an earlier server or worker,
+				// or added since the last attempt.
 				w.mu.Lock()
-				w.dropUnconfigured(ctx, applyRetry)
+				w.dropUnconfigured(ctx, applyForce)
 				w.mu.Unlock()
 			}
 			nst, err := w.join(ctx, st)
@@ -438,7 +444,7 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 		return err
 	}
 	if _, _, ok := w.bootClock(); !ok {
-		w.Log.Warn("the host's boot clock cannot be read: the time this worker is stopped or killed counts toward its offline limit only by the time it saved and the system clock")
+		w.Log.Warn("the host's boot clock cannot be read: the time this worker is stopped or killed, or the host is suspended, counts toward its offline limit only by the time it saved and the system clock")
 	}
 	w.mu.Lock()
 	w.st, w.client = st, client
@@ -662,17 +668,15 @@ const keyDropped = "dropped"
 
 // contact records a successful exchange with the main server (mu held).
 // Only an exchange of the configuration (config) counts for the offline
-// limit: the worker then knows it runs what the main server wants.
-func (w *Worker) contact(ctx context.Context, config bool) {
+// limit: the worker then knows it runs what the main server wants, as of
+// when the request was sent (at).
+func (w *Worker) contact(ctx context.Context, config bool, at stamp) {
 	if !w.failingFrom.IsZero() {
 		w.Log.Info("the main server is reachable again")
 		w.failingFrom = time.Time{}
 	}
 	if config {
-		w.st.LastContact = w.clock().Unix()
-		w.markContact(0)
-		if w.st.Revoked || w.st.OfflineFor != 0 {
-			w.st.Revoked, w.st.OfflineFor = false, 0
+		if w.noteContact(at) {
 			w.persist()
 		}
 		// The contact time is saved at most every ten minutes.
@@ -681,6 +685,20 @@ func (w *Worker) contact(ctx context.Context, config bool) {
 		}
 	}
 	w.reconcile(ctx, applyChanged)
+}
+
+// noteContact records an exchange of the configuration whose request was
+// sent at (mu held): a refusal this run took after it was sent stands. It
+// reports whether the state changed beyond the contact time.
+func (w *Worker) noteContact(at stamp) bool {
+	w.st.LastContact = at.wall.Unix()
+	w.markContactAt(at)
+	revoked := w.st.Revoked && w.haveRevoked && at.mono < w.revokedMono
+	if w.st.Revoked != revoked || w.st.OfflineFor != 0 {
+		w.st.Revoked, w.st.OfflineFor = revoked, 0
+		return true
+	}
+	return false
 }
 
 // failed logs a failed exchange, at most every ten minutes.
@@ -698,6 +716,7 @@ func (w *Worker) failed(err error) {
 // revoke disconnects every client: the main server says this worker is not
 // part of the setup any more (mu held).
 func (w *Worker) revoke(ctx context.Context) {
+	w.revokedMono, w.haveRevoked = w.monotonic(), true
 	if !w.st.Revoked || w.unsaved {
 		w.st.Revoked = true
 		w.persist()
@@ -706,26 +725,51 @@ func (w *Worker) revoke(ctx context.Context) {
 }
 
 // offlineSaveAfter is how long without its configuration the worker runs
-// before it saves that time, then every offlineSaveEvery: a long poll ends
-// well before. Once saved, also by a start without contact, it is saved
-// whenever the time saved ahead is reached. It is also saved when the
-// worker starts and stops. Within a boot, a worker that is killed loses
-// none of it: the boot clock counts the time since the last save. After a
-// reboot the time saved ahead counts, which loses at most the first
-// offlineSaveAfter of an offline period.
+// before it saves that time, then every offlineSaveEvery: while the main
+// server answers, the time since the last answered request was sent stays
+// below, at most two long polls. Once saved, also by a start without
+// contact, it is saved whenever the time saved ahead is reached. It is
+// also saved when the worker starts and stops. Within a boot, a worker
+// that is killed loses none of it: the boot clock counts the time since
+// the last save. After a reboot the time saved ahead counts, which loses
+// at most the first offlineSaveAfter of an offline period.
 const (
 	offlineSaveAfter = 2 * 60
 	offlineSaveEvery = 30
 )
 
-// markContact records that the worker got its configuration ago, on the
-// monotonic clock and, where there is one, on the boot clock (mu held).
-func (w *Worker) markContact(ago time.Duration) {
-	w.contactMono, w.haveContact = w.monotonic()-ago, true
-	w.contactBootID = ""
-	if id, now, ok := w.bootClock(); ok {
-		w.contactBootID, w.contactBoot = id, now-ago
+// stamp is a moment on the worker's clocks: the wall clock, the monotonic
+// clock and, where there is one, the boot clock of boot bootID.
+type stamp struct {
+	wall   time.Time
+	mono   time.Duration
+	bootID string
+	boot   time.Duration
+}
+
+// stampNow returns the current moment on the worker's clocks.
+func (w *Worker) stampNow() stamp {
+	s := stamp{wall: w.clock(), mono: w.monotonic()}
+	if id, since, ok := w.bootClock(); ok {
+		s.bootID, s.boot = id, since
 	}
+	return s
+}
+
+// markContact records that the worker got its configuration ago (mu held).
+func (w *Worker) markContact(ago time.Duration) {
+	at := w.stampNow()
+	at.mono -= ago
+	at.boot -= ago
+	w.markContactAt(at)
+}
+
+// markContactAt records that the worker got its configuration as of at,
+// on the monotonic clock and, where there is one, on the boot clock (mu
+// held).
+func (w *Worker) markContactAt(at stamp) {
+	w.contactMono, w.haveContact = at.mono, true
+	w.contactBootID, w.contactBoot = at.bootID, at.boot
 }
 
 // offlineTime returns how long the worker has run without its
@@ -806,6 +850,11 @@ func (w *Worker) configLoop(ctx context.Context) {
 			w.Log.Error("invalid main server address", "err", err)
 			return
 		}
+		// The answer says what the main server wanted when it got the
+		// request, at the earliest: the contact counts from when it was
+		// sent, so an answer held on the way, also while the host was
+		// suspended, does not count as newer than it is.
+		at := w.stampNow()
 		resp, err := client.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -822,7 +871,7 @@ func (w *Worker) configLoop(ctx context.Context) {
 		}
 		a := readAnswer(resp)
 		resp.Body.Close()
-		ok := w.handleConfig(ctx, a)
+		ok := w.handleConfig(ctx, a, at)
 		switch {
 		case ok:
 			backoff, fresh = w.retry, false
@@ -842,11 +891,11 @@ func (w *Worker) configLoop(ctx context.Context) {
 // maxConfigBody bounds a snapshot from the main server.
 const maxConfigBody = 64 << 20
 
-// handleConfig takes the main server's answer to a config request; it
-// reports whether the worker now has its current configuration. The
+// handleConfig takes the main server's answer to a config request sent at;
+// it reports whether the worker now has its current configuration. The
 // snapshot is decoded and checked before w.mu is taken, as its body was
 // read: neither may hold up the watchdog.
-func (w *Worker) handleConfig(ctx context.Context, a answer) bool {
+func (w *Worker) handleConfig(ctx context.Context, a answer, at stamp) bool {
 	var cr configResponse
 	var invalid, unusable error
 	if a.code == http.StatusOK {
@@ -872,14 +921,15 @@ func (w *Worker) handleConfig(ctx context.Context, a answer) bool {
 			return false
 		}
 		w.st.Snapshot, w.st.Hash, w.st.Pending = cr.Snapshot, cr.Hash, false
-		w.st.LastContact, w.st.Revoked = w.clock().Unix(), false
-		// Saved now, or again by the watchdog: after a restart without the
-		// main server, the worker must not serve the configuration before.
+		// Saved now, with the contact, or again by the watchdog: after a
+		// restart without the main server, the worker must not serve the
+		// configuration before, nor count the time before the contact.
+		w.noteContact(at)
 		w.persist()
-		w.contact(ctx, true)
+		w.contact(ctx, true, at)
 		return true
 	case http.StatusNoContent:
-		w.contact(ctx, true)
+		w.contact(ctx, true, at)
 		return true
 	case http.StatusUnauthorized:
 		w.Log.Error("the main server refused this worker", "reason", a.errorText())
@@ -948,7 +998,7 @@ func (w *Worker) report(ctx context.Context) {
 	defer w.mu.Unlock()
 	switch a.code {
 	case http.StatusNoContent:
-		w.contact(ctx, false)
+		w.contact(ctx, false, stamp{})
 	case http.StatusUnauthorized:
 		w.revoke(ctx)
 	default:

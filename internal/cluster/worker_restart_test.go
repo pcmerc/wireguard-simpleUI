@@ -239,6 +239,7 @@ func TestKilledRunsCountOffline(t *testing.T) {
 		clock, mono := &testClock{now: t0}, &monoClock{}
 		w := mk(tok)
 		w.now, w.mono = clock.Now, mono.Now
+		before := savedFor(t, w)
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() { done <- w.Run(ctx) }()
@@ -247,10 +248,14 @@ func TestKilledRunsCountOffline(t *testing.T) {
 			f.phase.Store(phaseDown)
 			time.Sleep(500 * time.Millisecond) // in-flight long polls end
 		} else {
-			time.Sleep(50 * time.Millisecond)
+			eventually(t, "saved at start", func() bool { return savedFor(t, w) > before })
 		}
 		mono.Add(offline)
-		time.Sleep(50 * time.Millisecond)
+		if first {
+			// The time passes while the worker runs: the watchdog saves it
+			// before the kill, as it does every offlineSaveEvery.
+			eventually(t, "offline time saved", func() bool { return savedFor(t, w) >= int64(offline/time.Second) })
+		}
 		onDisk, err := os.ReadFile(w.statePath()) // killed here
 		if err != nil {
 			t.Fatal(err)
@@ -273,4 +278,18 @@ func TestKilledRunsCountOffline(t *testing.T) {
 	if slices.Equal(peersOf(t, dev), []string{f.peer}) {
 		t.Errorf("still serving 69 minutes after the last contact (limit 1h), over short runs ended by a kill with the clock set back")
 	}
+}
+
+// savedFor returns the offline time in the worker state on disk, or -1
+// when there is none yet.
+func savedFor(t *testing.T, w *Worker) int64 {
+	t.Helper()
+	st, err := w.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st == nil {
+		return -1
+	}
+	return st.OfflineFor
 }

@@ -208,6 +208,7 @@ func (s *Store) TouchLocation(ctx context.Context, id, pin string, at int64, imp
 const (
 	groupLocationsQuery  = `SELECT group_id, location_id FROM group_locations ORDER BY group_id, location_id`
 	clientLocationsQuery = `SELECT client_id, location_id FROM client_locations ORDER BY client_id, location_id`
+	clientLocationQuery  = `SELECT client_id, location_id FROM client_locations WHERE client_id = ? ORDER BY location_id`
 )
 
 // LocationGroups maps each group ID ("" for clients without a group) to the
@@ -262,7 +263,7 @@ func (s *Store) ReadAssignments(ctx context.Context, withClients bool) (*Assignm
 
 // ClientLocationIDs returns the locations one client was narrowed to.
 func (s *Store) ClientLocationIDs(ctx context.Context, clientID string) ([]string, error) {
-	m, err := s.pairs(ctx, `SELECT client_id, location_id FROM client_locations WHERE client_id = ? ORDER BY location_id`, clientID)
+	m, err := s.pairs(ctx, clientLocationQuery, clientID)
 	return m[clientID], err
 }
 

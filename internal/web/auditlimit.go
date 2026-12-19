@@ -14,20 +14,25 @@ import (
 )
 
 // Anyone can make the server record a failed sign-in, so those records are
-// limited. Events that name no account (an unknown user, a refused request,
-// a failed SSO sign-in, a reset request for no account) are limited per
-// address and action, and in all. Events against an existing account have
-// their own allowance, per account and in all, so that the others cannot
-// use it up. Events over the limits are logged but not written to the
-// audit log; when the window ends, one entry says how many were left out,
-// and for which accounts.
+// limited. Events that name no existing account (an unknown user, a
+// refused request, a failed SSO sign-in for no account, a reset request for
+// no account) are limited per address and action, and in all. Events
+// against an existing account, refused by the rate limit or not, have their
+// own allowance, per account and in all, so that the others cannot use it
+// up. Events over the limits are logged but not written to the audit log;
+// when the window ends, or the server stops, a summary says how many were
+// left out, and for which accounts: all of them, over several entries if
+// needed.
 const (
 	failureWindow            = time.Minute
 	failuresPerSource        = 3
 	failuresPerWindow        = 30
 	failuresPerAccount       = 10
 	accountFailuresPerWindow = 60
-	summaryAccounts          = 10 // accounts named in a summary
+	// A summary names every account; it is split over several entries of
+	// at most summaryAccounts accounts and summaryBytes bytes of names.
+	summaryAccounts = 50
+	summaryBytes    = 3000
 )
 
 // failureSummary is what a window left out.
@@ -37,10 +42,12 @@ type failureSummary struct {
 	since    time.Time
 }
 
-func (s *failureSummary) String() string {
+// Strings returns the audit details of the summary: one entry, or several
+// when it names many accounts.
+func (s *failureSummary) Strings() []string {
 	msg := fmt.Sprintf("%d failed sign-ins over the limits were not recorded since %s", s.dropped, s.since.UTC().Format(time.RFC3339))
 	if len(s.accounts) == 0 {
-		return msg
+		return []string{msg}
 	}
 	names := make([]string, 0, len(s.accounts))
 	for a := range s.accounts {
@@ -49,15 +56,31 @@ func (s *failureSummary) String() string {
 	slices.SortFunc(names, func(a, b string) int {
 		return cmp.Or(cmp.Compare(s.accounts[b], s.accounts[a]), cmp.Compare(a, b))
 	})
-	var parts []string
-	for _, a := range names[:min(len(names), summaryAccounts)] {
-		parts = append(parts, fmt.Sprintf("%s %d", a, s.accounts[a]))
+	var parts [][]string
+	size := 0
+	for _, a := range names {
+		part := fmt.Sprintf("%s %d", a, s.accounts[a])
+		if n := len(parts); n == 0 || len(parts[n-1]) >= summaryAccounts || size+len(part) > summaryBytes {
+			parts = append(parts, nil)
+			size = 0
+		}
+		parts[len(parts)-1] = append(parts[len(parts)-1], part)
+		size += len(part) + 2
 	}
-	msg += "; of them against accounts: " + strings.Join(parts, ", ")
-	if n := len(names) - summaryAccounts; n > 0 {
-		msg += fmt.Sprintf(" and %d more", n)
+	out := make([]string, len(parts))
+	for i, p := range parts {
+		list := strings.Join(p, ", ")
+		switch {
+		case len(parts) == 1:
+			out[i] = msg + "; of them against accounts: " + list
+		case i == 0:
+			out[i] = fmt.Sprintf("%s; of them against accounts (part 1 of %d): %s", msg, len(parts), list)
+		default:
+			out[i] = fmt.Sprintf("failed sign-ins not recorded since %s, against accounts (part %d of %d): %s",
+				s.since.UTC().Format(time.RFC3339), i+1, len(parts), list)
+		}
 	}
-	return msg
+	return out
 }
 
 type failureLimit struct {
@@ -69,6 +92,7 @@ type failureLimit struct {
 	accountTotal int
 	sum          *failureSummary // what this window left out, if anything
 	timer        *time.Timer
+	closed       bool // no more timers: the server stopped
 	// report, when set, writes the summary of a window when it ends, so it
 	// does not wait for the next event.
 	report func(*failureSummary)
@@ -105,7 +129,7 @@ func (f *failureLimit) allow(now time.Time, action, key, account string) (bool, 
 func (f *failureLimit) drop(account string) {
 	if f.sum == nil {
 		f.sum = &failureSummary{accounts: map[string]int{}, since: f.start}
-		if f.report != nil {
+		if f.report != nil && !f.closed {
 			start := f.start
 			f.timer = time.AfterFunc(max(time.Until(start.Add(failureWindow)), 0), func() { f.expire(start) })
 		}
@@ -130,6 +154,15 @@ func (f *failureLimit) expire(start time.Time) {
 	if sum != nil {
 		f.report(sum)
 	}
+}
+
+// close stops the timer and returns the summary of the open window, if any.
+// Later events are still counted, but no timer reports them.
+func (f *failureLimit) close() *failureSummary {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	return f.take()
 }
 
 // take returns and clears the summary of the current window.
@@ -170,5 +203,16 @@ func (s *Server) auditLimited(ctx context.Context, actor *store.User, ip, action
 }
 
 func (s *Server) auditSummary(ctx context.Context, sum *failureSummary) {
-	s.svc.Audit(ctx, nil, "", "audit.failures_dropped", "", sum.String())
+	for _, d := range sum.Strings() {
+		s.svc.Audit(ctx, nil, "", "audit.failures_dropped", "", d)
+	}
+}
+
+// Close writes the summary of the failed sign-ins left out of the audit log
+// in the current window, which would otherwise be lost when the server
+// stops. Call it after the HTTP server stopped and before the store closes.
+func (s *Server) Close(ctx context.Context) {
+	if sum := s.failures.close(); sum != nil {
+		s.auditSummary(ctx, sum)
+	}
 }

@@ -59,18 +59,30 @@ func (svc *Service) RecordRunning(ctx context.Context) (stop func(), err error) 
 	}, nil
 }
 
-// firstRecordRetry is the longest wait between tries of the first record.
-var firstRecordRetry = 30 * time.Second
+// firstRecordRetry is the longest wait between tries of the first record,
+// and firstRecordStuck how long they fail before each failure is logged as
+// an error: a restore takes seconds, so by then the database most likely
+// refuses the write for good (read-only, or a privilege taken away).
+var (
+	firstRecordRetry = 30 * time.Second
+	firstRecordStuck = 2 * time.Minute
+)
 
 func (svc *Service) firstRecord(ctx context.Context) error {
 	wait := time.Second
+	start := time.Now()
 	for {
 		err := svc.markRunning(ctx)
 		if err == nil {
 			return nil
 		}
-		svc.Log.Warn("recording that the service runs failed; trying again before reading the database (a restore may be in progress)",
-			"err", err, "retry_in", wait)
+		if d := time.Since(start); d >= firstRecordStuck {
+			svc.Log.Error("the service cannot record in the database that it runs, and does not start until it can; check that the database accepts writes from this account",
+				"err", err, "failing_for", d.Round(time.Second), "retry_in", wait)
+		} else {
+			svc.Log.Warn("recording that the service runs failed; trying again before reading the database (a restore may be in progress)",
+				"err", err, "retry_in", wait)
+		}
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("core: recording that the service runs: %w", err)

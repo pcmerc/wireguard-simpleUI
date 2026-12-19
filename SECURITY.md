@@ -63,8 +63,12 @@ private keys, so the web UI is treated as a high-value target.
 - Form fields the role may not change (state, group, owner, network,
   firewall rules) are ignored server-side, not just hidden in the UI.
 - A request never undoes a change made while it ran: key and preshared key
-  changes write only the keys, and saving a client's form is refused when the
-  client changed after the form's data was read.
+  changes write only the keys, and the client form carries a version of the
+  client and its locations as shown, so saving it is refused when the client
+  changed in any way since the form was opened. The check and the write are
+  one step, also when changes come at the same moment. Enabling, disabling
+  and key changes check in the same step that the client is still in the
+  group and with the owner it was read with.
 - The last active administrator cannot be removed, disabled or demoted.
 
 ### Request protection
@@ -143,9 +147,12 @@ private keys, so the web UI is treated as a high-value target.
   creates with mode 0700; an existing directory keeps its permissions, and a
   warning is logged once if others can access it. Their names have a random
   part, so nobody can take them ahead. Only files named like scheduled
-  backups, owned by the service's user, accessible to nobody else and with
-  no other hard link count as backups, so files others put in a shared
-  directory neither delay backups nor make pruning remove real ones; files
+  backups, owned by the service's user, accessible to nobody else and last
+  written after the time in their name count as backups; a file with
+  another hard link must also begin like a backup, and a file with several
+  names counts once. So files others put in a shared directory, or links
+  they make to the service's files, neither delay backups nor make pruning
+  remove real ones, and a link made elsewhere does not hide a backup; files
   dated in the future are ignored. They
   sit on the server's disk, so they protect against mistakes rather than the
   loss of the server: copy them elsewhere.
@@ -191,12 +198,17 @@ private keys, so the web UI is treated as a high-value target.
   requests a minute per worker, and 1200 requests a minute per address
   from anyone but a known worker, and it speaks HTTP/1.1 only. Connections
   whose worker is not known yet are limited to 1024 in all and 32 per
-  address, and the oldest of the address with the most is closed to make
-  room for a new one, so accepting never blocks and a flood from some
-  addresses does not keep others out; once its key is known, each
-  location's worker has 8 connections of its own. A refused
-  worker's connection is closed, status from a worker that was replaced is
-  refused, and there are read, write and idle timeouts. Status reports are
+  address; each serves one request at most and is closed after ten seconds
+  unless a known worker's key arrives. A new connection over the limit of
+  its address replaces one of that address's, and one over the total limit
+  one of the address with the most, chosen at random and among those that
+  sent nothing yet first, so accepting never blocks, a flood from some
+  addresses does not keep others out, and a host that shares a worker's
+  address cannot hold it out. Once its key is known, each location's worker
+  has 8 connections of its own, and requests with a known key have their
+  own limit of 1200 a minute. A refused worker's connection is closed, and
+  so is one refused for too many requests; status from a worker that was
+  replaced is refused, and there are read, write and idle timeouts. Status reports are
   checked: endpoints must be plain addresses with a port, handshake times
   cannot lie in the future, traffic totals cannot overflow, and control and
   formatting characters are removed from error messages.
@@ -214,9 +226,11 @@ private keys, so the web UI is treated as a high-value target.
   than the offline limit (24 hours by default, at most 30 days), it removes
   all its clients until it receives its configuration again, also when the
   stored configuration cannot be applied. The limit is counted on a clock
-  that does not jump with the system time, a restart does not reset it, and
-  a last contact recorded in the future counts as none. A refusal by the
-  main server is saved, and saved again later if that fails. It applies firewall rules before
+  that does not jump with the system time, a restart does not reset it, the
+  time without contact is saved about once a minute so that a clock set back
+  before a restart does not either, and a last contact recorded in the
+  future counts as none. A new configuration and a refusal by the main
+  server are saved, and saved again later if that fails. It applies firewall rules before
   peers and never removes them while the interface is up, as the main server
   does.
 - A worker has no database, web UI, users, backups or email. Its health
@@ -258,10 +272,13 @@ private keys, so the web UI is treated as a high-value target.
   protocols, IDs) are parsed into typed values and validated before rendering.
 - WireGuard configuration is written to a 0600 temporary file in a 0700
   directory and removed immediately after `wg syncconf`.
-- Firewall rules are applied atomically and stay in place while the service is
-  stopped, so per-client filtering does not fail open during restarts.
+- Firewall rules are applied atomically (with iptables, per address family)
+  and stay in place while the service is stopped, so per-client filtering does not fail open during restarts.
 - Firewall rules are applied before WireGuard peers, and a peer whose rules
-  could not be applied is not connected. Peers that go, or whose addresses
+  could not be applied is not connected. After a failed apply, only the
+  rules the old and the new configuration have in common count as in force
+  until one succeeds: with iptables, one address family may have taken the
+  change and the other not. Peers that go, or whose addresses
   change, are removed before the rules change, and when the WireGuard
   configuration cannot be applied, those peers are removed anyway (every
   peer, if the interface cannot be read), so no peer stays connected without
@@ -285,8 +302,12 @@ limits, and nobody can fill the database through the public pages: those
 that name no existing account at most 3 times a minute per address and
 action and 30 times a minute in all, and those against an existing account
 at most 10 times a minute per account and 60 in all, so the others cannot
-crowd them out. The rest are logged, and when the minute ends one entry
-says how many were left out, and for which accounts.
+crowd them out; sign-ins refused by the rate limit and single sign-ons
+refused for an existing account count against that account. The rest are
+logged, and when the minute ends, or the server stops, an entry says how
+many were left out and names every account, over several entries if
+needed. A sign-in is recorded and counted towards the lockout even when the
+browser closes its side of the connection early.
 
 ## Hardening checklist
 

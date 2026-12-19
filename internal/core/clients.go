@@ -100,6 +100,9 @@ type ClientInput struct {
 	// all of them). Only applied with SetLocations.
 	Locations    []string `json:",omitempty"`
 	SetLocations bool     `json:"-"`
+	// Version is ClientVersion of the client as the form showed it; an
+	// update is refused when the client changed since.
+	Version string `json:"-"`
 
 	// Creation only
 	PublicKey    string // device-held key; empty generates a key pair
@@ -378,8 +381,8 @@ func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in Client
 		return err
 	}
 	// The fields the input leaves as they were are written back too, so
-	// the store refuses the update when the client changed since c was
-	// loaded, rather than undo that change.
+	// the store refuses the update when the client changed since the form
+	// showed it, rather than undo that change.
 	prev := *c
 	apply(c, &in)
 	// Re-enabling an expired client requires moving the expiry forward.
@@ -388,10 +391,12 @@ func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in Client
 		*c = prev
 		return &ValidationError{Errs: []string{"the expiry date is in the past; change it to enable the client"}}
 	}
-	if in.SetLocations {
-		err = svc.Store.UpdateClientLocations(ctx, c, &prev, locs)
+	if in.Version == "" {
+		err = store.ErrChanged
+	} else if in.SetLocations {
+		err = svc.Store.UpdateClientLocations(ctx, c, in.Version, locs)
 	} else {
-		err = svc.Store.UpdateClient(ctx, c, &prev)
+		err = svc.Store.UpdateClient(ctx, c, in.Version)
 	}
 	svc.syncMu.Unlock()
 	if err != nil {
@@ -402,18 +407,32 @@ func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in Client
 	return nil
 }
 
-// SetClientsEnabled enables or disables clients and re-syncs once.
+// SetClientsEnabled enables or disables clients and re-syncs once. A
+// client that was deleted, or whose group or owner changed, since it was
+// loaded is left as it is; the result is store.ErrChanged (or
+// store.ErrNotFound) when that happened to any, after the others changed.
 func (svc *Service) SetClientsEnabled(ctx context.Context, clients []*store.Client, enabled bool) error {
 	t := time.Now()
+	var skipped error
 	for _, c := range clients {
 		if enabled && c.Expired(t) {
 			continue // must extend expiry first
 		}
-		if err := svc.Store.SetClientEnabled(ctx, c.ID, enabled); err != nil {
+		err := svc.Store.SetClientEnabled(ctx, c, enabled)
+		switch {
+		case errors.Is(err, store.ErrChanged) || errors.Is(err, store.ErrNotFound):
+			skipped = err
+		case err != nil:
+			_ = svc.Sync(ctx)
 			return err
+		default:
+			c.Enabled = enabled
 		}
 	}
-	return svc.Sync(ctx)
+	if err := svc.Sync(ctx); err != nil {
+		return err
+	}
+	return skipped
 }
 
 // DeleteClients removes clients and re-syncs once.
@@ -450,7 +469,10 @@ func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic s
 		c.PublicKey, c.PrivateKey = kp.Public, sealed
 	}
 	// Only the keys: the rest of c may be older than what is stored.
-	if err := svc.Store.SetClientKeys(ctx, c.ID, c.PublicKey, c.PrivateKey); err != nil {
+	if err := svc.Store.SetClientKeys(ctx, c, c.PublicKey, c.PrivateKey); err != nil {
+		if errors.Is(err, store.ErrChanged) {
+			return err
+		}
 		return saveErr(err)
 	}
 	_ = svc.Store.RevokeOneTimeLinks(ctx, c.ID)
@@ -468,7 +490,10 @@ func (svc *Service) SetPresharedKey(ctx context.Context, c *store.Client, enable
 	} else {
 		c.PresharedKey = ""
 	}
-	if err := svc.Store.SetClientPresharedKey(ctx, c.ID, c.PresharedKey); err != nil {
+	if err := svc.Store.SetClientPresharedKey(ctx, c, c.PresharedKey); err != nil {
+		if errors.Is(err, store.ErrChanged) {
+			return err
+		}
 		return saveErr(err)
 	}
 	_ = svc.Store.RevokeOneTimeLinks(ctx, c.ID)

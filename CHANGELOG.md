@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-19
+
+Security and reliability fixes for client changes, sign-in records, backups, distributed mode and firewall changes. No configuration or database changes.
+
+### Security
+- **Client forms opened before a change**: the client edit form now carries a version of the client as it was shown, including its locations. Saving it is refused with a message when the client was changed in any way since, also by a change made in the same moment, so an older form can never undo a newer restriction. Enabling, disabling and changing keys check in the same step that the client is still in the group and with the owner it was read with.
+- **Sign-ins are recorded whatever the browser does**: a sign-in, a single sign-on and any other change is carried out to the end even when the browser closes its side of the connection early, so a failed sign-in always counts towards the lockout and reaches the audit log.
+- **Sign-in records for existing accounts**: sign-ins refused by the rate limit and single sign-ons refused for an existing account now use that account's own allowance. The entry that says how many failed sign-ins were left out of the audit log names every account, over several entries if needed, and is also written when the server stops.
+- **Worker API connections**: a connection without a known worker key serves one request and is then closed, and is closed after ten seconds if no known key arrived. A new connection over the limit of its address replaces one of that address's, and over the total limit one of the address with the most, chosen at random and among those that sent nothing yet first. A host that shares a worker's address can no longer keep it out. Requests with a known worker key have their own limit, and refusals for too many requests close the connection.
+- **Firewall changes that fail halfway**: when applying the firewall fails, only the rules the old and the new configuration have in common count as in force until it succeeds, so a filtered client is never connected without its rules, also when one address family took the change and the other did not.
+- **Workers**: a new configuration is saved again until it is written, and the time spent without the main server is saved too, so neither a restart nor a clock set back before it brings back removed clients or extends the offline limit.
+- **Backup directories**: a scheduled backup with another hard link counts again, so it is pruned as usual and not written again at every check; a file counts only if it was last written after the time in its name, and one with another link must also begin like a backup. Files left out are named in a warning.
+
+### Fixed
+- Reading the WireGuard peers fails instead of leaving out peers after a very long line.
+- A worker's status report no longer holds up the statistics of other locations while the database is slow.
+- A worker logs that its health endpoint listens only once it does.
+- A first record that keeps failing at start (a read-only database, for example) is logged as an error after two minutes.
+
 ## [0.7.3] - 2026-12-19
 
 Security and reliability fixes for WireGuard configuration changes, distributed mode, client changes, sign-in records and backups. No configuration or database changes.

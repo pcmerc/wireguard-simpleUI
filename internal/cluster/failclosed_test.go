@@ -374,52 +374,85 @@ func TestLimitListener(t *testing.T) {
 		_, err := c.Read(make([]byte, 1))
 		return err != nil && !errors.Is(err, os.ErrDeadlineExceeded)
 	}
+	gone := func(sc *limitConn) bool {
+		ln.mu.Lock()
+		defer ln.mu.Unlock()
+		return sc.state == connClosed
+	}
 	c1, c2 := dial(), dial()
 	s1, s2 := accept(), accept()
-	// A third unverified connection of the address is closed at once.
-	c3 := dial()
-	if !closed(c3) {
-		t.Fatal("a third unverified connection of one address stayed open")
+	// A third unverified connection of the address replaces one of the
+	// other two, chosen at random; Accept never refuses or waits.
+	dial()
+	s3 := accept()
+	if gone(s1) == gone(s2) {
+		t.Fatalf("closed: %t %t, want one of the two", gone(s1), gone(s2))
 	}
-	select {
-	case <-accepted:
-		t.Fatal("a third connection of one address was accepted")
-	default:
+	if n, _ := ln.counts(); n != 2 {
+		t.Fatalf("%d unverified connections, want 2", n)
+	}
+	live, liveConn, dead := s1, c1, c2
+	if gone(s1) {
+		live, liveConn, dead = s2, c2, c1
+	}
+	if !closed(dead) {
+		t.Fatal("the replaced connection stayed open")
 	}
 	// A verified connection no longer counts for its address.
-	s1.verify("loc")
+	live.verify("loc")
 	if n, per := ln.counts(); n != 1 || per["loc"] != 1 {
 		t.Fatalf("counts after verify: %d unverified, %v", n, per)
 	}
-	dial()
-	s4 := accept()
 
-	// In all, the oldest unverified connection makes room for a new one;
-	// Accept never waits.
+	// A connection that stays unverified too long is closed.
 	ln.mu.Lock()
-	ln.perIP = 10
+	ln.ttl = 200 * time.Millisecond
 	ln.mu.Unlock()
-	dial()
+	slow := dial()
 	accept()
-	dial()
-	accept()
-	if !closed(c2) {
-		t.Fatal("the oldest unverified connection was not closed when the limit was reached")
+	if !closed(slow) {
+		t.Fatal("an unverified connection outlived its time")
 	}
-	if closed(c1) {
+	ln.mu.Lock()
+	ln.ttl, ln.perIP = unverifiedTTL, 10
+	ln.mu.Unlock()
+	if n, _ := ln.counts(); n != 1 {
+		t.Fatalf("%d unverified connections after the time, want 1", n)
+	}
+
+	// In all, one of the address with the most makes room for a new one.
+	others := []*limitConn{s3}
+	for range 4 {
+		dial()
+		others = append(others, accept())
+	}
+	closedOnes := 0
+	for _, o := range others {
+		if gone(o) {
+			closedOnes++
+		}
+	}
+	if n, _ := ln.counts(); n != 3 || closedOnes != 2 {
+		t.Fatalf("%d unverified connections (want 3), %d of them closed (want 2)", n, closedOnes)
+	}
+	if gone(live) {
 		t.Fatal("a verified connection was closed for unverified ones")
 	}
-	if n, _ := ln.counts(); n != 3 {
-		t.Fatalf("%d unverified connections, want 3", n)
-	}
-	_ = s2
 
 	// A location keeps its newest connections.
+	var s4, s7 *limitConn
+	for _, o := range others {
+		if !gone(o) {
+			if s4 == nil {
+				s4 = o
+			} else {
+				s7 = o
+			}
+		}
+	}
 	s4.verify("loc")
-	c7 := dial()
-	s7 := accept()
 	s7.verify("loc")
-	if !closed(c1) {
+	if !closed(liveConn) {
 		t.Fatal("the location's oldest connection stayed open")
 	}
 	if _, per := ln.counts(); per["loc"] != 2 {
@@ -428,9 +461,6 @@ func TestLimitListener(t *testing.T) {
 	// Closing releases the slot once, also when closed twice.
 	s7.Close()
 	s7.Close()
-	if !closed(c7) {
-		t.Fatal("closed connection still open")
-	}
 	if _, per := ln.counts(); per["loc"] != 1 {
 		t.Fatalf("location connections after close: %v", per)
 	}

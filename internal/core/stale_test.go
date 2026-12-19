@@ -71,7 +71,7 @@ func (e *staleEnv) restrict(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()
 	fresh := e.load(t)
-	in := InputFromClient(fresh)
+	in := formInput(t, e.svc, fresh)
 	in.GroupID, in.OwnerID = e.narrow.ID, e.other.ID
 	in.FilterEnabled, in.FilterRules = true, []string{"10.0.0.1/32 tcp 443"}
 	if err := e.svc.UpdateClient(ctx, fresh, in); err != nil {
@@ -93,28 +93,46 @@ func (e *staleEnv) checkRestricted(t *testing.T) *store.Client {
 }
 
 // A key or preshared key change of a client loaded before an
-// administrator's change writes the keys only.
+// administrator's change writes the keys only; when the client's group or
+// owner, which decide who may change it, changed meanwhile, it is refused.
 func TestKeyChangesKeepOtherChanges(t *testing.T) {
 	ctx := context.Background()
 	e := staleSetup(t)
 	stale := e.load(t)
-	e.restrict(t)
+	// The administrator turns the filter on and disables the client.
+	fresh := e.load(t)
+	in := formInput(t, e.svc, fresh)
+	in.FilterEnabled, in.FilterRules = true, []string{"10.0.0.1/32 tcp 443"}
+	if err := e.svc.UpdateClient(ctx, fresh, in); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{fresh}, false); err != nil {
+		t.Fatal(err)
+	}
+	kept := func() *store.Client {
+		t.Helper()
+		got := e.load(t)
+		if got.Enabled || !got.FilterEnabled {
+			t.Fatalf("the administrator's change was undone: enabled %t, filter %t", got.Enabled, got.FilterEnabled)
+		}
+		return got
+	}
 	if err := e.svc.SetPresharedKey(ctx, stale, true); err != nil {
 		t.Fatal(err)
 	}
-	if got := e.checkRestricted(t); !got.HasPSK() {
+	if got := kept(); !got.HasPSK() {
 		t.Fatal("the preshared key was not saved")
 	}
 	if err := e.svc.RotateKeys(ctx, stale, ""); err != nil {
 		t.Fatal(err)
 	}
-	if got := e.checkRestricted(t); got.PublicKey != stale.PublicKey || got.PublicKey == e.c.PublicKey || !got.HasPSK() {
+	if got := kept(); got.PublicKey != stale.PublicKey || got.PublicKey == e.c.PublicKey || !got.HasPSK() {
 		t.Fatal("the new keys were not saved")
 	}
 	if err := e.svc.SetPresharedKey(ctx, stale, false); err != nil {
 		t.Fatal(err)
 	}
-	if got := e.checkRestricted(t); got.HasPSK() {
+	if got := kept(); got.HasPSK() {
 		t.Fatal("the preshared key was not removed")
 	}
 	server, err := e.svc.ServerPublicKey(ctx)
@@ -125,6 +143,24 @@ func TestKeyChangesKeepOtherChanges(t *testing.T) {
 	if err := e.svc.RotateKeys(ctx, stale, server); !errors.As(err, &ve) {
 		t.Fatalf("the server's own key as a client key: %v", err)
 	}
+
+	// Moved to another group and owner: the access checked with the
+	// loaded client no longer holds.
+	e.restrict(t)
+	before := e.checkRestricted(t)
+	if err := e.svc.SetPresharedKey(ctx, stale, true); !errors.Is(err, store.ErrChanged) {
+		t.Fatalf("preshared key of a moved client: %v", err)
+	}
+	if err := e.svc.RotateKeys(ctx, stale, ""); !errors.Is(err, store.ErrChanged) {
+		t.Fatalf("keys of a moved client: %v", err)
+	}
+	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{stale}, true); !errors.Is(err, store.ErrChanged) {
+		t.Fatalf("enabling a moved client: %v", err)
+	}
+	if got := e.checkRestricted(t); got.HasPSK() || got.PublicKey != before.PublicKey {
+		t.Fatal("a refused change was saved")
+	}
+	stale = e.load(t)
 	if err := e.svc.Store.DeleteClient(ctx, e.c.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -142,8 +178,9 @@ func TestClientFormRefusedWhenChanged(t *testing.T) {
 	ctx := context.Background()
 	e := staleSetup(t)
 	stale := e.load(t)
+	// The form shows the client before the administrator restricts it.
+	in := formInput(t, e.svc, stale)
 	e.restrict(t)
-	in := InputFromClient(stale)
 	in.Notes = "new laptop"
 	err := e.svc.UpdateClient(ctx, stale, in)
 	var ve *ValidationError
@@ -159,7 +196,7 @@ func TestClientFormRefusedWhenChanged(t *testing.T) {
 
 	// It is saved when nothing changed meanwhile; locations too.
 	fresh := e.load(t)
-	in = InputFromClient(fresh)
+	in = formInput(t, e.svc, fresh)
 	in.Notes, in.SetLocations, in.Locations = "new laptop", true, []string{store.MainLocation}
 	if err := e.svc.UpdateClient(ctx, fresh, in); err != nil {
 		t.Fatal(err)
@@ -178,7 +215,7 @@ func TestClientFormRefusedWhenChanged(t *testing.T) {
 	if err := e.svc.RotateKeys(ctx, rotated, ""); err != nil {
 		t.Fatal(err)
 	}
-	in = InputFromClient(before)
+	in = formInput(t, e.svc, before)
 	in.Notes = "rotated"
 	if err := e.svc.UpdateClient(ctx, before, in); err != nil {
 		t.Fatal(err)
@@ -198,7 +235,7 @@ func TestKeyChangesRaceAdminChange(t *testing.T) {
 	e := staleSetup(t)
 	for range 10 {
 		reset := e.load(t)
-		in := InputFromClient(reset)
+		in := formInput(t, e.svc, reset)
 		in.GroupID, in.OwnerID, in.Enabled, in.FilterEnabled, in.FilterRules = e.wide.ID, e.owner.ID, true, false, nil
 		if err := e.svc.UpdateClient(ctx, reset, in); err != nil {
 			t.Fatal(err)
@@ -292,7 +329,11 @@ func TestSnapshotReadsOneState(t *testing.T) {
 		} else {
 			next.GroupID = ga.ID
 		}
-		if err := svc.Store.UpdateClientLocations(ctx, &next, cur, locs); err != nil {
+		n, err := svc.Store.ClientLocationIDs(ctx, c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Store.UpdateClientLocations(ctx, &next, store.ClientVersion(cur, n), locs); err != nil {
 			t.Fatal(err)
 		}
 		flips++
@@ -302,4 +343,17 @@ func TestSnapshotReadsOneState(t *testing.T) {
 	if n := seen.Load(); n > 0 {
 		t.Fatalf("after %d changes, %d of %d snapshots let X serve the client", flips, n, fetches.Load())
 	}
+}
+
+// formInput is InputFromClient of c with the version that a form showing c
+// (and the client's narrowing as stored now) sends.
+func formInput(t testing.TB, svc *Service, c *store.Client) ClientInput {
+	t.Helper()
+	in := InputFromClient(c)
+	n, err := svc.Store.ClientLocationIDs(context.Background(), c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Version = store.ClientVersion(c, n)
+	return in
 }

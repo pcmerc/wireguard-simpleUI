@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -177,6 +178,19 @@ type result struct {
 	Body string
 }
 
+var versionRe = regexp.MustCompile(`name="version" value="([0-9a-f]+)"`)
+
+// saveClient posts the edit form of client id with the fields v, as a form
+// opened just now sends it: with the version its page shows (none when the
+// page cannot be opened).
+func (b *browser) saveClient(id string, v url.Values) result {
+	b.e.t.Helper()
+	if m := versionRe.FindStringSubmatch(b.get("/clients/" + id + "/edit").Body); m != nil {
+		v.Set("version", m[1])
+	}
+	return b.post("/clients/"+id, v)
+}
+
 func (b *browser) do(req *http.Request) result {
 	b.e.t.Helper()
 	resp, err := b.c.Do(req)
@@ -217,11 +231,16 @@ func (e *env) reload(c *store.Client) *store.Client {
 // save writes the form fields of c over the stored client.
 func (e *env) save(c *store.Client) error {
 	e.t.Helper()
-	prev, err := e.svc.Store.GetClient(context.Background(), c.ID)
+	ctx := context.Background()
+	prev, err := e.svc.Store.GetClient(ctx, c.ID)
 	if err != nil {
 		return err
 	}
-	return e.svc.Store.UpdateClient(context.Background(), c, prev)
+	n, err := e.svc.Store.ClientLocationIDs(ctx, c.ID)
+	if err != nil {
+		return err
+	}
+	return e.svc.Store.UpdateClient(ctx, c, store.ClientVersion(prev, n))
 }
 
 // ---- tests ----
@@ -388,7 +407,7 @@ func TestRBACIsolation(t *testing.T) {
 	// Mutations on out-of-scope clients fail and change nothing.
 	op.post("/clients/"+blue.ID+"/delete", nil)
 	op.post("/clients/"+blue.ID+"/disable", nil)
-	op.post("/clients/"+blue.ID, url.Values{"name": {"pwned"}})
+	op.saveClient(blue.ID, url.Values{"name": {"pwned"}})
 	bob.post("/clients/"+alices.ID+"/delete", nil)
 	bob.post("/clients/"+alices.ID+"/keys", url.Values{"action": {"rotate"}})
 	op.post("/clients/bulk", url.Values{"action": {"delete"}, "ids": {blue.ID, alices.ID}})
@@ -407,7 +426,7 @@ func TestRBACIsolation(t *testing.T) {
 	if r := al.post("/clients/"+alices.ID+"/disable", nil); r.StatusCode != http.StatusForbidden {
 		t.Errorf("user disable: %d", r.StatusCode)
 	}
-	al.post("/clients/"+alices.ID, url.Values{"name": {"alice-phone-2"}, "allowed_ips": {"10.0.0.0/8"}, "filter_enabled": {""},
+	al.saveClient(alices.ID, url.Values{"name": {"alice-phone-2"}, "allowed_ips": {"10.0.0.0/8"}, "filter_enabled": {""},
 		"owner_id": {e.users["bob"].ID}, "group_id": {e.groups["blue"].ID}, "enabled": {""}})
 	c := e.reload(alices)
 	if c.Name != "alice-phone-2" {
@@ -422,7 +441,7 @@ func TestRBACIsolation(t *testing.T) {
 	}
 
 	// Operators can manage clients in their group and may not move them out.
-	if r := op.post("/clients/"+red.ID, url.Values{"name": {"red-laptop"}, "group_id": {e.groups["blue"].ID}, "enabled": {"on"}}); r.StatusCode != http.StatusUnprocessableEntity {
+	if r := op.saveClient(red.ID, url.Values{"name": {"red-laptop"}, "group_id": {e.groups["blue"].ID}, "enabled": {"on"}}); r.StatusCode != http.StatusUnprocessableEntity {
 		t.Errorf("operator moved client to foreign group: %d", r.StatusCode)
 	}
 	if c := e.reload(red); c.GroupID != e.groups["red"].ID {

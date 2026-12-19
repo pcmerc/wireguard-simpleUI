@@ -2,6 +2,7 @@
 {{$f := .Data}}
 <form method="post" action="{{if $f.IsNew}}/clients{{else}}/clients/{{$f.ID}}{{end}}" class="form form-wide">
   {{template "csrf" .}}
+  {{if $f.Version}}<input type="hidden" name="version" value="{{$f.Version}}">{{end}}
   <input type="hidden" name="tz_offset" value="0" data-tz-offset>
   {{if and $f.IsNew (ge $f.Quota 0)}}
   <div class="alert alert-info">{{.T "client.quota_info" $f.Used $f.Quota}}</div>

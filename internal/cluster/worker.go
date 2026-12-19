@@ -88,10 +88,14 @@ type workerState struct {
 	Token    string `json:"token"` // SHA-256 of the join token used
 	// LastContact is when the worker last got its configuration from the
 	// main server (Unix seconds); the offline limit counts from it.
-	LastContact int64          `json:"last_contact"`
-	Snapshot    *core.Snapshot `json:"snapshot,omitempty"`
-	Hash        string         `json:"hash,omitempty"`
-	Revoked     bool           `json:"revoked,omitempty"`
+	LastContact int64 `json:"last_contact"`
+	// OfflineFor is how long the worker had run without its configuration
+	// when it last saved the state (seconds, on the monotonic clock), so a
+	// clock set back before a restart does not extend the offline limit.
+	OfflineFor int64          `json:"offline_for,omitempty"`
+	Snapshot   *core.Snapshot `json:"snapshot,omitempty"`
+	Hash       string         `json:"hash,omitempty"`
+	Revoked    bool           `json:"revoked,omitempty"`
 	// Pending is set when the worker joined again: until the first
 	// configuration of its new location arrives, it serves no clients.
 	Pending bool `json:"pending,omitempty"`
@@ -361,9 +365,11 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 	w.mu.Lock()
 	w.st, w.client = st, client
 	// The offline limit counts on the monotonic clock from the saved last
-	// contact, so a clock set back after a restart does not extend it.
+	// contact, so a clock set back after a restart does not extend it, nor
+	// one set back before, for the time the worker had already run
+	// without its configuration.
 	if st.LastContact > 0 {
-		ago := max(w.clock().Unix()-st.LastContact, 0)
+		ago := max(w.clock().Unix()-st.LastContact, st.OfflineFor, 0)
 		w.contactMono, w.haveContact = w.monotonic()-time.Duration(ago)*time.Second, true
 	}
 	w.reconcile(ctx, applyForce)
@@ -509,8 +515,8 @@ func (w *Worker) contact(ctx context.Context, config bool) {
 	if config {
 		w.st.LastContact = w.clock().Unix()
 		w.contactMono, w.haveContact = w.monotonic(), true
-		if w.st.Revoked {
-			w.st.Revoked = false
+		if w.st.Revoked || w.st.OfflineFor != 0 {
+			w.st.Revoked, w.st.OfflineFor = false, 0
 			w.persist()
 		}
 		// The contact time is saved at most every ten minutes.
@@ -541,6 +547,27 @@ func (w *Worker) revoke(ctx context.Context) {
 		w.persist()
 	}
 	w.reconcile(ctx, applyChanged)
+}
+
+// offlineSaveAfter is how long without its configuration the worker runs
+// before it saves that time, once a minute (offlineSaveEvery): a long poll
+// ends well before.
+const (
+	offlineSaveAfter = 2 * 60
+	offlineSaveEvery = 60
+)
+
+// saveOffline saves how long the worker has run without its configuration
+// (mu held).
+func (w *Worker) saveOffline() {
+	if !w.haveContact {
+		return
+	}
+	off := int64((w.monotonic() - w.contactMono) / time.Second)
+	if off >= offlineSaveAfter && off-w.st.OfflineFor >= offlineSaveEvery {
+		w.st.OfflineFor = off
+		w.persist()
+	}
 }
 
 // persist saves the state, or marks it unsaved so that the watchdog tries
@@ -637,9 +664,9 @@ func (w *Worker) handleConfig(ctx context.Context, resp *http.Response) bool {
 		}
 		w.st.Snapshot, w.st.Hash, w.st.Pending = cr.Snapshot, cr.Hash, false
 		w.st.LastContact, w.st.Revoked = w.clock().Unix(), false
-		if err := w.save(); err != nil {
-			w.Log.Warn("saving the worker state failed", "err", err)
-		}
+		// Saved now, or again by the watchdog: after a restart without the
+		// main server, the worker must not serve the configuration before.
+		w.persist()
 		w.contact(ctx, true)
 		return true
 	case http.StatusNoContent:
@@ -728,6 +755,8 @@ func (w *Worker) watchdog(ctx context.Context) {
 		w.mu.Lock()
 		if w.unsaved {
 			w.persist()
+		} else {
+			w.saveOffline()
 		}
 		how := applyRetry
 		if n%10 == 0 {

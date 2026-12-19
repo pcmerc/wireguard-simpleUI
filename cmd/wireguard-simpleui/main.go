@@ -238,6 +238,7 @@ func run(configPath string) error {
 	if redirectSrv != nil {
 		_ = redirectSrv.Shutdown(shutdownCtx)
 	}
+	srv.Close(shutdownCtx)
 	bgCancel()
 	svc.Shutdown(shutdownCtx)
 	return nil
@@ -292,12 +293,16 @@ func runWorker(ctx context.Context, cfg *config.Config, log *slog.Logger, box *s
 	go func() { errCh <- w.Run(ctx) }()
 	// The worker keeps enforcing its configuration without the health
 	// endpoint: exiting would leave its clients connected.
-	go func() {
-		if err := health.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Error("the health endpoint cannot listen; the worker goes on without it", "addr", health.Addr, "err", err)
-		}
-	}()
-	log.Info("worker health endpoint listening", "addr", health.Addr)
+	if hl, err := net.Listen("tcp", health.Addr); err != nil {
+		log.Error("the health endpoint cannot listen; the worker goes on without it", "addr", health.Addr, "err", err)
+	} else {
+		log.Info("worker health endpoint listening", "addr", health.Addr)
+		go func() {
+			if err := health.Serve(hl); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("the health endpoint stopped; the worker goes on without it", "addr", health.Addr, "err", err)
+			}
+		}()
+	}
 	var runErr error
 	select {
 	case <-ctx.Done():

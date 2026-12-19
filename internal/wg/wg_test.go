@@ -144,7 +144,10 @@ func TestParseDump(t *testing.T) {
 		"peerA\t(none)\t1.2.3.4:5\t10.8.0.2/32\t1700000000\t100\t200\t25\n" +
 		"peerB\t(none)\t(none)\t10.8.0.3/32,fd00::3/128\t0\t0\t0\toff\n" +
 		"peerC\t(none)\t(none)\t(none)\t0\t0\t0\toff\n"
-	ps := ParseDump([]byte(out))
+	ps, err := ParseDump([]byte(out))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(ps) != 3 || fmt.Sprint(ps[0].AllowedIPs) != "[10.8.0.2/32]" || fmt.Sprint(ps[1].AllowedIPs) != "[10.8.0.3/32 fd00::3/128]" || ps[2].AllowedIPs != nil {
 		t.Fatalf("allowed IPs: %+v", ps)
 	}
@@ -233,5 +236,23 @@ func TestDerivePresharedKey(t *testing.T) {
 	}
 	if _, err := DerivePresharedKey("not a key", "loc-a"); err == nil {
 		t.Fatal("an invalid key was accepted")
+	}
+}
+
+// A peer with a very long line is read too, not left out with the peers
+// after it.
+func TestParseDumpLongLine(t *testing.T) {
+	a, _ := GenerateKeyPair()
+	b, _ := GenerateKeyPair()
+	var ips []string
+	for i := range 6000 {
+		ips = append(ips, fmt.Sprintf("10.%d.%d.0/24", i/256, i%256))
+	}
+	dump := "priv\tpub\t51820\toff\n" +
+		a.Public + "\t(none)\t(none)\t" + strings.Join(ips, ",") + "\t0\t0\t0\toff\n" +
+		b.Public + "\t(none)\t(none)\t10.8.0.3/32\t0\t0\t0\toff\n"
+	ps, err := ParseDump([]byte(dump))
+	if err != nil || len(ps) != 2 || len(ps[0].AllowedIPs) != 6000 || ps[1].PublicKey != b.Public {
+		t.Fatalf("%d peers, %v", len(ps), err)
 	}
 }

@@ -81,7 +81,8 @@ const (
 	joinsPerMinute = 10
 	// addressRequestsPerMinute bounds the config and status requests of
 	// an address, before its key is looked up; several workers may share
-	// one address.
+	// one address. The requests with the key of a known worker have the
+	// same limit per key instead.
 	addressRequestsPerMinute = 1200
 	// Connection limits (see limitListener): connections whose key is not
 	// known yet, in all and per address, and connections of a known
@@ -101,6 +102,7 @@ type Server struct {
 	joins     *auth.RateLimiter
 	requests  *auth.RateLimiter
 	addresses *auth.RateLimiter
+	pinned    *auth.RateLimiter // requests per known key
 	busyMu    sync.Mutex
 	busy      map[string]int
 	// pins are the key pins of the workers known at pinsAt. Their
@@ -122,6 +124,7 @@ func NewServer(svc *core.Service, log *slog.Logger) *Server {
 		joins:     auth.NewRateLimiter(joinsPerMinute),
 		requests:  auth.NewRateLimiter(requestsPerMinute),
 		addresses: auth.NewRateLimiter(addressRequestsPerMinute),
+		pinned:    auth.NewRateLimiter(addressRequestsPerMinute),
 		busy:      map[string]int{},
 		conns:     [3]int{maxUnverified, maxUnverifiedPerIP, maxConnsPerLocation},
 	}
@@ -155,7 +158,9 @@ func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		mux.ServeHTTP(w, r)
+		cw := &closeUnverified{ResponseWriter: w, r: r}
+		mux.ServeHTTP(cw, r)
+		cw.check() // nothing was written
 	})
 }
 
@@ -304,7 +309,11 @@ func (s *Server) knownPin(ctx context.Context, pin string) bool {
 	s.pinsMu.Lock()
 	defer s.pinsMu.Unlock()
 	if s.pins == nil || time.Since(s.pinsAt) >= pinsRefresh {
-		ls, err := s.Svc.Store.ListLocations(ctx)
+		// Not bound to the request: a request that ends early must not
+		// make the reading fail for all.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		ls, err := s.Svc.Store.ListLocations(rctx)
+		cancel()
 		if err != nil {
 			s.Log.Warn("reading the workers' keys failed", "err", err)
 		} else {
@@ -343,9 +352,14 @@ func (s *Server) forgetPins() {
 func (s *Server) worker(path string, h func(http.ResponseWriter, *http.Request, *store.Location)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		pin := peerPin(r)
-		if !s.knownPin(r.Context(), pin) && !s.addresses.Allow(ipKey(clientIP(r))) {
+		// Every refusal for too many requests closes the connection, so
+		// a sender has to connect again to send more.
+		tooMany := func() {
 			closeConn(w)
 			writeJSON(w, http.StatusTooManyRequests, errorResponse{"too many requests"})
+		}
+		if known := s.knownPin(r.Context(), pin); known && !s.pinned.Allow(pin) || !known && !s.addresses.Allow(ipKey(clientIP(r))) {
+			tooMany()
 			return
 		}
 		l, err := s.Svc.WorkerByPin(r.Context(), pin)
@@ -362,13 +376,13 @@ func (s *Server) worker(path string, h func(http.ResponseWriter, *http.Request, 
 		}
 		verifyConn(r, l.ID)
 		if !s.requests.Allow(path + " " + l.ID) {
-			writeJSON(w, http.StatusTooManyRequests, errorResponse{"too many requests"})
+			tooMany()
 			return
 		}
 		s.busyMu.Lock()
 		if s.busy[l.ID] >= maxRequests {
 			s.busyMu.Unlock()
-			writeJSON(w, http.StatusTooManyRequests, errorResponse{"too many requests"})
+			tooMany()
 			return
 		}
 		s.busy[l.ID]++

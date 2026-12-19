@@ -524,16 +524,19 @@ const FutureSlack = time.Hour
 // List returns the backups in dir named by FileName, newest first,
 // leaving out those dated more than FutureSlack after now. Only files that
 // this process could have written count: regular files of its user that
-// no one else may read or write (WriteFile makes them so). Files others
-// put in a shared directory neither delay the next backup nor make Prune
-// remove real ones.
+// no one else may read or write (WriteFile makes them so), and that were
+// last written after the time in their name. A file with further hard
+// links counts only if it also begins like a backup, and a file with
+// several names in dir counts once, by the oldest. Files others put in a shared directory, by linking
+// files of this user, neither delay the next backup nor make Prune remove
+// real ones.
 func List(dir string, now time.Time) ([]os.FileInfo, error) {
-	all, err := list(dir)
+	l, err := list(dir)
 	if err != nil {
 		return nil, err
 	}
-	out := all[:0]
-	for _, fi := range all {
+	out := l.files[:0]
+	for _, fi := range l.files {
 		if t, _ := FileTime(fi.Name()); !t.After(now.Add(FutureSlack)) {
 			out = append(out, fi)
 		}
@@ -541,14 +544,15 @@ func List(dir string, now time.Time) ([]os.FileInfo, error) {
 	return out, nil
 }
 
-// Future returns the names of the backups in dir that List leaves out.
+// Future returns the names of the backups in dir that List leaves out
+// because of their date.
 func Future(dir string, now time.Time) ([]string, error) {
-	all, err := list(dir)
+	l, err := list(dir)
 	if err != nil {
 		return nil, err
 	}
 	var out []string
-	for _, fi := range all {
+	for _, fi := range l.files {
 		if t, _ := FileTime(fi.Name()); t.After(now.Add(FutureSlack)) {
 			out = append(out, fi.Name())
 		}
@@ -556,57 +560,132 @@ func Future(dir string, now time.Time) ([]string, error) {
 	return out, nil
 }
 
-func list(dir string) ([]os.FileInfo, error) {
+// Ignored returns the names of files in dir that are named like backups
+// and belong to this process's user, but that List leaves out because they
+// do not look like the backup their name says: they were last written
+// before that time, or have further hard links and do not begin like a
+// backup. Prune never removes them.
+func Ignored(dir string) ([]string, error) {
+	l, err := list(dir)
+	if err != nil {
+		return nil, err
+	}
+	return l.ignored, nil
+}
+
+// listing is what list found in a directory.
+type listing struct {
+	files   []os.FileInfo       // the backups, one name per file, newest first
+	other   map[string][]string // name in files -> its other names in dir
+	ignored []string
+}
+
+type inode struct{ dev, ino uint64 }
+
+func list(dir string) (*listing, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	var out []os.FileInfo
+	l := &listing{other: map[string][]string{}}
+	seen := map[inode]int{} // -> index in l.files
 	for _, e := range entries {
 		if !e.Type().IsRegular() || !fileRe.MatchString(e.Name()) {
 			continue
 		}
-		if _, ok := FileTime(e.Name()); !ok {
+		t, ok := FileTime(e.Name())
+		if !ok {
 			continue
 		}
-		if fi, err := e.Info(); err == nil && own(fi) {
-			out = append(out, fi)
+		fi, err := e.Info()
+		if err != nil || !own(fi) {
+			continue
 		}
+		// A backup is last written after the time in its name; no one else
+		// can set the modification time of this user's files. A link
+		// someone made to an older backup under a newer name would
+		// otherwise count as a backup of that time, and so would a link
+		// to another file of this user that begins differently.
+		st := fi.Sys().(*syscall.Stat_t)
+		if fi.ModTime().Before(t.Add(-time.Minute)) || st.Nlink > 1 && !isBackup(filepath.Join(dir, e.Name()), st) {
+			l.ignored = append(l.ignored, e.Name())
+			continue
+		}
+		key := inode{uint64(st.Dev), uint64(st.Ino)} //nolint:unconvert // the field types differ between platforms
+		if i, ok := seen[key]; ok {
+			// Another name of a file already listed: the oldest counts.
+			prev := l.files[i]
+			if pt, _ := FileTime(prev.Name()); t.Before(pt) || t.Equal(pt) && e.Name() < prev.Name() {
+				l.files[i] = fi
+				l.other[fi.Name()] = append(l.other[prev.Name()], prev.Name())
+				delete(l.other, prev.Name())
+			} else {
+				l.other[prev.Name()] = append(l.other[prev.Name()], e.Name())
+			}
+			continue
+		}
+		seen[key] = len(l.files)
+		l.files = append(l.files, fi)
 	}
 	// Newest first, by the time in the name.
-	slices.SortFunc(out, func(a, b os.FileInfo) int {
+	slices.SortFunc(l.files, func(a, b os.FileInfo) int {
 		ta, _ := FileTime(a.Name())
 		tb, _ := FileTime(b.Name())
 		return cmp.Or(tb.Compare(ta), strings.Compare(b.Name(), a.Name()))
 	})
-	return out, nil
+	return l, nil
+}
+
+// isBackup reports whether the file at path, which must still be the file
+// st describes, begins like a backup.
+func isBackup(path string, st *syscall.Stat_t) bool {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	if fst, ok := fi.Sys().(*syscall.Stat_t); !ok || fst.Dev != st.Dev || fst.Ino != st.Ino {
+		return false
+	}
+	var b [len(magic)]byte
+	_, err = io.ReadFull(f, b[:])
+	return err == nil && string(b[:]) == magic
 }
 
 // own reports whether fi is a regular file of this process's user that no
-// one else may read or write, and the only link to its data: a hard link
-// someone made in a shared directory to a file of this user is not one of
-// its backups, and Prune would remove its link only.
+// one else may read or write.
 func own(fi os.FileInfo) bool {
 	st, ok := fi.Sys().(*syscall.Stat_t)
-	return ok && fi.Mode().IsRegular() && fi.Mode().Perm()&0o077 == 0 && int(st.Uid) == os.Geteuid() && st.Nlink == 1
+	return ok && fi.Mode().IsRegular() && fi.Mode().Perm()&0o077 == 0 && int(st.Uid) == os.Geteuid()
 }
 
 // Prune removes all but the newest keep backups in dir, as List returns
-// them. Only files named like backups are touched, and never one dated
-// after now.
+// them, with all their names in dir. Only files named like backups are
+// touched, and never one dated after now, nor one List ignores.
 func Prune(dir string, keep int, now time.Time) (removed []string, err error) {
-	files, err := List(dir, now)
+	l, err := list(dir)
 	if err != nil {
 		return nil, err
 	}
-	for i, fi := range files {
-		if i < keep {
+	i := 0
+	for _, fi := range l.files {
+		if t, _ := FileTime(fi.Name()); t.After(now.Add(FutureSlack)) {
 			continue
 		}
-		if err := os.Remove(filepath.Join(dir, fi.Name())); err != nil {
-			return removed, err
+		i++
+		if i <= keep {
+			continue
 		}
-		removed = append(removed, fi.Name())
+		for _, name := range append([]string{fi.Name()}, l.other[fi.Name()]...) {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+				return removed, err
+			}
+			removed = append(removed, name)
+		}
 	}
 	return removed, nil
 }

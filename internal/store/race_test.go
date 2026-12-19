@@ -154,12 +154,12 @@ func TestRaceSaveClientWhileDeletingGroup(t *testing.T) {
 		if err := s.CreateClient(ctx, moved); err != nil {
 			t.Fatal(err)
 		}
-		prev := *moved
+		version := ClientVersion(moved, nil)
 		moved.GroupID = g.ID
 		errs := together(
 			func() error { return s.DeleteGroup(ctx, g.ID) },
 			func() error { return s.CreateClient(ctx, created) },
-			func() error { return s.UpdateClient(ctx, moved, &prev) },
+			func() error { return s.UpdateClient(ctx, moved, version) },
 		)
 		if errs[0] != nil {
 			t.Fatal(errs[0])
@@ -256,5 +256,99 @@ func TestRaceImportWhileServiceStarts(t *testing.T) {
 		if err := s.MarkStopped(ctx, id); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// A client's owner saves its form while an administrator disables it with a
+// writer that does not take the assignment lock: the disable is never lost.
+// Either it commits first and the save is refused, or it waits for the save.
+func TestRaceDisableWhileSaving(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	c := &Client{Name: "c", PublicKey: "k", Enabled: true}
+	if err := s.CreateClient(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	refused := 0
+	for i := range raceRounds() * 5 {
+		cur, err := s.GetClient(ctx, c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cur.Enabled {
+			if err := s.SetClientEnabled(ctx, cur, true); err != nil {
+				t.Fatal(err)
+			}
+			cur.Enabled = true
+		}
+		version := ClientVersion(cur, nil)
+		form := *cur
+		form.Notes = fmt.Sprintf("edit %d", i)
+		admin := *cur
+		errs := together(
+			func() error { return s.SetClientEnabled(ctx, &admin, false) },
+			func() error { return s.UpdateClient(ctx, &form, version) },
+		)
+		if errs[0] != nil {
+			t.Fatal(errs[0])
+		}
+		switch {
+		case errors.Is(errs[1], ErrChanged):
+			refused++
+		case errs[1] != nil:
+			t.Fatal(errs[1])
+		}
+		got, err := s.GetClient(ctx, c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Enabled {
+			t.Fatalf("round %d: the administrator's disable was undone by the save", i)
+		}
+	}
+	t.Logf("%d saves refused", refused)
+}
+
+// A save of a form that showed the client before an administrator narrowed
+// it is refused, also when it would remove the narrowing.
+func TestStaleSaveKeepsNarrowing(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	g := &Group{Name: "g"}
+	if err := s.CreateGroup(ctx, g); err != nil {
+		t.Fatal(err)
+	}
+	ls := mkLocations(t, s, "n", 2, g.ID)
+	c := &Client{Name: "c", PublicKey: "k", Enabled: true, GroupID: g.ID}
+	if err := s.CreateClient(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	shown := ClientVersion(c, nil)
+	if err := s.SetClientLocations(ctx, c.ID, []string{ls[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	form := *c
+	form.Notes = "edited"
+	if err := s.UpdateClientLocations(ctx, &form, shown, nil); !errors.Is(err, ErrChanged) {
+		t.Fatalf("stale save that removes the narrowing: %v", err)
+	}
+	if err := s.UpdateClient(ctx, &form, shown); !errors.Is(err, ErrChanged) {
+		t.Fatalf("stale save: %v", err)
+	}
+	if ids, _ := s.ClientLocationIDs(ctx, c.ID); len(ids) != 1 || ids[0] != ls[0].ID {
+		t.Fatalf("narrowing after the refused saves: %v", ids)
+	}
+	if got, _ := s.GetClient(ctx, c.ID); got.Notes != "" {
+		t.Fatal("a refused save was written")
+	}
+	// The version of what is stored now is accepted.
+	if err := s.UpdateClientLocations(ctx, &form, ClientVersion(c, []string{ls[0].ID}), nil); err != nil {
+		t.Fatal(err)
+	}
+	if ids, _ := s.ClientLocationIDs(ctx, c.ID); len(ids) != 0 {
+		t.Fatalf("narrowing after the save: %v", ids)
+	}
+	if err := s.UpdateClient(ctx, &form, ""); err == nil {
+		t.Fatal("a save without a version was accepted")
 	}
 }

@@ -64,10 +64,12 @@ func TestFailureLimit(t *testing.T) {
 	if !ok || sum == nil || sum.dropped != anonymous+accounts || !sum.since.Equal(t0) || sum.accounts["admin"] != failuresPerAccount {
 		t.Fatalf("next window: ok=%v summary=%+v", ok, sum)
 	}
-	msg := sum.String()
-	if !strings.Contains(msg, fmt.Sprintf("%d failed sign-ins", anonymous+accounts)) ||
-		!strings.Contains(msg, "accounts: admin 10, user050 1,") || !strings.Contains(msg, " and 61 more") {
-		t.Fatalf("summary: %s", msg)
+	// 71 accounts: two entries name them all.
+	msgs := sum.Strings()
+	if len(msgs) != 2 || !strings.Contains(msgs[0], fmt.Sprintf("%d failed sign-ins", anonymous+accounts)) ||
+		!strings.Contains(msgs[0], "(part 1 of 2): admin 10, user050 1,") || !strings.Contains(msgs[1], "(part 2 of 2): ") ||
+		!strings.HasSuffix(msgs[1], "user119 1") {
+		t.Fatalf("summary: %q", msgs)
 	}
 	if _, sum := f.allow(t0.Add(failureWindow), "login.failed", "b", ""); sum != nil {
 		t.Fatalf("reported twice: %+v", sum)
@@ -102,6 +104,93 @@ func TestFailureLimitReportsAtWindowEnd(t *testing.T) {
 	case s := <-got:
 		t.Fatalf("reported twice: %+v", s)
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// Known accounts cannot push another out of the summary: it names every
+// account, over several entries of bounded size.
+func TestSummaryNamesEveryAccount(t *testing.T) {
+	var f failureLimit
+	t0 := time.Unix(1_000_000, 0)
+	for d := range 16 {
+		for i := range 11 {
+			f.allow(t0, "login.failed", fmt.Sprintf("198.51.100.%d", i), fmt.Sprintf("staff%02d", d))
+		}
+	}
+	for i := range 9 {
+		f.allow(t0, "login.failed", fmt.Sprintf("203.0.113.%d", i), "alice")
+	}
+	long := strings.Repeat("x", 120)
+	for i := range 200 {
+		f.allow(t0, "login.failed", "a", fmt.Sprintf("%s%03d", long, i))
+	}
+	_, sum := f.allow(t0.Add(failureWindow), "login.failed", "a", "")
+	named := map[string]bool{}
+	for _, msg := range sum.Strings() {
+		_, list, _ := strings.Cut(msg, "): ")
+		if len(list) > summaryBytes {
+			t.Fatalf("entry of %d bytes", len(list))
+		}
+		parts := strings.Split(list, ", ")
+		if len(parts) > summaryAccounts {
+			t.Fatalf("entry names %d accounts", len(parts))
+		}
+		for _, p := range parts {
+			name, _, _ := strings.Cut(p, " ")
+			named[name] = true
+		}
+	}
+	if len(named) != len(sum.accounts) || !named["alice"] {
+		t.Fatalf("%d of %d accounts named, alice: %t", len(named), len(sum.accounts), named["alice"])
+	}
+}
+
+// What the open window left out is written when the server stops, and no
+// timer fires afterwards.
+func TestFailureSummaryWrittenOnClose(t *testing.T) {
+	e := newEnv(t)
+	for i := range failuresPerSource + 2 {
+		e.rawPost("198.51.100.7:1000", "/login", url.Values{"username": {fmt.Sprintf("junk%d", i)}, "password": {"x"}})
+	}
+	if n := e.auditCount("audit.failures_dropped", ""); n != 0 {
+		t.Fatalf("%d summaries before the window ended", n)
+	}
+	e.srv.Close(context.Background())
+	if n := e.auditCount("audit.failures_dropped", ""); n != 1 {
+		t.Fatalf("%d summaries after Close", n)
+	}
+	e.rawPost("198.51.100.7:1000", "/login", url.Values{"username": {"junk"}, "password": {"x"}})
+	e.srv.failures.mu.Lock()
+	timer := e.srv.failures.timer
+	e.srv.failures.mu.Unlock()
+	if timer != nil {
+		t.Fatal("a timer was started after Close")
+	}
+}
+
+// Refused sign-ins against an existing account use the allowance of
+// accounts, so names that do not exist cannot use it up, and the summary
+// names the account.
+func TestRateLimitedAttributedToAccount(t *testing.T) {
+	e := newEnv(t)
+	for i := range 11 {
+		for j := range 3 {
+			e.rawPost(fmt.Sprintf("198.51.100.%d:1000", i+1), "/login", url.Values{"username": {fmt.Sprintf("junk%d-%d", i, j)}, "password": {"x"}})
+		}
+	}
+	for i := range 15 {
+		e.rawPost(fmt.Sprintf("203.0.113.%d:1000", i+1), "/login", url.Values{"username": {"admin"}, "password": {"guess-Passw0rd-1"}})
+	}
+	// The first ones fail, the rest are refused by the rate limit; ten
+	// are recorded, the summary counts the others.
+	if n := e.auditCount("login.failed", "admin") + e.auditCount("login.rate_limited", "admin"); n != failuresPerAccount {
+		t.Fatalf("%d entries against admin, want %d", n, failuresPerAccount)
+	}
+	e.srv.failures.mu.Lock()
+	dropped := e.srv.failures.sum.accounts["admin"]
+	e.srv.failures.mu.Unlock()
+	if dropped != 15-failuresPerAccount {
+		t.Fatalf("summary counts %d against admin", dropped)
 	}
 }
 

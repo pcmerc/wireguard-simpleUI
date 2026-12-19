@@ -110,7 +110,7 @@ func TestSyncFailsClosedWhenFirewallFails(t *testing.T) {
 	}
 
 	// Changing a filter while the firewall fails disconnects that client.
-	in := InputFromClient(filtered)
+	in := formInput(t, svc, filtered)
 	in.FilterRules = []string{"0.0.0.0/0"}
 	if err := svc.UpdateClient(ctx, filtered, in); err != nil {
 		t.Fatal(err)
@@ -190,7 +190,7 @@ func TestSyncFailsClosedWhenDeviceFails(t *testing.T) {
 
 	devFail.Store(true)
 	watch.Store(&filtered.PublicKey)
-	in := InputFromClient(filtered)
+	in := formInput(t, svc, filtered)
 	in.Enabled = false
 	// Both changes are saved; applying them fails, which the status shows.
 	_ = svc.UpdateClient(ctx, filtered, in)
@@ -206,6 +206,7 @@ func TestSyncFailsClosedWhenDeviceFails(t *testing.T) {
 	}
 
 	devFail.Store(false)
+	in = formInput(t, svc, filtered)
 	in.Enabled = true
 	if err := svc.UpdateClient(ctx, filtered, in); err != nil {
 		t.Fatal(err)

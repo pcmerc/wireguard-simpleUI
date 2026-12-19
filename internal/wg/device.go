@@ -171,13 +171,16 @@ func (d *cliDevice) Peers(ctx context.Context) ([]PeerStat, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ParseDump(out), nil
+	return ParseDump(out)
 }
 
-// ParseDump parses `wg show <iface> dump` output.
-func ParseDump(out []byte) []PeerStat {
+// ParseDump parses `wg show <iface> dump` output. It fails rather than
+// leave out peers it cannot read.
+func ParseDump(out []byte) ([]PeerStat, error) {
 	var peers []PeerStat
 	sc := bufio.NewScanner(bytes.NewReader(out))
+	// One line per peer; its allowed IPs have no limit.
+	sc.Buffer(nil, max(len(out)+1, bufio.MaxScanTokenSize))
 	first := true
 	for sc.Scan() {
 		if first { // interface line
@@ -206,7 +209,10 @@ func ParseDump(out []byte) []PeerStat {
 		p.TxBytes, _ = strconv.ParseInt(f[6], 10, 64)
 		peers = append(peers, p)
 	}
-	return peers
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("wg: reading the peers: %w", err)
+	}
+	return peers, nil
 }
 
 func (d *cliDevice) ClearPeers(ctx context.Context) error {

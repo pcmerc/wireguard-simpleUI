@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.7] - 2026-12-19
+
+Security and reliability fixes for distributed mode, one-time links, trusted proxies and the audit log. No database changes. Workers now disconnect their clients when they stop, and a link-local trusted proxy must be given with its interface.
+
+### Changed
+- **Workers disconnect their clients when they stop** and serve them again when they start. Their interface and firewall rules stay in place. A stopped worker cannot enforce the offline limit, or a removal made on the main server meanwhile, so it no longer leaves its clients connected. A worker that is killed keeps serving them until it starts again; the systemd unit and the compose files restart it.
+- **Link-local trusted proxies** are given with their interface, such as `fe80::1%eth0`, and trusted only on that interface. A link-local range, or a link-local address without an interface, no longer trusts any sender, and a warning at start says so.
+
+### Security
+- **Workers**: the time spent without the main server is counted on the host's boot clock, which also runs while the worker is stopped or killed, so no restart within the same boot shortens the offline limit, however short the runs. Across a reboot, the time saved still counts. A starting worker asks for its configuration at once instead of waiting for a change, and serves no clients when it cannot save its state. A worker reads each answer of the main server before it updates its state, and at most 4 KiB of an error answer, so a slow answer no longer holds up saving the offline time.
+- **One-time links**: new keys and a new preshared key revoke the client's one-time links in the same transaction. A revocation that fails is shown as an error instead of being reported and recorded as done, and one that collides with a concurrent change is tried again. When the email with a link cannot be queued, only that link is revoked.
+- **Audit log text**: names, addresses and other text in audit entries and sessions are stored as valid UTF-8 without NUL characters and cut to their column's length, so such entries are also recorded on PostgreSQL and MySQL. Long sign-in names are cut without splitting a character.
+
+### Fixed
+- An audit entry again gets up to 30 seconds of its own after a request that ran up to its deadline. Only the shutdown's deadline ends it sooner.
+- Stopping the server no longer waits past its deadline for the summary of sign-ins left out of the audit log while the database does not answer.
+
 ## [0.7.6] - 2026-12-19
 
 Security and reliability fixes for one-time links, the audit log and distributed mode. No configuration or database changes.

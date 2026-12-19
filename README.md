@@ -8,15 +8,16 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.7.6](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.6)**, with
-security and reliability fixes for one-time links, the audit log and
-[distributed mode](#distributed-mode). 0.7.0 added distributed mode: one
+**Latest release: [v0.7.7](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.7)**, with
+security and reliability fixes for [distributed mode](#distributed-mode),
+one-time links, trusted proxies and the audit log; workers now disconnect
+their clients when they stop. 0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.7.6`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.7.7`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -129,7 +130,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.7.6` in production so upgrades happen only when
+Pin a release tag such as `0.7.7` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -228,7 +229,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.7.6
+VERSION=0.7.7
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -440,7 +441,7 @@ edited on the **Settings** page.
 | `WGSUI_BASE_URL` | – | Public URL of the UI (SSO callbacks, one-time links, secure cookies) |
 | `WGSUI_DATA_DIR` | `/data` | Database, master key, runtime files |
 | `WGSUI_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
-| `WGSUI_TRUSTED_PROXIES` | – | CIDRs allowed to set `X-Forwarded-For` |
+| `WGSUI_TRUSTED_PROXIES` | – | CIDRs allowed to set `X-Forwarded-For`; a link-local proxy with its interface, such as `fe80::1%eth0` |
 | `WGSUI_SECRET_KEY` / `_FILE` | generated | Base64 master key (≥ 32 bytes) for encryption at rest |
 | `WGSUI_TLS_MODE` | `none` | `none`, `file`, `acme` |
 | `WGSUI_TLS_CERT_FILE`, `WGSUI_TLS_KEY_FILE` | – | Certificate files for `file` mode |
@@ -620,10 +621,15 @@ connected to each other.
   have not received their configuration for 24 hours, they disconnect their
   clients until the main server is back. The limit is set on the main
   server's location page (1 to 720 hours). Restarting the worker or setting
-  its system clock back does not extend it, nor both together, even when
-  the worker is killed: it saves how long it has been without its
-  configuration, 30 seconds ahead, when it starts and stops and, after two
-  minutes, every 30 seconds. A last contact dated in the
+  its system clock back does not extend it, nor both together: until the
+  host reboots, the worker counts the time on the host's boot clock, which
+  also runs while the worker is stopped or killed. Across a reboot it uses
+  the time it saved, 30 seconds ahead, when it started and stopped and,
+  after two minutes, every 30 seconds. A worker that stops disconnects its
+  clients and leaves its interface and firewall rules in place; it serves
+  them again when it starts. A worker that is killed keeps serving them
+  until it starts again, so keep it restarted automatically (the systemd
+  unit and the compose files do). A last contact dated in the
   future (after a clock error) counts as none: the worker serves no clients
   until the main server answers. A worker never takes a configuration it cannot
   apply: it keeps the last good one.
@@ -694,7 +700,10 @@ its new token; a worker on a new server has a new key, and its clients need the
 location's configuration again. A worker serves one location: a join with a
 key that another location uses is refused. Deleting a location refuses its
 worker, which then disconnects all its clients and keeps them disconnected,
-also after a restart. A worker that cannot read or save its state when it
+also after a restart. A worker that is stopped at the time has no clients
+connected and learns of it when it starts: it asks the main server for its
+configuration at once, and serves its last one only until the answer, or
+while the main server cannot be reached. A worker that cannot read or save its state when it
 starts (for example because its secret key changed) disconnects its clients
 and stops with an error, as on any error that stops it; its firewall rules
 stay in place. A restored backup keeps the
@@ -901,7 +910,10 @@ unauthenticated health check (it reports only `ok`/`unhealthy`).
   set `WGSUI_BASE_URL=https://…` and `WGSUI_TRUSTED_PROXIES` to the proxy's
   own address (for a proxy on the Docker host, the gateway of the compose
   network, as a `/32`). Anyone in a trusted range can set their client address
-  freely, so don't trust whole networks. Example Caddyfile:
+  freely, so don't trust whole networks. A proxy reached at a link-local
+  address is given with its interface, such as `fe80::1%eth0`: the same
+  address on another interface is another host, so a link-local range is
+  never trusted. Example Caddyfile:
   ```caddy
   vpn.example.com {
       reverse_proxy 127.0.0.1:5000

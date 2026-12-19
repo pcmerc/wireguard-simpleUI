@@ -48,9 +48,34 @@ func (s *Server) cookieName(base string) string {
 	return base
 }
 
+// detachedTimeout bounds the work of a request that no longer ends when its
+// client goes away.
+const detachedTimeout = 5 * time.Minute
+
+// detached reports whether r is carried out whatever its client does
+// meanwhile: changes, and the single sign-on callbacks, which create
+// sessions and accounts.
+func detached(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return strings.HasPrefix(r.URL.Path, "/auth/")
+	}
+	return true
+}
+
 // requestContext resolves the client IP, CSRF token and session.
 func (s *Server) requestContext(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if detached(r) {
+			// net/http cancels a request's context when its client
+			// closes its side of the connection, yet still sends the
+			// response. A change must not stop halfway because of that,
+			// and a failed sign-in must still count towards the lockout
+			// and reach the audit log.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), detachedTimeout)
+			defer cancel()
+			r = r.WithContext(ctx)
+		}
 		rc := &reqCtx{ip: s.clientIP(r)}
 		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 

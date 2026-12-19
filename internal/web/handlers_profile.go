@@ -409,16 +409,21 @@ func (s *Server) consumeOTL(w http.ResponseWriter, r *http.Request) (*store.Clie
 		s.errorPage(w, r, http.StatusNotFound, "otl.no_location")
 		return nil, nil, false
 	}
-	used, err := s.svc.Store.ConsumeOneTimeLink(r.Context(), l.TokenHash, time.Now().Unix())
-	if err != nil || !used {
-		s.errorPage(w, r, http.StatusGone, "otl.invalid")
-		return nil, nil, false
-	}
 	details := "one-time link consumed"
 	if len(configs) > 1 {
 		details += fmt.Sprintf("; locations=%d", len(configs))
 	}
-	s.svc.Audit(r.Context(), nil, getRC(r).ip, "otl.used", c.Name, details)
+	// Used up and recorded in one step: a use that cannot be recorded
+	// fails, and the link keeps working.
+	used, err := s.svc.ConsumeOneTimeLink(r.Context(), l.TokenHash, c, getRC(r).ip, details)
+	if err != nil {
+		s.serverError(w, r, err)
+		return nil, nil, false
+	}
+	if !used {
+		s.errorPage(w, r, http.StatusGone, "otl.invalid")
+		return nil, nil, false
+	}
 	return c, configs, true
 }
 

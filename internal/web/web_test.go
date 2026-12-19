@@ -516,7 +516,7 @@ func TestPasswordChangeRequired(t *testing.T) {
 func TestOneTimeLink(t *testing.T) {
 	e := newEnv(t)
 	c := e.client("otl", "", "")
-	token, _, err := e.svc.CreateOneTimeLink(context.Background(), c, e.users["admin"].ID)
+	token, _, err := e.svc.CreateOneTimeLink(context.Background(), c, e.users["admin"], "")
 	if err != nil {
 		t.Fatal(err)
 	}

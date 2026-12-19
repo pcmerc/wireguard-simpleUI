@@ -84,7 +84,8 @@ private keys, so the web UI is treated as a high-value target.
 - Output is escaped by Go's `html/template`. Redirect targets are restricted
   to local paths, with no backslashes or control characters anywhere (no open
   redirects).
-- `X-Forwarded-For` is honoured only from configured trusted proxies.
+- `X-Forwarded-For` is honoured only from configured trusted proxies. IPv6
+  zones are dropped from client addresses, direct or forwarded.
 
 ### Secrets at rest
 - WireGuard private keys, preshared keys and TOTP secrets are encrypted with
@@ -98,7 +99,10 @@ private keys, so the web UI is treated as a high-value target.
   Backups).
 - One-time link tokens are 256-bit random values stored as SHA-256 hashes.
   They expire, and they are consumed atomically, only on an explicit download
-  or QR request (link previews do not consume them).
+  or QR request (link previews do not consume them). A link is created,
+  emailed and consumed only together with its audit entry: while the entry
+  cannot be written, no link is created or sent, and using one fails and
+  leaves it working.
 - Devices can keep their own private key (*register device key*); the server
   then never sees it.
 
@@ -196,7 +200,10 @@ private keys, so the web UI is treated as a high-value target.
   SHA-256 hash. It works once, expires after 24 hours, needs the
   `locations:manage` permission (administrators only) and a recent sign-in to
   create, is shown once and is never written to the audit log. Joins are
-  limited to 10 a minute per address (an IPv6 /64 counts as one).
+  limited to 10 a minute per address (an IPv6 /64 counts as one), and joins
+  with a token not used yet to 10 a minute per token instead, so that
+  others at a new worker's address cannot keep it from joining (a token is
+  recognised within 30 seconds of its creation).
 - The worker API reads at most 4 KiB for a join and 16 MiB for a status
   report, allows 4 concurrent requests and 60 configuration and 60 status
   requests a minute per worker, and 1200 requests a minute per address
@@ -208,7 +215,8 @@ private keys, so the web UI is treated as a high-value target.
   connection of the address that holds more. So accepting never blocks, an
   address loses more connections the more it holds, and a flood, from many
   addresses or from a worker's own, only lowers the odds of each attempt of
-  the worker, which keeps trying. Once its key is known, each location's worker
+  the worker, which keeps trying (a flood from its own address closes its
+  connection at most twice as often as a random one). Once its key is known, each location's worker
   has 8 connections of its own, and requests with a known key have their
   own limit of 1200 a minute. A refused worker's connection is closed, and
   so is one refused for too many requests; status from a worker that was
@@ -231,10 +239,13 @@ private keys, so the web UI is treated as a high-value target.
   all its clients until it receives its configuration again, also when the
   stored configuration cannot be applied. The limit is counted on a clock
   that does not jump with the system time, a restart does not reset it, the
-  time without contact is saved when the worker starts and stops and every
-  30 seconds so that a clock set back before a restart does not either,
-  however short the runs, and a last contact recorded in the
-  future counts as none. A new configuration and a refusal by the main
+  time without contact is saved when the worker starts and stops (a
+  stopping worker waits up to 5 seconds for that) and, once it exceeds 2
+  minutes, every 30 seconds. The time saved counts 30 seconds ahead, so a
+  clock set back before a restart does not extend the limit either,
+  however short the runs and also when the worker is killed (each restart
+  without contact can bring the limit forward by up to 30 seconds). A last
+  contact recorded in the future counts as none. A new configuration and a refusal by the main
   server are saved, and saved again later if that fails. It applies firewall rules before
   peers and never removes them while the interface is up, as the main server
   does.
@@ -314,9 +325,11 @@ when the minute ends, or the server stops, an entry says how many were left
 out, how many of them the rate limit refused, and names every account, over
 several entries if needed. A sign-in is recorded and counted towards the
 lockout even when the browser closes its side of the connection early.
-Viewing or downloading a client configuration, QR code or backup is
-recorded however the request ends, and refused when the record cannot be
-written.
+Viewing or downloading a client configuration, QR code or backup, also
+through a one-time link, is recorded however the request ends, and refused
+when the record cannot be written. These writes still end with the
+caller's deadline, such as the shutdown's; the summary written when the
+server stops gets at least a second even when that deadline has passed.
 
 ## Hardening checklist
 

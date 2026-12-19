@@ -6,12 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.6] - 2026-12-19
+
+Security and reliability fixes for one-time links, the audit log and distributed mode. No configuration or database changes.
+
+### Security
+- **One-time links are always recorded**: creating, emailing and using a one-time link is recorded in the audit log in the same step as the link change, and refused when it cannot be recorded. A link whose use is refused keeps working.
+- **Client addresses**: IPv6 zones are dropped from client addresses, also from those a trusted proxy forwards, so an address always fits the audit log.
+- **Workers**: the time spent without the main server is saved 30 seconds ahead, and a worker that is stopped waits up to 5 seconds for it to be saved, so short restarts, also after a crash or kill, do not extend the offline limit. Each restart without contact can bring the limit forward by up to 30 seconds.
+- **Joining**: join attempts with a join token not used yet are limited per token instead of per address, so others at a new worker's address cannot keep it from joining.
+
+### Fixed
+- Audit log entries are written within the caller's deadline, so stopping the server is not held up by a database that does not answer. The summary of sign-ins left out of the log still gets a second of its own when that deadline has passed.
+- While the database fails, the worker API keeps the worker keys it read last and tries to read them again every five seconds.
+
 ## [0.7.5] - 2026-12-19
 
 Security and reliability fixes for distributed mode, secret downloads, client changes, sign-in records and backups. No configuration or database changes.
 
 ### Security
-- **Worker API connections**: a burst of connections to the worker API could stop the main server in distributed mode. When the connections without a known worker key are at their limit, the one closed to make room is now chosen at random among all of them, more likely from an address that holds more, so a flood of connections, from many addresses or from a worker's own, no longer keeps a worker out. These connections are no longer answered general `OPTIONS` requests.
+- **Worker API connections**: a burst of connections to the worker API could stop the main server in distributed mode. When the connections without a known worker key are at their limit, the one closed to make room is now chosen at random among all of them, more likely from an address that holds more, so a flood of connections, from many addresses or from a worker's own, makes it much harder to keep a worker out. These connections are no longer answered general `OPTIONS` requests.
 - **Secret downloads are always recorded**: viewing or downloading a client's configuration or QR code, and downloading a backup, is recorded in the audit log even when the browser closes the connection early, and is refused when it cannot be recorded.
 - **Client changes**: deleting a client and creating a one-time link for it check in the same step that the client is still in the group and with the owner it was read with. When a client was moved meanwhile, enabling, disabling and deleting it check the user's access to it again and go ahead if they still have it.
 - **Sign-in records**: sign-ins refused by the rate limit are counted in the entry that says how many sign-ins were left out of the audit log, per account, instead of being written one by one, so they take the same work whether the account exists or not. That entry is no longer lost when the server stops while a request is still open, or while the entry of the last minute is being written.

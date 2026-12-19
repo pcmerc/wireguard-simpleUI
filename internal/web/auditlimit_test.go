@@ -145,6 +145,21 @@ func TestSummaryNamesEveryAccount(t *testing.T) {
 	}
 }
 
+// The summary is written at Close also when the context it is given has no
+// time left, such as when a slow request used up the shutdown's.
+func TestFailureSummaryWrittenWithSpentDeadline(t *testing.T) {
+	e := newEnv(t)
+	for i := range failuresPerSource + 2 {
+		e.rawPost("198.51.100.7:1000", "/login", url.Values{"username": {fmt.Sprintf("junk%d", i)}, "password": {"x"}})
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	e.srv.Close(ctx)
+	if n := e.auditCount("audit.failures_dropped", ""); n != 1 {
+		t.Fatalf("%d summaries after Close with a spent deadline, want 1", n)
+	}
+}
+
 // What the open window left out is written when the server stops, and no
 // timer fires afterwards.
 func TestFailureSummaryWrittenOnClose(t *testing.T) {

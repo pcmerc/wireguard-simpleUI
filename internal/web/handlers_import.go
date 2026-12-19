@@ -202,14 +202,12 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 			row.Notes = append(row.Notes, tr("import.note_link_limit"))
 			continue
 		}
-		exp, err := s.svc.SendClientLink(ctx, c, rc.user, lang)
-		if err != nil {
+		if _, err := s.svc.SendClientLink(ctx, c, rc.user, rc.ip, lang); err != nil {
 			s.log.Warn("import: client link not sent", "client", c.ID, "err", err)
 			row.Notes = append(row.Notes, tr("import.note_link_failed"))
 			continue
 		}
 		row.LinkEmailed = true
-		s.audit(r, "client.link_emailed", c.Name, "to "+c.Email+"; expires "+exp.UTC().Format(time.RFC3339))
 	}
 	s.audit(r, "users.imported", fmt.Sprintf("%d users", f.Created),
 		fmt.Sprintf("rows=%d access=%s clients=%t links=%t", len(rows), f.Access, f.CreateClient, f.ClientLink))

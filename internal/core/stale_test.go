@@ -372,7 +372,7 @@ func TestMovedClientNeedsAccessAgain(t *testing.T) {
 	if err := e.svc.UpdateClient(ctx, fresh, in); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := e.svc.CreateOneTimeLink(ctx, stale, e.owner.ID); !errors.Is(err, store.ErrChanged) {
+	if _, _, err := e.svc.CreateOneTimeLink(ctx, stale, e.owner, ""); !errors.Is(err, store.ErrChanged) {
 		t.Fatalf("a link to a moved client: %v", err)
 	}
 	if err := e.svc.DeleteClients(ctx, []*store.Client{stale}, nil); !errors.Is(err, store.ErrChanged) {
@@ -402,6 +402,18 @@ func TestMovedClientNeedsAccessAgain(t *testing.T) {
 	}
 	if _, err := e.svc.Store.GetClient(ctx, e.c.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("the moved client was not deleted: %v", err)
+	}
+}
+
+// The deadline of the caller's context still bounds the write, such as the
+// shutdown's.
+func TestAuditKeepsDeadline(t *testing.T) {
+	var fail atomic.Bool
+	svc := syncService(t, &fail)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if err := svc.AuditErr(ctx, nil, "192.0.2.1", "auth.summary", "", ""); err == nil {
+		t.Fatal("entry written after its context's deadline")
 	}
 }
 

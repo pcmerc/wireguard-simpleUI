@@ -309,12 +309,16 @@ func (svc *Service) RequestPasswordReset(ctx context.Context, u *store.User, lan
 }
 
 // SendClientLink creates a one-time configuration link for c and emails it
-// to the client's address. The configuration itself is never emailed.
-func (svc *Service) SendClientLink(ctx context.Context, c *store.Client, by *store.User, lang string) (time.Time, error) {
+// to the client's address, recorded as client.link_emailed with the link.
+// The configuration itself is never emailed.
+func (svc *Service) SendClientLink(ctx context.Context, c *store.Client, by *store.User, ip, lang string) (time.Time, error) {
 	if !svc.MailReady(ctx) || c.Email == "" {
 		return time.Time{}, ErrMailUnavailable
 	}
-	token, exp, err := svc.CreateOneTimeLink(ctx, c, by.ID)
+	// Recorded with the link, before the mail is sent.
+	token, exp, err := svc.createOneTimeLink(ctx, c, by, ip, "client.link_emailed", func(exp time.Time) string {
+		return "to " + c.Email + "; expires " + exp.UTC().Format(time.RFC3339)
+	})
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -330,6 +334,7 @@ func (svc *Service) SendClientLink(ctx context.Context, c *store.Client, by *sto
 	if err := svc.enqueue(ctx, m); err != nil {
 		// Do not leave a working link behind that nobody received.
 		_ = svc.Store.RevokeOneTimeLinks(ctx, c.ID)
+		svc.Audit(ctx, by, ip, "client.links_revoked", c.Name, "the email with the link could not be sent")
 		return time.Time{}, err
 	}
 	return exp, nil

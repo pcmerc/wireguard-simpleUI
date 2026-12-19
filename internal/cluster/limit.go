@@ -23,11 +23,12 @@ import (
 // random, the one whose address (IPv6: /64) has more unverified
 // connections names the address, and one of that address's connections
 // picked at random is closed. A flood from a few addresses thus pushes out
-// almost only its own connections, and a flood from many addresses, or
-// from the worker's own address, closes a worker's new connection, still
-// being verified, no more often than one picked at random from all. No
-// property of a connection that its sender controls, such as what it sent,
-// makes it more or less likely to be closed.
+// almost only its own connections. A flood from many addresses closes a
+// worker's new connection, still being verified, about as often as one
+// picked at random from all, and one from the worker's own address at most
+// twice as often, when that address holds the most. No property of a
+// connection that its sender controls, such as what it sent, makes it more
+// or less likely to be closed.
 // A connection on which a request carries the key of a known worker
 // becomes verified: it then counts only for its location, which keeps its
 // newest perLocation connections.

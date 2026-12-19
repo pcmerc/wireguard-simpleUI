@@ -1246,17 +1246,16 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_rate_limited")
 			return
 		}
-		exp, err := s.svc.SendClientLink(r.Context(), c, rc.user, s.i18n.Resolve(rc.user.Language, r))
-		if err != nil {
+		if _, err := s.svc.SendClientLink(r.Context(), c, rc.user, rc.ip, s.i18n.Resolve(rc.user.Language, r)); err != nil {
 			s.log.Warn("one-time link email not sent", "client", c.ID, "err", err)
 			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_link_not_sent")
 			return
 		}
-		s.audit(r, "client.link_emailed", c.Name, "to "+c.Email+"; expires "+exp.UTC().Format(time.RFC3339))
 		redirect(w, r, "/clients/"+c.ID+"?flash=flash.link_emailed")
 		return
 	}
-	token, exp, err := s.svc.CreateOneTimeLink(r.Context(), c, getRC(r).user.ID)
+	rc := getRC(r)
+	token, exp, err := s.svc.CreateOneTimeLink(r.Context(), c, rc.user, rc.ip)
 	switch {
 	case errors.Is(err, store.ErrNotFound): // deleted meanwhile
 		s.notFound(w, r)
@@ -1268,7 +1267,6 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	s.audit(r, "client.link_created", c.Name, "expires "+exp.UTC().Format(time.RFC3339))
 	// The link is built from base_url, never from the request's Host header.
 	// Without base_url the page shows the path and the browser adds its own
 	// origin (app.js), so a forged Host header can't redirect the link.

@@ -193,7 +193,9 @@ func (s *Server) clientIP(r *http.Request) string {
 	if err != nil {
 		return host
 	}
-	addr = addr.Unmap()
+	// A zone names an interface of the host that wrote it and can be of
+	// any length: it is dropped, from forwarded addresses too.
+	addr = addr.Unmap().WithZone("")
 	trusted := s.cfg.TrustedProxyPrefixes()
 	isTrusted := func(a netip.Addr) bool {
 		for _, p := range trusted {
@@ -214,7 +216,7 @@ func (s *Server) clientIP(r *http.Request) string {
 		if err != nil {
 			break
 		}
-		a = a.Unmap()
+		a = a.Unmap().WithZone("")
 		if !isTrusted(a) {
 			return a.String()
 		}

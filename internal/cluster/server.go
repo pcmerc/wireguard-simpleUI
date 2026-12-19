@@ -77,7 +77,10 @@ const (
 	// on its own: it long-polls for config about once a minute and reports
 	// every ten seconds, and more often after changes.
 	requestsPerMinute = 60
-	// joinsPerMinute bounds join attempts per address (IPv6: per /64).
+	// joinsPerMinute bounds join attempts per address (IPv6: per /64), and
+	// those with the secret of a pending join token per token instead, so
+	// that a host sharing a new worker's address cannot keep it from
+	// joining.
 	joinsPerMinute = 10
 	// addressRequestsPerMinute bounds the config and status requests of
 	// an address, before its key is looked up; several workers may share
@@ -98,17 +101,21 @@ type Server struct {
 	LongPoll time.Duration
 
 	joins     *auth.RateLimiter
+	tokens    *auth.RateLimiter // joins per pending join token
 	requests  *auth.RateLimiter
 	addresses *auth.RateLimiter
 	pinned    *auth.RateLimiter // requests per known key
 	busyMu    sync.Mutex
 	busy      map[string]int
-	// pins are the key pins of the workers known at pinsAt. Their
+	// pins are the key pins of the workers known at pinsAt, and pending
+	// the hashes of the join tokens not used yet, with their expiry. Their
 	// requests skip the address limit, which protects only the lookup of
-	// unknown keys: a host that shares a worker's address cannot keep it
-	// out. A TLS client proves it holds the key of its pin.
+	// unknown keys and tokens: a host that shares a worker's address
+	// cannot keep it out. A TLS client proves it holds the key of its pin.
+	// After a failed reading the last good one is kept.
 	pinsMu     sync.Mutex
 	pins       map[string]bool
+	pending    map[string]int64
 	pinsAt     time.Time
 	pinsFailed bool // the last reading failed, at pinsAt
 	// conns are the connection limits of limitListener: unverified in all,
@@ -121,6 +128,7 @@ func NewServer(svc *core.Service, log *slog.Logger) *Server {
 	return &Server{
 		Svc: svc, Log: log, LongPoll: longPoll,
 		joins:     auth.NewRateLimiter(joinsPerMinute),
+		tokens:    auth.NewRateLimiter(joinsPerMinute),
 		requests:  auth.NewRateLimiter(requestsPerMinute),
 		addresses: auth.NewRateLimiter(addressRequestsPerMinute),
 		pinned:    auth.NewRateLimiter(addressRequestsPerMinute),
@@ -261,12 +269,19 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 	// connection yet.
 	closeConn(w)
 	ip := clientIP(r)
-	if !s.joins.Allow(ipKey(ip)) {
-		writeJSON(w, http.StatusTooManyRequests, errorResponse{"too many attempts; try again in a minute"})
-		return
-	}
 	var req joinRequest
 	if !decodeBody(w, r, maxJoinBody, &req) {
+		return
+	}
+	// A pending token is limited on its own, not with its address.
+	var allowed bool
+	if hash := core.JoinSecretHash(req.Secret); s.pendingJoin(r.Context(), hash) {
+		allowed = s.tokens.Allow(hash)
+	} else {
+		allowed = s.joins.Allow(ipKey(ip))
+	}
+	if !allowed {
+		writeJSON(w, http.StatusTooManyRequests, errorResponse{"too many attempts; try again in a minute"})
 		return
 	}
 	pin := peerPin(r)
@@ -313,28 +328,54 @@ func (s *Server) knownPin(ctx context.Context, pin string) bool {
 	}
 	s.pinsMu.Lock()
 	defer s.pinsMu.Unlock()
-	// After a failed reading, the next waits pinsRetry, so that requests
-	// do not queue for the database while it fails.
-	if stale := s.pins == nil || time.Since(s.pinsAt) >= pinsRefresh; stale && (!s.pinsFailed || time.Since(s.pinsAt) >= pinsRetry) {
-		// Not bound to the request: a request that ends early must not
-		// make the reading fail for all.
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		ls, err := s.Svc.Store.ListLocations(rctx)
-		cancel()
-		s.pinsFailed = err != nil
-		if err != nil {
-			s.Log.Warn("reading the workers' keys failed", "err", err)
-		} else {
-			s.pins = make(map[string]bool, len(ls))
-			for _, l := range ls {
-				if l.TLSPin != "" {
-					s.pins[l.TLSPin] = true
-				}
-			}
-		}
-		s.pinsAt = time.Now()
-	}
+	s.readPins(ctx)
 	return s.pins[pin]
+}
+
+// pendingJoin reports whether hash was a join token's not used yet at the
+// last reading, and has not expired. Like knownPin, it only decides which
+// limit a join attempt counts against.
+func (s *Server) pendingJoin(ctx context.Context, hash string) bool {
+	s.pinsMu.Lock()
+	defer s.pinsMu.Unlock()
+	s.readPins(ctx)
+	exp, ok := s.pending[hash]
+	return ok && exp > time.Now().Unix()
+}
+
+// readPins reads the pins and pending join tokens again when the last
+// reading is older than pinsRefresh, or pinsRetry after a failed one, so
+// that requests do not queue for the database while it fails (pinsMu
+// held).
+func (s *Server) readPins(ctx context.Context) {
+	wait := pinsRefresh
+	if s.pinsFailed {
+		wait = pinsRetry
+	}
+	if !s.pinsAt.IsZero() && time.Since(s.pinsAt) < wait {
+		return
+	}
+	// Not bound to the request: a request that ends early must not make
+	// the reading fail for all.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	ls, err := s.Svc.Store.ListLocations(rctx)
+	cancel()
+	s.pinsFailed = err != nil
+	s.pinsAt = time.Now()
+	if err != nil {
+		s.Log.Warn("reading the workers' keys failed", "err", err)
+		return
+	}
+	s.pins = make(map[string]bool, len(ls))
+	s.pending = map[string]int64{}
+	for _, l := range ls {
+		if l.TLSPin != "" {
+			s.pins[l.TLSPin] = true
+		}
+		if l.JoinHash != "" {
+			s.pending[l.JoinHash] = l.JoinExpires
+		}
+	}
 }
 
 // dropPin stops counting pin as known until the pins are read again: its
@@ -346,9 +387,10 @@ func (s *Server) dropPin(pin string) {
 }
 
 // forgetPins makes the next request read the pins again: a worker joined.
+// The last reading counts until one succeeds.
 func (s *Server) forgetPins() {
 	s.pinsMu.Lock()
-	s.pins, s.pinsFailed = nil, false
+	s.pinsAt, s.pinsFailed = time.Time{}, false
 	s.pinsMu.Unlock()
 }
 

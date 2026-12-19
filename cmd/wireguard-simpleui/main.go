@@ -308,16 +308,38 @@ func runWorker(ctx context.Context, cfg *config.Config, log *slog.Logger, box *s
 			}
 		}()
 	}
-	var runErr error
-	select {
-	case <-ctx.Done():
-	case runErr = <-errCh:
-	}
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	runErr := waitRun(ctx, errCh, workerStopTimeout, log)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = health.Shutdown(shutdownCtx)
 	log.Info("shutting down; WireGuard interface and firewall rules are left in place")
 	return runErr
+}
+
+// workerStopTimeout bounds how long a stopping worker waits for Run, which
+// saves the time spent without configuration as it returns. With the
+// health endpoint's 3 s it stays within Docker's default stop timeout of
+// 10 s.
+const workerStopTimeout = 5 * time.Second
+
+// waitRun returns Run's result from errCh. Once ctx is done it still waits
+// for it, at most timeout: the process exits when runWorker returns, which
+// would cut Run's last save short.
+func waitRun(ctx context.Context, errCh <-chan error, timeout time.Duration, log *slog.Logger) error {
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+	}
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case err := <-errCh:
+		return err
+	case <-t.C:
+		log.Error("the worker did not stop in time; the time without configuration since its last save is not saved", "timeout", timeout)
+		return nil
+	}
 }
 
 // healthAddr is where a worker answers health checks: the loopback

@@ -753,6 +753,10 @@ func hashSecret(b []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
+// JoinSecretHash is the hash under which a join token's secret is stored
+// (store.Location.JoinHash).
+func JoinSecretHash(secret []byte) string { return hashSecret(secret) }
+
 // JoinRequest is what a worker sends to join its location.
 type JoinRequest struct {
 	Secret         []byte

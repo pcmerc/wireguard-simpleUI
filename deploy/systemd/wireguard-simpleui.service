@@ -14,7 +14,7 @@
 # The service runs as root because it manages the WireGuard interface and the
 # firewall, but only with the network capabilities it needs and a read-only
 # view of the rest of the system. Stopping the service leaves the interface
-# and the firewall rules in place.
+# and the firewall rules in place; a worker disconnects its clients first.
 
 [Unit]
 Description=wireguard-simpleUI (WireGuard server and web UI)

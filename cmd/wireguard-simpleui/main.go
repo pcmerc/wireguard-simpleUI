@@ -317,14 +317,14 @@ func runWorker(ctx context.Context, cfg *config.Config, log *slog.Logger, box *s
 }
 
 // workerStopTimeout bounds how long a stopping worker waits for Run, which
-// saves the time spent without configuration as it returns. With the
-// health endpoint's 3 s it stays within Docker's default stop timeout of
-// 10 s.
+// disconnects its clients and saves the time spent without configuration
+// as it returns. With the health endpoint's 3 s it stays within Docker's
+// default stop timeout of 10 s.
 const workerStopTimeout = 5 * time.Second
 
 // waitRun returns Run's result from errCh. Once ctx is done it still waits
 // for it, at most timeout: the process exits when runWorker returns, which
-// would cut Run's last save short.
+// would cut Run's disconnect and last save short.
 func waitRun(ctx context.Context, errCh <-chan error, timeout time.Duration, log *slog.Logger) error {
 	select {
 	case err := <-errCh:
@@ -337,7 +337,7 @@ func waitRun(ctx context.Context, errCh <-chan error, timeout time.Duration, log
 	case err := <-errCh:
 		return err
 	case <-t.C:
-		log.Error("the worker did not stop in time; the time without configuration since its last save is not saved", "timeout", timeout)
+		log.Error("the worker did not stop in time; its clients may still be connected until it starts again", "timeout", timeout)
 		return nil
 	}
 }

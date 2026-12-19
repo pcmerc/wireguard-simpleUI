@@ -34,13 +34,39 @@ func sharedDev(t *testing.T, dir string, box *secure.Box, dev wg.Device) func(to
 	}
 }
 
-// runUntilServing runs w until it serves peer, then stops it.
+// keepDev is a device whose peers stay once keep is set, as when the
+// process is killed: it never disconnects them.
+type keepDev struct {
+	wg.Device
+	keep atomic.Bool
+}
+
+func (d *keepDev) ClearPeers(ctx context.Context) error {
+	if d.keep.Load() {
+		return nil
+	}
+	return d.Device.ClearPeers(ctx)
+}
+
+// killedOnStop makes the next stop of w leave its peers on the interface,
+// as a kill or the stop of an earlier version does; call the result just
+// before stopping it.
+func killedOnStop(w *Worker) func() {
+	d := &keepDev{Device: w.Device}
+	w.Device, w.Applier.Device = d, d
+	return func() { d.keep.Store(true) }
+}
+
+// runUntilServing runs w until it serves peer, then stops it, leaving the
+// peer on the interface as a kill would.
 func runUntilServing(t *testing.T, w *Worker, dev wg.Device, peer string) {
 	t.Helper()
+	kill := killedOnStop(w)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- w.Run(ctx) }()
 	eventually(t, "serves the peer", func() bool { return slices.Equal(peersOf(t, dev), []string{peer}) })
+	kill()
 	cancel()
 	<-done
 }

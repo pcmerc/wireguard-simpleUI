@@ -57,7 +57,8 @@ type mainSetup struct {
 	group *store.Group
 }
 
-func newMain(t *testing.T) *mainSetup {
+// newMain starts a main server; opts change its Server before it serves.
+func newMain(t *testing.T, opts ...func(*Server)) *mainSetup {
 	t.Helper()
 	ctx := context.Background()
 	cfg := config.Default()
@@ -84,6 +85,9 @@ func newMain(t *testing.T) *mainSetup {
 	// The test workers poll and report far more often than real ones.
 	srv.requests = auth.NewRateLimiter(1 << 20)
 	srv.addresses = auth.NewRateLimiter(1 << 20)
+	for _, o := range opts {
+		o(srv)
+	}
 	ts := httptest.NewUnstartedServer(srv.Handler())
 	ts.TLS = TLSConfig(id)
 	ts.StartTLS()
@@ -137,9 +141,14 @@ func newWorker(t *testing.T, dir string, box *secure.Box, token string) *Worker 
 	return &Worker{
 		DataDir: dir, Box: box, Device: dev, Applier: &core.Applier{Device: dev, Firewall: firewall.NewManager(noFirewall, quiet)},
 		Implementation: "mock", Version: "0.7.0-test", JoinToken: token, StatsInterval: 50 * time.Millisecond, Log: quiet,
-		retry: 20 * time.Millisecond, tick: 50 * time.Millisecond,
+		retry: 20 * time.Millisecond, tick: 50 * time.Millisecond, boot: noBoot,
 	}
 }
+
+// noBoot is the boot clock of a host without one. The tests that use it,
+// the default, see each start as a start in another boot: only the time
+// saved ahead and the wall clock count the time between runs.
+func noBoot() (string, time.Duration, bool) { return "", 0, false }
 
 // start runs w until the test ends and returns its result channel.
 func start(t *testing.T, w *Worker) <-chan error {

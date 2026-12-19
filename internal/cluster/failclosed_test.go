@@ -171,10 +171,12 @@ func TestWorkerRejoinServesNoneUntilConfig(t *testing.T) {
 		return w
 	}
 	w := mk(f.token(t))
+	kill := killedOnStop(w)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- w.Run(ctx) }()
 	eventually(t, "serves the peer", func() bool { return slices.Equal(peersOf(t, dev), []string{f.peer}) })
+	kill()
 	cancel()
 	<-done
 
@@ -206,10 +208,12 @@ func TestWorkerInvalidSavedSnapshot(t *testing.T) {
 	}
 	tok := f.token(t)
 	w := mk(tok)
+	kill := killedOnStop(w)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- w.Run(ctx) }()
 	eventually(t, "serves the peer", func() bool { return slices.Equal(peersOf(t, dev), []string{f.peer}) })
+	kill()
 	cancel()
 	<-done
 	w.mu.Lock()

@@ -30,7 +30,9 @@ private keys, so the web UI is treated as a high-value target.
 - Disabling 2FA or regenerating recovery codes requires re-authentication.
 - **SSO** uses the authorization code flow with PKCE (S256), `state` and
   `nonce`, verified ID tokens, and requires a verified email. Users must match
-  an allowlist (emails, domains, GitHub organizations or mapped groups).
+  an allowlist (emails, domains, GitHub organizations or mapped groups). A
+  subject longer than 255 bytes or an email address longer than 254 bytes
+  is refused, so every account fits each supported database.
 - An SSO identity is linked to an existing local account only if an
   administrator confirmed that account's email address; addresses users enter
   themselves never link. Email addresses are unique across accounts, and the
@@ -90,7 +92,9 @@ private keys, so the web UI is treated as a high-value target.
   proxy is trusted only when given with one (`fe80::1%eth0`), and a
   link-local range, or a link-local address forwarded without an interface,
   trusts nobody. No other entry may have an interface, and a forwarded
-  address with one is never a trusted proxy.
+  address with one is never a trusted proxy. A warning at start names an
+  entry whose interface the host does not have by that name, which trusts
+  nobody.
 
 ### Secrets at rest
 - WireGuard private keys, preshared keys and TOTP secrets are encrypted with
@@ -250,7 +254,11 @@ private keys, so the web UI is treated as a high-value target.
   it: each save of the state records the host's boot ID and boot clock, so
   a start within the same boot counts all the time since, also while the
   worker was stopped or killed. While it runs, the time also counts on the
-  boot clock, which runs on while the host is suspended. A boot clock
+  boot clock, which runs on while the host is suspended. An answer of the
+  main server counts from when the worker sent its request, so one delayed
+  on the way, also while the host is suspended, does not count as newer,
+  and the answer to a request sent before a refusal does not undo it. A
+  new configuration is saved together with its contact. A boot clock
   behind the last save counts as past the limit until the configuration
   arrives. For a start after a
   reboot, the time without contact is saved when the worker starts and
@@ -263,7 +271,8 @@ private keys, so the web UI is treated as a high-value target.
   answers, whatever its clock says. A starting worker asks for its configuration at once,
   without waiting for a change. A worker that has not joined or has not
   received its configuration yet serves no clients, and removes any that
-  an earlier server left on its interface. A worker that stops removes all
+  an earlier server left on its interface, also those added while it keeps
+  trying to join. A worker that stops removes all
   its clients, keeping its interface and firewall rules, since no process is
   left to enforce the limit or a removal; a worker that is killed cannot,
   and its clients stay connected until it starts again. A new

@@ -118,14 +118,7 @@ func run(configPath string) error {
 	if cfg.Worker() {
 		return runWorker(ctx, cfg, log, box)
 	}
-	for _, p := range cfg.TrustedProxyPrefixes() {
-		if (p.Addr().Is4() && p.Bits() < 24) || (!p.Addr().Is4() && p.Bits() < 64) {
-			log.Warn("broad trusted proxy range: anyone in it can set their client address with X-Forwarded-For; trust only the proxy's own address", "range", p)
-		}
-		if p.Overlaps(linkLocal) {
-			log.Warn("link-local trusted proxy without an interface: a link-local sender is trusted only as an address with its interface, such as fe80::1%eth0", "range", p)
-		}
-	}
+	warnTrustedProxies(log, cfg, hasInterface)
 	log.Info("opening the database", "driver", cfg.Database.Driver)
 	st, err := store.Open(ctx, cfg.Database.Driver, cfg.Database.DSN, cfg.DataDir)
 	if err != nil {
@@ -323,6 +316,34 @@ func runWorker(ctx context.Context, cfg *config.Config, log *slog.Logger, box *s
 // linkLocal is the IPv6 link-local range, whose addresses name a host
 // only together with an interface.
 var linkLocal = netip.MustParsePrefix("fe80::/10")
+
+// warnTrustedProxies logs the trusted proxies that trust more, or less,
+// than they seem to: a broad range, a link-local range without an
+// interface, and an address whose interface this host does not have by
+// that name (hasInterface), which is never trusted: a sender's interface
+// is known by its name, never by its number.
+func warnTrustedProxies(log *slog.Logger, cfg *config.Config, hasInterface func(string) bool) {
+	for _, p := range cfg.TrustedProxyPrefixes() {
+		if (p.Addr().Is4() && p.Bits() < 24) || (!p.Addr().Is4() && p.Bits() < 64) {
+			log.Warn("broad trusted proxy range: anyone in it can set their client address with X-Forwarded-For; trust only the proxy's own address", "range", p)
+		}
+		if p.Overlaps(linkLocal) {
+			log.Warn("link-local trusted proxy without an interface: a link-local sender is trusted only as an address with its interface, such as fe80::1%eth0", "range", p)
+		}
+	}
+	for _, a := range cfg.TrustedProxyZoned() {
+		if !hasInterface(a.Zone()) {
+			log.Warn("trusted proxy on an interface this host does not have: it is never trusted; name the interface as the host does, such as fe80::1%eth0", "proxy", a, "interface", a.Zone())
+		}
+	}
+}
+
+// hasInterface reports whether this host has a network interface named
+// name.
+func hasInterface(name string) bool {
+	_, err := net.InterfaceByName(name)
+	return err == nil
+}
 
 // workerStopTimeout bounds how long a stopping worker waits for Run, which
 // disconnects its clients and saves the time spent without configuration

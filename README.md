@@ -8,18 +8,18 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.7.8](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.8)**, with
+**Latest release: [v0.7.9](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.9)**, with
 security and reliability fixes for [distributed mode](#distributed-mode),
-trusted proxies, restores and the audit log. Workers now count the time
-their host is suspended toward the offline limit, and a trusted proxy given
-with an interface must be an IPv6 link-local address (see
+single sign-on and trusted proxies. Workers count an answer of the main
+server from when they sent their request, and a warning at start names a
+trusted proxy whose interface the host does not have (see
 [Upgrading](#upgrading)). 0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.7.8`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.7.9`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -132,7 +132,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.7.8` in production so upgrades happen only when
+Pin a release tag such as `0.7.9` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -172,6 +172,12 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.7.9.** No configuration or database changes. The server
+now warns at start about an entry of `WGSUI_TRUSTED_PROXIES` whose interface
+this host does not have by that name, such as `fe80::1%eth0,` or
+`fe80::1%2`: such an entry trusts nobody. Write the interface as the host
+names it (`ip link`).
 
 **Upgrading to 0.7.8.** An entry of `WGSUI_TRUSTED_PROXIES` with an
 interface (`%name`) must be a single IPv6 link-local address, such as
@@ -247,7 +253,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.7.8
+VERSION=0.7.9
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -502,7 +508,9 @@ A backup is one encrypted file holding the whole database and the secret key,
 so it restores on a new server, even one that uses another database (SQLite,
 MySQL or PostgreSQL); text that the other database would refuse, such as a
 NUL character SQLite kept in an old audit entry, is restored as valid
-text. Sessions, one-time links, invitation links and join
+text. A value too long for the other database, such as a single sign-on
+address over 254 characters that SQLite kept before 0.7.9, makes the
+restore fail and leaves that database as it was. Sessions, one-time links, invitation links and join
 tokens are left out. The file is encrypted with AES-256-GCM under a key derived from a
 passphrase with Argon2id. It holds every secret of the server (client keys,
 password hashes, 2FA secrets), so choose a long passphrase and keep it as
@@ -645,7 +653,9 @@ connected to each other.
   its system clock back does not extend it, nor both together: until the
   host reboots, the worker counts the time on the host's boot clock, which
   also runs while the worker is stopped or killed and while the host is
-  suspended. Across a reboot it uses
+  suspended. An answer of the main server counts from when the worker sent
+  its request, so one delayed on the way does not count as newer. Across a
+  reboot it uses
   the time it saved, 30 seconds ahead, when it started and stopped and,
   after two minutes, every 30 seconds. Where the host's boot clock cannot be
   read, the worker says so in a warning at start, and every start counts as
@@ -653,7 +663,8 @@ connected to each other.
   clients and leaves its interface and firewall rules in place; it serves
   them again when it starts. A worker that has not received its
   configuration yet serves no clients, and removes any that an earlier
-  server left on its interface. A worker that is killed keeps serving them
+  server left on its interface, also while it keeps trying to join. A worker
+  that is killed keeps serving them
   until it starts again, so keep it restarted automatically (the systemd
   unit and the compose files do). A last contact dated in the
   future, after a clock error or on a host that starts with its clock behind,
@@ -940,7 +951,8 @@ unauthenticated health check (it reports only `ok`/`unhealthy`).
   freely, so don't trust whole networks. A proxy reached at a link-local
   address is given with its interface, such as `fe80::1%eth0`: the same
   address on another interface is another host, so a link-local range is
-  never trusted. Example Caddyfile:
+  never trusted. A warning at start names an entry whose interface the host
+  does not have by that name. Example Caddyfile:
   ```caddy
   vpn.example.com {
       reverse_proxy 127.0.0.1:5000

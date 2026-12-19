@@ -199,9 +199,9 @@ func (s *Store) JoinLocation(ctx context.Context, hash string, at int64, pin, pu
 }
 
 // TouchLocation records that the location's worker was in contact.
-func (s *Store) TouchLocation(ctx context.Context, id string, at int64, implementation, version string) error {
-	_, err := s.exec(ctx, s.db, `UPDATE locations SET last_seen = ?, implementation = ?, app_version = ? WHERE id = ?`,
-		at, implementation, version, id)
+func (s *Store) TouchLocation(ctx context.Context, id, pin string, at int64, implementation, version string) error {
+	_, err := s.exec(ctx, s.db, `UPDATE locations SET last_seen = ?, implementation = ?, app_version = ? WHERE id = ? AND tls_pin = ?`,
+		at, implementation, version, id, pin)
 	return err
 }
 

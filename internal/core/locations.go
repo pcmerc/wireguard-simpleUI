@@ -867,8 +867,14 @@ const maxReportPeers = 1 << 16
 // remoteStale is when a worker's statistics are dropped.
 const remoteStale = 10 * time.Minute
 
-// LocationReport records a worker's report and its clients' statistics.
-func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Report) {
+// ErrWorkerReplaced is returned for a report of a worker that is no
+// longer its location's: it was replaced, or the location was deleted.
+var ErrWorkerReplaced = errors.New("core: the location has another worker")
+
+// LocationReport records a report of the worker of l, whose key pin is
+// l.TLSPin, and its clients' statistics. It returns ErrWorkerReplaced, and
+// records nothing, if that worker is no longer the location's.
+func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Report) error {
 	now := time.Now()
 	if !versionRe.MatchString(r.Version) {
 		r.Version = "unknown"
@@ -908,6 +914,16 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 	}
 	r.Peers = peers
 	svc.statsMu.Lock()
+	// A join changes the key, then resets the status under this lock: the
+	// report counts only if its worker is still the location's now.
+	cur, err := svc.Store.GetLocation(ctx, l.ID)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && (l.TLSPin == "" || cur.TLSPin != l.TLSPin)) {
+		err = ErrWorkerReplaced
+	}
+	if err != nil {
+		svc.statsMu.Unlock()
+		return err
+	}
 	if svc.locStatus == nil {
 		svc.locStatus = map[string]*LocationStatus{}
 		svc.remote = map[string]*wg.Collector{}
@@ -921,12 +937,14 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 	}
 	svc.statsMu.Unlock()
 	c.Ingest(r.Peers, now)
-	// The database records contact at most once a minute.
-	if prev == nil || now.Sub(time.Unix(l.LastSeen, 0)) >= time.Minute || prev.Version != r.Version || l.AppVersion != r.Version {
-		if err := svc.Store.TouchLocation(ctx, l.ID, now.Unix(), r.Implementation, r.Version); err != nil {
+	// The database records contact at most once a minute, and only while
+	// the worker is still the location's.
+	if prev == nil || now.Sub(time.Unix(cur.LastSeen, 0)) >= time.Minute || prev.Version != r.Version || cur.AppVersion != r.Version {
+		if err := svc.Store.TouchLocation(ctx, l.ID, l.TLSPin, now.Unix(), r.Implementation, r.Version); err != nil {
 			svc.Log.Warn("recording worker contact failed", "location", l.ID, "err", err)
 		}
 	}
+	return nil
 }
 
 // LocationStatusOf returns the last report of a worker location.

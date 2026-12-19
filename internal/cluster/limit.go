@@ -16,22 +16,25 @@ import (
 // Every connection starts unverified. Unverified connections are limited
 // per address (IPv6: per /64): one over the limit is closed at once. They
 // are also limited in all: when that limit is reached, the oldest
-// unverified connection is closed to make room for the new one. A
-// connection on which a request carries the key of a known worker becomes
-// verified: it then counts only for its location, which keeps its newest
-// perLocation connections.
+// unverified connection of the address that has the most is closed to make
+// room for the new one. A flood of connections from a few addresses thus
+// pushes out only its own, not a worker's new connection that is still
+// being verified. A connection on which a request carries the key of a
+// known worker becomes verified: it then counts only for its location,
+// which keeps its newest perLocation connections.
 type limitListener struct {
 	net.Listener
 	total, perIP, perLocation int
 
 	mu         sync.Mutex
-	unverified list.List // *limitConn, oldest first
-	ips        map[string]int
+	seq        uint64
+	n          int                   // unverified connections
+	unverified map[string]*list.List // per address, *limitConn oldest first
 	locations  map[string]*list.List
 }
 
 func newLimitListener(ln net.Listener, total, perIP, perLocation int) *limitListener {
-	return &limitListener{Listener: ln, total: total, perIP: perIP, perLocation: perLocation, ips: map[string]int{}, locations: map[string]*list.List{}}
+	return &limitListener{Listener: ln, total: total, perIP: perIP, perLocation: perLocation, unverified: map[string]*list.List{}, locations: map[string]*list.List{}}
 }
 
 type connState int
@@ -47,6 +50,7 @@ type limitConn struct {
 	net.Conn
 	l   *limitListener
 	key string
+	seq uint64 // order of acceptance
 
 	// Guarded by l.mu.
 	state    connState
@@ -70,19 +74,25 @@ func (l *limitListener) Accept() (net.Conn, error) {
 		}
 		key := addrKey(c.RemoteAddr())
 		l.mu.Lock()
-		if l.ips[key] >= l.perIP {
+		if ll := l.unverified[key]; ll != nil && ll.Len() >= l.perIP {
 			l.mu.Unlock()
 			_ = c.Close() // refused: nothing to report
 			continue
 		}
 		var oldest *limitConn
-		if l.unverified.Len() >= l.total {
-			oldest = l.unverified.Front().Value.(*limitConn)
+		if l.n >= l.total {
+			oldest = l.victim()
 			l.forget(oldest)
 		}
-		lc := &limitConn{Conn: c, l: l, key: key}
-		lc.elem = l.unverified.PushBack(lc)
-		l.ips[key]++
+		l.seq++
+		lc := &limitConn{Conn: c, l: l, key: key, seq: l.seq}
+		ll := l.unverified[key]
+		if ll == nil {
+			ll = list.New()
+			l.unverified[key] = ll
+		}
+		lc.elem = ll.PushBack(lc)
+		l.n++
 		l.mu.Unlock()
 		if oldest != nil {
 			_ = oldest.Conn.Close() // evicted: its server goroutine sees the error
@@ -91,14 +101,30 @@ func (l *limitListener) Accept() (net.Conn, error) {
 	}
 }
 
+// victim returns the unverified connection to close for a new one: the
+// oldest of the address that has the most (l.mu held, l.n > 0).
+func (l *limitListener) victim() *limitConn {
+	var best *limitConn
+	bestLen := 0
+	for _, ll := range l.unverified {
+		front := ll.Front().Value.(*limitConn)
+		if ll.Len() > bestLen || (ll.Len() == bestLen && front.seq < best.seq) {
+			best, bestLen = front, ll.Len()
+		}
+	}
+	return best
+}
+
 // forget stops counting c (l.mu held).
 func (l *limitListener) forget(c *limitConn) {
 	switch c.state {
 	case connUnverified:
-		l.unverified.Remove(c.elem)
-		if l.ips[c.key]--; l.ips[c.key] <= 0 {
-			delete(l.ips, c.key)
+		ll := l.unverified[c.key]
+		ll.Remove(c.elem)
+		if ll.Len() == 0 {
+			delete(l.unverified, c.key)
 		}
+		l.n--
 	case connVerified:
 		ll := l.locations[c.location]
 		ll.Remove(c.elem)
@@ -118,7 +144,7 @@ func (l *limitListener) counts() (int, map[string]int) {
 	for id, ll := range l.locations {
 		per[id] = ll.Len()
 	}
-	return l.unverified.Len(), per
+	return l.n, per
 }
 
 func (c *limitConn) Close() error {

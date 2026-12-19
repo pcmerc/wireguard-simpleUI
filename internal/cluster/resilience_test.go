@@ -498,3 +498,80 @@ func TestWorkerSyncFailureDisconnects(t *testing.T) {
 		t.Errorf("after the location was deleted: revoked=%v serving=%v, %d clients connected", revoked, serving, len(got))
 	}
 }
+
+// After a restart without the main server, the offline limit still counts
+// on the monotonic clock from the saved last contact.
+func TestWorkerRestartOfflineLimitMonotonic(t *testing.T) {
+	f := newFakeMain(t)
+	dir, box := t.TempDir(), newBox(t)
+	dev := mockDevice(t, "wgm")
+	mk := sharedDev(t, dir, box, dev)
+	tok := f.token(t)
+	runUntilServing(t, mk(tok), dev, f.peer) // limit: 1h
+
+	// The worker restarts while the main server is down.
+	f.phase.Store(phaseDown)
+	clock := &testClock{now: time.Now()}
+	mono := &monoClock{}
+	w := mk(tok)
+	w.now, w.mono = clock.Now, mono.Now
+	start(t, w)
+	time.Sleep(300 * time.Millisecond)
+	if !slices.Equal(peersOf(t, dev), []string{f.peer}) {
+		t.Fatal("not serving within the limit")
+	}
+	// 50 minutes pass, then NTP steps the clock back a day (it was ahead),
+	// then 2 more hours pass: 2h50m without configuration, limit 1h.
+	clock.Add(50 * time.Minute)
+	mono.Add(50 * time.Minute)
+	clock.Add(-24 * time.Hour)
+	clock.Add(2 * time.Hour)
+	mono.Add(2 * time.Hour)
+	eventually(t, "the restarted worker drops its clients after 2h50m without configuration (limit 1h), the clock set back", func() bool {
+		return len(peersOf(t, dev)) == 0
+	})
+}
+
+// A refusal that could not be saved is saved once the disk recovers, so a
+// removed worker does not serve again after a restart.
+func TestWorkerRevokedSavedLater(t *testing.T) {
+	f := newFakeMain(t)
+	dir, box := t.TempDir(), newBox(t)
+	dev := mockDevice(t, "wgv")
+	mk := sharedDev(t, dir, box, dev)
+	tok := f.token(t)
+	w := mk(tok)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	eventually(t, "serves the peer", func() bool { return slices.Equal(peersOf(t, dev), []string{f.peer}) })
+
+	// The disk is briefly unwritable when the location is deleted.
+	tmp := filepath.Join(dir, StateFile+".tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.phase.Store(phaseRefuse)
+	eventually(t, "the removed worker drops its clients", func() bool { return len(peersOf(t, dev)) == 0 })
+	// Both loops see the refusal while the disk cannot be written.
+	time.Sleep(500 * time.Millisecond)
+	// The disk recovers; the worker keeps being refused for a while.
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second) // ~20 watchdog ticks, several refusals
+	cancel()
+	<-done
+
+	// Restart (reboot, upgrade) while the main server cannot be reached.
+	if st, err := w.load(); err != nil || !st.Revoked {
+		t.Fatalf("not saved as revoked after the disk recovered (%v)", err)
+	}
+	f.phase.Store(phaseDown)
+	w2 := mk(tok)
+	start(t, w2)
+	time.Sleep(500 * time.Millisecond)
+	if got := peersOf(t, dev); len(got) != 0 {
+		t.Errorf("a worker the main server removed serves %d clients again after a restart ", len(got))
+	}
+}

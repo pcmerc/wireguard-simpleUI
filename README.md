@@ -508,7 +508,9 @@ A backup is one encrypted file holding the whole database and the secret key,
 so it restores on a new server, even one that uses another database (SQLite,
 MySQL or PostgreSQL); text that the other database would refuse, such as a
 NUL character SQLite kept in an old audit entry, is restored as valid
-text. Sessions, one-time links, invitation links and join
+text. A value too long for the other database, such as a single sign-on
+address over 254 characters that SQLite kept before 0.7.9, makes the
+restore fail and leaves that database as it was. Sessions, one-time links, invitation links and join
 tokens are left out. The file is encrypted with AES-256-GCM under a key derived from a
 passphrase with Argon2id. It holds every secret of the server (client keys,
 password hashes, 2FA secrets), so choose a long passphrase and keep it as

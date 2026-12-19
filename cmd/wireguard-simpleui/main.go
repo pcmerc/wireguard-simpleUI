@@ -238,6 +238,7 @@ func run(configPath string) error {
 	if redirectSrv != nil {
 		_ = redirectSrv.Shutdown(shutdownCtx)
 	}
+	srv.Close(shutdownCtx)
 	bgCancel()
 	svc.Shutdown(shutdownCtx)
 	return nil

@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"net/url"
 	"testing"
@@ -38,6 +39,10 @@ func TestSSONeverLinksSelfEnteredEmail(t *testing.T) {
 	u, err := e.srv.resolveSSOUser(r, ssoProvider(), ssoIdentity("cto@example.test"), auth.Decision{Allowed: true, Role: rbac.RoleAdmin})
 	if err == nil {
 		t.Fatalf("linked to %s", u.Username)
+	}
+	// The refusal is recorded against the account.
+	if ae, ok := errors.AsType[*ssoAccountError](err); !ok || ae.user.ID != attacker.ID {
+		t.Fatalf("refusal not for the account: %v", err)
 	}
 	got, _ = e.svc.Store.GetUser(ctx, attacker.ID)
 	if got.Role != rbac.RoleUser {

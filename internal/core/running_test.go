@@ -3,8 +3,11 @@ package core
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -66,6 +69,10 @@ func TestFirstRecordRetried(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc.Store = closed
+	var logs strings.Builder
+	svc.Log = slog.New(slog.NewTextHandler(&syncWriter{w: &logs}, nil))
+	defer func(d time.Duration) { firstRecordStuck = d }(firstRecordStuck)
+	firstRecordStuck = 900 * time.Millisecond
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 	t0 := time.Now()
@@ -76,6 +83,22 @@ func TestFirstRecordRetried(t *testing.T) {
 	if waited := time.Since(t0); waited < time.Second {
 		t.Fatalf("gave up after %s", waited)
 	}
+	// Tries that fail for long are logged as errors.
+	out := logs.String()
+	if !strings.Contains(out, "level=WARN") || !strings.Contains(out, "level=ERROR msg=\"the service cannot record") {
+		t.Fatalf("logs:\n%s", out)
+	}
+}
+
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
 }
 
 // A service that starts during a long restore waits for it, even past the

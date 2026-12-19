@@ -59,7 +59,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		username = username[:128]
 	}
 	if !s.loginIP.Allow(ipKey(rc.ip)) || !s.loginUser.Allow(username) {
-		s.auditFailure(r, "login.rate_limited", username, "")
+		if u, err := s.svc.Store.GetUserByUsername(ctx, username); err == nil {
+			s.auditAccountFailure(r, u, "login.rate_limited", "")
+		} else {
+			s.auditFailure(r, "login.rate_limited", username, "")
+		}
 		s.loginPage(w, r, http.StatusTooManyRequests, username, "login.err_rate_limited")
 		return
 	}
@@ -247,11 +251,18 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
-	fail := func(reason string, err error) {
+	// fail records a refused sign-in; account is the existing account it
+	// was for, if known.
+	failFor := func(account *store.User, reason string, err error) {
 		s.log.Warn("SSO login rejected", "provider", p.Cfg.ID, "reason", reason, "err", err)
-		s.auditFailure(r, "login.sso_failed", p.Cfg.ID, reason)
+		if account != nil {
+			s.auditAccountFailure(r, account, "login.sso_failed", "sso: "+p.Cfg.ID+": "+reason)
+		} else {
+			s.auditFailure(r, "login.sso_failed", p.Cfg.ID, reason)
+		}
 		http.Redirect(w, r, "/login?error=login.err_sso", http.StatusSeeOther)
 	}
+	fail := func(reason string, err error) { failFor(nil, reason, err) }
 	c, err := r.Cookie(s.cookieName("wgsui_sso"))
 	// The state cookie is single use.
 	http.SetCookie(w, &http.Cookie{Name: s.cookieName("wgsui_sso"), Value: "", Path: "/", MaxAge: -1,
@@ -286,11 +297,16 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := s.resolveSSOUser(r, p, id, decision)
 	if err != nil {
-		fail(err.Error(), nil)
+		var ae *ssoAccountError
+		if errors.As(err, &ae) {
+			failFor(ae.user, ae.reason, nil)
+		} else {
+			fail(err.Error(), nil)
+		}
 		return
 	}
 	if u.Disabled {
-		fail("account disabled: "+u.Username, nil)
+		failFor(u, "account disabled: "+u.Username, nil)
 		return
 	}
 	_ = s.svc.Store.RecordLoginSuccess(ctx, u.ID)
@@ -312,6 +328,14 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, "login.success", u.Username, "sso: "+p.Cfg.ID)
 	http.Redirect(w, r, safeNext(st.Next), http.StatusSeeOther)
 }
+
+// ssoAccountError refuses a single sign-on for the existing account user.
+type ssoAccountError struct {
+	user   *store.User
+	reason string
+}
+
+func (e *ssoAccountError) Error() string { return e.reason }
 
 // resolveSSOUser finds, links or provisions the account for an identity.
 func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Identity, d auth.Decision) (*store.User, error) {
@@ -336,7 +360,7 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 		}
 		switch {
 		case len(matches) == 1 && !matches[0].EmailVerified:
-			return nil, errors.New("account " + matches[0].Username + " has an unconfirmed email address; an administrator must confirm it before single sign-on can be linked")
+			return nil, &ssoAccountError{matches[0], "account " + matches[0].Username + " has an unconfirmed email address; an administrator must confirm it before single sign-on can be linked"}
 		case len(matches) == 1:
 			u = matches[0]
 		case len(matches) > 1:

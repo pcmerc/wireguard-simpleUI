@@ -54,8 +54,9 @@ may still change.
   from the public pages are recorded within limits, so nobody can fill the
   database through them. A failed sign-in is recorded and counts towards the
   lockout even when the browser closes the connection early. Viewing or
-  downloading a client configuration, QR code or backup is always recorded,
-  and refused when it cannot be.
+  downloading a client configuration, QR code or backup, also through a
+  one-time link, is always recorded, and refused when it cannot be; so is
+  creating or emailing a one-time link.
 - Encrypted backups of the database and the secret key: scheduled, downloaded by administrators or made on the command line, and restored with one command, also onto a new server or another database.
 
 **Email (SMTP)**
@@ -646,7 +647,9 @@ the main server's.
 
 **3. Create a join token** on the location's page. It needs a recent
 sign-in, is shown once, works once and expires after 24 hours: treat it like
-a password.
+a password. Join attempts with a token not used yet are limited per token,
+not per address, so others sharing the worker's address cannot keep it from
+joining.
 
 **4. Start the worker** on the other server with the token. With Docker, copy
 [`docker-compose.worker.yml`](docker-compose.worker.yml) there with a `.env`

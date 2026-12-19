@@ -85,10 +85,8 @@ const (
 	// same limit per key instead.
 	addressRequestsPerMinute = 1200
 	// Connection limits (see limitListener): connections whose key is not
-	// known yet, in all and per address, and connections of a known
-	// worker, per location.
+	// known yet, in all, and connections of a known worker, per location.
 	maxUnverified       = 1024
-	maxUnverifiedPerIP  = 32
 	maxConnsPerLocation = 8
 )
 
@@ -109,12 +107,13 @@ type Server struct {
 	// requests skip the address limit, which protects only the lookup of
 	// unknown keys: a host that shares a worker's address cannot keep it
 	// out. A TLS client proves it holds the key of its pin.
-	pinsMu sync.Mutex
-	pins   map[string]bool
-	pinsAt time.Time
-	// conns are the connection limits of limitListener: unverified in all
-	// and per address, and verified per location.
-	conns [3]int
+	pinsMu     sync.Mutex
+	pins       map[string]bool
+	pinsAt     time.Time
+	pinsFailed bool // the last reading failed, at pinsAt
+	// conns are the connection limits of limitListener: unverified in all,
+	// and verified per location.
+	conns [2]int
 }
 
 // NewServer returns the API of a main server.
@@ -126,7 +125,7 @@ func NewServer(svc *core.Service, log *slog.Logger) *Server {
 		addresses: auth.NewRateLimiter(addressRequestsPerMinute),
 		pinned:    auth.NewRateLimiter(addressRequestsPerMinute),
 		busy:      map[string]int{},
-		conns:     [3]int{maxUnverified, maxUnverifiedPerIP, maxConnsPerLocation},
+		conns:     [2]int{maxUnverified, maxConnsPerLocation},
 	}
 }
 
@@ -181,6 +180,9 @@ func (s *Server) Serve(ctx context.Context, addr string, id *Identity) error {
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    16 << 10,
 		ConnContext:       withConn,
+		// "OPTIONS *" goes to the handler too, which closes an unverified
+		// connection after it.
+		DisableGeneralOptionsHandler: true,
 		// Handshake failures of scanners are noise.
 		ErrorLog: slog.NewLogLogger(s.Log.Handler(), slog.LevelDebug),
 	}
@@ -188,7 +190,7 @@ func (s *Server) Serve(ctx context.Context, addr string, id *Identity) error {
 	if err != nil {
 		return err
 	}
-	ln = newLimitListener(ln, s.conns[0], s.conns[1], s.conns[2])
+	ln = newLimitListener(ln, s.conns[0], s.conns[1])
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ServeTLS(ln, "", "") }()
 	s.Log.Info("listening for workers", "addr", addr)
@@ -295,8 +297,11 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 var errNotPart = errorResponse{"this worker is not part of the setup: it was removed or replaced"}
 
 // pinsRefresh is how long the known workers' pins are kept before they are
-// read again.
-const pinsRefresh = 30 * time.Second
+// read again, and pinsRetry how long after a failed reading.
+const (
+	pinsRefresh = 30 * time.Second
+	pinsRetry   = 5 * time.Second
+)
 
 // knownPin reports whether pin was a known worker's at the last reading
 // of the pins, at most pinsRefresh ago. It only decides whether a request
@@ -308,12 +313,15 @@ func (s *Server) knownPin(ctx context.Context, pin string) bool {
 	}
 	s.pinsMu.Lock()
 	defer s.pinsMu.Unlock()
-	if s.pins == nil || time.Since(s.pinsAt) >= pinsRefresh {
+	// After a failed reading, the next waits pinsRetry, so that requests
+	// do not queue for the database while it fails.
+	if stale := s.pins == nil || time.Since(s.pinsAt) >= pinsRefresh; stale && (!s.pinsFailed || time.Since(s.pinsAt) >= pinsRetry) {
 		// Not bound to the request: a request that ends early must not
 		// make the reading fail for all.
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		ls, err := s.Svc.Store.ListLocations(rctx)
 		cancel()
+		s.pinsFailed = err != nil
 		if err != nil {
 			s.Log.Warn("reading the workers' keys failed", "err", err)
 		} else {
@@ -340,7 +348,7 @@ func (s *Server) dropPin(pin string) {
 // forgetPins makes the next request read the pins again: a worker joined.
 func (s *Server) forgetPins() {
 	s.pinsMu.Lock()
-	s.pins = nil
+	s.pins, s.pinsFailed = nil, false
 	s.pinsMu.Unlock()
 }
 

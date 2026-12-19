@@ -371,6 +371,9 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 	if st.LastContact > 0 {
 		ago := max(w.clock().Unix()-st.LastContact, st.OfflineFor, 0)
 		w.contactMono, w.haveContact = w.monotonic()-time.Duration(ago)*time.Second, true
+		// Saved below, and again when the worker stops, so that runs too
+		// short for saveOffline still count.
+		st.OfflineFor = ago
 	}
 	w.reconcile(ctx, applyForce)
 	err = w.save()
@@ -385,6 +388,12 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 	go func() { defer loops.Done(); w.watchdog(ctx) }()
 	w.configLoop(ctx)
 	loops.Wait()
+	w.mu.Lock()
+	if off := w.offline(); off > w.st.OfflineFor {
+		w.st.OfflineFor = off
+		w.persist()
+	}
+	w.mu.Unlock()
 	return nil
 }
 
@@ -550,12 +559,21 @@ func (w *Worker) revoke(ctx context.Context) {
 }
 
 // offlineSaveAfter is how long without its configuration the worker runs
-// before it saves that time, once a minute (offlineSaveEvery): a long poll
-// ends well before.
+// before it saves that time, then every offlineSaveEvery: a long poll ends
+// well before. It is also saved when the worker starts and stops.
 const (
 	offlineSaveAfter = 2 * 60
-	offlineSaveEvery = 60
+	offlineSaveEvery = 30
 )
+
+// offline returns how many seconds the worker has run without its
+// configuration, by the monotonic clock (mu held).
+func (w *Worker) offline() int64 {
+	if !w.haveContact {
+		return 0
+	}
+	return int64((w.monotonic() - w.contactMono) / time.Second)
+}
 
 // saveOffline saves how long the worker has run without its configuration
 // (mu held).
@@ -563,7 +581,7 @@ func (w *Worker) saveOffline() {
 	if !w.haveContact {
 		return
 	}
-	off := int64((w.monotonic() - w.contactMono) / time.Second)
+	off := w.offline()
 	if off >= offlineSaveAfter && off-w.st.OfflineFor >= offlineSaveEvery {
 		w.st.OfflineFor = off
 		w.persist()

@@ -77,7 +77,9 @@ func (s *Server) handleBackupDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := backup.FileName(time.Now())
-	s.audit(r, "backup.downloaded", name, c.OmittedNote())
+	if !s.auditSecret(w, r, "backup.downloaded", name, c.OmittedNote()) {
+		return
+	}
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream")
 	h.Set("Content-Disposition", `attachment; filename="`+name+`"`)

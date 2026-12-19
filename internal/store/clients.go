@@ -194,16 +194,27 @@ func (s *Store) SetClientEnabled(ctx context.Context, c *Client, enabled bool) e
 // access to c was checked with them.
 func (s *Store) setClientColumns(ctx context.Context, c *Client, set string, args ...any) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		var group, owner string
-		if err := s.queryRow(ctx, tx, `SELECT group_id, owner_id FROM clients WHERE id = ?`+s.forUpdate(), c.ID).Scan(&group, &owner); err != nil {
-			return wrapErr(err)
-		}
-		if group != c.GroupID || owner != c.OwnerID {
-			return ErrChanged
+		if err := s.checkClientScope(ctx, tx, c); err != nil {
+			return err
 		}
 		_, err := s.exec(ctx, tx, `UPDATE clients SET `+set+`, updated_at = ? WHERE id = ?`, append(args, now(), c.ID)...) //nolint:gosec // set is a constant
 		return wrapErr(err)
 	})
+}
+
+// checkClientScope returns ErrNotFound when the client c no longer exists,
+// and ErrChanged when its group or owner, with which the access to c was
+// checked, are no longer those of c. On MySQL and PostgreSQL it locks the
+// client's row until tx ends.
+func (s *Store) checkClientScope(ctx context.Context, tx *sql.Tx, c *Client) error {
+	var group, owner string
+	if err := s.queryRow(ctx, tx, `SELECT group_id, owner_id FROM clients WHERE id = ?`+s.forUpdate(), c.ID).Scan(&group, &owner); err != nil {
+		return wrapErr(err)
+	}
+	if group != c.GroupID || owner != c.OwnerID {
+		return ErrChanged
+	}
+	return nil
 }
 
 // checkGroup returns ErrNoGroup when the group id ("" for none) does not
@@ -283,9 +294,14 @@ func (s *Store) CountClientsOwnedBy(ctx context.Context, userID string) (int64, 
 	return n, err
 }
 
-// DeleteClient removes a client and its one-time links.
-func (s *Store) DeleteClient(ctx context.Context, id string) error {
+// DeleteClient removes the client c and its one-time links, with the errors
+// of SetClientKeys.
+func (s *Store) DeleteClient(ctx context.Context, c *Client) error {
+	id := c.ID
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		if err := s.checkClientScope(ctx, tx, c); err != nil {
+			return err
+		}
 		if _, err := s.exec(ctx, tx, `DELETE FROM one_time_links WHERE client_id = ?`, id); err != nil {
 			return err
 		}

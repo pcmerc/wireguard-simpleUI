@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -334,10 +335,9 @@ func TestLimitListener(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Three unverified connections in all, two per address, two per
-	// location once verified. Every test connection has one address, so
-	// the per-address limit is raised further down.
-	ln := newLimitListener(raw, 3, 2, 2)
+	// Three unverified connections in all, two per location once
+	// verified.
+	ln := newLimitListener(raw, 3, 2)
 	defer ln.Close()
 	accepted := make(chan *limitConn, 10)
 	go func() {
@@ -379,28 +379,35 @@ func TestLimitListener(t *testing.T) {
 		defer ln.mu.Unlock()
 		return sc.state == connClosed
 	}
-	c1, c2 := dial(), dial()
-	s1, s2 := accept(), accept()
-	// A third unverified connection of the address replaces one of the
-	// other two, chosen at random; Accept never refuses or waits.
+	var clients []net.Conn
+	var servers []*limitConn
+	for range 3 {
+		clients = append(clients, dial())
+		servers = append(servers, accept())
+	}
+	// A fourth replaces one of the three; Accept never refuses or waits.
 	dial()
-	s3 := accept()
-	if gone(s1) == gone(s2) {
-		t.Fatalf("closed: %t %t, want one of the two", gone(s1), gone(s2))
+	s4 := accept()
+	var live []*limitConn
+	for i, sc := range servers {
+		if gone(sc) {
+			if !closed(clients[i]) {
+				t.Fatal("the replaced connection stayed open")
+			}
+		} else {
+			live = append(live, sc)
+		}
 	}
-	if n, _ := ln.counts(); n != 2 {
-		t.Fatalf("%d unverified connections, want 2", n)
+	if len(live) != 2 || gone(s4) {
+		t.Fatalf("%d of the first three left, the new one closed: %t", len(live), gone(s4))
 	}
-	live, liveConn, dead := s1, c1, c2
-	if gone(s1) {
-		live, liveConn, dead = s2, c2, c1
+	if n, _ := ln.counts(); n != 3 {
+		t.Fatalf("%d unverified connections, want 3", n)
 	}
-	if !closed(dead) {
-		t.Fatal("the replaced connection stayed open")
-	}
-	// A verified connection no longer counts for its address.
-	live.verify("loc")
-	if n, per := ln.counts(); n != 1 || per["loc"] != 1 {
+	// A verified connection no longer counts as unverified.
+	first := live[0]
+	first.verify("loc")
+	if n, per := ln.counts(); n != 2 || per["loc"] != 1 {
 		t.Fatalf("counts after verify: %d unverified, %v", n, per)
 	}
 
@@ -414,56 +421,193 @@ func TestLimitListener(t *testing.T) {
 		t.Fatal("an unverified connection outlived its time")
 	}
 	ln.mu.Lock()
-	ln.ttl, ln.perIP = unverifiedTTL, 10
+	ln.ttl = unverifiedTTL
 	ln.mu.Unlock()
-	if n, _ := ln.counts(); n != 1 {
-		t.Fatalf("%d unverified connections after the time, want 1", n)
+	if n, _ := ln.counts(); n != 2 {
+		t.Fatalf("%d unverified connections after the time, want 2", n)
 	}
-
-	// In all, one of the address with the most makes room for a new one.
-	others := []*limitConn{s3}
-	for range 4 {
+	// Unverified connections never push out verified ones.
+	for range 5 {
 		dial()
-		others = append(others, accept())
+		accept()
 	}
-	closedOnes := 0
-	for _, o := range others {
-		if gone(o) {
-			closedOnes++
-		}
-	}
-	if n, _ := ln.counts(); n != 3 || closedOnes != 2 {
-		t.Fatalf("%d unverified connections (want 3), %d of them closed (want 2)", n, closedOnes)
-	}
-	if gone(live) {
-		t.Fatal("a verified connection was closed for unverified ones")
+	if n, _ := ln.counts(); n != 3 || gone(first) {
+		t.Fatalf("%d unverified connections (want 3), the verified one closed: %t", n, gone(first))
 	}
 
 	// A location keeps its newest connections.
-	var s4, s7 *limitConn
-	for _, o := range others {
-		if !gone(o) {
-			if s4 == nil {
-				s4 = o
-			} else {
-				s7 = o
-			}
-		}
+	dial()
+	s5 := accept()
+	s5.verify("loc")
+	dial()
+	s6 := accept()
+	s6.verify("loc")
+	if gone(s5) || gone(s6) {
+		t.Fatal("a verified connection was closed for an unverified one")
 	}
-	s4.verify("loc")
-	s7.verify("loc")
-	if !closed(liveConn) {
+	if !gone(first) {
 		t.Fatal("the location's oldest connection stayed open")
 	}
 	if _, per := ln.counts(); per["loc"] != 2 {
 		t.Fatalf("location connections: %v", per)
 	}
 	// Closing releases the slot once, also when closed twice.
-	s7.Close()
-	s7.Close()
+	s6.Close()
+	s6.Close()
 	if _, per := ln.counts(); per["loc"] != 1 {
 		t.Fatalf("location connections after close: %v", per)
 	}
+}
+
+// fakeConn is a connection from addr, for tests of the listener's
+// bookkeeping.
+type fakeConn struct {
+	net.Conn
+	addr net.Addr
+}
+
+func (c fakeConn) RemoteAddr() net.Addr { return c.addr }
+func (c fakeConn) Close() error         { return nil }
+
+// chanListener hands out the connections sent on its channel.
+type chanListener struct {
+	net.Listener
+	c chan net.Conn
+}
+
+func (l chanListener) Accept() (net.Conn, error) { return <-l.c, nil }
+
+func fakeFrom(ip string) net.Conn {
+	return fakeConn{addr: &net.TCPAddr{IP: net.ParseIP(ip), Port: 1}}
+}
+
+// The connection closed for a new one comes almost always from the
+// addresses that hold the most, and never more often than one picked at
+// random from all: no flood, from a few addresses or from many, makes a
+// worker's new connection the likely one.
+func TestLimitListenerVictim(t *testing.T) {
+	victimOf := func(flood map[string]int, worker string) float64 {
+		l := newLimitListener(nil, 1<<20, 8)
+		l.ttl = time.Hour
+		ch := make(chan net.Conn, 1)
+		l.Listener = chanListener{c: ch}
+		for ip, n := range flood {
+			for range n {
+				ch <- fakeFrom(ip)
+				l.Accept()
+			}
+		}
+		ch <- fakeFrom(worker)
+		c, _ := l.Accept()
+		w := c.(*limitConn)
+		hits := 0
+		const rounds = 200_000
+		l.mu.Lock()
+		for range rounds {
+			if l.victim() == w {
+				hits++
+			}
+		}
+		l.mu.Unlock()
+		return float64(hits) / rounds
+	}
+	few := map[string]int{"192.0.2.1": 500, "192.0.2.2": 500}
+	if p := victimOf(few, "198.51.100.7"); p > 0.0001 {
+		t.Errorf("a flood from two addresses closes the worker's connection with p=%.5f", p)
+	}
+	many := map[string]int{}
+	for i := range 1000 {
+		many[fmt.Sprintf("10.%d.%d.1", i/256, i%256)] = 1
+	}
+	if p, uniform := victimOf(many, "198.51.100.7"), 1.0/1001; p > 1.5*uniform {
+		t.Errorf("a flood from many addresses closes the worker's connection with p=%.5f, more than %.5f", p, uniform)
+	}
+	// A host at the worker's own address, holding many connections.
+	same := map[string]int{"198.51.100.7": 1000}
+	if p, uniform := victimOf(same, "198.51.100.7"), 1.0/1001; p > 1.5*uniform {
+		t.Errorf("a host at the worker's address closes its connection with p=%.5f, more than %.5f", p, uniform)
+	}
+	// The same host making its address the busiest by a little, with the
+	// rest of the limit held from other addresses.
+	mixed := map[string]int{"198.51.100.7": 2}
+	for i := range 999 {
+		mixed[fmt.Sprintf("10.%d.%d.1", i/256, i%256)] = 1
+	}
+	if p, uniform := victimOf(mixed, "198.51.100.7"), 1.0/1002; p > 3*uniform {
+		t.Errorf("a host at the worker's address, among a flood, closes its connection with p=%.5f, more than %.5f", p, 3*uniform)
+	}
+}
+
+// The listener's bookkeeping stays consistent whatever happens to its
+// connections, in any order, also concurrently.
+func TestLimitListenerBookkeeping(t *testing.T) {
+	l := newLimitListener(nil, 16, 2)
+	l.ttl = time.Millisecond
+	ch := make(chan net.Conn, 1)
+	l.Listener = chanListener{c: ch}
+	check := func() {
+		t.Helper()
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		n := 0
+		for key, same := range l.byAddr {
+			if len(same) == 0 {
+				t.Fatalf("empty list for %s", key)
+			}
+			for i, c := range same {
+				if c.addrIdx != i || c.key != key || c.state != connUnverified || l.unverified[c.idx] != c {
+					t.Fatalf("connection %d of %s misplaced", i, key)
+				}
+			}
+			n += len(same)
+		}
+		if n != len(l.unverified) || n > l.total {
+			t.Fatalf("%d unverified by address, %d in all (limit %d)", n, len(l.unverified), l.total)
+		}
+		for loc, ll := range l.locations {
+			if ll.Len() == 0 || ll.Len() > l.perLocation {
+				t.Fatalf("%d connections for %s", ll.Len(), loc)
+			}
+		}
+	}
+	var mu sync.Mutex
+	var conns []*limitConn
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := rand.New(rand.NewPCG(uint64(g), 1))
+			for range 5000 {
+				mu.Lock()
+				var c *limitConn
+				if len(conns) > 0 {
+					c = conns[r.IntN(len(conns))]
+				}
+				mu.Unlock()
+				switch op := r.IntN(4); {
+				case op == 0 || c == nil:
+					ch <- fakeFrom(fmt.Sprintf("192.0.2.%d", r.IntN(4)))
+					nc, _ := l.Accept()
+					mu.Lock()
+					conns = append(conns, nc.(*limitConn))
+					if len(conns) > 64 {
+						conns = conns[1:]
+					}
+					mu.Unlock()
+				case op == 1:
+					c.verify(fmt.Sprintf("loc%d", r.IntN(3)))
+				case op == 2:
+					c.Close()
+				default:
+					c.expire()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	time.Sleep(10 * time.Millisecond) // timers fire
+	check()
 }
 
 func freeAddr(t *testing.T) string {
@@ -488,8 +632,8 @@ func TestConnectionFloodKeepsWorkersIn(t *testing.T) {
 	// The real limits, scaled down: over a thousand handshakes at once
 	// take longer than the dial timeout on a small CI runner with the race
 	// detector, and need more open files than it allows.
-	total, perIP := 64, 8
-	m.srv.conns = [3]int{total, perIP, maxConnsPerLocation}
+	total, perAddr := 64, 8
+	m.srv.conns = [2]int{total, maxConnsPerLocation}
 	addr := freeAddr(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -559,9 +703,9 @@ func TestConnectionFloodKeepsWorkersIn(t *testing.T) {
 	var mu sync.Mutex
 	var held []net.Conn
 	var wg sync.WaitGroup
-	addrs := total/perIP + 8
+	addrs := total/perAddr + 8
 	for ip := 2; ip < 2+addrs; ip++ {
-		for range perIP {
+		for range perAddr {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()

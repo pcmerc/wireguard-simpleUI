@@ -407,18 +407,42 @@ func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in Client
 	return nil
 }
 
+// retryMoved applies op to c. When c was moved since it was loaded (its
+// group or owner changed) and may allows the change on the client as it
+// is now, it applies op once more to that; with may nil it never does.
+func (svc *Service) retryMoved(ctx context.Context, c *store.Client, may func(*store.Client) bool, op func(*store.Client) error) error {
+	err := op(c)
+	if !errors.Is(err, store.ErrChanged) || may == nil {
+		return err
+	}
+	cur, gerr := svc.Store.GetClient(ctx, c.ID)
+	if gerr != nil {
+		return gerr // store.ErrNotFound when it was deleted
+	}
+	if !may(cur) {
+		return store.ErrChanged
+	}
+	return op(cur)
+}
+
 // SetClientsEnabled enables or disables clients and re-syncs once. A
-// client that was deleted, or whose group or owner changed, since it was
-// loaded is left as it is; the result is store.ErrChanged (or
+// client that was deleted since it was loaded is left as it is, and so is
+// one whose group or owner changed unless may (nil for none) allows the
+// change on it as it is now; the result is store.ErrChanged (or
 // store.ErrNotFound) when that happened to any, after the others changed.
-func (svc *Service) SetClientsEnabled(ctx context.Context, clients []*store.Client, enabled bool) error {
+func (svc *Service) SetClientsEnabled(ctx context.Context, clients []*store.Client, enabled bool, may func(*store.Client) bool) error {
 	t := time.Now()
 	var skipped error
 	for _, c := range clients {
 		if enabled && c.Expired(t) {
 			continue // must extend expiry first
 		}
-		err := svc.Store.SetClientEnabled(ctx, c, enabled)
+		err := svc.retryMoved(ctx, c, may, func(c *store.Client) error {
+			if enabled && c.Expired(t) {
+				return store.ErrChanged
+			}
+			return svc.Store.SetClientEnabled(ctx, c, enabled)
+		})
 		switch {
 		case errors.Is(err, store.ErrChanged) || errors.Is(err, store.ErrNotFound):
 			skipped = err
@@ -435,14 +459,27 @@ func (svc *Service) SetClientsEnabled(ctx context.Context, clients []*store.Clie
 	return skipped
 }
 
-// DeleteClients removes clients and re-syncs once.
-func (svc *Service) DeleteClients(ctx context.Context, clients []*store.Client) error {
+// DeleteClients removes clients and re-syncs once. A client whose group or
+// owner changed since it was loaded is left as it is unless may (nil for
+// none) allows deleting it as it is now; the result is store.ErrChanged
+// when that happened to any, after the others were deleted. Clients
+// deleted meanwhile are no error.
+func (svc *Service) DeleteClients(ctx context.Context, clients []*store.Client, may func(*store.Client) bool) error {
+	var skipped error
 	for _, c := range clients {
-		if err := svc.Store.DeleteClient(ctx, c.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+		err := svc.retryMoved(ctx, c, may, func(c *store.Client) error { return svc.Store.DeleteClient(ctx, c) })
+		switch {
+		case errors.Is(err, store.ErrChanged):
+			skipped = err
+		case err != nil && !errors.Is(err, store.ErrNotFound):
+			_ = svc.Sync(ctx)
 			return err
 		}
 	}
-	return svc.Sync(ctx)
+	if err := svc.Sync(ctx); err != nil {
+		return err
+	}
+	return skipped
 }
 
 // RotateKeys generates a new managed key pair (or registers a new device
@@ -621,7 +658,7 @@ func (svc *Service) CreateOneTimeLink(ctx context.Context, c *store.Client, crea
 	token := secure.RandomToken(32)
 	exp := time.Now().Add(time.Duration(s.OneTimeLinkHours) * time.Hour)
 	err = svc.Store.CreateOneTimeLink(ctx, &store.OneTimeLink{
-		TokenHash: secure.HashToken(token), ClientID: c.ID, CreatedBy: createdBy, ExpiresAt: exp.Unix(),
-	})
+		TokenHash: secure.HashToken(token), CreatedBy: createdBy, ExpiresAt: exp.Unix(),
+	}, c)
 	return token, exp, err
 }

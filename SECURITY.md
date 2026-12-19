@@ -66,9 +66,11 @@ private keys, so the web UI is treated as a high-value target.
   changes write only the keys, and the client form carries a version of the
   client and its locations as shown, so saving it is refused when the client
   changed in any way since the form was opened. The check and the write are
-  one step, also when changes come at the same moment. Enabling, disabling
-  and key changes check in the same step that the client is still in the
-  group and with the owner it was read with.
+  one step, also when changes come at the same moment. Enabling, disabling,
+  deleting, key changes and one-time links check in the same step that the
+  client is still in the group and with the owner it was read with; when it
+  moved, enabling, disabling and deleting check the user's access to it
+  again.
 - The last active administrator cannot be removed, disabled or demoted.
 
 ### Request protection
@@ -124,7 +126,8 @@ private keys, so the web UI is treated as a high-value target.
 - Downloads need the `backup:download` permission (administrators only), the
   passphrase typed twice and the administrator's password or authentication
   code (a recent sign-in for SSO-only accounts). They are limited to 5 an
-  hour per administrator, sent with `Cache-Control: no-store`, and audited.
+  hour per administrator, sent with `Cache-Control: no-store`, and audited;
+  a download that cannot be audited is refused.
 - Restores happen only on the command line, which needs access to the server
   and its data. A restore refuses while the service holds its data directory
   lock, and while the database holds the record of any server that runs,
@@ -150,7 +153,8 @@ private keys, so the web UI is treated as a high-value target.
   backups, owned by the service's user, accessible to nobody else and last
   written after the time in their name count as backups; a file with
   another hard link must also begin like a backup, and a file with several
-  names counts once. So files others put in a shared directory, or links
+  names counts once, by its newest name, and is pruned under all of them.
+  So files others put in a shared directory, or links
   they make to the service's files, neither delay backups nor make pruning
   remove real ones, and a link made elsewhere does not hide a backup; files
   dated in the future are ignored. They
@@ -197,14 +201,14 @@ private keys, so the web UI is treated as a high-value target.
   report, allows 4 concurrent requests and 60 configuration and 60 status
   requests a minute per worker, and 1200 requests a minute per address
   from anyone but a known worker, and it speaks HTTP/1.1 only. Connections
-  whose worker is not known yet are limited to 1024 in all and 32 per
-  address; each serves one request at most and is closed after ten seconds
-  unless a known worker's key arrives. A new connection over the limit of
-  its address replaces one of that address's, and one over the total limit
-  one of the address with the most, chosen at random and among those that
-  sent nothing yet first, so accepting never blocks, a flood from some
-  addresses does not keep others out, and a host that shares a worker's
-  address cannot hold it out. Once its key is known, each location's worker
+  whose worker is not known yet are limited to 1024; each serves one request
+  at most (general `OPTIONS` requests are not answered) and is closed after
+  ten seconds unless a known worker's key arrives. A new connection over the
+  limit replaces one of them chosen at random: of two drawn at random, a
+  connection of the address that holds more. So accepting never blocks, an
+  address loses more connections the more it holds, and a flood, from many
+  addresses or from a worker's own, only lowers the odds of each attempt of
+  the worker, which keeps trying. Once its key is known, each location's worker
   has 8 connections of its own, and requests with a known key have their
   own limit of 1200 a minute. A refused worker's connection is closed, and
   so is one refused for too many requests; status from a worker that was
@@ -227,8 +231,9 @@ private keys, so the web UI is treated as a high-value target.
   all its clients until it receives its configuration again, also when the
   stored configuration cannot be applied. The limit is counted on a clock
   that does not jump with the system time, a restart does not reset it, the
-  time without contact is saved about once a minute so that a clock set back
-  before a restart does not either, and a last contact recorded in the
+  time without contact is saved when the worker starts and stops and every
+  30 seconds so that a clock set back before a restart does not either,
+  however short the runs, and a last contact recorded in the
   future counts as none. A new configuration and a refusal by the main
   server are saved, and saved again later if that fails. It applies firewall rules before
   peers and never removes them while the interface is up, as the main server
@@ -302,12 +307,16 @@ limits, and nobody can fill the database through the public pages: those
 that name no existing account at most 3 times a minute per address and
 action and 30 times a minute in all, and those against an existing account
 at most 10 times a minute per account and 60 in all, so the others cannot
-crowd them out; sign-ins refused by the rate limit and single sign-ons
-refused for an existing account count against that account. The rest are
-logged, and when the minute ends, or the server stops, an entry says how
-many were left out and names every account, over several entries if
-needed. A sign-in is recorded and counted towards the lockout even when the
-browser closes its side of the connection early.
+crowd them out; single sign-ons refused for an existing account count
+against that account. Sign-ins refused by the rate limit are not written,
+whether the account exists or not, but counted. The rest are logged, and
+when the minute ends, or the server stops, an entry says how many were left
+out, how many of them the rate limit refused, and names every account, over
+several entries if needed. A sign-in is recorded and counted towards the
+lockout even when the browser closes its side of the connection early.
+Viewing or downloading a client configuration, QR code or backup is
+recorded however the request ends, and refused when the record cannot be
+written.
 
 ## Hardening checklist
 

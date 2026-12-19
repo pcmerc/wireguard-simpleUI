@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.5] - 2026-12-19
+
+Security and reliability fixes for distributed mode, secret downloads, client changes, sign-in records and backups. No configuration or database changes.
+
+### Security
+- **Worker API connections**: a burst of connections to the worker API could stop the main server in distributed mode. When the connections without a known worker key are at their limit, the one closed to make room is now chosen at random among all of them, more likely from an address that holds more, so a flood of connections, from many addresses or from a worker's own, no longer keeps a worker out. These connections are no longer answered general `OPTIONS` requests.
+- **Secret downloads are always recorded**: viewing or downloading a client's configuration or QR code, and downloading a backup, is recorded in the audit log even when the browser closes the connection early, and is refused when it cannot be recorded.
+- **Client changes**: deleting a client and creating a one-time link for it check in the same step that the client is still in the group and with the owner it was read with. When a client was moved meanwhile, enabling, disabling and deleting it check the user's access to it again and go ahead if they still have it.
+- **Sign-in records**: sign-ins refused by the rate limit are counted in the entry that says how many sign-ins were left out of the audit log, per account, instead of being written one by one, so they take the same work whether the account exists or not. That entry is no longer lost when the server stops while a request is still open, or while the entry of the last minute is being written.
+- **Workers**: the time spent without the main server is also saved when the worker starts and stops, and every 30 seconds, so short restarts do not extend the offline limit either.
+- **Backup directories**: a scheduled backup with several names counts by its newest name, and is pruned under all its names, also those that do not count as backups.
+
+### Fixed
+- While the database fails, the worker API reads the known worker keys again at most every five seconds instead of at every request.
+- At shutdown, the record of the running server is removed and the last audit entries are written even when stopping the web server took its whole time.
+
 ## [0.7.4] - 2026-12-19
 
 Security and reliability fixes for client changes, sign-in records, backups, distributed mode and firewall changes. No configuration or database changes.

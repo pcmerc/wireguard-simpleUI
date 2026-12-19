@@ -598,9 +598,12 @@ func writeAt(t *testing.T, dir string, at time.Time) string {
 }
 
 // A backup with a further hard link, made elsewhere, still counts and is
-// pruned. A link to another file of this user, or to an older backup under
-// a newer name, does not count and is never removed; a backup with several
-// names counts once, by the oldest, and all its names are pruned.
+// pruned. A link to another file of this user does not count and is never
+// removed, and a link to an older backup under a newer name does not count
+// but goes when that backup is pruned. A backup with several names counts
+// once, by the newest that is not after it was written, so a link under
+// an older date does not have it pruned early, and all its names are
+// pruned with it.
 func TestListLinkedFiles(t *testing.T) {
 	dir, elsewhere := t.TempDir(), t.TempDir()
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
@@ -616,6 +619,8 @@ func TestListLinkedFiles(t *testing.T) {
 	twice := writeAt(t, dir, now.Add(-24*time.Hour))
 	second := FileName(now.Add(-24*time.Hour + time.Minute))
 	link(filepath.Join(dir, twice), filepath.Join(dir, second))
+	backdated := FileName(now.Add(-96 * time.Hour)) // the newest backup, as an old one
+	link(filepath.Join(dir, twice), filepath.Join(dir, backdated))
 
 	victim := filepath.Join(elsewhere, "secret.key")
 	if err := os.WriteFile(victim, []byte("key\n"), 0o600); err != nil {
@@ -634,7 +639,7 @@ func TestListLinkedFiles(t *testing.T) {
 	for _, fi := range files {
 		names = append(names, fi.Name())
 	}
-	if err != nil || !slices.Equal(names, []string{twice, linked, old}) {
+	if err != nil || !slices.Equal(names, []string{second, linked, old}) {
 		t.Fatalf("list: %v %v", names, err)
 	}
 	ignored, _ := Ignored(dir)
@@ -646,7 +651,7 @@ func TestListLinkedFiles(t *testing.T) {
 	}
 	removed, err := Prune(dir, 1, now)
 	slices.Sort(removed)
-	want = []string{linked, old}
+	want = []string{linked, old, renamed}
 	slices.Sort(want)
 	if err != nil || !slices.Equal(removed, want) {
 		t.Fatalf("prune: %v %v", removed, err)
@@ -660,8 +665,7 @@ func TestListLinkedFiles(t *testing.T) {
 		leftNames = append(leftNames, e.Name())
 	}
 	slices.Sort(leftNames)
-	want = []string{planted, renamed}
-	slices.Sort(want)
+	want = []string{planted}
 	if !slices.Equal(leftNames, want) {
 		t.Fatalf("left: %v", leftNames)
 	}

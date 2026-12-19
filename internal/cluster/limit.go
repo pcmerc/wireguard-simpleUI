@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -19,36 +18,38 @@ import (
 // Every connection starts unverified, and must become verified within
 // ttl; the server also closes it after any response while it is still
 // unverified, so an unverified connection serves one request at most.
-// Unverified connections are limited per address (IPv6: per /64) and in
-// all. A new connection over the limit of its address replaces one of
-// that address's chosen at random, and one over the total limit replaces
-// one of the address that has the most, chosen at random among equals,
-// and among the connections that have not sent anything yet if there are
-// any (a worker starts the TLS handshake at once). A flood from a few
-// addresses thus pushes out mostly its own connections, and no flood
-// makes a worker's new connection, still being verified, the sure victim.
+// Unverified connections are limited in all. A new connection over the
+// limit replaces one chosen thus: of two unverified connections picked at
+// random, the one whose address (IPv6: /64) has more unverified
+// connections names the address, and one of that address's connections
+// picked at random is closed. A flood from a few addresses thus pushes out
+// almost only its own connections, and a flood from many addresses, or
+// from the worker's own address, closes a worker's new connection, still
+// being verified, no more often than one picked at random from all. No
+// property of a connection that its sender controls, such as what it sent,
+// makes it more or less likely to be closed.
 // A connection on which a request carries the key of a known worker
 // becomes verified: it then counts only for its location, which keeps its
 // newest perLocation connections.
 type limitListener struct {
 	net.Listener
-	total, perIP, perLocation int
-	ttl                       time.Duration
+	total, perLocation int
+	ttl                time.Duration
 
 	mu         sync.Mutex
 	seq        uint64
-	n          int                   // unverified connections
-	unverified map[string]*list.List // per address, *limitConn oldest first
-	locations  map[string]*list.List
+	unverified []*limitConn            // in no order
+	byAddr     map[string][]*limitConn // unverified, per address, in no order
+	locations  map[string]*list.List   // verified, per location, oldest first
 }
 
 // unverifiedTTL is how long a connection may stay unverified: a worker
 // sends its first request right after the TLS handshake.
 const unverifiedTTL = 10 * time.Second
 
-func newLimitListener(ln net.Listener, total, perIP, perLocation int) *limitListener {
-	return &limitListener{Listener: ln, total: total, perIP: perIP, perLocation: perLocation, ttl: unverifiedTTL,
-		unverified: map[string]*list.List{}, locations: map[string]*list.List{}}
+func newLimitListener(ln net.Listener, total, perLocation int) *limitListener {
+	return &limitListener{Listener: ln, total: max(total, 1), perLocation: max(perLocation, 1), ttl: unverifiedTTL,
+		byAddr: map[string][]*limitConn{}, locations: map[string]*list.List{}}
 }
 
 type connState int
@@ -66,11 +67,11 @@ type limitConn struct {
 	key string
 	seq uint64 // order of acceptance
 
-	heard atomic.Bool // it sent something
-
 	// Guarded by l.mu.
 	state    connState
-	elem     *list.Element
+	idx      int           // in l.unverified, while unverified
+	addrIdx  int           // in l.byAddr[key], while unverified
+	elem     *list.Element // in l.locations[location], while verified
 	location string
 	timer    *time.Timer // closes it while it is unverified
 }
@@ -91,23 +92,16 @@ func (l *limitListener) Accept() (net.Conn, error) {
 	key := addrKey(c.RemoteAddr())
 	l.mu.Lock()
 	var victim *limitConn
-	if ll := l.unverified[key]; ll != nil && ll.Len() >= l.perIP {
-		victim = randomConn(ll, false)
-	} else if l.n >= l.total {
+	if len(l.unverified) >= l.total {
 		victim = l.victim()
-	}
-	if victim != nil {
 		l.forget(victim)
 	}
 	l.seq++
 	lc := &limitConn{Conn: c, l: l, key: key, seq: l.seq}
-	ll := l.unverified[key]
-	if ll == nil {
-		ll = list.New()
-		l.unverified[key] = ll
-	}
-	lc.elem = ll.PushBack(lc)
-	l.n++
+	lc.idx = len(l.unverified)
+	l.unverified = append(l.unverified, lc)
+	lc.addrIdx = len(l.byAddr[key])
+	l.byAddr[key] = append(l.byAddr[key], lc)
 	lc.timer = time.AfterFunc(l.ttl, lc.expire)
 	l.mu.Unlock()
 	if victim != nil {
@@ -128,70 +122,16 @@ func (c *limitConn) expire() {
 	_ = c.Conn.Close()
 }
 
-// victim returns the unverified connection to close for a new one: one of
-// the address that has the most, both chosen at random among equals,
-// among the connections that have not sent anything if there are any
-// (l.mu held, l.n > 0).
+// victim returns the unverified connection to close for a new one (l.mu
+// held, at least one unverified connection). It reads only state guarded
+// by l.mu, so it cannot change while it runs.
 func (l *limitListener) victim() *limitConn {
-	silent := false
-	for _, ll := range l.unverified {
-		if countConns(ll, true) > 0 {
-			silent = true
-			break
-		}
+	a := l.unverified[rand.IntN(len(l.unverified))]
+	if b := l.unverified[rand.IntN(len(l.unverified))]; len(l.byAddr[b.key]) > len(l.byAddr[a.key]) {
+		a = b
 	}
-	var most []*list.List
-	mostN := 0
-	for _, ll := range l.unverified {
-		switch n := countConns(ll, silent); {
-		case n == 0:
-		case n > mostN:
-			most, mostN = append(most[:0], ll), n
-		case n == mostN:
-			most = append(most, ll)
-		}
-	}
-	return randomConn(most[rand.IntN(len(most))], silent)
-}
-
-// countConns returns the number of connections in ll, or of those that
-// have not sent anything.
-func countConns(ll *list.List, silent bool) int {
-	if !silent {
-		return ll.Len()
-	}
-	n := 0
-	for e := ll.Front(); e != nil; e = e.Next() {
-		if !e.Value.(*limitConn).heard.Load() {
-			n++
-		}
-	}
-	return n
-}
-
-// randomConn returns a connection of ll chosen at random, among those that
-// have not sent anything if silent (ll has one).
-func randomConn(ll *list.List, silent bool) *limitConn {
-	i := rand.IntN(countConns(ll, silent))
-	for e := ll.Front(); ; e = e.Next() {
-		c := e.Value.(*limitConn)
-		if silent && c.heard.Load() {
-			continue
-		}
-		if i == 0 {
-			return c
-		}
-		i--
-	}
-}
-
-// Read notes that c sent something.
-func (c *limitConn) Read(b []byte) (int, error) {
-	n, err := c.Conn.Read(b)
-	if n > 0 && !c.heard.Load() {
-		c.heard.Store(true)
-	}
-	return n, err
+	same := l.byAddr[a.key]
+	return same[rand.IntN(len(same))]
 }
 
 // forget stops counting c (l.mu held).
@@ -201,12 +141,19 @@ func (l *limitListener) forget(c *limitConn) {
 		if c.timer != nil {
 			c.timer.Stop()
 		}
-		ll := l.unverified[c.key]
-		ll.Remove(c.elem)
-		if ll.Len() == 0 {
-			delete(l.unverified, c.key)
+		last := l.unverified[len(l.unverified)-1]
+		l.unverified[c.idx], last.idx = last, c.idx
+		l.unverified[len(l.unverified)-1] = nil
+		l.unverified = l.unverified[:len(l.unverified)-1]
+		same := l.byAddr[c.key]
+		lastA := same[len(same)-1]
+		same[c.addrIdx], lastA.addrIdx = lastA, c.addrIdx
+		same[len(same)-1] = nil
+		if same = same[:len(same)-1]; len(same) == 0 {
+			delete(l.byAddr, c.key)
+		} else {
+			l.byAddr[c.key] = same
 		}
-		l.n--
 	case connVerified:
 		ll := l.locations[c.location]
 		ll.Remove(c.elem)
@@ -226,7 +173,7 @@ func (l *limitListener) counts() (int, map[string]int) {
 	for id, ll := range l.locations {
 		per[id] = ll.Len()
 	}
-	return l.n, per
+	return len(l.unverified), per
 }
 
 func (c *limitConn) Close() error {

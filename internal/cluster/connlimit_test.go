@@ -20,7 +20,7 @@ import (
 
 // serveAPI starts the real worker API (limitListener included) with the
 // given connection limits and returns a joined worker's state.
-func serveAPI(t *testing.T, conns [3]int) (*mainSetup, string, *workerState) {
+func serveAPI(t *testing.T, conns [2]int) (*mainSetup, string, *workerState) {
 	t.Helper()
 	m := newMain(t)
 	m.srv.conns = conns
@@ -78,12 +78,16 @@ func reportOnNewConn(st *workerState, addr string, local net.Addr, oneWay time.D
 }
 
 // A host that shares the worker's address (NAT, the same IPv6 /64) and
-// keeps as many connections open as the address may have, reconnecting
-// whenever one is closed, does not keep the worker out: requests without a
-// known key close their connection, idle ones are closed after a while,
-// and a new connection replaces one of the address's at random.
+// opens connections as fast as it can, filling the limit, does not keep
+// the worker out: requests without a known key close their connection,
+// and a new connection over the limit replaces one picked from all, not
+// from the address's few.
 func TestSameAddressCannotHoldOutWorker(t *testing.T) {
-	_, addr, st := serveAPI(t, [3]int{maxUnverified, maxUnverifiedPerIP, maxConnsPerLocation})
+	if testing.Short() {
+		t.Skip("floods a local port")
+	}
+	total := 128 // the real limit, scaled down for the open files of CI
+	_, addr, st := serveAPI(t, [2]int{total, maxConnsPerLocation})
 	attacker, _ := NewIdentity(false)
 	cfg := &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"},
 		Certificates: []tls.Certificate{attacker.TLSCertificate()}}
@@ -100,19 +104,29 @@ func TestSameAddressCannotHoldOutWorker(t *testing.T) {
 	}
 	c.Close()
 
+	// Plain TCP connections from the worker's address, about 500 a
+	// second, each held until the server closes it.
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
-	for range maxUnverifiedPerIP {
+	var opened atomic.Int64
+	pace := time.NewTicker(2 * time.Millisecond)
+	defer pace.Stop()
+	for range 2 * total {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			buf := make([]byte, 1)
 			for ctx.Err() == nil {
-				c, err := tls.Dial("tcp", addr, cfg)
+				select {
+				case <-ctx.Done():
+					return
+				case <-pace.C:
+				}
+				c, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", addr)
 				if err != nil {
-					time.Sleep(10 * time.Millisecond)
 					continue
 				}
+				opened.Add(1)
 				stop := context.AfterFunc(ctx, func() { c.Close() })
 				c.Read(buf) // until the server closes it
 				stop()
@@ -120,36 +134,40 @@ func TestSameAddressCannotHoldOutWorker(t *testing.T) {
 			}
 		}()
 	}
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(500 * time.Millisecond)
+	start, t0 := opened.Load(), time.Now()
 	ok := 0
 	var last error
 	for range 10 {
-		if err := reportOnNewConn(st, addr, nil, 0); err != nil {
+		// From the same address, 25 ms away (one way).
+		if err := reportOnNewConn(st, addr, nil, 25*time.Millisecond); err != nil {
 			last = err
 		} else {
 			ok++
 		}
 	}
+	rate := float64(opened.Load()-start) / time.Since(t0).Seconds()
 	cancel()
 	wg.Wait()
-	if ok < 3 {
-		t.Fatalf("%d of 10 new worker connections succeeded while a host at its address holds %d; last error: %v", ok, maxUnverifiedPerIP, last)
+	t.Logf("%.0f connects/s from the worker's address: %d/10 new worker connections succeeded; last error: %v", rate, ok, last)
+	if ok < 4 {
+		t.Fatalf("%d of 10 new worker connections succeeded while a host at its address opened %.0f connections a second (limit %d); last error: %v", ok, rate, total, last)
 	}
 }
 
-// A flood of connections that send nothing, from more addresses than
-// the total limit with one connection each, does not keep a worker's new
-// connections out: those that sent nothing make room first.
-func TestSilentFloodLetsWorkerIn(t *testing.T) {
+// A flood from more addresses than the limit, one connection each, does
+// not keep a worker's new connections out, also when every connection
+// sends a byte so that none looks newer than the worker's.
+func TestFloodLetsWorkerIn(t *testing.T) {
 	if testing.Short() {
 		t.Skip("floods a local port")
 	}
-	total, perIP := 128, 8
+	total := 128
 	addrs := 250
-	_, addr, st := serveAPI(t, [3]int{total, perIP, maxConnsPerLocation})
+	_, addr, st := serveAPI(t, [2]int{total, maxConnsPerLocation})
 	try := func(n int) (ok int, last error) {
 		for range n {
-			if err := reportOnNewConn(st, addr, nil, 50*time.Millisecond); err != nil {
+			if err := reportOnNewConn(st, addr, nil, 20*time.Millisecond); err != nil {
 				last = err
 			} else {
 				ok++
@@ -198,6 +216,7 @@ func TestSilentFloodLetsWorkerIn(t *testing.T) {
 					continue
 				}
 				opened.Add(1)
+				c.Write([]byte{0x16}) // the first byte of a TLS record
 				stop := context.AfterFunc(fctx, func() { c.Close() })
 				c.SetReadDeadline(time.Now().Add(3 * time.Second))
 				c.Read(buf)
@@ -215,7 +234,36 @@ func TestSilentFloodLetsWorkerIn(t *testing.T) {
 	wg.Wait()
 	t.Logf("flood from %d addresses (%.0f connects/s): %d/10 new worker connections succeeded; last error: %v", addrs, rate, ok, last)
 	if ok < 3 {
-		t.Errorf("a %.0f connects/s flood from %d addresses kept %d of 10 new worker connections out (limits %d/%d)", rate, addrs, 10-ok, total, perIP)
+		t.Errorf("a %.0f connects/s flood from %d addresses kept %d of 10 new worker connections out (limit %d)", rate, addrs, 10-ok, total)
+	}
+}
+
+// "OPTIONS *" is no way to keep an unverified connection open: it is
+// answered by the API's handler, which closes the connection after it.
+func TestOptionsStarClosesUnverified(t *testing.T) {
+	_, addr, _ := serveAPI(t, [2]int{maxUnverified, maxConnsPerLocation})
+	attacker, _ := NewIdentity(false)
+	cfg := &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"},
+		Certificates: []tls.Certificate{attacker.TLSCertificate()}}
+	c, err := tls.Dial("tcp", addr, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	io.WriteString(c, "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\nOPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n")
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if !resp.Close {
+		t.Errorf("OPTIONS * answered %d without closing the connection", resp.StatusCode)
+	}
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := http.ReadResponse(br, nil); err == nil {
+		t.Fatal("a second request was served on an unverified connection")
 	}
 }
 

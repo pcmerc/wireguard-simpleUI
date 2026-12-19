@@ -34,9 +34,9 @@ func TestConnectFloodLetsNewWorkerConnectionsIn(t *testing.T) {
 		t.Skip("floods a local port")
 	}
 	m := newMain(t)
-	total, perIP := 64, 8
+	total := 64
 	addrs, workers, perTick := 16, 128, 1
-	m.srv.conns = [3]int{total, perIP, maxConnsPerLocation}
+	m.srv.conns = [2]int{total, maxConnsPerLocation}
 	addr := freeAddr(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -156,7 +156,7 @@ func TestConnectFloodLetsNewWorkerConnectionsIn(t *testing.T) {
 	wg.Wait()
 	t.Logf("during the flood (%.0f connects/s): %d/5 new worker connections succeeded; last error: %v", rate, ok, last)
 	if ok == 0 {
-		t.Errorf("a worker on a new connection could not get in during a %.0f connects/s flood from %d addresses (limits %d/%d)", rate, addrs, total, perIP)
+		t.Errorf("a worker on a new connection could not get in during a %.0f connects/s flood from %d addresses (limit %d)", rate, addrs, total)
 	}
 	if ok, err := try(2); ok != 2 {
 		t.Fatalf("after the flood: %d/2 (%v)", ok, err)

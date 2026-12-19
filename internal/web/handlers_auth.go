@@ -59,11 +59,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		username = username[:128]
 	}
 	if !s.loginIP.Allow(ipKey(rc.ip)) || !s.loginUser.Allow(username) {
+		// Counted in the summary, by account, whether the account
+		// exists or not: the same work either way.
+		account := ""
 		if u, err := s.svc.Store.GetUserByUsername(ctx, username); err == nil {
-			s.auditAccountFailure(r, u, "login.rate_limited", "")
-		} else {
-			s.auditFailure(r, "login.rate_limited", username, "")
+			account = u.Username
 		}
+		s.countRateLimited(r, account)
 		s.loginPage(w, r, http.StatusTooManyRequests, username, "login.err_rate_limited")
 		return
 	}

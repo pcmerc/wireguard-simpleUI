@@ -620,7 +620,7 @@ func TestLocationStats(t *testing.T) {
 		t.Fatalf("location statistics %+v", got)
 	}
 	// Nor once a client is disabled or the location is.
-	if err := svc.SetClientsEnabled(ctx, []*store.Client{c}, false); err != nil {
+	if err := svc.SetClientsEnabled(ctx, []*store.Client{c}, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	disabled := *fra
@@ -632,7 +632,7 @@ func TestLocationStats(t *testing.T) {
 		if st, ok := svc.LocationPeerStats(fra.ID)[c.PublicKey]; ok {
 			t.Fatalf("statistics counted: %+v", st)
 		}
-		if err := svc.SetClientsEnabled(ctx, []*store.Client{c}, true); err != nil {
+		if err := svc.SetClientsEnabled(ctx, []*store.Client{c}, true, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

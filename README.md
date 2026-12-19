@@ -496,7 +496,7 @@ edited on the **Settings** page.
 | `WGSUI_ACME_DOMAINS`, `WGSUI_ACME_EMAIL` | – | Let's Encrypt (comma-separated domains) |
 | `WGSUI_HTTP_REDIRECT_LISTEN` | – | e.g. `:80` for HTTP→HTTPS redirects and ACME HTTP-01 |
 | `WGSUI_DB_DRIVER` | `sqlite` | `sqlite`, `mysql`, `postgres` |
-| `WGSUI_DB_DSN` / `_FILE` | – | DSN for MySQL/PostgreSQL |
+| `WGSUI_DB_DSN` / `_FILE` | – | DSN for MySQL/PostgreSQL. MySQL and MariaDB sessions use a strict `sql_mode`: leave `sql_mode` out of the DSN, or include `STRICT_ALL_TABLES` or `STRICT_TRANS_TABLES` |
 | `WGSUI_SESSION_IDLE_TIMEOUT` | `30m` | Idle session timeout |
 | `WGSUI_SESSION_ABSOLUTE_TIMEOUT` | `12h` | Maximum session lifetime |
 | `WGSUI_WG_INTERFACE` | `wg0` | Interface name |
@@ -832,11 +832,18 @@ doesn't start, and `docker compose logs` says why.
   `allowed_domains` also requires the account to belong to that Google
   Workspace domain (the `hd` claim): a personal Google account that uses an
   address at the domain isn't enough. List such accounts in `allowed_emails`.
+  Addresses are compared exactly after lower-casing; one with a character
+  that lower-cases to an ASCII letter (such as `İ`), or a domain not written
+  in its normal form, is refused.
 - **Provisioning**: with `auto_create`, allowed users are created with
   `default_role` (keep it low, e.g. `user`). An existing local account with the
   same email is linked automatically, but only if an administrator confirmed
-  that address (*Email address confirmed* on the user's page). Addresses users
-  enter themselves are never used for linking. Email addresses are unique.
+  that address (*Email address confirmed* on the user's page) and the account
+  has no identity from the same provider yet. Addresses users enter
+  themselves are never used for linking. To move an account to a new identity
+  at the provider, remove the old one with *Unlink SSO* on the user's page
+  first. Email addresses are unique, and a disabled account is refused before
+  anything about it changes.
 - **Claim mapping**: `role_mappings` maps group-claim values to roles (the
   highest match wins); `group_mappings` maps them to application groups.
   `sync_on_login` re-applies the mappings on every sign-in.

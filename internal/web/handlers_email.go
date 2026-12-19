@@ -69,15 +69,16 @@ func (s *Server) processResetRequest(ctx context.Context, ident, lang, ip string
 			u = matches[0]
 		}
 	}
+	// Anyone can ask: recorded within the limits of failed sign-ins.
 	if u == nil {
-		s.svc.Audit(ctx, nil, ip, "password.reset_requested", truncateStr(ident, 100), "no matching account")
+		s.auditLimited(ctx, nil, ip, "password.reset_requested", truncateStr(ident, 100), "no matching account", "")
 		return
 	}
 	detail := "email sent"
 	if !s.svc.RequestPasswordReset(ctx, u, lang) {
 		detail = "not sent (disabled, no email, SSO only, cooldown or email unavailable)"
 	}
-	s.svc.Audit(ctx, nil, ip, "password.reset_requested", u.Username, detail)
+	s.auditLimited(ctx, nil, ip, "password.reset_requested", u.Username, detail, u.Username)
 }
 
 // ---- set password from an invitation or reset link (public) ----

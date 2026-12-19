@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,8 +170,16 @@ func (svc *Service) writeBackup(ctx context.Context, now time.Time) (name, note 
 		return "", "", err
 	}
 	c.CreatedAt = now.UTC()
-	name = backup.FileName(now)
-	if err := backup.WriteFile(filepath.Join(dir, name), c, svc.Cfg.Backup.Passphrase); err != nil {
+	// A name that is taken (by chance, or by someone else in a shared
+	// directory) is not reused: another one is tried.
+	for range 5 {
+		name = backup.FileName(now)
+		err = backup.WriteFile(filepath.Join(dir, name), c, svc.Cfg.Backup.Passphrase)
+		if !errors.Is(err, fs.ErrExist) {
+			break
+		}
+	}
+	if err != nil {
 		return "", "", fmt.Errorf("write %s: %w", name, err)
 	}
 	return name, c.OmittedNote(), nil

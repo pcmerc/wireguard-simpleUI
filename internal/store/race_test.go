@@ -154,11 +154,12 @@ func TestRaceSaveClientWhileDeletingGroup(t *testing.T) {
 		if err := s.CreateClient(ctx, moved); err != nil {
 			t.Fatal(err)
 		}
+		prev := *moved
 		moved.GroupID = g.ID
 		errs := together(
 			func() error { return s.DeleteGroup(ctx, g.ID) },
 			func() error { return s.CreateClient(ctx, created) },
-			func() error { return s.UpdateClient(ctx, moved) },
+			func() error { return s.UpdateClient(ctx, moved, &prev) },
 		)
 		if errs[0] != nil {
 			t.Fatal(errs[0])
@@ -226,7 +227,7 @@ func TestRaceImportWhileServiceStarts(t *testing.T) {
 	ctx := context.Background()
 	s := open(t)
 	for i := range raceRounds() {
-		d, err := s.Export(ctx)
+		d, err := s.Export(ctx, ExportLimits{})
 		if err != nil {
 			t.Fatal(err)
 		}

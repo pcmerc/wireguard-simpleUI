@@ -103,12 +103,19 @@ func TestJoinLocation(t *testing.T) {
 	if _, err := s.JoinLocation(ctx, "hash-a", 10, "pin-x", "pub", "wireguard", "1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("second use: %v", err)
 	}
-	if err := s.TouchLocation(ctx, a.ID, 50, "wireguard", "0.7.1"); err != nil {
+	if err := s.TouchLocation(ctx, a.ID, "pin-a", 50, "wireguard", "0.7.1"); err != nil {
 		t.Fatal(err)
 	}
 	got, _ = s.GetLocation(ctx, a.ID)
 	if got.LastSeen != 50 || got.AppVersion != "0.7.1" || got.Implementation != "wireguard" {
 		t.Fatalf("touch: %+v", got)
+	}
+	// A worker that was replaced records nothing.
+	if err := s.TouchLocation(ctx, a.ID, "pin-old", 60, "wireguard", "0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = s.GetLocation(ctx, a.ID); got.LastSeen != 50 || got.AppVersion != "0.7.1" {
+		t.Fatalf("touch by a replaced worker: %+v", got)
 	}
 }
 

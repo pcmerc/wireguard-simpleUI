@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -382,5 +383,195 @@ func TestWorkerUnreadableStateDropsClients(t *testing.T) {
 	}
 	if got := peersOf(t, dev); len(got) != 0 {
 		t.Errorf("Run failed and left the interface serving %v", got)
+	}
+}
+
+// busyPortDev is a device on a host where UDP port busy is taken by another
+// program: the kernel refuses `wg syncconf` with EADDRINUSE before it
+// touches any peer (wg_set_device sets the port first and bails out).
+// The same happens to cliDevice.Sync when its run directory cannot be
+// written (disk full, read-only): it fails before running wg at all.
+type busyPortDev struct {
+	wg.Device
+	busy int
+}
+
+func (d busyPortDev) Sync(ctx context.Context, cfg wg.DeviceConfig) error {
+	if cfg.ListenPort == d.busy {
+		return errors.New("wg syncconf wg1: exit status 1: Unable to modify interface: Address already in use")
+	}
+	return d.Device.Sync(ctx, cfg)
+}
+
+func TestWorkerSyncFailureDisconnects(t *testing.T) {
+	id, _ := NewIdentity(true)
+	x, _ := wg.GenerateKeyPair()
+	y, _ := wg.GenerateKeyPair()
+	mk := func(port int, withY bool) *core.Snapshot {
+		s := &core.Snapshot{Location: "loc", Enabled: true, ListenPort: port, Addresses: []string{"10.8.0.1/24"},
+			FirewallBackend: firewall.BackendNFTables, OfflineLimit: 3600,
+			Peers: []core.SnapshotPeer{{ID: "a0", PublicKey: x.Public, AllowedIPs: []string{"10.8.0.2/32"}}}}
+		if withY {
+			// y is a filtered client: it may only reach 192.0.2.10:443.
+			s.Peers = append(s.Peers, core.SnapshotPeer{ID: "b1", PublicKey: y.Public, AllowedIPs: []string{"10.8.0.3/32"},
+				Filter: true, Allow: []string{"192.0.2.10/32 tcp 443"}})
+		}
+		return s
+	}
+	var cur atomic.Pointer[core.Snapshot]
+	var refuse atomic.Bool
+	cur.Store(mk(51820, true))
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/join", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, joinResponse{Location: "loc", Name: "loc"})
+	})
+	mux.HandleFunc("GET /v1/config", func(w http.ResponseWriter, r *http.Request) {
+		if refuse.Load() {
+			writeJSON(w, http.StatusUnauthorized, errorResponse{"removed"})
+			return
+		}
+		s := cur.Load()
+		if r.URL.Query().Get("have") == s.Hash() {
+			time.Sleep(100 * time.Millisecond)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		writeJSON(w, http.StatusOK, configResponse{Hash: s.Hash(), Snapshot: s})
+	})
+	mux.HandleFunc("POST /v1/status", func(w http.ResponseWriter, r *http.Request) {
+		if refuse.Load() {
+			writeJSON(w, http.StatusUnauthorized, errorResponse{"removed"})
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	ts := httptest.NewUnstartedServer(mux)
+	ts.TLS = TLSConfig(id)
+	ts.StartTLS()
+	defer ts.Close()
+	tok, _ := EncodeToken(strings.TrimPrefix(ts.URL, "https://"), secure.RandomBytes(32), id.Cert)
+
+	// Record the rule set the worker applies last.
+	var mu sync.Mutex
+	var lastRules string
+	runner := func(_ context.Context, stdin, name string, args ...string) (string, error) {
+		if name == "nft" {
+			mu.Lock()
+			lastRules = stdin
+			mu.Unlock()
+		}
+		return "", nil
+	}
+	rules := func() string { mu.Lock(); defer mu.Unlock(); return lastRules }
+
+	w := newWorker(t, t.TempDir(), newBox(t), tok)
+	dev := busyPortDev{Device: w.Device, busy: 5353}
+	w.Device = dev
+	w.Applier = &core.Applier{Device: dev, Firewall: firewall.NewManager(runner, quiet)}
+	start(t, w)
+	eventually(t, "serves x and y", func() bool { return len(peersOf(t, dev)) == 2 })
+	if !strings.Contains(rules(), `comment "wgsui-b1"`) {
+		t.Fatalf("y's filter rules are not applied:\n%s", rules())
+	}
+
+	// The admin revokes y and moves the location to a port that is taken
+	// on the worker host.
+	cur.Store(mk(5353, false))
+	time.Sleep(time.Second)
+	got := peersOf(t, dev)
+	yFiltered := strings.Contains(rules(), `comment "wgsui-b1"`)
+	if slices.Contains(got, y.Public) && !yFiltered {
+		t.Errorf("revoked filtered client y is still connected without its filter rules")
+	}
+	if !slices.Contains(got, x.Public) {
+		t.Errorf("client x was disconnected although its rules are active")
+	}
+
+	// The location is deleted: the main server refuses the worker.
+	refuse.Store(true)
+	time.Sleep(time.Second)
+	w.mu.Lock()
+	revoked, serving := w.st.Revoked, w.serving
+	w.mu.Unlock()
+	got = peersOf(t, dev)
+	if !revoked || serving || len(got) != 0 {
+		t.Errorf("after the location was deleted: revoked=%v serving=%v, %d clients connected", revoked, serving, len(got))
+	}
+}
+
+// After a restart without the main server, the offline limit still counts
+// on the monotonic clock from the saved last contact.
+func TestWorkerRestartOfflineLimitMonotonic(t *testing.T) {
+	f := newFakeMain(t)
+	dir, box := t.TempDir(), newBox(t)
+	dev := mockDevice(t, "wgm")
+	mk := sharedDev(t, dir, box, dev)
+	tok := f.token(t)
+	runUntilServing(t, mk(tok), dev, f.peer) // limit: 1h
+
+	// The worker restarts while the main server is down.
+	f.phase.Store(phaseDown)
+	clock := &testClock{now: time.Now()}
+	mono := &monoClock{}
+	w := mk(tok)
+	w.now, w.mono = clock.Now, mono.Now
+	start(t, w)
+	time.Sleep(300 * time.Millisecond)
+	if !slices.Equal(peersOf(t, dev), []string{f.peer}) {
+		t.Fatal("not serving within the limit")
+	}
+	// 50 minutes pass, then NTP steps the clock back a day (it was ahead),
+	// then 2 more hours pass: 2h50m without configuration, limit 1h.
+	clock.Add(50 * time.Minute)
+	mono.Add(50 * time.Minute)
+	clock.Add(-24 * time.Hour)
+	clock.Add(2 * time.Hour)
+	mono.Add(2 * time.Hour)
+	eventually(t, "the restarted worker drops its clients after 2h50m without configuration (limit 1h), the clock set back", func() bool {
+		return len(peersOf(t, dev)) == 0
+	})
+}
+
+// A refusal that could not be saved is saved once the disk recovers, so a
+// removed worker does not serve again after a restart.
+func TestWorkerRevokedSavedLater(t *testing.T) {
+	f := newFakeMain(t)
+	dir, box := t.TempDir(), newBox(t)
+	dev := mockDevice(t, "wgv")
+	mk := sharedDev(t, dir, box, dev)
+	tok := f.token(t)
+	w := mk(tok)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	eventually(t, "serves the peer", func() bool { return slices.Equal(peersOf(t, dev), []string{f.peer}) })
+
+	// The disk is briefly unwritable when the location is deleted.
+	tmp := filepath.Join(dir, StateFile+".tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.phase.Store(phaseRefuse)
+	eventually(t, "the removed worker drops its clients", func() bool { return len(peersOf(t, dev)) == 0 })
+	// Both loops see the refusal while the disk cannot be written.
+	time.Sleep(500 * time.Millisecond)
+	// The disk recovers; the worker keeps being refused for a while.
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second) // ~20 watchdog ticks, several refusals
+	cancel()
+	<-done
+
+	// Restart (reboot, upgrade) while the main server cannot be reached.
+	if st, err := w.load(); err != nil || !st.Revoked {
+		t.Fatalf("not saved as revoked after the disk recovered (%v)", err)
+	}
+	f.phase.Store(phaseDown)
+	w2 := mk(tok)
+	start(t, w2)
+	time.Sleep(500 * time.Millisecond)
+	if got := peersOf(t, dev); len(got) != 0 {
+		t.Errorf("a worker the main server removed serves %d clients again after a restart ", len(got))
 	}
 }

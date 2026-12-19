@@ -1,6 +1,7 @@
 package wg
 
 import (
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
@@ -141,8 +142,13 @@ func TestFormatEndpointAndHostnames(t *testing.T) {
 func TestParseDump(t *testing.T) {
 	out := "priv\tpub\t51820\toff\n" +
 		"peerA\t(none)\t1.2.3.4:5\t10.8.0.2/32\t1700000000\t100\t200\t25\n" +
-		"peerB\t(none)\t(none)\t10.8.0.3/32\t0\t0\t0\toff\n"
+		"peerB\t(none)\t(none)\t10.8.0.3/32,fd00::3/128\t0\t0\t0\toff\n" +
+		"peerC\t(none)\t(none)\t(none)\t0\t0\t0\toff\n"
 	ps := ParseDump([]byte(out))
+	if len(ps) != 3 || fmt.Sprint(ps[0].AllowedIPs) != "[10.8.0.2/32]" || fmt.Sprint(ps[1].AllowedIPs) != "[10.8.0.3/32 fd00::3/128]" || ps[2].AllowedIPs != nil {
+		t.Fatalf("allowed IPs: %+v", ps)
+	}
+	ps = ps[:2]
 	if len(ps) != 2 || ps[0].PublicKey != "peerA" || ps[0].RxBytes != 100 || ps[0].TxBytes != 200 || ps[0].Endpoint != "1.2.3.4:5" {
 		t.Fatalf("%+v", ps)
 	}

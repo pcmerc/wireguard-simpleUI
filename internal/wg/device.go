@@ -21,6 +21,7 @@ import (
 type PeerStat struct {
 	PublicKey       string
 	Endpoint        string
+	AllowedIPs      []netip.Prefix
 	LatestHandshake time.Time
 	RxBytes         int64 // bytes received from the peer
 	TxBytes         int64 // bytes sent to the peer
@@ -43,6 +44,10 @@ type Device interface {
 	// process did not configure, whether or not it manages the interface.
 	// An interface that does not exist has none.
 	ClearPeers(ctx context.Context) error
+	// RemovePeers removes the peers with these public keys and changes
+	// nothing else. Unlike Sync it writes no file, so it still works when
+	// the run directory cannot be written.
+	RemovePeers(ctx context.Context, keys []string) error
 }
 
 // NewDevice returns the device for implementation (wireguard, amneziawg or
@@ -187,6 +192,13 @@ func ParseDump(out []byte) []PeerStat {
 		if f[2] != "(none)" {
 			p.Endpoint = f[2]
 		}
+		if f[3] != "(none)" {
+			for _, a := range strings.Split(f[3], ",") {
+				if pfx, err := netip.ParsePrefix(a); err == nil {
+					p.AllowedIPs = append(p.AllowedIPs, pfx)
+				}
+			}
+		}
 		if ts, err := strconv.ParseInt(f[4], 10, 64); err == nil && ts > 0 {
 			p.LatestHandshake = time.Unix(ts, 0)
 		}
@@ -208,6 +220,20 @@ func (d *cliDevice) ClearPeers(ctx context.Context) error {
 		return err
 	}
 	for _, key := range strings.Fields(string(out)) {
+		if !ValidKey(key) {
+			return fmt.Errorf("wg: unexpected peer key %q", key)
+		}
+		if _, err := run(ctx, d.tool, "set", d.name, "peer", key, "remove"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *cliDevice) RemovePeers(ctx context.Context, keys []string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, key := range keys {
 		if !ValidKey(key) {
 			return fmt.Errorf("wg: unexpected peer key %q", key)
 		}
@@ -251,6 +277,15 @@ func (m *mockDevice) ClearPeers(context.Context) error {
 	return nil
 }
 
+func (m *mockDevice) RemovePeers(_ context.Context, keys []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range keys {
+		delete(m.peers, k)
+	}
+	return nil
+}
+
 func (m *mockDevice) Sync(_ context.Context, cfg DeviceConfig) error {
 	if _, err := cfg.Render(); err != nil {
 		return err
@@ -264,6 +299,7 @@ func (m *mockDevice) Sync(_ context.Context, cfg DeviceConfig) error {
 		} else {
 			next[p.PublicKey] = &PeerStat{PublicKey: p.PublicKey}
 		}
+		next[p.PublicKey].AllowedIPs = append([]netip.Prefix(nil), p.AllowedIPs...)
 	}
 	m.peers = next
 	return nil

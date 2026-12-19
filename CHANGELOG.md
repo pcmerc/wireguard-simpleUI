@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-19
+
+Security and reliability fixes for WireGuard configuration changes, distributed mode, client changes, sign-in records and backups. No configuration or database changes.
+
+### Security
+- **WireGuard changes fail closed**: when the WireGuard configuration cannot be applied (for example, its listen port is in use), the clients that had to go, or whose addresses changed, are now removed anyway, so no client stays connected without its firewall rules. They are removed before the rules change, on the main server and on workers.
+- **Client changes are no longer undone by requests that started before them**: changing a client's keys or preshared key writes only the keys, and saving a client's form is refused with a message when the client changed after the form's data was read. Registering the server's own public key as a client key is refused.
+- **Client locations**: the client form has an explicit *All locations* option. Ticking every location now narrows the client to them, so saving a form unchanged never opens a client to locations added later. A worker's configuration is read from one consistent snapshot of clients, groups and narrowing.
+- **Worker API**: when the connections of unknown workers are at their limit, the oldest connection of the address with the most is closed, so a flood from some addresses no longer keeps others out. Known workers are no longer held up by their address's request limit. The API speaks HTTP/1.1 only. A status report that arrives while its worker is being replaced is refused.
+- **Workers**: the offline limit is no longer reset by a restart, and a refusal by the main server is saved again later if saving it failed.
+- **Sign-in and password reset records**: password reset requests are now recorded within the same limits as failed sign-ins. Failed sign-ins against an existing account have their own allowance (10 a minute per account, 60 in all), so others cannot crowd them out, and the entry that says how many were left out is written when the minute ends and names the accounts.
+- **Restores**: a server that starts during a long restore now waits for it, also past the database's lock wait timeout, before it reads the database.
+- **Backup directories**: scheduled backup names have a random part, so nobody can take them ahead, and files with another hard link no longer count as backups.
+
+### Fixed
+- Backups read only the newest audit log entries that fit the backup limits, instead of all of them.
+- A worker whose health endpoint cannot listen keeps running without it.
+- Changing a client's keys or preshared key while the client is deleted shows "not found" instead of an error.
+
 ## [0.7.2] - 2026-12-18
 
 Security and reliability fixes for distributed mode, locations, sign-in records and backup and restore. No configuration or database changes.

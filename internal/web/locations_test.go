@@ -207,11 +207,20 @@ func TestLocationsPages(t *testing.T) {
 	}
 
 	// Narrowing on the client form.
-	update := func(locs ...string) result {
-		return a.post("/clients/"+c.ID, url.Values{
+	post := func(all bool, locs ...string) result {
+		v := url.Values{
 			"name": {"laptop"}, "enabled": {"on"}, "group_id": {staff.ID}, "addresses": {strings.Join(c.Addresses, ", ")},
 			"locations_shown": {"1"}, "locations": locs,
-		})
+		}
+		if all {
+			v.Set("locations_all", "on")
+		}
+		return a.post("/clients/"+c.ID, v)
+	}
+	update := func(locs ...string) result { return post(false, locs...) }
+	followGroup := func() result { return post(true, store.MainLocation) }
+	if r := a.get("/clients/" + c.ID + "/edit"); !strings.Contains(r.Body, `name="locations_all" checked`) {
+		t.Fatal("a client that is not narrowed is not shown as following its group")
 	}
 	if r := update(); r.StatusCode != http.StatusUnprocessableEntity {
 		t.Fatalf("no location ticked: %d", r.StatusCode)
@@ -228,11 +237,28 @@ func TestLocationsPages(t *testing.T) {
 	if r := update(store.MainLocation, "0123456789abcdef"); r.StatusCode != http.StatusUnprocessableEntity {
 		t.Fatalf("unknown location: %d", r.StatusCode)
 	}
+	if r := a.get("/clients/" + c.ID + "/edit"); strings.Contains(r.Body, `name="locations_all" checked`) {
+		t.Fatal("a narrowed client is shown as following its group")
+	}
+	// Every location ticked is a narrowing too: it does not open the
+	// client to locations added later.
 	if r := update(store.MainLocation, fra.ID); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("all ticked: %d", r.StatusCode)
 	}
+	both := []string{store.MainLocation, fra.ID}
+	slices.Sort(both)
+	if ids, _ := e.svc.Store.ClientLocationIDs(ctx, c.ID); !slices.Equal(ids, both) {
+		t.Fatalf("all ticked stored %v", ids)
+	}
+	if r := followGroup(); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("all locations: %d", r.StatusCode)
+	}
 	if ids, _ := e.svc.Store.ClientLocationIDs(ctx, c.ID); len(ids) != 0 {
-		t.Fatalf("all ticked stored %v instead of following the group", ids)
+		t.Fatalf("all locations stored %v instead of following the group", ids)
+	}
+	// Shown again after an error, the form keeps what was sent.
+	if r := post(false); r.StatusCode != http.StatusUnprocessableEntity || strings.Contains(r.Body, `name="locations_all" checked`) {
+		t.Fatalf("no location ticked: %d", r.StatusCode)
 	}
 
 	// A one-time link hands out every location at once.
@@ -282,8 +308,8 @@ func TestLocationsPages(t *testing.T) {
 		!strings.Contains(r.Body, "Change their locations first: laptop") {
 		t.Fatalf("delete with a narrowed client: %d", r.StatusCode)
 	}
-	if r := update(store.MainLocation, fra.ID); r.StatusCode != http.StatusSeeOther {
-		t.Fatalf("all ticked: %d", r.StatusCode)
+	if r := followGroup(); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("all locations: %d", r.StatusCode)
 	}
 
 	// Deleting a location.
@@ -334,4 +360,67 @@ func zipNames(t *testing.T, body string) []string {
 // in base64 keys) becomes "&#43;".
 func htmlText(s string) string {
 	return strings.ReplaceAll(template.HTMLEscapeString(s), "+", "&#43;")
+}
+
+var checkedLocationRe = regexp.MustCompile(`name="locations" value="([^"]+)" checked`)
+
+// Saving the form of a narrowed client unchanged keeps it narrowed, also
+// when the form ticks every location because the others were deleted: a
+// location added to its group later is not open to it.
+func TestUnchangedSaveKeepsNarrowing(t *testing.T) {
+	ctx := context.Background()
+	e := mainEnv(t)
+	staff := e.group("staff")
+	mk := func(name string) *store.Location {
+		l := &store.Location{Name: name, Enabled: true, Settings: "{}"}
+		if err := e.svc.Store.CreateLocation(ctx, l); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.svc.Store.SetLocationGroups(ctx, l.ID, []string{staff.ID}); err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	a, b := mk("A"), mk("B")
+	c := e.client("laptop", staff.ID, "")
+	narrowed := []string{store.MainLocation, a.ID}
+	slices.Sort(narrowed)
+	if err := e.svc.Store.SetClientLocations(ctx, c.ID, narrowed); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.Store.DeleteLocation(ctx, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	adm := e.login("admin")
+	page := adm.get("/clients/" + c.ID + "/edit")
+	v := url.Values{
+		"name": {"laptop"}, "notes": {"new laptop"}, "enabled": {"on"}, "group_id": {staff.ID},
+		"addresses": {strings.Join(c.Addresses, ", ")}, "locations_shown": {"1"},
+	}
+	for _, m := range checkedLocationRe.FindAllStringSubmatch(page.Body, -1) {
+		v.Add("locations", m[1])
+	}
+	if len(v["locations"]) != 2 {
+		t.Fatalf("the form ticks %v", v["locations"])
+	}
+	if strings.Contains(page.Body, `name="locations_all" checked`) {
+		t.Fatal("the narrowed client is shown as following its group")
+	}
+	if r := adm.post("/clients/"+c.ID, v); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("save: %d", r.StatusCode)
+	}
+	if ids, _ := e.svc.Store.ClientLocationIDs(ctx, c.ID); !slices.Equal(ids, narrowed) {
+		t.Fatalf("narrowed to %v after an unchanged save", ids)
+	}
+	later := mk("C")
+	got := e.reload(c)
+	locs, err := e.svc.ClientLocations(ctx, got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range locs {
+		if l.ID == later.ID {
+			t.Fatal("a location added later is open to the narrowed client")
+		}
+	}
 }

@@ -2,9 +2,15 @@ package core
 
 import (
 	"context"
+	"errors"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 // A service records that it uses the database until it shuts down.
@@ -12,14 +18,18 @@ func TestRunningRecord(t *testing.T) {
 	ctx := context.Background()
 	var fail atomic.Bool
 	svc := syncService(t, &fail)
-	svc.markRunning(ctx)
-	svc.markRunning(ctx)
+	if err := svc.markRunning(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.markRunning(ctx); err != nil {
+		t.Fatal(err)
+	}
 	all, err := svc.Store.Instances(ctx)
 	if err != nil || len(all) != 1 || all[0].PID != os.Getpid() || all[0].At == 0 {
 		t.Fatalf("records: %+v %v", all, err)
 	}
 	svc.Shutdown(ctx)
-	svc.markRunning(ctx) // a late tick after the shutdown
+	_ = svc.markRunning(ctx) // a late tick after the shutdown
 	if all, _ := svc.Store.Instances(ctx); len(all) != 0 {
 		t.Fatalf("records after the shutdown: %+v", all)
 	}
@@ -32,7 +42,10 @@ func TestRecordRunningStop(t *testing.T) {
 	defer cancel()
 	var fail atomic.Bool
 	svc := syncService(t, &fail)
-	stop := svc.RecordRunning(ctx)
+	stop, err := svc.RecordRunning(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if all, err := svc.Store.Instances(ctx); err != nil || len(all) != 1 {
 		t.Fatalf("records: %+v %v", all, err)
 	}
@@ -40,5 +53,91 @@ func TestRecordRunningStop(t *testing.T) {
 	stop()
 	if all, _ := svc.Store.Instances(context.Background()); len(all) != 0 {
 		t.Fatalf("records after stop: %+v", all)
+	}
+}
+
+// The first record is tried again until it is written: a service does not
+// read the database before, and gives up only when it is stopped.
+func TestFirstRecordRetried(t *testing.T) {
+	var fail atomic.Bool
+	svc := syncService(t, &fail)
+	closed := storetest.Open(t)
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	svc.Store = closed
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	t0 := time.Now()
+	stop, err := svc.RecordRunning(ctx)
+	if err == nil || stop != nil {
+		t.Fatal("recorded without a database")
+	}
+	if waited := time.Since(t0); waited < time.Second {
+		t.Fatalf("gave up after %s", waited)
+	}
+}
+
+// A service that starts during a long restore waits for it, even past the
+// database's lock wait timeout, and records only once the restore is done.
+func TestFirstRecordWaitsForLongRestore(t *testing.T) {
+	driver, dsn := os.Getenv("WGSUI_TEST_DB_DRIVER"), os.Getenv("WGSUI_TEST_DB_DSN")
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	var short string
+	switch driver {
+	case "mysql":
+		short = dsn + sep + "innodb_lock_wait_timeout=1"
+	case "postgres":
+		short = dsn + sep + "options=-c%20lock_timeout%3D1000"
+	default:
+		t.Skip("SQLite: a service with the same database holds the data directory lock")
+	}
+	ctx := context.Background()
+	var fail atomic.Bool
+	svc := syncService(t, &fail)
+	d, err := svc.Store.Export(ctx, store.ExportLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := store.Open(ctx, driver, short, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	starting := &Service{Store: other, Log: svc.Log}
+
+	started := make(chan struct{})
+	restored := make(chan error, 1)
+	var doneAt atomic.Int64
+	go func() {
+		err := svc.Store.Import(ctx, d, func(all []*store.Instance) error {
+			close(started)
+			time.Sleep(3 * time.Second) // a large restore
+			if len(all) > 0 {
+				return errors.New("a service runs")
+			}
+			return nil
+		})
+		doneAt.Store(time.Now().UnixNano())
+		restored <- err
+	}()
+	<-started
+	stop, err := starting.RecordRunning(ctx)
+	recordedAt := time.Now().UnixNano()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	if err := <-restored; err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if recordedAt < doneAt.Load() {
+		t.Fatal("recorded before the restore was done")
+	}
+	if all, err := svc.Store.Instances(ctx); err != nil || len(all) != 1 {
+		t.Fatalf("records after the restore: %d (%v)", len(all), err)
 	}
 }

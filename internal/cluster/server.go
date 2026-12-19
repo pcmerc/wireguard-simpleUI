@@ -103,6 +103,13 @@ type Server struct {
 	addresses *auth.RateLimiter
 	busyMu    sync.Mutex
 	busy      map[string]int
+	// pins are the key pins of the workers known at pinsAt. Their
+	// requests skip the address limit, which protects only the lookup of
+	// unknown keys: a host that shares a worker's address cannot keep it
+	// out. A TLS client proves it holds the key of its pin.
+	pinsMu sync.Mutex
+	pins   map[string]bool
+	pinsAt time.Time
 	// conns are the connection limits of limitListener: unverified in all
 	// and per address, and verified per location.
 	conns [3]int
@@ -154,10 +161,15 @@ func (s *Server) Handler() http.Handler {
 
 // Serve runs the API on addr until ctx is done.
 func (s *Server) Serve(ctx context.Context, addr string, id *Identity) error {
+	// HTTP/1.1 only, as workers speak it: a closed connection then ends
+	// every request on it.
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           s.Handler(),
 		TLSConfig:         TLSConfig(id),
+		Protocols:         &protocols,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
 		WriteTimeout:      s.LongPoll + 30*time.Second,
@@ -268,6 +280,7 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, errorResponse{"internal error"})
 		return
 	}
+	s.forgetPins()
 	s.Log.Info("a worker joined", "location", l.Name, "ip", ip)
 	writeJSON(w, http.StatusOK, joinResponse{Location: l.ID, Name: l.Name})
 }
@@ -276,20 +289,68 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 // serving its clients.
 var errNotPart = errorResponse{"this worker is not part of the setup: it was removed or replaced"}
 
+// pinsRefresh is how long the known workers' pins are kept before they are
+// read again.
+const pinsRefresh = 30 * time.Second
+
+// knownPin reports whether pin was a known worker's at the last reading
+// of the pins, at most pinsRefresh ago. It only decides whether a request
+// skips the address limit; the lookup that follows decides whether it is
+// served.
+func (s *Server) knownPin(ctx context.Context, pin string) bool {
+	if pin == "" {
+		return false
+	}
+	s.pinsMu.Lock()
+	defer s.pinsMu.Unlock()
+	if s.pins == nil || time.Since(s.pinsAt) >= pinsRefresh {
+		ls, err := s.Svc.Store.ListLocations(ctx)
+		if err != nil {
+			s.Log.Warn("reading the workers' keys failed", "err", err)
+		} else {
+			s.pins = make(map[string]bool, len(ls))
+			for _, l := range ls {
+				if l.TLSPin != "" {
+					s.pins[l.TLSPin] = true
+				}
+			}
+		}
+		s.pinsAt = time.Now()
+	}
+	return s.pins[pin]
+}
+
+// dropPin stops counting pin as known until the pins are read again: its
+// worker was removed or replaced.
+func (s *Server) dropPin(pin string) {
+	s.pinsMu.Lock()
+	delete(s.pins, pin)
+	s.pinsMu.Unlock()
+}
+
+// forgetPins makes the next request read the pins again: a worker joined.
+func (s *Server) forgetPins() {
+	s.pinsMu.Lock()
+	s.pins = nil
+	s.pinsMu.Unlock()
+}
+
 // worker authenticates a request by its certificate's pin. An unknown pin
 // is told so with 401, and its connection is closed; a known one's
-// connection counts for its location from then on. Requests are rate
-// limited per address before the lookup, and a worker's requests on each
-// path after it.
+// connection counts for its location from then on. Requests with a pin
+// that is not a known worker's are rate limited per address before the
+// lookup, and a worker's requests on each path after it.
 func (s *Server) worker(path string, h func(http.ResponseWriter, *http.Request, *store.Location)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.addresses.Allow(ipKey(clientIP(r))) {
+		pin := peerPin(r)
+		if !s.knownPin(r.Context(), pin) && !s.addresses.Allow(ipKey(clientIP(r))) {
 			closeConn(w)
 			writeJSON(w, http.StatusTooManyRequests, errorResponse{"too many requests"})
 			return
 		}
-		l, err := s.Svc.WorkerByPin(r.Context(), peerPin(r))
+		l, err := s.Svc.WorkerByPin(r.Context(), pin)
 		if errors.Is(err, store.ErrNotFound) {
+			s.dropPin(pin)
 			closeConn(w)
 			writeJSON(w, http.StatusUnauthorized, errNotPart)
 			return
@@ -374,20 +435,6 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, l *store.L
 	if !decodeBody(w, r, maxStatusBody, &req) {
 		return
 	}
-	// Reading the report takes time: a worker replaced or removed
-	// meanwhile is not the location's worker any more.
-	cur, err := s.Svc.Store.GetLocation(r.Context(), l.ID)
-	if errors.Is(err, store.ErrNotFound) || (err == nil && peerPin(r) != cur.TLSPin) {
-		closeConn(w)
-		writeJSON(w, http.StatusUnauthorized, errNotPart)
-		return
-	}
-	if err != nil {
-		s.Log.Error("looking up a worker failed", "location", l.ID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, errorResponse{"internal error"})
-		return
-	}
-	l = cur
 	rep := core.Report{Version: req.Version, Implementation: req.Implementation, Applied: req.Applied, Error: req.Error}
 	now := time.Now()
 	for _, p := range req.Peers {
@@ -410,6 +457,18 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, l *store.L
 		}
 		rep.Peers = append(rep.Peers, st)
 	}
-	s.Svc.LocationReport(r.Context(), l, rep)
+	// A worker replaced or removed while its report was read is not the
+	// location's worker any more: its report is not recorded.
+	err := s.Svc.LocationReport(r.Context(), l, rep)
+	if errors.Is(err, core.ErrWorkerReplaced) {
+		closeConn(w)
+		writeJSON(w, http.StatusUnauthorized, errNotPart)
+		return
+	}
+	if err != nil {
+		s.Log.Error("recording a worker's report failed", "location", l.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, errorResponse{"internal error"})
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }

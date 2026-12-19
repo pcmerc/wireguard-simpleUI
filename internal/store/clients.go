@@ -76,46 +76,102 @@ func (s *Store) CreateClient(ctx context.Context, c *Client, locations ...string
 	})
 }
 
-// UpdateClient writes all mutable fields of c. It returns ErrNoGroup when
-// c's group does not exist.
-func (s *Store) UpdateClient(ctx context.Context, c *Client) error {
-	return s.updateClient(ctx, c, false, nil)
+// ErrChanged is returned when a client changed after it was loaded, so
+// writing what was loaded back would undo that change.
+var ErrChanged = errors.New("store: the client was changed meanwhile")
+
+// UpdateClient writes the fields of c that the client form edits; prev is
+// the client as it was loaded before those fields were changed. Keys are
+// left alone (SetClientKeys and SetClientPresharedKey write them). It
+// returns ErrChanged when the stored client no longer matches prev,
+// ErrNotFound when it does not exist and ErrNoGroup when c's group does not
+// exist.
+func (s *Store) UpdateClient(ctx context.Context, c, prev *Client) error {
+	return s.updateClient(ctx, c, prev, false, nil)
 }
 
 // UpdateClientLocations is UpdateClient that also narrows the client to
 // locations (none: all of its group's), in the same transaction. It returns
-// ErrNotFound when the client does not exist and ErrNoLocation for an
-// unknown location.
-func (s *Store) UpdateClientLocations(ctx context.Context, c *Client, locations []string) error {
-	return s.updateClient(ctx, c, true, locations)
+// ErrNoLocation for an unknown location.
+func (s *Store) UpdateClientLocations(ctx context.Context, c, prev *Client, locations []string) error {
+	return s.updateClient(ctx, c, prev, true, locations)
 }
 
-func (s *Store) updateClient(ctx context.Context, c *Client, setLocations bool, locations []string) error {
-	c.UpdatedAt = now()
-	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+func (s *Store) updateClient(ctx context.Context, c, prev *Client, setLocations bool, locations []string) error {
+	if prev == nil || prev.ID != c.ID {
+		return errors.New("store: update of a client without the client it was loaded as")
+	}
+	t := now()
+	err := s.lockedTx(ctx, func(tx *sql.Tx) error {
+		cur, err := scanClient(s.queryRow(ctx, tx, `SELECT `+clientColumns+` FROM clients WHERE id = ?`, c.ID))
+		if err != nil {
+			return err
+		}
+		if !sameForm(cur, prev) {
+			return ErrChanged
+		}
 		if err := s.checkGroup(ctx, tx, c.GroupID); err != nil {
 			return err
 		}
-		// MySQL counts only changed rows, so RowsAffected cannot tell
-		// whether the client exists.
-		_, err := s.exec(ctx, tx, `UPDATE clients SET name = ?, email = ?, notes = ?, enabled = ?, public_key = ?,
-			private_key = ?, preshared_key = ?, addresses = ?, allowed_ips = ?, routed_ips = ?, dns = ?, mtu = ?,
-			keepalive = ?, filter_enabled = ?, filter_rules = ?, group_id = ?, owner_id = ?, expires_at = ?, updated_at = ?
-			WHERE id = ?`,
-			c.Name, c.Email, c.Notes, c.Enabled, c.PublicKey, c.PrivateKey, c.PresharedKey,
-			encodeList(c.Addresses), encodeList(c.AllowedIPs), encodeList(c.RoutedIPs), encodeList(c.DNS), c.MTU,
-			c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID, c.ExpiresAt, c.UpdatedAt, c.ID)
+		_, err = s.exec(ctx, tx, `UPDATE clients SET name = ?, email = ?, notes = ?, enabled = ?, addresses = ?,
+			allowed_ips = ?, routed_ips = ?, dns = ?, mtu = ?, keepalive = ?, filter_enabled = ?, filter_rules = ?,
+			group_id = ?, owner_id = ?, expires_at = ?, updated_at = ? WHERE id = ?`,
+			c.Name, c.Email, c.Notes, c.Enabled, encodeList(c.Addresses), encodeList(c.AllowedIPs),
+			encodeList(c.RoutedIPs), encodeList(c.DNS), c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules),
+			c.GroupID, c.OwnerID, c.ExpiresAt, t, c.ID)
 		if err != nil {
 			return wrapErr(err)
 		}
+		// The keys are whatever is stored now, not what was loaded.
+		c.PublicKey, c.PrivateKey, c.PresharedKey = cur.PublicKey, cur.PrivateKey, cur.PresharedKey
 		if !setLocations {
 			return nil
 		}
+		return s.setClientLocations(ctx, tx, c.ID, locations)
+	})
+	if err == nil {
+		c.UpdatedAt = t
+	}
+	return err
+}
+
+// sameForm reports whether a and b agree on every field UpdateClient
+// writes.
+func sameForm(a, b *Client) bool {
+	return a.Name == b.Name && a.Email == b.Email && a.Notes == b.Notes && a.Enabled == b.Enabled &&
+		encodeList(a.Addresses) == encodeList(b.Addresses) && encodeList(a.AllowedIPs) == encodeList(b.AllowedIPs) &&
+		encodeList(a.RoutedIPs) == encodeList(b.RoutedIPs) && encodeList(a.DNS) == encodeList(b.DNS) &&
+		a.MTU == b.MTU && a.Keepalive == b.Keepalive && a.FilterEnabled == b.FilterEnabled &&
+		encodeList(a.FilterRules) == encodeList(b.FilterRules) && a.GroupID == b.GroupID &&
+		a.OwnerID == b.OwnerID && a.ExpiresAt == b.ExpiresAt
+}
+
+// SetClientKeys replaces the key pair of a client (private is "" when the
+// device holds it) and nothing else. It returns ErrNotFound when the client
+// does not exist and ErrConflict when the public key is in use.
+func (s *Store) SetClientKeys(ctx context.Context, id, public, private string) error {
+	return s.setClientColumns(ctx, id, `public_key = ?, private_key = ?`, public, private)
+}
+
+// SetClientPresharedKey replaces the preshared key of a client ("" for
+// none) and nothing else. It returns ErrNotFound when the client does not
+// exist.
+func (s *Store) SetClientPresharedKey(ctx context.Context, id, psk string) error {
+	return s.setClientColumns(ctx, id, `preshared_key = ?`, psk)
+}
+
+// setClientColumns updates the columns of set (from the code, never from
+// input) of one client.
+func (s *Store) setClientColumns(ctx context.Context, id, set string, args ...any) error {
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		// MySQL counts only changed rows, so RowsAffected cannot tell
+		// whether the client exists.
 		var one int
-		if err := s.queryRow(ctx, tx, `SELECT 1 FROM clients WHERE id = ?`, c.ID).Scan(&one); err != nil {
+		if err := s.queryRow(ctx, tx, `SELECT 1 FROM clients WHERE id = ?`, id).Scan(&one); err != nil {
 			return wrapErr(err)
 		}
-		return s.setClientLocations(ctx, tx, c.ID, locations)
+		_, err := s.exec(ctx, tx, `UPDATE clients SET `+set+`, updated_at = ? WHERE id = ?`, append(args, now(), id)...) //nolint:gosec // set is a constant
+		return wrapErr(err)
 	})
 }
 
@@ -147,6 +203,10 @@ type ClientScope struct {
 
 // ListClients returns the clients visible within scope, ordered by name.
 func (s *Store) ListClients(ctx context.Context, scope ClientScope) ([]*Client, error) {
+	return s.listClients(ctx, s.db, scope)
+}
+
+func (s *Store) listClients(ctx context.Context, db querier, scope ClientScope) ([]*Client, error) {
 	q := `SELECT ` + clientColumns + ` FROM clients`
 	var (
 		conds []string
@@ -169,7 +229,7 @@ func (s *Store) ListClients(ctx context.Context, scope ClientScope) ([]*Client, 
 		q += ` WHERE ` + strings.Join(conds, " OR ")
 	}
 	q += ` ORDER BY name, id`
-	rows, err := s.query(ctx, s.db, q, args...)
+	rows, err := s.query(ctx, db, q, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -60,6 +60,7 @@
   <section class="card">
     <h2>{{.T "client.section_locations"}}</h2>
     <input type="hidden" name="locations_shown" value="1">
+    <label class="check"><input type="checkbox" name="locations_all" {{if $f.AllLocations}}checked{{end}}> {{.T "client.locations_all"}}</label>
     <div class="check-grid">{{range $f.Locations}}<label class="check"><input type="checkbox" name="locations" value="{{.ID}}" {{if contains $f.LocationIDs .ID}}checked{{end}}> <span>{{if .Name}}{{.Name}}{{else}}{{$.T "location.main"}}{{end}}{{if not .Enabled}} <small class="muted">{{$.T "status.disabled"}}</small>{{end}}</span></label>{{end}}</div>
     <small class="hint">{{.T "client.locations_hint"}}</small>
   </section>

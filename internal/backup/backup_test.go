@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -485,12 +486,19 @@ func TestPrune(t *testing.T) {
 
 func TestFileName(t *testing.T) {
 	loc := time.FixedZone("x", 5*3600)
-	got := FileName(time.Date(2026, 12, 18, 9, 4, 5, 0, loc))
-	if got != "wireguard-simpleui-backup-20261218-040405.wgsbk" || !fileRe.MatchString(got) {
+	at := time.Date(2026, 12, 18, 9, 4, 5, 0, loc)
+	got := FileName(at)
+	if !regexp.MustCompile(`^wireguard-simpleui-backup-20261218-040405-[0-9a-f]{8}\.wgsbk$`).MatchString(got) || !fileRe.MatchString(got) {
 		t.Fatal(got)
 	}
-	if ts, ok := FileTime(got); !ok || !ts.Equal(time.Date(2026, 12, 18, 4, 4, 5, 0, time.UTC)) {
-		t.Fatalf("FileTime: %v %v", ts, ok)
+	if FileName(at) == got {
+		t.Fatal("the same name twice")
+	}
+	// Backups made before 0.7.3 have no random part.
+	for _, name := range []string{got, "wireguard-simpleui-backup-20261218-040405.wgsbk"} {
+		if ts, ok := FileTime(name); !ok || !ts.Equal(time.Date(2026, 12, 18, 4, 4, 5, 0, time.UTC)) {
+			t.Fatalf("FileTime(%s): %v %v", name, ts, ok)
+		}
 	}
 	for _, bad := range []string{"wireguard-simpleui-backup-20261318-040405.wgsbk", "x" + got, got + ".tmp"} {
 		if _, ok := FileTime(bad); ok {

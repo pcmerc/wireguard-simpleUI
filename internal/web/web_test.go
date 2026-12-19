@@ -214,6 +214,16 @@ func (e *env) reload(c *store.Client) *store.Client {
 	return got
 }
 
+// save writes the form fields of c over the stored client.
+func (e *env) save(c *store.Client) error {
+	e.t.Helper()
+	prev, err := e.svc.Store.GetClient(context.Background(), c.ID)
+	if err != nil {
+		return err
+	}
+	return e.svc.Store.UpdateClient(context.Background(), c, prev)
+}
+
 // ---- tests ----
 
 func TestSecurityHeaders(t *testing.T) {

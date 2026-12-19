@@ -150,7 +150,11 @@ func run(configPath string) error {
 	svc.Mailer = mail.NewMailer(svc.MailConfig, mail.SMTP{}, log)
 	// Before Init reads the database: a restore refuses while the record is
 	// there, and one in progress finishes first.
-	defer svc.RecordRunning(ctx)()
+	stopRecord, err := svc.RecordRunning(ctx)
+	if err != nil {
+		return err
+	}
+	defer stopRecord()
 	if err := svc.Init(ctx); err != nil {
 		return err
 	}
@@ -284,17 +288,20 @@ func runWorker(ctx context.Context, cfg *config.Config, log *slog.Logger, box *s
 		MaxHeaderBytes:    8 << 10,
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 	}
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 1)
 	go func() { errCh <- w.Run(ctx) }()
-	go func() { errCh <- health.ListenAndServe() }()
+	// The worker keeps enforcing its configuration without the health
+	// endpoint: exiting would leave its clients connected.
+	go func() {
+		if err := health.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("the health endpoint cannot listen; the worker goes on without it", "addr", health.Addr, "err", err)
+		}
+	}()
 	log.Info("worker health endpoint listening", "addr", health.Addr)
 	var runErr error
 	select {
 	case <-ctx.Done():
-	case err := <-errCh:
-		if !errors.Is(err, http.ErrServerClosed) {
-			runErr = err
-		}
+	case runErr = <-errCh:
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

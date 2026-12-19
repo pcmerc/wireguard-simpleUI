@@ -43,3 +43,6 @@ func DumpUpgradeVersions() map[int64]bool {
 	}
 	return m
 }
+
+// RowSize is about the size of a row as JSON, as Export counts it.
+func RowSize(row map[string]any) int64 { return rowSize(row) }

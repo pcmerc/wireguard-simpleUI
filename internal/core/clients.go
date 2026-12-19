@@ -321,6 +321,8 @@ func saveErr(err error) error {
 		return &ValidationError{Errs: []string{"group does not exist"}}
 	case errors.Is(err, store.ErrNoLocation):
 		return &ValidationError{Errs: []string{"unknown location"}}
+	case errors.Is(err, store.ErrChanged):
+		return &ValidationError{Errs: []string{"client.err_changed"}}
 	}
 	return err
 }
@@ -375,19 +377,25 @@ func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in Client
 		svc.syncMu.Unlock()
 		return err
 	}
+	// The fields the input leaves as they were are written back too, so
+	// the store refuses the update when the client changed since c was
+	// loaded, rather than undo that change.
+	prev := *c
 	apply(c, &in)
 	// Re-enabling an expired client requires moving the expiry forward.
 	if c.Enabled && c.Expired(time.Now()) {
 		svc.syncMu.Unlock()
+		*c = prev
 		return &ValidationError{Errs: []string{"the expiry date is in the past; change it to enable the client"}}
 	}
 	if in.SetLocations {
-		err = svc.Store.UpdateClientLocations(ctx, c, locs)
+		err = svc.Store.UpdateClientLocations(ctx, c, &prev, locs)
 	} else {
-		err = svc.Store.UpdateClient(ctx, c)
+		err = svc.Store.UpdateClient(ctx, c, &prev)
 	}
 	svc.syncMu.Unlock()
 	if err != nil {
+		*c = prev
 		return saveErr(err)
 	}
 	_ = svc.Sync(ctx)
@@ -426,6 +434,9 @@ func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic s
 		if !wg.ValidKey(newPublic) {
 			return &ValidationError{Errs: []string{"public key is not a valid WireGuard key"}}
 		}
+		if newPublic == mustServerPub(ctx, svc) {
+			return &ValidationError{Errs: []string{"public key must differ from the server key"}}
+		}
 		c.PublicKey, c.PrivateKey = newPublic, ""
 	} else {
 		kp, err := wg.GenerateKeyPair()
@@ -438,7 +449,8 @@ func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic s
 		}
 		c.PublicKey, c.PrivateKey = kp.Public, sealed
 	}
-	if err := svc.Store.UpdateClient(ctx, c); err != nil {
+	// Only the keys: the rest of c may be older than what is stored.
+	if err := svc.Store.SetClientKeys(ctx, c.ID, c.PublicKey, c.PrivateKey); err != nil {
 		return saveErr(err)
 	}
 	_ = svc.Store.RevokeOneTimeLinks(ctx, c.ID)
@@ -456,7 +468,7 @@ func (svc *Service) SetPresharedKey(ctx context.Context, c *store.Client, enable
 	} else {
 		c.PresharedKey = ""
 	}
-	if err := svc.Store.UpdateClient(ctx, c); err != nil {
+	if err := svc.Store.SetClientPresharedKey(ctx, c.ID, c.PresharedKey); err != nil {
 		return saveErr(err)
 	}
 	_ = svc.Store.RevokeOneTimeLinks(ctx, c.ID)

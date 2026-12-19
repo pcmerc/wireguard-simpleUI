@@ -461,9 +461,11 @@ type clientForm struct {
 	Quota      int64
 	Used       int64
 	// Locations are offered on a main server to those who may change a
-	// client's network; LocationIDs are ticked.
-	Locations   []core.LocationInfo
-	LocationIDs []string
+	// client's network; LocationIDs are ticked. AllLocations: the client
+	// is not narrowed, and follows its group.
+	Locations    []core.LocationInfo
+	LocationIDs  []string
+	AllLocations bool
 }
 
 // ExpiresLocal returns the UTC value for <input type=datetime-local>.
@@ -493,8 +495,12 @@ func (s *Server) formOptions(r *http.Request, f *clientForm) {
 				f.Locations = nil
 			}
 		}
-		f.LocationIDs = ids
-		if len(ids) == 0 { // not narrowed: every location of its group
+		f.LocationIDs, f.AllLocations = ids, len(ids) == 0
+		if r.Method == http.MethodPost && r.PostFormValue("locations_shown") == "1" {
+			// Shown again after an error: as it was sent.
+			f.LocationIDs, f.AllLocations = r.PostForm["locations"], r.PostFormValue("locations_all") == "on"
+		}
+		if f.AllLocations && len(f.LocationIDs) == 0 { // every location of its group
 			for _, l := range f.Locations {
 				f.LocationIDs = append(f.LocationIDs, l.ID)
 			}
@@ -637,26 +643,21 @@ func (s *Server) applyForm(r *http.Request, in *core.ClientInput, errs *[]string
 	}
 }
 
-// applyLocations narrows a client to the ticked locations. All of them
-// means no narrowing, so locations added later are offered too.
+// applyLocations narrows a client to the ticked locations, or to none
+// ("all locations"), so that it follows its group, locations added later
+// included. Every location ticked is a narrowing too: a save never widens a
+// client to locations that do not exist yet.
 func (s *Server) applyLocations(r *http.Request, in *core.ClientInput, errs *[]string) {
-	all, err := s.svc.Locations(r.Context())
-	if err != nil {
-		*errs = append(*errs, "unknown location")
+	in.SetLocations, in.Locations = true, nil
+	if r.PostFormValue("locations_all") == "on" {
 		return
 	}
 	ticked := r.PostForm["locations"]
-	in.SetLocations, in.Locations = true, nil
 	if len(ticked) == 0 {
 		*errs = append(*errs, "client.err_no_location")
 		return
 	}
-	for _, l := range all {
-		if !slices.Contains(ticked, l.ID) {
-			in.Locations = ticked
-			return
-		}
-	}
+	in.Locations = ticked
 }
 
 // authorizeAssignment checks group and owner changes against RBAC.
@@ -1099,8 +1100,12 @@ func (s *Server) handleClientKeys(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.svc.RotateKeys(r.Context(), c, newPub); err != nil {
 		var ve *core.ValidationError
-		if errors.As(err, &ve) {
+		switch {
+		case errors.As(err, &ve):
 			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_key_invalid")
+			return
+		case errors.Is(err, store.ErrNotFound): // deleted meanwhile
+			s.notFound(w, r)
 			return
 		}
 		s.serverError(w, r, err)
@@ -1122,6 +1127,10 @@ func (s *Server) handleClientPSK(w http.ResponseWriter, r *http.Request) {
 	}
 	had := c.HasPSK()
 	if err := s.svc.SetPresharedKey(r.Context(), c, action == "set"); err != nil {
+		if errors.Is(err, store.ErrNotFound) { // deleted meanwhile
+			s.notFound(w, r)
+			return
+		}
 		s.serverError(w, r, err)
 		return
 	}

@@ -63,9 +63,12 @@ type Worker struct {
 	applied  string // hash of the snapshot applied, when it serves it
 	applyErr error
 	savedAt  int64 // LastContact as last saved
-	// contactMono is when this process last got its configuration, on
-	// the monotonic clock (haveContact), so a clock set back does not
-	// extend the offline limit.
+	// unsaved is set while a change of the state could not be saved; the
+	// watchdog tries again.
+	unsaved bool
+	// contactMono is when the worker last got its configuration, on the
+	// monotonic clock (haveContact), so a clock set back does not extend
+	// the offline limit. At start it is the saved last contact.
 	contactMono time.Duration
 	haveContact bool
 	failingFrom time.Time
@@ -357,6 +360,12 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 	}
 	w.mu.Lock()
 	w.st, w.client = st, client
+	// The offline limit counts on the monotonic clock from the saved last
+	// contact, so a clock set back after a restart does not extend it.
+	if st.LastContact > 0 {
+		ago := max(w.clock().Unix()-st.LastContact, 0)
+		w.contactMono, w.haveContact = w.monotonic()-time.Duration(ago)*time.Second, true
+	}
 	w.reconcile(ctx, applyForce)
 	err = w.save()
 	w.mu.Unlock()
@@ -465,6 +474,13 @@ func (w *Worker) reconcile(ctx context.Context, how int) {
 	if w.applyErr != nil {
 		w.Log.Error("applying the configuration failed", "err", w.applyErr)
 		w.applied = ""
+		// Apply removes the clients that must go even when it fails; a
+		// worker that must not serve makes sure none is left.
+		if !serving {
+			if err := w.Applier.DropPeers(ctx); err != nil {
+				w.Log.Error("disconnecting the clients failed", "err", err)
+			}
+		}
 	} else if serving {
 		w.applied = w.st.Hash
 	} else {
@@ -495,15 +511,11 @@ func (w *Worker) contact(ctx context.Context, config bool) {
 		w.contactMono, w.haveContact = w.monotonic(), true
 		if w.st.Revoked {
 			w.st.Revoked = false
-			if err := w.save(); err != nil {
-				w.Log.Warn("saving the worker state failed", "err", err)
-			}
+			w.persist()
 		}
 		// The contact time is saved at most every ten minutes.
 		if w.st.LastContact-w.savedAt >= 600 {
-			if err := w.save(); err != nil {
-				w.Log.Warn("saving the worker state failed", "err", err)
-			}
+			w.persist()
 		}
 	}
 	w.reconcile(ctx, applyChanged)
@@ -524,13 +536,27 @@ func (w *Worker) failed(err error) {
 // revoke disconnects every client: the main server says this worker is not
 // part of the setup any more (mu held).
 func (w *Worker) revoke(ctx context.Context) {
-	if !w.st.Revoked {
+	if !w.st.Revoked || w.unsaved {
 		w.st.Revoked = true
-		if err := w.save(); err != nil {
-			w.Log.Error("saving the worker state failed; after a restart the worker serves its clients until the main server refuses it again or the offline limit passes", "err", err)
-		}
+		w.persist()
 	}
 	w.reconcile(ctx, applyChanged)
+}
+
+// persist saves the state, or marks it unsaved so that the watchdog tries
+// again (mu held).
+func (w *Worker) persist() {
+	if err := w.save(); err != nil {
+		if !w.unsaved {
+			w.Log.Error("saving the worker state failed; trying again", "err", err)
+		}
+		w.unsaved = true
+		return
+	}
+	if w.unsaved {
+		w.Log.Info("the worker state was saved")
+	}
+	w.unsaved = false
 }
 
 func (w *Worker) sleep(ctx context.Context, d time.Duration) bool {
@@ -700,6 +726,9 @@ func (w *Worker) watchdog(ctx context.Context) {
 	for w.sleep(ctx, w.tick) {
 		n++
 		w.mu.Lock()
+		if w.unsaved {
+			w.persist()
+		}
 		how := applyRetry
 		if n%10 == 0 {
 			how = applyForce

@@ -466,6 +466,12 @@ type clientForm struct {
 	Locations    []core.LocationInfo
 	LocationIDs  []string
 	AllLocations bool
+	// Version is store.ClientVersion of the client as the form shows it
+	// (edits only): the save is refused when the client changed since.
+	Version string
+	// narrowed is the client's narrowing the version was made with.
+	narrowed     []string
+	haveNarrowed bool
 }
 
 // ExpiresLocal returns the UTC value for <input type=datetime-local>.
@@ -485,7 +491,9 @@ func (s *Server) formOptions(r *http.Request, f *clientForm) {
 	if f.CanNetwork && s.svc.Distributed() {
 		f.Locations, _ = s.svc.Locations(ctx)
 		ids := f.In.Locations
-		if !f.In.SetLocations && f.ID != "" {
+		if !f.In.SetLocations && f.ID != "" && f.haveNarrowed {
+			ids = f.narrowed
+		} else if !f.In.SetLocations && f.ID != "" {
 			var err error
 			if ids, err = s.svc.Store.ClientLocationIDs(ctx, f.ID); err != nil {
 				// Without the client's locations every box would be
@@ -750,7 +758,15 @@ func (s *Server) handleClientEdit(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	f := &clientForm{ID: c.ID, In: core.InputFromClient(c)}
+	// The version is made from what the form shows: this client and this
+	// narrowing.
+	narrowed, err := s.svc.Store.ClientLocationIDs(r.Context(), c.ID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	f := &clientForm{ID: c.ID, In: core.InputFromClient(c), Version: store.ClientVersion(c, narrowed),
+		narrowed: narrowed, haveNarrowed: true}
 	s.formOptions(r, f)
 	s.render(w, r, http.StatusOK, "client_form", &Page{Title: "client.edit", Active: "clients", Data: f})
 }
@@ -766,6 +782,9 @@ func (s *Server) handleClientUpdate(w http.ResponseWriter, r *http.Request) {
 	if getRC(r).subject.Can(rbac.ClientsState) {
 		s.authorizeAssignment(r, &in, c, &errs)
 	}
+	// A form without a version (from before an upgrade) is refused like a
+	// stale one: reloading it gives one.
+	in.Version = r.PostFormValue("version")
 	before := core.InputFromClient(c)
 	if len(errs) == 0 {
 		err := s.svc.UpdateClient(r.Context(), c, in)
@@ -778,7 +797,9 @@ func (s *Server) handleClientUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(errs) > 0 {
-		f := &clientForm{ID: c.ID, In: in}
+		// As sent, with the version it was sent with: a refused stale
+		// form stays refused until it is reloaded.
+		f := &clientForm{ID: c.ID, In: in, Version: in.Version}
 		s.formOptions(r, f)
 		s.render(w, r, http.StatusUnprocessableEntity, "client_form", &Page{Title: "client.edit", Active: "clients", Data: f, Errors: errs})
 		return
@@ -839,7 +860,15 @@ func (s *Server) setEnabled(w http.ResponseWriter, r *http.Request, enabled bool
 		return
 	}
 	if err := s.svc.SetClientsEnabled(r.Context(), []*store.Client{c}, enabled); err != nil {
-		s.log.Error("toggle client", "err", err)
+		switch {
+		case errors.Is(err, store.ErrNotFound): // deleted meanwhile
+			s.notFound(w, r)
+		case errors.Is(err, store.ErrChanged):
+			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_client_changed")
+		default:
+			s.serverError(w, r, err)
+		}
+		return
 	}
 	action := "client.disabled"
 	if enabled {
@@ -911,11 +940,29 @@ func (s *Server) handleClientsBulk(w http.ResponseWriter, r *http.Request) {
 	case "delete":
 		err = s.svc.DeleteClients(ctx, targets)
 	}
-	if err != nil {
+	flash := "flash.bulk_done"
+	switch {
+	case errors.Is(err, store.ErrChanged) || errors.Is(err, store.ErrNotFound):
+		// The others changed; the ones that changed meanwhile did not.
+		flash = "flash.bulk_partly"
+	case err != nil:
 		s.log.Error("bulk action", "action", action, "err", err)
+		flash = "flash.err_bulk_failed"
 	}
-	s.audit(r, "client.bulk_"+action, fmt.Sprintf("%d clients", len(targets)), strings.Join(names, ", "))
-	redirect(w, r, addFlash(back, "flash.bulk_done"))
+	s.audit(r, "client.bulk_"+action, fmt.Sprintf("%d clients", len(targets)), strings.Join(names, ", ")+bulkNote(err))
+	redirect(w, r, addFlash(back, flash))
+}
+
+// bulkNote marks the audit entry of a bulk action that did not change every
+// client.
+func bulkNote(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, store.ErrChanged) || errors.Is(err, store.ErrNotFound):
+		return " (clients changed meanwhile were left as they were)"
+	}
+	return " (failed)"
 }
 
 func addFlash(u, key string) string {
@@ -1107,6 +1154,9 @@ func (s *Server) handleClientKeys(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, store.ErrNotFound): // deleted meanwhile
 			s.notFound(w, r)
 			return
+		case errors.Is(err, store.ErrChanged): // moved meanwhile: check access again
+			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_client_changed")
+			return
 		}
 		s.serverError(w, r, err)
 		return
@@ -1129,6 +1179,10 @@ func (s *Server) handleClientPSK(w http.ResponseWriter, r *http.Request) {
 	if err := s.svc.SetPresharedKey(r.Context(), c, action == "set"); err != nil {
 		if errors.Is(err, store.ErrNotFound) { // deleted meanwhile
 			s.notFound(w, r)
+			return
+		}
+		if errors.Is(err, store.ErrChanged) { // moved meanwhile: check access again
+			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_client_changed")
 			return
 		}
 		s.serverError(w, r, err)

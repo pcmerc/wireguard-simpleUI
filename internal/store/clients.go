@@ -2,9 +2,12 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"sort"
 	"strings"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
@@ -80,34 +83,54 @@ func (s *Store) CreateClient(ctx context.Context, c *Client, locations ...string
 // writing what was loaded back would undo that change.
 var ErrChanged = errors.New("store: the client was changed meanwhile")
 
-// UpdateClient writes the fields of c that the client form edits; prev is
-// the client as it was loaded before those fields were changed. Keys are
-// left alone (SetClientKeys and SetClientPresharedKey write them). It
-// returns ErrChanged when the stored client no longer matches prev,
-// ErrNotFound when it does not exist and ErrNoGroup when c's group does not
-// exist.
-func (s *Store) UpdateClient(ctx context.Context, c, prev *Client) error {
-	return s.updateClient(ctx, c, prev, false, nil)
+// ClientVersion identifies what the client form shows and saves of a client:
+// the fields UpdateClient writes and the locations it is narrowed to (none:
+// not narrowed). Keys are not part of it: they change on their own.
+func ClientVersion(c *Client, narrowed []string) string {
+	n := append([]string{}, narrowed...)
+	sort.Strings(n)
+	b, _ := json.Marshal([]any{c.ID, c.Name, c.Email, c.Notes, c.Enabled,
+		encodeList(c.Addresses), encodeList(c.AllowedIPs), encodeList(c.RoutedIPs), encodeList(c.DNS),
+		c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID, c.ExpiresAt, n})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16])
+}
+
+// UpdateClient writes the fields of c that the client form edits; version is
+// ClientVersion of the client as the form showed it. Keys are left alone
+// (SetClientKeys and SetClientPresharedKey write them). It returns
+// ErrChanged when the stored client and its narrowing no longer have that
+// version, ErrNotFound when it does not exist and ErrNoGroup when c's group
+// does not exist.
+func (s *Store) UpdateClient(ctx context.Context, c *Client, version string) error {
+	return s.updateClient(ctx, c, version, false, nil)
 }
 
 // UpdateClientLocations is UpdateClient that also narrows the client to
 // locations (none: all of its group's), in the same transaction. It returns
 // ErrNoLocation for an unknown location.
-func (s *Store) UpdateClientLocations(ctx context.Context, c, prev *Client, locations []string) error {
-	return s.updateClient(ctx, c, prev, true, locations)
+func (s *Store) UpdateClientLocations(ctx context.Context, c *Client, version string, locations []string) error {
+	return s.updateClient(ctx, c, version, true, locations)
 }
 
-func (s *Store) updateClient(ctx context.Context, c, prev *Client, setLocations bool, locations []string) error {
-	if prev == nil || prev.ID != c.ID {
-		return errors.New("store: update of a client without the client it was loaded as")
+func (s *Store) updateClient(ctx context.Context, c *Client, version string, setLocations bool, locations []string) error {
+	if version == "" {
+		return errors.New("store: update of a client without the version it was loaded at")
 	}
 	t := now()
 	err := s.lockedTx(ctx, func(tx *sql.Tx) error {
-		cur, err := scanClient(s.queryRow(ctx, tx, `SELECT `+clientColumns+` FROM clients WHERE id = ?`, c.ID))
+		// The row stays locked until the commit, so a writer that does
+		// not take the assignment lock (enable, expiry, owner removal)
+		// either commits first and is seen here, or waits.
+		cur, err := scanClient(s.queryRow(ctx, tx, `SELECT `+clientColumns+` FROM clients WHERE id = ?`+s.forUpdate(), c.ID))
 		if err != nil {
 			return err
 		}
-		if !sameForm(cur, prev) {
+		narrowed, err := s.pairsIn(ctx, tx, clientLocationQuery, c.ID)
+		if err != nil {
+			return err
+		}
+		if ClientVersion(cur, narrowed[c.ID]) != version {
 			return ErrChanged
 		}
 		if err := s.checkGroup(ctx, tx, c.GroupID); err != nil {
@@ -135,42 +158,50 @@ func (s *Store) updateClient(ctx context.Context, c, prev *Client, setLocations 
 	return err
 }
 
-// sameForm reports whether a and b agree on every field UpdateClient
-// writes.
-func sameForm(a, b *Client) bool {
-	return a.Name == b.Name && a.Email == b.Email && a.Notes == b.Notes && a.Enabled == b.Enabled &&
-		encodeList(a.Addresses) == encodeList(b.Addresses) && encodeList(a.AllowedIPs) == encodeList(b.AllowedIPs) &&
-		encodeList(a.RoutedIPs) == encodeList(b.RoutedIPs) && encodeList(a.DNS) == encodeList(b.DNS) &&
-		a.MTU == b.MTU && a.Keepalive == b.Keepalive && a.FilterEnabled == b.FilterEnabled &&
-		encodeList(a.FilterRules) == encodeList(b.FilterRules) && a.GroupID == b.GroupID &&
-		a.OwnerID == b.OwnerID && a.ExpiresAt == b.ExpiresAt
+// forUpdate returns the clause that locks the rows a SELECT reads until the
+// transaction ends. SQLite transactions here take the write lock when they
+// begin, so they need none.
+func (s *Store) forUpdate() string {
+	if s.d == dialectSQLite {
+		return ""
+	}
+	return " FOR UPDATE"
 }
 
-// SetClientKeys replaces the key pair of a client (private is "" when the
-// device holds it) and nothing else. It returns ErrNotFound when the client
-// does not exist and ErrConflict when the public key is in use.
-func (s *Store) SetClientKeys(ctx context.Context, id, public, private string) error {
-	return s.setClientColumns(ctx, id, `public_key = ?, private_key = ?`, public, private)
+// SetClientKeys replaces the key pair of the client c (private is "" when
+// the device holds it) and nothing else. It returns ErrNotFound when the
+// client does not exist, ErrChanged when its group or owner, which decide
+// who may change it, are no longer those of c, and ErrConflict when the
+// public key is in use.
+func (s *Store) SetClientKeys(ctx context.Context, c *Client, public, private string) error {
+	return s.setClientColumns(ctx, c, `public_key = ?, private_key = ?`, public, private)
 }
 
-// SetClientPresharedKey replaces the preshared key of a client ("" for
-// none) and nothing else. It returns ErrNotFound when the client does not
-// exist.
-func (s *Store) SetClientPresharedKey(ctx context.Context, id, psk string) error {
-	return s.setClientColumns(ctx, id, `preshared_key = ?`, psk)
+// SetClientPresharedKey replaces the preshared key of the client c ("" for
+// none) and nothing else, with the errors of SetClientKeys.
+func (s *Store) SetClientPresharedKey(ctx context.Context, c *Client, psk string) error {
+	return s.setClientColumns(ctx, c, `preshared_key = ?`, psk)
+}
+
+// SetClientEnabled enables or disables the client c and changes nothing
+// else, with the errors of SetClientKeys.
+func (s *Store) SetClientEnabled(ctx context.Context, c *Client, enabled bool) error {
+	return s.setClientColumns(ctx, c, `enabled = ?`, enabled)
 }
 
 // setClientColumns updates the columns of set (from the code, never from
-// input) of one client.
-func (s *Store) setClientColumns(ctx context.Context, id, set string, args ...any) error {
+// input) of the client c, if its group and owner are still those of c: the
+// access to c was checked with them.
+func (s *Store) setClientColumns(ctx context.Context, c *Client, set string, args ...any) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		// MySQL counts only changed rows, so RowsAffected cannot tell
-		// whether the client exists.
-		var one int
-		if err := s.queryRow(ctx, tx, `SELECT 1 FROM clients WHERE id = ?`, id).Scan(&one); err != nil {
+		var group, owner string
+		if err := s.queryRow(ctx, tx, `SELECT group_id, owner_id FROM clients WHERE id = ?`+s.forUpdate(), c.ID).Scan(&group, &owner); err != nil {
 			return wrapErr(err)
 		}
-		_, err := s.exec(ctx, tx, `UPDATE clients SET `+set+`, updated_at = ? WHERE id = ?`, append(args, now(), id)...) //nolint:gosec // set is a constant
+		if group != c.GroupID || owner != c.OwnerID {
+			return ErrChanged
+		}
+		_, err := s.exec(ctx, tx, `UPDATE clients SET `+set+`, updated_at = ? WHERE id = ?`, append(args, now(), c.ID)...) //nolint:gosec // set is a constant
 		return wrapErr(err)
 	})
 }
@@ -270,12 +301,6 @@ func (s *Store) DeleteClient(ctx context.Context, id string) error {
 		}
 		return nil
 	})
-}
-
-// SetClientEnabled toggles a client.
-func (s *Store) SetClientEnabled(ctx context.Context, id string, enabled bool) error {
-	_, err := s.exec(ctx, s.db, `UPDATE clients SET enabled = ?, updated_at = ? WHERE id = ?`, enabled, now(), id)
-	return err
 }
 
 // DisableExpiredClients disables enabled clients whose expiry has passed and

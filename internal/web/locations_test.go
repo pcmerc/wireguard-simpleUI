@@ -215,7 +215,7 @@ func TestLocationsPages(t *testing.T) {
 		if all {
 			v.Set("locations_all", "on")
 		}
-		return a.post("/clients/"+c.ID, v)
+		return a.saveClient(c.ID, v)
 	}
 	update := func(locs ...string) result { return post(false, locs...) }
 	followGroup := func() result { return post(true, store.MainLocation) }
@@ -406,6 +406,7 @@ func TestUnchangedSaveKeepsNarrowing(t *testing.T) {
 	if strings.Contains(page.Body, `name="locations_all" checked`) {
 		t.Fatal("the narrowed client is shown as following its group")
 	}
+	v.Set("version", versionRe.FindStringSubmatch(page.Body)[1])
 	if r := adm.post("/clients/"+c.ID, v); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("save: %d", r.StatusCode)
 	}
@@ -422,5 +423,81 @@ func TestUnchangedSaveKeepsNarrowing(t *testing.T) {
 		if l.ID == later.ID {
 			t.Fatal("a location added later is open to the narrowed client")
 		}
+	}
+}
+
+// A form opened before an administrator restricted the client cannot undo
+// the restriction: its save is refused until the form is opened again.
+func TestStaleFormRefused(t *testing.T) {
+	ctx := context.Background()
+	e := mainEnv(t)
+	staff := e.group("staff")
+	a := &store.Location{Name: "A", Enabled: true, Settings: "{}"}
+	if err := e.svc.Store.CreateLocation(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.Store.SetLocationGroups(ctx, a.ID, []string{staff.ID}); err != nil {
+		t.Fatal(err)
+	}
+	c := e.client("laptop", staff.ID, "")
+	adm := e.login("admin")
+	page := adm.get("/clients/" + c.ID + "/edit")
+	m := versionRe.FindStringSubmatch(page.Body)
+	if m == nil {
+		t.Fatal("the edit form has no version")
+	}
+	form := url.Values{
+		"name": {"laptop"}, "notes": {"a note"}, "enabled": {"on"}, "group_id": {staff.ID},
+		"addresses": {strings.Join(c.Addresses, ", ")}, "locations_shown": {"1"}, "locations_all": {"on"},
+		"version": {m[1]},
+	}
+
+	// Meanwhile: filter on, narrowed to the main location, disabled.
+	cur := e.reload(c)
+	cur.FilterEnabled, cur.FilterRules = true, []string{"10.0.0.1/32 tcp 443"}
+	if err := e.save(cur); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.Store.SetClientLocations(ctx, c.ID, []string{store.MainLocation}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{e.reload(c)}, false); err != nil {
+		t.Fatal(err)
+	}
+	restricted := func() {
+		t.Helper()
+		got := e.reload(c)
+		ids, _ := e.svc.Store.ClientLocationIDs(ctx, c.ID)
+		if got.Enabled || !got.FilterEnabled || got.Notes != "" || !slices.Equal(ids, []string{store.MainLocation}) {
+			t.Fatalf("the restriction was undone: enabled %t, filter %t, notes %q, narrowed to %v", got.Enabled, got.FilterEnabled, got.Notes, ids)
+		}
+	}
+	for range 2 { // sent again as it was shown after the refusal
+		r := adm.post("/clients/"+c.ID, form)
+		if r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "changed while you were editing") {
+			t.Fatalf("stale save: %d", r.StatusCode)
+		}
+		restricted()
+		if got := versionRe.FindStringSubmatch(r.Body); got == nil || got[1] != m[1] {
+			t.Fatal("the refused form does not keep the version it was sent with")
+		}
+	}
+	form.Del("version")
+	if r := adm.post("/clients/"+c.ID, form); r.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("save without a version: %d", r.StatusCode)
+	}
+	restricted()
+
+	// Opened again, it shows and saves the current state.
+	form.Set("filter_enabled", "on")
+	form.Set("filter_rules", "10.0.0.1/32 tcp 443")
+	form.Del("enabled")
+	form.Del("locations_all")
+	form["locations"] = []string{store.MainLocation}
+	if r := adm.saveClient(c.ID, form); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("save of a fresh form: %d", r.StatusCode)
+	}
+	if got := e.reload(c); got.Notes != "a note" || got.Enabled || !got.FilterEnabled {
+		t.Fatalf("after the fresh save: notes %q enabled %t filter %t", got.Notes, got.Enabled, got.FilterEnabled)
 	}
 }

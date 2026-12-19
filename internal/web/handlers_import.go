@@ -145,7 +145,7 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 		u := &row.User
 		if err := s.svc.Store.CreateUser(ctx, u); err != nil {
 			u.ID = "" // CreateUser assigns the ID before inserting
-			if errors.Is(err, store.ErrConflict) {
+			if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrEmailInUse) {
 				row.Notes = append(row.Notes, tr("import.note_conflict"))
 				continue
 			}
@@ -270,14 +270,15 @@ func (s *Server) parseImport(r *http.Request, data []byte, f *importForm, tr fun
 		if u.DisplayName, ok = core.CleanText(get(rec, "display_name"), 128); !ok {
 			bad("import.err_display_name")
 		}
-		u.Email = strings.ToLower(get(rec, "email"))
+		email, emailOK := core.NormalizeEmail(get(rec, "email"))
+		u.Email = email
 		switch {
+		case !emailOK:
+			bad("import.err_email")
 		case u.Email == "":
 			if f.Access == importInvite || f.ClientLink {
 				bad("import.err_email_required")
 			}
-		case !core.ValidEmail(u.Email):
-			bad("import.err_email")
 		default:
 			if prev, dup := emails[u.Email]; dup {
 				bad("import.err_email_dup", prev)

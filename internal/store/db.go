@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -25,6 +26,14 @@ var ErrNotFound = errors.New("store: not found")
 
 // ErrConflict is returned when a unique constraint would be violated.
 var ErrConflict = errors.New("store: already exists")
+
+// ErrEmailInUse is returned when another account already has the email
+// address being stored.
+var ErrEmailInUse = errors.New("store: email address in use")
+
+// ErrProviderLinked is returned when an identity would be linked to an
+// account that already has one from the same provider.
+var ErrProviderLinked = errors.New("store: account already linked to this provider")
 
 type dialect int
 
@@ -108,7 +117,15 @@ func open(ctx context.Context, driver, dsn, dataDir string, migrate bool) (*Stor
 		}
 	case "mysql":
 		s.d = dialectMySQL
-		s.db, err = sql.Open("mysql", dsn)
+		c, cerr := strictMySQL(dsn)
+		if cerr != nil {
+			return nil, cerr
+		}
+		conn, cerr := mysql.NewConnector(c)
+		if cerr != nil {
+			return nil, cerr
+		}
+		s.db = sql.OpenDB(conn)
 	case "postgres":
 		s.d = dialectPostgres
 		s.db, err = sql.Open("pgx", dsn)
@@ -127,6 +144,12 @@ func open(ctx context.Context, driver, dsn, dataDir string, migrate bool) (*Stor
 	if err := s.db.PingContext(pingCtx); err != nil {
 		s.db.Close()
 		return nil, fmt.Errorf("store: connect: %w", err)
+	}
+	if s.d == dialectMySQL {
+		if err := s.checkStrictMySQL(pingCtx); err != nil {
+			s.db.Close()
+			return nil, err
+		}
 	}
 	if migrate {
 		if err := s.migrate(ctx); err != nil {
@@ -194,21 +217,66 @@ func (s *Store) tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	return tx.Commit()
 }
 
-// retryTx runs fn in a transaction, and again, up to twice, when the
-// database aborts it as a deadlock or a serialization failure: fn must be
-// safe to run again.
+// strictMySQL parses a MySQL DSN and makes each session refuse a value that
+// does not fit its column, instead of cutting it with a warning: a cut
+// settings value no longer decodes (which switched mandatory 2FA off), and a
+// cut name or address is not what was entered. The server's other modes are
+// kept. A DSN that sets sql_mode itself is used as given; checkStrictMySQL
+// then refuses it unless it is strict.
+func strictMySQL(dsn string) (*mysql.Config, error) {
+	c, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store: mysql dsn: %w", err)
+	}
+	for k := range c.Params {
+		if strings.EqualFold(k, "sql_mode") {
+			return c, nil
+		}
+	}
+	if c.Params == nil {
+		c.Params = map[string]string{}
+	}
+	c.Params["sql_mode"] = "CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'STRICT_ALL_TABLES')"
+	return c, nil
+}
+
+// checkStrictMySQL refuses a MySQL session whose sql_mode lets values be cut.
+func (s *Store) checkStrictMySQL(ctx context.Context) error {
+	var mode string
+	if err := s.db.QueryRowContext(ctx, `SELECT @@SESSION.sql_mode`).Scan(&mode); err != nil {
+		return fmt.Errorf("store: read the MySQL sql_mode: %w", err)
+	}
+	for _, m := range strings.Split(strings.ToUpper(mode), ",") {
+		if m == "STRICT_ALL_TABLES" || m == "STRICT_TRANS_TABLES" {
+			return nil
+		}
+	}
+	return fmt.Errorf("store: the MySQL sql_mode %q is not strict, so values too long for a column would be cut; add STRICT_ALL_TABLES to the sql_mode in the DSN, or leave sql_mode out of it", mode)
+}
+
+// retryTx runs fn in a transaction, and again, up to retryAttempts times in
+// all, when the database aborts it as a deadlock or a serialization failure:
+// fn must be safe to run again.
 func (s *Store) retryTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	return retry(ctx, func() error { return s.tx(ctx, fn) })
 }
 
-// retry runs the transaction run, and again, up to twice, as retryTx does.
+// retryAttempts is how often retry runs a transaction that the database keeps
+// aborting. Under load MySQL can abort the same pair of transactions more
+// than twice in a row.
+const retryAttempts = 6
+
+// retry runs the transaction run, and again as retryTx does. Each wait is a
+// little longer, with jitter, so transactions that deadlocked with each other
+// do not start again together.
 func retry(ctx context.Context, run func() error) error {
 	var err error
-	for attempt := range 3 {
-		if err = run(); err == nil || !isTransient(err) {
+	for attempt := range retryAttempts {
+		if err = run(); err == nil || !isTransient(err) || attempt == retryAttempts-1 {
 			return err
 		}
-		t := time.NewTimer(time.Duration(attempt+1) * 25 * time.Millisecond)
+		wait := time.Duration(attempt+1)*20*time.Millisecond + rand.N(20*time.Millisecond)
+		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			t.Stop()
@@ -244,7 +312,15 @@ func isTransient(err error) bool {
 // COMMITTED, so each statement after the lock sees what the previous one
 // committed whatever the server's default isolation. SQLite needs no lock:
 // every transaction takes the write lock when it begins (_txlock=immediate).
+//
+// A transaction that the database aborts as a deadlock or a serialization
+// failure, which other writers to the same rows can cause, runs again as in
+// retryTx: fn must be safe to run again.
 func (s *Store) lockedTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	return retry(ctx, func() error { return s.lockedTxOnce(ctx, fn) })
+}
+
+func (s *Store) lockedTxOnce(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	var opts *sql.TxOptions
 	if s.d == dialectPostgres {
 		opts = &sql.TxOptions{Isolation: sql.LevelReadCommitted}

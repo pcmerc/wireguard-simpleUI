@@ -18,6 +18,7 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/mail"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
@@ -387,7 +388,7 @@ func (s *Server) canEmailClient(rc *reqCtx, c *store.Client) bool {
 	if rc.subject.CanOnClient(rbac.ClientsState, c) {
 		return true
 	}
-	return rc.user.EmailVerified && strings.EqualFold(c.Email, rc.user.Email)
+	return rc.user.EmailVerified && mail.SameAddress(c.Email, rc.user.Email)
 }
 
 func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *store.Client, status int, p *Page) {

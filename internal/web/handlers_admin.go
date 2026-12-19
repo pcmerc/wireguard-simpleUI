@@ -190,8 +190,7 @@ func (s *Server) parseUserForm(r *http.Request, u *store.User) (groups []string,
 	if u.DisplayName, ok = core.CleanText(r.PostFormValue("display_name"), 128); !ok {
 		errs = append(errs, "display name is invalid")
 	}
-	u.Email = strings.ToLower(strings.TrimSpace(r.PostFormValue("email")))
-	if u.Email != "" && !core.ValidEmail(u.Email) {
+	if u.Email, ok = core.NormalizeEmail(r.PostFormValue("email")); !ok {
 		errs = append(errs, "email address is invalid")
 	} else if inUse, err := s.svc.Store.EmailInUse(r.Context(), u.Email, u.ID); err != nil || inUse {
 		errs = append(errs, "user.err_email_in_use")
@@ -267,6 +266,8 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 		err := s.svc.Store.CreateUser(ctx, u)
 		if errors.Is(err, store.ErrConflict) {
 			errs = append(errs, "username already exists")
+		} else if errors.Is(err, store.ErrEmailInUse) {
+			errs = append(errs, "user.err_email_in_use")
 		} else if err != nil {
 			s.serverError(w, r, err)
 			return
@@ -342,7 +343,7 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	// Changes to administrator accounts, making someone an administrator,
 	// and changing where an account's password resets go (or which SSO
 	// identity it links to) need a recent sign-in.
-	emailChanged := !strings.EqualFold(before.Email, updated.Email) || before.EmailVerified != updated.EmailVerified
+	emailChanged := !mail.SameAddress(before.Email, updated.Email) || before.EmailVerified != updated.EmailVerified
 	if (before.Role == rbac.RoleAdmin || updated.Role == rbac.RoleAdmin || emailChanged) && !s.requireRecentAuth(w, r, "/users/"+u.ID) {
 		return
 	}
@@ -356,6 +357,8 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 		err := s.svc.Store.UpdateUser(ctx, &updated)
 		if errors.Is(err, store.ErrConflict) {
 			errs = append(errs, "username already exists")
+		} else if errors.Is(err, store.ErrEmailInUse) {
+			errs = append(errs, "user.err_email_in_use")
 		} else if err != nil {
 			s.serverError(w, r, err)
 			return
@@ -372,7 +375,7 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	if before.Role != updated.Role || (!before.Disabled && updated.Disabled) {
 		_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, "")
 	}
-	if !strings.EqualFold(before.Email, updated.Email) {
+	if !mail.SameAddress(before.Email, updated.Email) {
 		// A pending link must not keep working for the old address.
 		_ = s.svc.Store.DeleteAccountTokens(ctx, u.ID)
 		s.notifyEmailChange(r, &before, &updated)

@@ -131,6 +131,9 @@ func (c *Config) Validate() error {
 	if strings.ContainsAny(c.Username, "\r\n") || strings.ContainsAny(c.Password, "\r\n") {
 		add("SMTP credentials must not contain line breaks")
 	}
+	if len(c.Username) > 256 {
+		add("SMTP username is too long (at most 256 bytes)")
+	}
 	if c.Security == SecurityNone && c.Host != "" && !IsLoopback(c.Host) {
 		add("unencrypted SMTP (security none) is only allowed to localhost; use starttls or tls")
 	}

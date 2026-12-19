@@ -222,14 +222,13 @@ func (s *Server) parseClientImport(r *http.Request, data []byte, link bool, tz t
 			}
 		}
 
-		in.Email = strings.ToLower(get(rec, "email"))
+		email, emailOK := core.NormalizeEmail(get(rec, "email"))
+		in.Email = email
 		switch {
-		case in.Email == "":
-			if link {
-				bad("clientimport.err_email_required")
-			}
-		case !core.ValidEmail(in.Email):
+		case !emailOK:
 			bad("import.err_email")
+		case in.Email == "" && link:
+			bad("clientimport.err_email_required")
 		}
 
 		if name := get(rec, "group"); name != "" {

@@ -8,18 +8,18 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.7.9](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.9)**, with
-security and reliability fixes for [distributed mode](#distributed-mode),
-single sign-on and trusted proxies. Workers count an answer of the main
-server from when they sent their request, and a warning at start names a
-trusted proxy whose interface the host does not have (see
+**Latest release: [v0.7.10](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.10)**, with
+security and reliability fixes for email addresses, single sign-on,
+mandatory 2FA and [distributed mode](#distributed-mode). Email addresses are
+normalized and compared exactly, each account has at most one identity per
+sign-in provider, and MySQL and MariaDB connections use a strict SQL mode (see
 [Upgrading](#upgrading)). 0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.7.9`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.7.10`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -132,7 +132,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.7.9` in production so upgrades happen only when
+Pin a release tag such as `0.7.10` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -172,6 +172,29 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.7.10.** No database schema changes. Some values that
+were accepted before are now refused:
+
+- With MySQL or MariaDB, each connection adds `STRICT_ALL_TABLES` to the
+  server's SQL mode. If `WGSUI_DB_DSN` sets `sql_mode` itself, it must
+  include `STRICT_ALL_TABLES` or `STRICT_TRANS_TABLES`, or the server does
+  not start; remove `sql_mode` from the DSN or add one of them.
+- An email address with a character that lower-cases to an ASCII letter
+  (such as `İ`, U+0130, or the Kelvin sign, U+212A), or a domain not written in its
+  normal form, is refused in forms, imports and single sign-on. An account
+  that already has such an address keeps it, but it must be changed when
+  the account is next saved; until then, a user with the *user* role cannot
+  email client links to it.
+- A single sign-on identity is no longer linked by email to an account that
+  already has an identity from the same provider. If someone's identity at
+  the provider changed, an administrator first removes the old one with
+  *Unlink SSO* on the user's page. A subject with surrounding white space is
+  refused.
+- The server addresses, DNS servers and allowed IPs, of the server and of
+  each location, hold at most 64 entries each. Existing settings keep
+  working; shorten a longer list when you next save it.
+- When the settings cannot be read, every role must use 2FA until they can.
 
 **Upgrading to 0.7.9.** No configuration or database changes. The server
 now warns at start about an entry of `WGSUI_TRUSTED_PROXIES` whose interface
@@ -253,7 +276,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.7.9
+VERSION=0.7.10
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -657,13 +680,14 @@ connected to each other.
   its request, so one delayed on the way does not count as newer. Across a
   reboot it uses
   the time it saved, 30 seconds ahead, when it started and stopped and,
-  after two minutes, every 30 seconds. Where the host's boot clock cannot be
+  once the main server has not answered for two minutes, every 30 seconds. Where the host's boot clock cannot be
   read, the worker says so in a warning at start, and every start counts as
   one after a reboot. A worker that stops disconnects its
   clients and leaves its interface and firewall rules in place; it serves
   them again when it starts. A worker that has not received its
   configuration yet serves no clients, and removes any that an earlier
-  server left on its interface, also while it keeps trying to join. A worker
+  server left on its interface, also while it keeps trying to join, and so
+  does a worker that joins with a new token, before each attempt. A worker
   that is killed keeps serving them
   until it starts again, so keep it restarted automatically (the systemd
   unit and the compose files do). A last contact dated in the

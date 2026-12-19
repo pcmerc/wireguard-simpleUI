@@ -26,17 +26,33 @@ private keys, so the web UI is treated as a high-value target.
   and unknown usernames take as long as known ones (no user enumeration).
 - **TOTP 2FA** (RFC 6238) with replay protection: each time step is accepted
   at most once. Ten single-use recovery codes are stored as keyed HMACs.
-  Administrators can make 2FA mandatory per role (admins by default).
+  Administrators can make 2FA mandatory per role (admins by default). When
+  the settings cannot be read, 2FA is mandatory for every role, and it
+  cannot be turned off.
 - Disabling 2FA or regenerating recovery codes requires re-authentication.
 - **SSO** uses the authorization code flow with PKCE (S256), `state` and
   `nonce`, verified ID tokens, and requires a verified email. Users must match
   an allowlist (emails, domains, GitHub organizations or mapped groups). A
   subject longer than 255 bytes or an email address longer than 254 bytes
-  is refused, so every account fits each supported database.
+  is refused, so every account fits each supported database, and so is a
+  subject with surrounding white space or control characters. A disabled
+  account is refused before it is linked or changed.
 - An SSO identity is linked to an existing local account only if an
   administrator confirmed that account's email address; addresses users enter
-  themselves never link. Email addresses are unique across accounts, and the
-  account is notified when an identity is linked.
+  themselves never link. An account has at most one identity per provider:
+  a new identity is never linked by email to an account that already has
+  one from the same provider, so an address the provider gives to someone
+  else later does not give them the account. The account is notified when
+  an identity is linked.
+- Email addresses are trimmed and lower-cased, and their domain is checked
+  as an internationalized domain name that must already be in its normal
+  form; then they are compared exactly. An address with a character that
+  lower-cases to an ASCII letter, invalid UTF-8 or a control character is
+  refused, in forms, imports and SSO alike, so the allowlist, account links
+  and the checks whether an address is a user's own all see the same
+  address. Email addresses are unique across accounts: the check and the
+  write run alone, also when accounts are created or changed at the same
+  time or by SSO.
 
 ### Sessions
 - 256-bit random session tokens. Only their SHA-256 hash is stored, so a
@@ -117,6 +133,9 @@ private keys, so the web UI is treated as a high-value target.
   as done.
 - Devices can keep their own private key (*register device key*); the server
   then never sees it.
+- MySQL and MariaDB connections use a strict SQL mode, so a value too long
+  for its column is refused instead of cut; the server does not start with
+  a DSN that turns strict mode off.
 
 ### Backups
 - A backup holds the database and the master key, so whoever can decrypt it
@@ -241,7 +260,8 @@ private keys, so the web UI is treated as a high-value target.
   refused and the last good one is kept, and invalid or expired clients are
   left out. A worker that joins again, or cannot read or save its state at
   start, serves no clients until the configuration of its new token
-  arrives. When the WireGuard interface cannot be brought up, the clients
+  arrives, and removes those put on its interface before each attempt to
+  join. When the WireGuard interface cannot be brought up, the clients
   that must go are still removed, also from an interface the worker does not
   manage.
 - A worker keeps the last configuration in `worker.state`, mode 0600,
@@ -262,8 +282,9 @@ private keys, so the web UI is treated as a high-value target.
   behind the last save counts as past the limit until the configuration
   arrives. For a start after a
   reboot, the time without contact is saved when the worker starts and
-  stops (a stopping worker waits up to 5 seconds for that) and, once it
-  exceeds 2 minutes, every 30 seconds, counting 30 seconds ahead, so a
+  stops (a stopping worker waits up to 5 seconds for that) and, once the
+  main server has not answered for 2 minutes, every 30 seconds, counting 30
+  seconds ahead, so a
   clock set back before a restart does not extend the limit either,
   however short the runs (each reboot without contact can bring the limit
   forward by up to 30 seconds). A last contact recorded in the future

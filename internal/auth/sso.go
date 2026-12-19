@@ -11,12 +11,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/endpoints"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
+	"github.com/pcmerc/wireguard-simpleui/internal/mail"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 )
 
@@ -246,7 +249,11 @@ func (p *Provider) oidcIdentity(ctx context.Context, tok *oauth2.Token, st *Logi
 	id.Username, _ = claims["preferred_username"].(string)
 	id.Groups = claimStrings(claims[p.Cfg.GroupsClaim])
 	if hd, ok := claims["hd"].(string); ok {
-		id.HostedDomain = strings.ToLower(strings.TrimSpace(hd))
+		// A domain that lower-cases to another domain's spelling stays
+		// empty, so it matches no allowed domain.
+		if d, ok := mail.NormalizeDomain(hd); ok {
+			id.HostedDomain = d
+		}
 	}
 
 	// Some IdPs (e.g. Authelia, Authentik) only release email/groups from the
@@ -318,12 +325,18 @@ const (
 )
 
 func finishIdentity(id *Identity) (*Identity, error) {
-	id.Email = strings.ToLower(strings.TrimSpace(id.Email))
+	email, emailOK := mail.NormalizeAddress(id.Email)
+	id.Email = email
 	if id.Subject == "" {
 		return nil, fmt.Errorf("%w: missing subject", ErrSSO)
 	}
 	if len(id.Subject) > maxSSOSubject {
 		return nil, fmt.Errorf("%w: subject longer than %d bytes", ErrSSO, maxSSOSubject)
+	}
+	// Subjects are compared exactly, except on MySQL, which ignores
+	// trailing spaces: "jdoe " would find the link of "jdoe".
+	if !plainSubject(id.Subject) {
+		return nil, fmt.Errorf("%w: subject has surrounding white space or control characters", ErrSSO)
 	}
 	if id.Email == "" || !id.EmailVerified {
 		return nil, fmt.Errorf("%w: provider did not return a verified email address", ErrSSO)
@@ -331,7 +344,26 @@ func finishIdentity(id *Identity) (*Identity, error) {
 	if len(id.Email) > maxSSOEmail {
 		return nil, fmt.Errorf("%w: email address longer than %d bytes", ErrSSO, maxSSOEmail)
 	}
+	// Accounts link by email address, so an address that lower-cases to
+	// another mailbox's spelling ("İ" to "i") must not reach the lookup.
+	if !emailOK {
+		return nil, fmt.Errorf("%w: email address %q does not compare safely", ErrSSO, id.Email)
+	}
 	return id, nil
+}
+
+// plainSubject reports whether a subject is valid UTF-8 without control
+// characters or surrounding white space.
+func plainSubject(s string) bool {
+	if !utf8.ValidString(s) || strings.TrimSpace(s) != s {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // Authorize applies the provider's allowlist and claim mappings.

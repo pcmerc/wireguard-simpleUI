@@ -76,6 +76,7 @@ func NewLocationSettings(s Settings) LocationSettings {
 func (ls *LocationSettings) Validate() error {
 	var errs []error
 	add := func(f string, a ...any) { errs = append(errs, fmt.Errorf(f, a...)) }
+	checkListSizes(add, map[string][]string{"DNS": ls.DNS, "allowed IPs": ls.AllowedIPs})
 	ls.Endpoint = strings.TrimSpace(ls.Endpoint)
 	if ls.Endpoint == "" {
 		add("a location needs the public hostname or IP address of its server")

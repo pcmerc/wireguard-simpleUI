@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 	"slices"
@@ -131,10 +132,41 @@ func (s *Settings) ServerNetworks() []netip.Prefix {
 	return ps
 }
 
+// maxListEntries bounds each list of the server and location settings, as
+// for clients. maxSettingsBytes bounds the stored server settings, well below
+// the 65,535 bytes a MySQL TEXT column holds, so they save and restore on
+// every database.
+const (
+	maxListEntries   = 64
+	maxSettingsBytes = 32 << 10
+)
+
+// checkListSizes reports lists longer than maxListEntries.
+func checkListSizes(add func(string, ...any), lists map[string][]string) {
+	for _, what := range slices.Sorted(maps.Keys(lists)) {
+		if len(lists[what]) > maxListEntries {
+			add("too many %s entries (at most %d)", what, maxListEntries)
+		}
+	}
+}
+
+// encodeSettings returns the stored form of s.
+func encodeSettings(s Settings) (string, error) {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return "", err
+	}
+	if len(b) > maxSettingsBytes {
+		return "", fmt.Errorf("the settings are too large to store (%d bytes, at most %d)", len(b), maxSettingsBytes)
+	}
+	return string(b), nil
+}
+
 // Validate checks and normalizes settings.
 func (s *Settings) Validate() error {
 	var errs []error
 	add := func(f string, a ...any) { errs = append(errs, fmt.Errorf(f, a...)) }
+	checkListSizes(add, map[string][]string{"server address": s.Addresses, "DNS": s.DNS, "allowed IPs": s.AllowedIPs})
 	s.Endpoint = strings.TrimSpace(s.Endpoint)
 	if s.Endpoint != "" && !wg.ValidEndpoint(s.Endpoint) {
 		add("endpoint must be a hostname or IP address, optionally with :port (IPv6 in brackets)")
@@ -213,6 +245,8 @@ func (s *Settings) Validate() error {
 			add("unknown role %q", r)
 		}
 	}
+	slices.Sort(s.Require2FARoles)
+	s.Require2FARoles = slices.Compact(s.Require2FARoles)
 	if s.AuditRetentionDays < 1 {
 		s.AuditRetentionDays = 365
 	}
@@ -270,11 +304,11 @@ func (svc *Service) SaveSettings(ctx context.Context, s Settings) error {
 			}
 		}
 	}
-	b, err := json.Marshal(s)
+	b, err := encodeSettings(s)
 	if err != nil {
 		return err
 	}
-	if err := svc.Store.SetSetting(ctx, settingsKey, string(b)); err != nil {
+	if err := svc.Store.SetSetting(ctx, settingsKey, b); err != nil {
 		return err
 	}
 	return svc.Sync(ctx)

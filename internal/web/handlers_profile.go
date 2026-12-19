@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/mail"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 )
@@ -37,9 +39,7 @@ func (s *Server) profilePage(w http.ResponseWriter, r *http.Request, status int,
 	for _, id := range rc.subject.GroupIDs {
 		d.Groups = append(d.Groups, gm[id])
 	}
-	if st := s.settings(r); st != nil {
-		d.Required = st.Requires2FA(rc.user.Role)
-	}
+	d.Required = s.requires2FA(r, rc.user.Role)
 	s.render(w, r, status, "profile", &Page{Title: "profile.title", Active: "profile", Data: d, Errors: errs})
 }
 
@@ -55,15 +55,16 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 	if u.DisplayName, ok = core.CleanText(r.PostFormValue("display_name"), 128); !ok {
 		errs = append(errs, "display name is invalid")
 	}
-	u.Email = strings.ToLower(strings.TrimSpace(r.PostFormValue("email")))
-	if u.Email != "" && !core.ValidEmail(u.Email) {
+	if u.Email, ok = core.NormalizeEmail(r.PostFormValue("email")); !ok {
 		errs = append(errs, "email address is invalid")
 	} else if inUse, err := s.svc.Store.EmailInUse(r.Context(), u.Email, u.ID); err != nil || inUse {
 		errs = append(errs, "user.err_email_in_use")
 	}
 	// An address the user enters is unverified: it never links SSO
-	// identities until an administrator confirms it.
-	if !strings.EqualFold(u.Email, rc.user.Email) {
+	// identities until an administrator confirms it. Addresses compare
+	// exactly: "ſam@" is not "sam@".
+	emailChanged := !mail.SameAddress(u.Email, rc.user.Email)
+	if emailChanged {
 		u.EmailVerified = false
 	}
 	if l := r.PostFormValue("language"); l == "" || s.i18n.Has(l) {
@@ -71,7 +72,7 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 	}
 	// Changing the address that receives password reset links requires
 	// re-authentication, so a hijacked session cannot take over the account.
-	if len(errs) == 0 && !strings.EqualFold(u.Email, rc.user.Email) {
+	if len(errs) == 0 && emailChanged {
 		if rc.user.PasswordHash != "" || rc.user.TOTPEnabled {
 			if !s.reauth(r, rc.user) {
 				s.audit(r, "profile.email_change_failed", u.Username, "re-authentication failed")
@@ -86,7 +87,10 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 		s.profilePage(w, r, http.StatusUnprocessableEntity, errs)
 		return
 	}
-	if err := s.svc.Store.UpdateUser(r.Context(), &u); err != nil {
+	if err := s.svc.Store.UpdateUser(r.Context(), &u); errors.Is(err, store.ErrEmailInUse) {
+		s.profilePage(w, r, http.StatusUnprocessableEntity, []string{"user.err_email_in_use"})
+		return
+	} else if err != nil {
 		s.serverError(w, r, err)
 		return
 	}
@@ -157,7 +161,7 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 // address changes, so a hijacked account cannot silently redirect password
 // reset emails.
 func (s *Server) notifyEmailChange(r *http.Request, before, after *store.User) {
-	if before.Email == "" || strings.EqualFold(before.Email, after.Email) {
+	if before.Email == "" || mail.SameAddress(before.Email, after.Email) {
 		return
 	}
 	newAddr := "-"
@@ -182,9 +186,7 @@ func (s *Server) handle2FAPage(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
 	u := rc.user
 	d := &twoFAData{Enabled: u.TOTPEnabled}
-	if st := s.settings(r); st != nil {
-		d.Required = st.Requires2FA(u.Role)
-	}
+	d.Required = s.requires2FA(r, u.Role)
 	if !u.TOTPEnabled {
 		// Enrolling a second factor needs a recent sign-in: with a stolen
 		// session alone, an attacker could otherwise add their own
@@ -289,7 +291,7 @@ func (s *Server) reauth(r *http.Request, u *store.User) bool {
 
 func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
-	if st := s.settings(r); st != nil && st.Requires2FA(rc.user.Role) {
+	if s.requires2FA(r, rc.user.Role) {
 		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_required")
 		return
 	}

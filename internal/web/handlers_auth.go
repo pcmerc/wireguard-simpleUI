@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
@@ -307,7 +308,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if u.Disabled {
+	if u.Disabled { // resolveSSOUser refuses first; kept as a backstop
 		failFor(u, "account disabled: "+u.Username, nil)
 		return
 	}
@@ -329,6 +330,31 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, "login.success", u.Username, "sso: "+p.Cfg.ID)
 	http.Redirect(w, r, safeNext(st.Next), http.StatusSeeOther)
+}
+
+// ssoDisabled refuses a single sign-on to the disabled account u.
+func ssoDisabled(u *store.User) error {
+	return &ssoAccountError{u, "account disabled: " + u.Username}
+}
+
+// ssoDisplayName makes a provider's name fit the display name field: control
+// characters become spaces, white space is collapsed and the result is cut
+// to 128 characters. A name that still does not fit is dropped.
+func ssoDisplayName(name string) string {
+	name = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, strings.ToValidUTF8(name, ""))
+	name = strings.Join(strings.Fields(name), " ")
+	if r := []rune(name); len(r) > 128 {
+		name = strings.TrimSpace(string(r[:128]))
+	}
+	if clean, ok := core.CleanText(name, 128); ok {
+		return clean
+	}
+	return ""
 }
 
 // ssoAccountError refuses a single sign-on for the existing account user.
@@ -363,8 +389,20 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 		switch {
 		case len(matches) == 1 && !matches[0].EmailVerified:
 			return nil, &ssoAccountError{matches[0], "account " + matches[0].Username + " has an unconfirmed email address; an administrator must confirm it before single sign-on can be linked"}
+		case len(matches) == 1 && matches[0].Disabled:
+			return nil, ssoDisabled(matches[0])
 		case len(matches) == 1:
 			u = matches[0]
+			// An account the provider already links is not linked again
+			// by address: the address may now belong to someone else.
+			err := s.svc.Store.LinkSSOIdentity(ctx, &store.SSOIdentity{Provider: p.Cfg.ID, Subject: id.Subject, UserID: u.ID, Email: id.Email})
+			if errors.Is(err, store.ErrProviderLinked) {
+				return nil, &ssoAccountError{u, "account " + u.Username + " is already linked to another " + p.Cfg.ID + " identity; an administrator must unlink it first"}
+			} else if err != nil {
+				return nil, err
+			}
+			s.audit(r, "user.sso_linked", u.Username, fmt.Sprintf("sso %s, subject %s", p.Cfg.ID, id.Subject))
+			s.svc.NotifySecurity(ctx, u, "", core.NoticeSSOLinked, getRC(r).ip, p.Cfg.DisplayName)
 		case len(matches) > 1:
 			return nil, errors.New("several accounts share this email address")
 		case p.Cfg.AutoCreate:
@@ -375,9 +413,13 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 			if err != nil {
 				return nil, err
 			}
-			name, _ := core.CleanText(id.Name, 128)
-			u = &store.User{Username: username, Email: id.Email, EmailVerified: true, DisplayName: name, Role: d.Role, ClientQuota: -1}
-			if err := s.svc.Store.CreateUser(ctx, u); err != nil {
+			u = &store.User{Username: username, Email: id.Email, EmailVerified: true, DisplayName: ssoDisplayName(id.Name), Role: d.Role, ClientQuota: -1}
+			// Created and linked in one step: a concurrent sign-in with the
+			// same address finds the account already linked.
+			err = s.svc.Store.CreateSSOUser(ctx, u, &store.SSOIdentity{Provider: p.Cfg.ID, Subject: id.Subject, Email: id.Email})
+			if errors.Is(err, store.ErrEmailInUse) {
+				return nil, errors.New("an account with this email address was created meanwhile")
+			} else if err != nil {
 				return nil, err
 			}
 			created = true
@@ -385,13 +427,10 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 		default:
 			return nil, errors.New("no account for " + id.Email + " and auto_create is disabled")
 		}
-		if err := s.svc.Store.LinkSSOIdentity(ctx, &store.SSOIdentity{Provider: p.Cfg.ID, Subject: id.Subject, UserID: u.ID, Email: id.Email}); err != nil {
-			return nil, err
-		}
-		if !created {
-			s.audit(r, "user.sso_linked", u.Username, fmt.Sprintf("sso %s, subject %s", p.Cfg.ID, id.Subject))
-			s.svc.NotifySecurity(ctx, u, "", core.NoticeSSOLinked, getRC(r).ip, p.Cfg.DisplayName)
-		}
+	} else if u.Disabled {
+		// Refused before the sign-in changes anything: re-enabling the
+		// account later must not bring back a role mapped meanwhile.
+		return nil, ssoDisabled(u)
 	}
 	if created || p.Cfg.SyncOnLogin {
 		if err := s.applySSOMappings(r, u, d, created, len(p.Cfg.GroupMappings) > 0); err != nil {

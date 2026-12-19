@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 )
@@ -38,35 +39,98 @@ func (s *Store) CountActiveAdmins(ctx context.Context) (int, error) {
 	return n, err
 }
 
-// CreateUser inserts u, assigning an ID when empty.
+// CreateUser inserts u, assigning an ID when empty. It returns ErrConflict
+// for a username that exists, and ErrEmailInUse for another account's email
+// address.
 func (s *Store) CreateUser(ctx context.Context, u *User) error {
+	return s.createUser(ctx, u, nil)
+}
+
+// CreateSSOUser creates u, as CreateUser does, and links the identity i to
+// it in the same transaction, so no other sign-in can link to the new
+// account first.
+func (s *Store) CreateSSOUser(ctx context.Context, u *User, i *SSOIdentity) error {
+	return s.createUser(ctx, u, i)
+}
+
+// createUser inserts u, and links the identity link to it if one is given.
+// An email address must not be another account's (ErrEmailInUse): the
+// check and the insert run alone (lockedTx), so two concurrent creations
+// cannot both take one address.
+func (s *Store) createUser(ctx context.Context, u *User, link *SSOIdentity) error {
 	if u.ID == "" {
 		u.ID = secure.RandomID()
 	}
 	t := now()
 	u.CreatedAt, u.UpdatedAt = t, t
-	_, err := s.exec(ctx, s.db, `INSERT INTO app_users (`+userColumns+`) VALUES (`+placeholders(19)+`)`,
-		u.ID, u.Username, u.Email, u.DisplayName, u.PasswordHash, u.Role, u.Disabled, u.MustChangePassword,
-		u.TOTPSecret, u.TOTPEnabled, u.TOTPLastStep, u.Language, u.ClientQuota, u.FailedLogins, u.LockedUntil,
-		u.LastLoginAt, u.CreatedAt, u.UpdatedAt, u.EmailVerified)
-	return wrapErr(err)
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		if err := s.emailFree(ctx, tx, u.Email, u.ID); err != nil {
+			return err
+		}
+		if _, err := s.exec(ctx, tx, `INSERT INTO app_users (`+userColumns+`) VALUES (`+placeholders(19)+`)`,
+			u.ID, u.Username, u.Email, u.DisplayName, u.PasswordHash, u.Role, u.Disabled, u.MustChangePassword,
+			u.TOTPSecret, u.TOTPEnabled, u.TOTPLastStep, u.Language, u.ClientQuota, u.FailedLogins, u.LockedUntil,
+			u.LastLoginAt, u.CreatedAt, u.UpdatedAt, u.EmailVerified); err != nil {
+			return wrapErr(err)
+		}
+		if link == nil {
+			return nil
+		}
+		link.UserID = u.ID
+		return s.linkSSO(ctx, tx, link)
+	})
+}
+
+// emailFree returns ErrEmailInUse if an account other than exceptID has the
+// address email.
+func (s *Store) emailFree(ctx context.Context, q querier, email, exceptID string) error {
+	if email == "" {
+		return nil
+	}
+	var n int
+	if err := s.queryRow(ctx, q, `SELECT COUNT(*) FROM app_users WHERE email = ? AND id <> ?`, email, exceptID).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return ErrEmailInUse
+	}
+	return nil
 }
 
 // UpdateUser writes the profile, role and credential fields of u. Security
 // counters (login failures, lockout, TOTP replay step, last login) are only
 // changed through their dedicated methods so a stale read cannot roll them
 // back.
+//
+// A new email address must not be another account's (ErrEmailInUse); the
+// check and the update run alone, as in CreateUser. An unchanged address is
+// not checked, so an account that shares one from before this check still
+// saves.
 func (s *Store) UpdateUser(ctx context.Context, u *User) error {
 	u.UpdatedAt = now()
 	if u.Email == "" {
 		u.EmailVerified = false
 	}
-	_, err := s.exec(ctx, s.db, `UPDATE app_users SET username = ?, email = ?, email_verified = ?, display_name = ?,
-		password_hash = ?, role = ?, disabled = ?, must_change_password = ?, language = ?, client_quota = ?,
-		updated_at = ? WHERE id = ?`,
-		u.Username, u.Email, u.EmailVerified, u.DisplayName, u.PasswordHash, u.Role, u.Disabled,
-		u.MustChangePassword, u.Language, u.ClientQuota, u.UpdatedAt, u.ID)
-	return wrapErr(err)
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		var cur string
+		switch err := s.queryRow(ctx, tx, `SELECT email FROM app_users WHERE id = ?`, u.ID).Scan(&cur); {
+		case errors.Is(err, sql.ErrNoRows):
+			return nil // deleted meanwhile: nothing to update
+		case err != nil:
+			return err
+		}
+		if u.Email != cur {
+			if err := s.emailFree(ctx, tx, u.Email, u.ID); err != nil {
+				return err
+			}
+		}
+		_, err := s.exec(ctx, tx, `UPDATE app_users SET username = ?, email = ?, email_verified = ?, display_name = ?,
+			password_hash = ?, role = ?, disabled = ?, must_change_password = ?, language = ?, client_quota = ?,
+			updated_at = ? WHERE id = ?`,
+			u.Username, u.Email, u.EmailVerified, u.DisplayName, u.PasswordHash, u.Role, u.Disabled,
+			u.MustChangePassword, u.Language, u.ClientQuota, u.UpdatedAt, u.ID)
+		return wrapErr(err)
+	})
 }
 
 // SetTOTP stores (or clears, with enabled=false and secret="") the sealed
@@ -155,7 +219,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]*User, error) {
 // DeleteUser removes a user and everything that belongs to their account.
 // Clients they own are kept but become unowned.
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.retryTx(ctx, func(tx *sql.Tx) error {
 		for _, q := range []string{
 			`DELETE FROM group_members WHERE user_id = ?`,
 			`DELETE FROM sso_identities WHERE user_id = ?`,
@@ -273,10 +337,25 @@ func (s *Store) GetSSOIdentity(ctx context.Context, provider, subject string) (*
 	return i, nil
 }
 
-// LinkSSOIdentity links an external identity to a user.
+// LinkSSOIdentity links an external identity to a user, unless the user
+// already has an identity from the same provider (ErrProviderLinked): when a
+// provider gives an account's address to another person (a reused mailbox),
+// that person's new identity must not get the account. The check and the
+// insert run alone, so two sign-ins cannot both link.
 func (s *Store) LinkSSOIdentity(ctx context.Context, i *SSOIdentity) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error { return s.linkSSO(ctx, tx, i) })
+}
+
+func (s *Store) linkSSO(ctx context.Context, q querier, i *SSOIdentity) error {
+	var n int
+	if err := s.queryRow(ctx, q, `SELECT COUNT(*) FROM sso_identities WHERE user_id = ? AND provider = ?`, i.UserID, i.Provider).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return ErrProviderLinked
+	}
 	i.CreatedAt = now()
-	_, err := s.exec(ctx, s.db, `INSERT INTO sso_identities (provider, subject, user_id, email, created_at) VALUES (?, ?, ?, ?, ?)`,
+	_, err := s.exec(ctx, q, `INSERT INTO sso_identities (provider, subject, user_id, email, created_at) VALUES (?, ?, ?, ?, ?)`,
 		i.Provider, i.Subject, i.UserID, i.Email, i.CreatedAt)
 	return wrapErr(err)
 }

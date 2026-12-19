@@ -8,15 +8,15 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.7.4](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.4)**, with
-security and reliability fixes for client changes, sign-in records, [backups](#backup-and-restore),
-[distributed mode](#distributed-mode) and firewall changes. 0.7.0 added distributed mode: one
+**Latest release: [v0.7.5](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.5)**, with
+security and reliability fixes for [distributed mode](#distributed-mode), secret downloads, client
+changes, sign-in records and [backups](#backup-and-restore). 0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.7.4`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.7.5`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -126,7 +126,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.7.4` in production so upgrades happen only when
+Pin a release tag such as `0.7.5` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -225,7 +225,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.7.4
+VERSION=0.7.5
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -606,15 +606,17 @@ connected to each other.
 - **Workers connect out** to the main server, over HTTPS with mutual TLS 1.3
   on a port of its own (5001). Only WireGuard clients connect to a worker. A
   change on the main server reaches the workers within a second. Other hosts
-  that reach the port get one request per connection and limits per address,
-  so they cannot keep a worker out, even from the same address.
+  that reach the port get one request per connection, and when they open too
+  many, the connection closed to make room is chosen at random, so they
+  cannot keep a worker out, even from the same address.
 - **While the main server is down**, workers keep serving the last
   configuration they received, which they keep encrypted on disk. When they
   have not received their configuration for 24 hours, they disconnect their
   clients until the main server is back. The limit is set on the main
   server's location page (1 to 720 hours). Restarting the worker or setting
   its system clock back does not extend it, nor both together: the worker
-  saves how long it has been without its configuration (to the minute). A
+  saves how long it has been without its configuration when it starts and
+  stops, and every 30 seconds. A
   last contact dated in the
   future (after a clock error) counts as none: the worker serves no clients
   until the main server answers. A worker never takes a configuration it cannot

@@ -161,7 +161,8 @@ type Applier struct {
 
 	mu     sync.Mutex
 	lastUp string
-	// applied is the last firewall spec that was applied successfully.
+	// applied holds the firewall rules known to be in force: the last spec
+	// applied successfully, less what a failed apply may have changed.
 	applied *firewall.Spec
 }
 
@@ -207,7 +208,13 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 	if fwErr == nil {
 		a.applied = &spec
 	} else {
+		// The peers kept have the same rules in the old and the new spec,
+		// so they are restricted whichever of the two holds. Which one
+		// holds now is not known (one address family may have taken the
+		// new rules and the other not), so only rules the two have in
+		// common count as active until the firewall is applied again.
 		dev.Peers = safePeers(dev.Peers, p.PeerIDs, &spec, a.applied)
+		a.applied = commonRules(a.applied, &spec)
 	}
 	if err := a.Device.Sync(ctx, dev); err != nil {
 		syncErr := fmt.Errorf("apply WireGuard configuration: %w", err)
@@ -223,6 +230,24 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 		return fmt.Errorf("apply firewall (clients whose rules are not active were disconnected): %w", fwErr)
 	}
 	return nil
+}
+
+// commonRules returns the rules that hold whether old or new is in force,
+// or some of each: the clients whose rules are the same in both, and
+// client isolation if both have it. It is nil if old is.
+func commonRules(old, new *firewall.Spec) *firewall.Spec {
+	if old == nil {
+		return nil
+	}
+	both := *new
+	both.ClientIsolation = old.ClientIsolation && new.ClientIsolation
+	both.Clients = nil
+	for _, c := range new.Clients {
+		if slices.ContainsFunc(old.Clients, c.Equal) {
+			both.Clients = append(both.Clients, c)
+		}
+	}
+	return &both
 }
 
 // prune removes the peers of the interface that keep does not have with

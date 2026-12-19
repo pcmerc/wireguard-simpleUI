@@ -843,7 +843,11 @@ func (s *Server) handleClientDelete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.svc.DeleteClients(r.Context(), []*store.Client{c}); err != nil {
+	if err := s.svc.DeleteClients(r.Context(), []*store.Client{c}, mayOn(r, rbac.ClientsDelete)); err != nil {
+		if errors.Is(err, store.ErrChanged) { // moved out of reach meanwhile
+			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_client_changed")
+			return
+		}
 		s.log.Error("delete client", "err", err)
 	}
 	s.audit(r, "client.deleted", c.Name, "id="+c.ID)
@@ -859,7 +863,7 @@ func (s *Server) setEnabled(w http.ResponseWriter, r *http.Request, enabled bool
 		redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_expired")
 		return
 	}
-	if err := s.svc.SetClientsEnabled(r.Context(), []*store.Client{c}, enabled); err != nil {
+	if err := s.svc.SetClientsEnabled(r.Context(), []*store.Client{c}, enabled, mayOn(r, rbac.ClientsState)); err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound): // deleted meanwhile
 			s.notFound(w, r)
@@ -934,11 +938,11 @@ func (s *Server) handleClientsBulk(w http.ResponseWriter, r *http.Request) {
 	var err error
 	switch action {
 	case "enable":
-		err = s.svc.SetClientsEnabled(ctx, targets, true)
+		err = s.svc.SetClientsEnabled(ctx, targets, true, mayOn(r, perm))
 	case "disable":
-		err = s.svc.SetClientsEnabled(ctx, targets, false)
+		err = s.svc.SetClientsEnabled(ctx, targets, false, mayOn(r, perm))
 	case "delete":
-		err = s.svc.DeleteClients(ctx, targets)
+		err = s.svc.DeleteClients(ctx, targets, mayOn(r, perm))
 	}
 	flash := "flash.bulk_done"
 	switch {
@@ -951,6 +955,13 @@ func (s *Server) handleClientsBulk(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, "client.bulk_"+action, fmt.Sprintf("%d clients", len(targets)), strings.Join(names, ", ")+bulkNote(err))
 	redirect(w, r, addFlash(back, flash))
+}
+
+// mayOn reports whether the request's user has perm on a client as it is
+// now: a client that moved since it was loaded is changed only if so.
+func mayOn(r *http.Request, perm rbac.Permission) func(*store.Client) bool {
+	sub := getRC(r).subject
+	return func(c *store.Client) bool { return sub.CanOnClient(perm, c) }
 }
 
 // bulkNote marks the audit entry of a bulk action that did not change every
@@ -1039,11 +1050,15 @@ func (s *Server) handleClientConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Query().Get("view") == "1" {
-		s.audit(r, "client.config_viewed", c.Name, kind+s.locationDetail(li))
+		if !s.auditSecret(w, r, "client.config_viewed", c.Name, kind+s.locationDetail(li)) {
+			return
+		}
 		s.render(w, r, http.StatusOK, "client_detail", &Page{Partial: "config_view", Data: map[string]any{"Config": text, "Managed": c.Managed()}})
 		return
 	}
-	s.audit(r, "client.config_downloaded", c.Name, kind+s.locationDetail(li))
+	if !s.auditSecret(w, r, "client.config_downloaded", c.Name, kind+s.locationDetail(li)) {
+		return
+	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, core.ConfigFilenameAt(c, li)))
 	_, _ = w.Write([]byte(text))
@@ -1065,7 +1080,9 @@ func (s *Server) serveConfigZip(w http.ResponseWriter, r *http.Request, c *store
 		s.serverError(w, r, err)
 		return
 	}
-	s.audit(r, "client.config_downloaded", c.Name, fmt.Sprintf("%s; locations=%d", kind, len(configs)))
+	if !s.auditSecret(w, r, "client.config_downloaded", c.Name, fmt.Sprintf("%s; locations=%d", kind, len(configs))) {
+		return
+	}
 	writeZip(w, c, zipped)
 }
 
@@ -1117,12 +1134,16 @@ func (s *Server) handleClientQR(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	w.Header().Set("Content-Type", "image/png")
+	action := "client.qr_viewed"
 	if r.URL.Query().Get("download") == "1" {
-		s.audit(r, "client.qr_downloaded", c.Name, strings.TrimPrefix(s.locationDetail(li), "; "))
+		action = "client.qr_downloaded"
+	}
+	if !s.auditSecret(w, r, action, c.Name, strings.TrimPrefix(s.locationDetail(li), "; ")) {
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	if action == "client.qr_downloaded" {
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.png"`, strings.TrimSuffix(core.ConfigFilenameAt(c, li), ".conf")))
-	} else {
-		s.audit(r, "client.qr_viewed", c.Name, strings.TrimPrefix(s.locationDetail(li), "; "))
 	}
 	_, _ = w.Write(png)
 }
@@ -1236,7 +1257,14 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, exp, err := s.svc.CreateOneTimeLink(r.Context(), c, getRC(r).user.ID)
-	if err != nil {
+	switch {
+	case errors.Is(err, store.ErrNotFound): // deleted meanwhile
+		s.notFound(w, r)
+		return
+	case errors.Is(err, store.ErrChanged): // moved meanwhile: check access again
+		redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_client_changed")
+		return
+	case err != nil:
 		s.serverError(w, r, err)
 		return
 	}

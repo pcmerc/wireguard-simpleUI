@@ -185,7 +185,7 @@ func TestLocationAssignments(t *testing.T) {
 	if err := s.SetClientLocations(ctx, c.ID, []string{MainLocation}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteClient(ctx, c.ID); err != nil {
+	if err := s.DeleteClient(ctx, c); err != nil {
 		t.Fatal(err)
 	}
 	if cl, _ := s.ClientLocations(ctx); len(cl) != 0 {

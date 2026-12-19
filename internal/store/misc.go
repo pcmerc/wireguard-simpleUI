@@ -58,12 +58,18 @@ func (s *Store) PurgeSessions(ctx context.Context, at int64, idleBefore int64) e
 
 // ---- one-time links ----
 
-// CreateOneTimeLink stores a link.
-func (s *Store) CreateOneTimeLink(ctx context.Context, l *OneTimeLink) error {
-	l.CreatedAt = now()
-	_, err := s.exec(ctx, s.db, `INSERT INTO one_time_links (token_hash, client_id, created_by, created_at, expires_at, used_at)
+// CreateOneTimeLink stores a link to the client c, with the errors of
+// SetClientKeys.
+func (s *Store) CreateOneTimeLink(ctx context.Context, l *OneTimeLink, c *Client) error {
+	l.CreatedAt, l.ClientID = now(), c.ID
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		if err := s.checkClientScope(ctx, tx, c); err != nil {
+			return err
+		}
+		_, err := s.exec(ctx, tx, `INSERT INTO one_time_links (token_hash, client_id, created_by, created_at, expires_at, used_at)
 		VALUES (?, ?, ?, ?, ?, 0)`, l.TokenHash, l.ClientID, l.CreatedBy, l.CreatedAt, l.ExpiresAt)
-	return wrapErr(err)
+		return wrapErr(err)
+	})
 }
 
 // GetOneTimeLink returns an unused, unexpired link.

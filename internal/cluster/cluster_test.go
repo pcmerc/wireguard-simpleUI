@@ -335,7 +335,7 @@ func TestWorker(t *testing.T) {
 	// Changes reach the worker at once.
 	b := m.client(t, "b")
 	eventually(t, "the worker serves a and b", func() bool { return slices.Equal(peersOf(t, w.Device), keys(a, b)) })
-	if err := m.svc.SetClientsEnabled(ctx, []*store.Client{a}, false); err != nil {
+	if err := m.svc.SetClientsEnabled(ctx, []*store.Client{a}, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, "the worker drops a", func() bool { return slices.Equal(peersOf(t, w.Device), keys(b)) })

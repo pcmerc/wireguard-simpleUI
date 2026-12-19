@@ -273,3 +273,74 @@ func TestAccountFailuresRecordedDespiteFlood(t *testing.T) {
 		t.Fatalf("%d of 6 failed sign-ins against admin recorded", got)
 	}
 }
+
+// Sign-ins refused by the rate limit write nothing, whether the account
+// exists or not; the summary counts them, against the account if it
+// exists.
+func TestRateLimitedCountedNotWritten(t *testing.T) {
+	e := newEnv(t)
+	for _, name := range []string{"admin", "nobody"} {
+		for i := range e.svc.Cfg.Auth.LoginRateLimit + 2 {
+			e.rawPost(fmt.Sprintf("203.0.113.%d:1000", i+1), "/login", url.Values{"username": {name}, "password": {"guess-Passw0rd-1"}})
+		}
+	}
+	if n := e.auditCount("login.rate_limited", ""); n != 0 {
+		t.Fatalf("%d rate-limited sign-ins written", n)
+	}
+	e.srv.failures.mu.Lock()
+	limited, admin, nobody := e.srv.failures.sum.limited, e.srv.failures.sum.accounts["admin"], e.srv.failures.sum.accounts["nobody"]
+	e.srv.failures.mu.Unlock()
+	if limited != 4 || admin != 2 || nobody != 0 {
+		t.Fatalf("summary: %d refused by the rate limit, %d against admin, %d against nobody", limited, admin, nobody)
+	}
+	e.srv.Close(context.Background())
+	all, _, err := e.svc.Store.ListAudit(context.Background(), "", 1000, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, a := range all {
+		if a.Action == "audit.failures_dropped" && strings.Contains(a.Details, "4 of them refused by the rate limit") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("the summary does not count the sign-ins refused by the rate limit")
+	}
+}
+
+// close waits for a summary that the timer is writing, so it is not lost
+// when the store closes next.
+func TestFailureLimitCloseWaitsForReport(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	f := failureLimit{report: func(*failureSummary) {
+		close(started)
+		<-release
+	}}
+	// A window that ended already: its timer fires at once.
+	past := time.Now().Add(-2 * failureWindow)
+	for range failuresPerSource + 1 {
+		f.allow(past, "login.failed", "a", "")
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the summary was not reported")
+	}
+	done := make(chan *failureSummary)
+	go func() { done <- f.close() }()
+	select {
+	case <-done:
+		t.Fatal("close returned while the summary was being written")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case sum := <-done:
+		if sum != nil {
+			t.Fatal("close returned the summary the timer wrote")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("close did not return")
+	}
+}

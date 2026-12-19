@@ -117,7 +117,7 @@ func seedBackup(t *testing.T, s *Store, tag string) {
 	must(s.SetSetting(ctx, "server"+tag, `{"endpoint":"vpn.example.com"}`))
 	now := time.Now().Unix()
 	must(s.CreateSession(ctx, &Session{IDHash: "session" + tag, UserID: u.ID, CreatedAt: now, LastSeen: now, ExpiresAt: now + 3600}))
-	must(s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: "otl" + tag, ClientID: c.ID, CreatedBy: u.ID, CreatedAt: now, ExpiresAt: now + 3600}))
+	must(s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: "otl" + tag, CreatedBy: u.ID, CreatedAt: now, ExpiresAt: now + 3600}, c))
 	must(s.CreateAccountToken(ctx, &AccountToken{TokenHash: "tok" + tag, UserID: u.ID, Purpose: TokenInvite, CreatedAt: now, ExpiresAt: now + 3600}))
 }
 

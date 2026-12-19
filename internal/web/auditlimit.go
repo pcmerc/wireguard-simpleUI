@@ -19,7 +19,10 @@ import (
 // no account) are limited per address and action, and in all. Events
 // against an existing account, refused by the rate limit or not, have their
 // own allowance, per account and in all, so that the others cannot use it
-// up. Events over the limits are logged but not written to the audit log;
+// up. Sign-ins refused by the rate limit are never written one by one, so
+// that refusing one takes as long whether its account exists or not: the
+// summary counts them, by account. Events over the limits are logged but
+// not written to the audit log;
 // when the window ends, or the server stops, a summary says how many were
 // left out, and for which accounts: all of them, over several entries if
 // needed.
@@ -38,6 +41,7 @@ const (
 // failureSummary is what a window left out.
 type failureSummary struct {
 	dropped  int
+	limited  int            // of them refused by the rate limit
 	accounts map[string]int // account -> events left out
 	since    time.Time
 }
@@ -46,6 +50,9 @@ type failureSummary struct {
 // when it names many accounts.
 func (s *failureSummary) Strings() []string {
 	msg := fmt.Sprintf("%d failed sign-ins over the limits were not recorded since %s", s.dropped, s.since.UTC().Format(time.RFC3339))
+	if s.limited > 0 {
+		msg += fmt.Sprintf(" (%d of them refused by the rate limit)", s.limited)
+	}
 	if len(s.accounts) == 0 {
 		return []string{msg}
 	}
@@ -92,7 +99,8 @@ type failureLimit struct {
 	accountTotal int
 	sum          *failureSummary // what this window left out, if anything
 	timer        *time.Timer
-	closed       bool // no more timers: the server stopped
+	closed       bool           // no more timers: the server stopped
+	reporting    sync.WaitGroup // summaries that report is writing
 	// report, when set, writes the summary of a window when it ends, so it
 	// does not wait for the next event.
 	report func(*failureSummary)
@@ -104,11 +112,7 @@ type failureLimit struct {
 func (f *failureLimit) allow(now time.Time, action, key, account string) (bool, *failureSummary) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var last *failureSummary
-	if f.sources == nil || now.Sub(f.start) >= failureWindow || now.Before(f.start) {
-		last = f.take()
-		f.start, f.sources, f.total, f.accounts, f.accountTotal = now, map[string]int{}, 0, map[string]int{}, 0
-	}
+	last := f.window(now)
 	if account != "" {
 		if f.accountTotal < accountFailuresPerWindow && f.accounts[account] < failuresPerAccount {
 			f.accounts[account]++
@@ -122,6 +126,29 @@ func (f *failureLimit) allow(now time.Time, action, key, account string) (bool, 
 	}
 	f.drop(account)
 	return false, last
+}
+
+// limited counts a sign-in refused by the rate limit, against account (""
+// for none), without writing it. When a new window starts, it also returns
+// the summary of the last one, unless report wrote it already.
+func (f *failureLimit) limited(now time.Time, account string) *failureSummary {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	last := f.window(now)
+	f.drop(account)
+	f.sum.limited++
+	return last
+}
+
+// window starts a new window at now if the current one ended, and returns
+// the summary of the last one, if any (mu held).
+func (f *failureLimit) window(now time.Time) *failureSummary {
+	if f.sources != nil && now.Sub(f.start) < failureWindow && !now.Before(f.start) {
+		return nil
+	}
+	last := f.take()
+	f.start, f.sources, f.total, f.accounts, f.accountTotal = now, map[string]int{}, 0, map[string]int{}, 0
+	return last
 }
 
 // drop counts an event left out, and has report write the summary when the
@@ -148,21 +175,32 @@ func (f *failureLimit) expire(start time.Time) {
 		f.mu.Unlock()
 		return
 	}
+	if f.closed { // close returned what there was
+		f.mu.Unlock()
+		return
+	}
 	sum := f.take()
 	f.sources = nil // the next event starts a new window
+	if sum != nil {
+		f.reporting.Add(1)
+	}
 	f.mu.Unlock()
 	if sum != nil {
+		defer f.reporting.Done()
 		f.report(sum)
 	}
 }
 
-// close stops the timer and returns the summary of the open window, if any.
-// Later events are still counted, but no timer reports them.
+// close stops the timer and returns the summary of the open window, if any,
+// after any summary that report is writing has been written. Later events
+// are still counted, but no timer reports them.
 func (f *failureLimit) close() *failureSummary {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.closed = true
-	return f.take()
+	sum := f.take()
+	f.mu.Unlock()
+	f.reporting.Wait()
+	return sum
 }
 
 // take returns and clears the summary of the current window.
@@ -200,6 +238,16 @@ func (s *Server) auditLimited(ctx context.Context, actor *store.User, ip, action
 		return
 	}
 	s.svc.Audit(ctx, actor, ip, action, target, details)
+}
+
+// countRateLimited counts a sign-in refused by the rate limit in the
+// summary, against the existing account named account ("" for none).
+func (s *Server) countRateLimited(r *http.Request, account string) {
+	rc := getRC(r)
+	s.log.Info("audit (counted in the summary: refused by the rate limit)", "action", "login.rate_limited", "ip", rc.ip)
+	if last := s.failures.limited(time.Now(), account); last != nil {
+		s.auditSummary(r.Context(), last)
+	}
 }
 
 func (s *Server) auditSummary(ctx context.Context, sum *failureSummary) {

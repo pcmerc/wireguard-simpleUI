@@ -589,6 +589,7 @@ func list(dir string) (*listing, error) {
 	}
 	l := &listing{other: map[string][]string{}}
 	seen := map[inode]int{} // -> index in l.files
+	links := map[inode][]string{}
 	for _, e := range entries {
 		if !e.Type().IsRegular() || !fileRe.MatchString(e.Name()) {
 			continue
@@ -607,15 +608,19 @@ func list(dir string) (*listing, error) {
 		// otherwise count as a backup of that time, and so would a link
 		// to another file of this user that begins differently.
 		st := fi.Sys().(*syscall.Stat_t)
+		key := inode{uint64(st.Dev), uint64(st.Ino)} //nolint:unconvert // the field types differ between platforms
 		if fi.ModTime().Before(t.Add(-time.Minute)) || st.Nlink > 1 && !isBackup(filepath.Join(dir, e.Name()), st) {
 			l.ignored = append(l.ignored, e.Name())
+			links[key] = append(links[key], e.Name())
 			continue
 		}
-		key := inode{uint64(st.Dev), uint64(st.Ino)} //nolint:unconvert // the field types differ between platforms
 		if i, ok := seen[key]; ok {
-			// Another name of a file already listed: the oldest counts.
+			// Another name of a file already listed: the newest counts.
+			// A backup is last written after the time in its name, so
+			// another name can make it look at most a minute newer, and
+			// never older, which would have it pruned early.
 			prev := l.files[i]
-			if pt, _ := FileTime(prev.Name()); t.Before(pt) || t.Equal(pt) && e.Name() < prev.Name() {
+			if pt, _ := FileTime(prev.Name()); t.After(pt) || t.Equal(pt) && e.Name() > prev.Name() {
 				l.files[i] = fi
 				l.other[fi.Name()] = append(l.other[prev.Name()], prev.Name())
 				delete(l.other, prev.Name())
@@ -626,6 +631,13 @@ func list(dir string) (*listing, error) {
 		}
 		seen[key] = len(l.files)
 		l.files = append(l.files, fi)
+	}
+	// Names left out that are another name of a backup go with it when it
+	// is pruned, so that they do not keep its space in use.
+	for key, names := range links {
+		if i, ok := seen[key]; ok {
+			l.other[l.files[i].Name()] = append(l.other[l.files[i].Name()], names...)
+		}
 	}
 	// Newest first, by the time in the name.
 	slices.SortFunc(l.files, func(a, b os.FileInfo) int {
@@ -665,7 +677,8 @@ func own(fi os.FileInfo) bool {
 
 // Prune removes all but the newest keep backups in dir, as List returns
 // them, with all their names in dir. Only files named like backups are
-// touched, and never one dated after now, nor one List ignores.
+// touched, and never one dated after now, nor one List ignores unless it
+// is another name of a backup that is removed.
 func Prune(dir string, keep int, now time.Time) (removed []string, err error) {
 	l, err := list(dir)
 	if err != nil {

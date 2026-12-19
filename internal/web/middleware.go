@@ -398,3 +398,15 @@ func (s *Server) audit(r *http.Request, action, target, details string) {
 	rc := getRC(r)
 	s.svc.Audit(r.Context(), rc.user, rc.ip, action, target, details)
 }
+
+// auditSecret records that a secret is about to be shown or sent, and
+// reports whether it may be: when the entry cannot be written, the secret
+// is not sent and the request fails.
+func (s *Server) auditSecret(w http.ResponseWriter, r *http.Request, action, target, details string) bool {
+	rc := getRC(r)
+	if err := s.svc.AuditErr(r.Context(), rc.user, rc.ip, action, target, details); err != nil {
+		s.serverError(w, r, err)
+		return false
+	}
+	return true
+}

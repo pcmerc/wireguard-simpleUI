@@ -354,14 +354,28 @@ func (svc *Service) Shutdown(ctx context.Context) {
 
 // Audit records an action. actor may be nil for system actions.
 func (svc *Service) Audit(ctx context.Context, actor *store.User, ip, action, target, details string) {
+	_ = svc.AuditErr(ctx, actor, ip, action, target, details)
+}
+
+// auditTimeout bounds writing an audit entry.
+const auditTimeout = 30 * time.Second
+
+// AuditErr is Audit, returning whether the entry was written. The entry is
+// written whatever happens to ctx meanwhile, so that a request whose
+// client goes away is still recorded.
+func (svc *Service) AuditErr(ctx context.Context, actor *store.User, ip, action, target, details string) error {
 	e := &store.AuditEntry{Action: action, Target: target, Details: details, IP: ip, Actor: "system"}
 	if actor != nil {
 		e.ActorID, e.Actor = actor.ID, actor.Username
 	}
-	if err := svc.Store.AddAudit(ctx, e); err != nil {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditTimeout)
+	defer cancel()
+	err := svc.Store.AddAudit(ctx, e)
+	if err != nil {
 		svc.Log.Error("writing audit log failed", "err", err, "action", action)
 	}
 	svc.Log.Info("audit", "actor", e.Actor, "action", action, "target", target, "ip", ip)
+	return err
 }
 
 // forwardingSysctls are the sysctls that must be 1 for clients to reach

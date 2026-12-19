@@ -77,7 +77,7 @@ func (e *staleEnv) restrict(t *testing.T) {
 	if err := e.svc.UpdateClient(ctx, fresh, in); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{fresh}, false); err != nil {
+	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{fresh}, false, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -106,7 +106,7 @@ func TestKeyChangesKeepOtherChanges(t *testing.T) {
 	if err := e.svc.UpdateClient(ctx, fresh, in); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{fresh}, false); err != nil {
+	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{fresh}, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	kept := func() *store.Client {
@@ -154,14 +154,14 @@ func TestKeyChangesKeepOtherChanges(t *testing.T) {
 	if err := e.svc.RotateKeys(ctx, stale, ""); !errors.Is(err, store.ErrChanged) {
 		t.Fatalf("keys of a moved client: %v", err)
 	}
-	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{stale}, true); !errors.Is(err, store.ErrChanged) {
+	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{stale}, true, nil); !errors.Is(err, store.ErrChanged) {
 		t.Fatalf("enabling a moved client: %v", err)
 	}
 	if got := e.checkRestricted(t); got.HasPSK() || got.PublicKey != before.PublicKey {
 		t.Fatal("a refused change was saved")
 	}
 	stale = e.load(t)
-	if err := e.svc.Store.DeleteClient(ctx, e.c.ID); err != nil {
+	if err := e.svc.Store.DeleteClient(ctx, stale); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.svc.SetPresharedKey(ctx, stale, true); !errors.Is(err, store.ErrNotFound) {
@@ -356,4 +356,76 @@ func formInput(t testing.TB, svc *Service, c *store.Client) ClientInput {
 	}
 	in.Version = store.ClientVersion(c, n)
 	return in
+}
+
+// A deletion or a one-time link with a client loaded before it moved to
+// another group and owner is refused, unless the access is checked again
+// with the client as it is now and still holds: then a disable or a
+// deletion by an administrator, for one, is not lost to a move.
+func TestMovedClientNeedsAccessAgain(t *testing.T) {
+	ctx := context.Background()
+	e := staleSetup(t)
+	stale := e.load(t)
+	fresh := e.load(t)
+	in := formInput(t, e.svc, fresh)
+	in.GroupID, in.OwnerID = e.narrow.ID, e.other.ID
+	if err := e.svc.UpdateClient(ctx, fresh, in); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.svc.CreateOneTimeLink(ctx, stale, e.owner.ID); !errors.Is(err, store.ErrChanged) {
+		t.Fatalf("a link to a moved client: %v", err)
+	}
+	if err := e.svc.DeleteClients(ctx, []*store.Client{stale}, nil); !errors.Is(err, store.ErrChanged) {
+		t.Fatalf("deleting a moved client: %v", err)
+	}
+	// The owner it was loaded with may no longer change it.
+	ownerOnly := func(c *store.Client) bool { return c.OwnerID == e.owner.ID }
+	if err := e.svc.DeleteClients(ctx, []*store.Client{stale}, ownerOnly); !errors.Is(err, store.ErrChanged) {
+		t.Fatalf("deleting a client moved out of reach: %v", err)
+	}
+	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{stale}, false, ownerOnly); !errors.Is(err, store.ErrChanged) {
+		t.Fatalf("disabling a client moved out of reach: %v", err)
+	}
+	if got := e.load(t); !got.Enabled || got.GroupID != e.narrow.ID {
+		t.Fatalf("a refused change was saved: enabled %t, moved %t", got.Enabled, got.GroupID == e.narrow.ID)
+	}
+	// An administrator still may.
+	all := func(*store.Client) bool { return true }
+	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{stale}, false, all); err != nil {
+		t.Fatalf("an administrator disabling a moved client: %v", err)
+	}
+	if got := e.load(t); got.Enabled || got.GroupID != e.narrow.ID || got.OwnerID != e.other.ID {
+		t.Fatalf("after the disable: enabled %t, moved %t", got.Enabled, got.GroupID == e.narrow.ID && got.OwnerID == e.other.ID)
+	}
+	if err := e.svc.DeleteClients(ctx, []*store.Client{stale}, all); err != nil {
+		t.Fatalf("an administrator deleting a moved client: %v", err)
+	}
+	if _, err := e.svc.Store.GetClient(ctx, e.c.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the moved client was not deleted: %v", err)
+	}
+}
+
+// An audit entry is written whatever happened to the caller's context: a
+// request whose client went away is still recorded.
+func TestAuditIgnoresCancel(t *testing.T) {
+	var fail atomic.Bool
+	svc := syncService(t, &fail)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := svc.AuditErr(ctx, nil, "192.0.2.1", "client.config_downloaded", "c", ""); err != nil {
+		t.Fatal(err)
+	}
+	all, _, err := svc.Store.ListAudit(context.Background(), "", 100, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, a := range all {
+		if a.Action == "client.config_downloaded" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d entries written with a cancelled context, want 1", n)
+	}
 }

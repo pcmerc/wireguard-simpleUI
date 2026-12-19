@@ -238,9 +238,14 @@ func run(configPath string) error {
 	if redirectSrv != nil {
 		_ = redirectSrv.Shutdown(shutdownCtx)
 	}
-	srv.Close(shutdownCtx)
+	// Requests that kept the HTTP server waiting must not leave the
+	// rest without time: the summary of left-out sign-in failures and the
+	// record that this server runs are written after it.
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer closeCancel()
+	srv.Close(closeCtx)
 	bgCancel()
-	svc.Shutdown(shutdownCtx)
+	svc.Shutdown(closeCtx)
 	return nil
 }
 

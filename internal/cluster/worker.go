@@ -52,6 +52,7 @@ type Worker struct {
 	// Test hooks.
 	now   func() time.Time
 	mono  func() time.Duration
+	boot  func() (string, time.Duration, bool)
 	retry time.Duration
 	tick  time.Duration
 
@@ -92,10 +93,20 @@ type workerState struct {
 	// OfflineFor is how long the worker had run without its configuration
 	// when it last saved the state (seconds, on the monotonic clock), so a
 	// clock set back before a restart does not extend the offline limit.
-	OfflineFor int64          `json:"offline_for,omitempty"`
-	Snapshot   *core.Snapshot `json:"snapshot,omitempty"`
-	Hash       string         `json:"hash,omitempty"`
-	Revoked    bool           `json:"revoked,omitempty"`
+	// It is saved ahead (offlineSaveEvery) and counts after a reboot.
+	OfflineFor int64 `json:"offline_for,omitempty"`
+	// BootID and BootTime say when the state was saved, by the kernel's
+	// boot clock (CLOCK_BOOTTIME, nanoseconds), which cannot be set and
+	// runs on while the worker is stopped or killed; OfflineAt is how long
+	// the worker had then run without its configuration (nanoseconds). A
+	// start in the same boot counts all the time since as offline, whatever
+	// the wall clock says.
+	BootID    string         `json:"boot_id,omitempty"`
+	BootTime  int64          `json:"boot_time,omitempty"`
+	OfflineAt int64          `json:"offline_at,omitempty"`
+	Snapshot  *core.Snapshot `json:"snapshot,omitempty"`
+	Hash      string         `json:"hash,omitempty"`
+	Revoked   bool           `json:"revoked,omitempty"`
 	// Pending is set when the worker joined again: until the first
 	// configuration of its new location arrives, it serves no clients.
 	Pending bool `json:"pending,omitempty"`
@@ -117,6 +128,15 @@ func (w *Worker) clock() time.Time {
 		return w.now()
 	}
 	return time.Now()
+}
+
+// bootClock returns the ID of the running boot and the time since it
+// started, suspend included; ok is false where there is no such clock.
+func (w *Worker) bootClock() (id string, since time.Duration, ok bool) {
+	if w.boot != nil {
+		return w.boot()
+	}
+	return systemBoot()
 }
 
 func tokenHash(t string) string {
@@ -161,6 +181,10 @@ const futureContact = 5 * 60
 
 // save writes the state atomically (call with mu held).
 func (w *Worker) save() error {
+	w.st.BootID, w.st.BootTime, w.st.OfflineAt = "", 0, 0
+	if id, since, ok := w.bootClock(); ok {
+		w.st.BootID, w.st.BootTime, w.st.OfflineAt = id, int64(since), int64(w.offlineTime())
+	}
 	b, err := json.Marshal(w.st)
 	if err != nil {
 		return err
@@ -227,13 +251,51 @@ type errRefused struct{ msg string }
 
 func (e *errRefused) Error() string { return "the main server refused: " + e.msg }
 
-func readError(resp *http.Response) string {
+// answer is a response of the main server with its body, read before
+// w.mu is taken: a body that stalls must not hold the lock, which the
+// watchdog needs to save the time without configuration and to enforce
+// the offline limit.
+type answer struct {
+	code   int
+	status string
+	body   []byte
+	err    error // reading the body failed
+}
+
+// maxErrorBody bounds a response other than a snapshot.
+const maxErrorBody = 4 << 10
+
+// readAnswer reads resp's body, at most maxConfigBody for a snapshot (200)
+// and maxErrorBody otherwise.
+func readAnswer(resp *http.Response) answer {
+	limit := int64(maxErrorBody)
+	if resp.StatusCode == http.StatusOK {
+		limit = maxConfigBody
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err == nil && int64(len(b)) > limit {
+		err = fmt.Errorf("the response is larger than %d bytes", limit)
+	}
+	return answer{code: resp.StatusCode, status: resp.Status, body: b, err: err}
+}
+
+func (a answer) decode(v any) error {
+	if a.err != nil {
+		return a.err
+	}
+	return json.Unmarshal(a.body, v)
+}
+
+// errorText is the error the main server gave, or else the status.
+func (a answer) errorText() string {
 	var e errorResponse
-	if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&e) == nil && e.Error != "" {
+	if a.decode(&e) == nil && e.Error != "" {
 		return e.Error
 	}
-	return resp.Status
+	return a.status
 }
+
+func readError(resp *http.Response) string { return readAnswer(resp).errorText() }
 
 // join uses the join token. A worker that joined before keeps its
 // WireGuard key, so it can rejoin without changing it.
@@ -346,6 +408,9 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 			w.Log.Warn("cannot reach the main server to join; retrying", "err", err)
 			select {
 			case <-ctx.Done():
+				if st != nil {
+					w.dropOnStop()
+				}
 				return nil
 			case <-time.After(5 * w.retry):
 			}
@@ -364,20 +429,13 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 	}
 	w.mu.Lock()
 	w.st, w.client = st, client
-	// The offline limit counts on the monotonic clock from the saved last
-	// contact, so a clock set back after a restart does not extend it, nor
-	// one set back before, for the time the worker had already run
-	// without its configuration.
-	if st.LastContact > 0 {
-		ago := max(w.clock().Unix()-st.LastContact, st.OfflineFor, 0)
-		w.contactMono, w.haveContact = w.monotonic()-time.Duration(ago)*time.Second, true
-		// Saved below offlineSaveEvery ahead, as saveOffline does, so that
-		// a run that ends before the next save, even by a kill, still
-		// counts.
-		st.OfflineFor = ago + offlineSaveEvery
-	}
-	w.reconcile(ctx, applyForce)
+	w.startOffline()
+	// Saved before anything is applied: a worker that cannot save its
+	// state stops without serving its clients, even for a moment.
 	err = w.save()
+	if err == nil {
+		w.reconcile(ctx, applyForce)
+	}
 	w.mu.Unlock()
 	if err != nil {
 		return fmt.Errorf("cluster: save the worker state: %w", err)
@@ -389,6 +447,7 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 	go func() { defer loops.Done(); w.watchdog(ctx) }()
 	w.configLoop(ctx)
 	loops.Wait()
+	w.dropOnStop()
 	w.mu.Lock()
 	if off := w.offline(); off > w.st.OfflineFor {
 		w.st.OfflineFor = off
@@ -396,6 +455,65 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 	}
 	w.mu.Unlock()
 	return nil
+}
+
+// startOffline sets how long the worker has been without its
+// configuration as it starts (mu held). The offline limit then counts on
+// the monotonic clock, so a clock set back while it runs does not extend
+// it. Within the same boot, the boot clock counts all the time since the
+// last save, also while the worker was stopped or killed, so a clock set
+// back while it was stopped does not either. After a reboot, the time
+// saved ahead counts; the wall clock counts in every case, when it says
+// more.
+func (w *Worker) startOffline() {
+	st := w.st
+	if st.LastContact <= 0 {
+		return
+	}
+	ago := time.Duration(max(w.clock().Unix()-st.LastContact, 0)) * time.Second
+	id, now, ok := w.bootClock()
+	switch {
+	case !ok || st.BootID == "" || st.BootID != id:
+		ago = max(ago, time.Duration(st.OfflineFor)*time.Second)
+	case now < time.Duration(st.BootTime) || st.OfflineAt < 0:
+		// The boot clock went back: how long ago the save was is unknown,
+		// so the offline limit counts as passed until the configuration
+		// arrives again.
+		w.Log.Warn("the boot clock is behind the last save of the worker state; serving no clients until the main server answers")
+		st.LastContact = 0
+		return
+	default:
+		ago = max(ago, time.Duration(st.OfflineAt)+now-time.Duration(st.BootTime))
+	}
+	w.contactMono, w.haveContact = w.monotonic()-ago, true
+	// Saved offlineSaveEvery ahead, as saveOffline does, for a start after
+	// a reboot: a run that ends before the next save, even by a power cut,
+	// still counts.
+	st.OfflineFor = int64((ago+time.Second-1)/time.Second) + offlineSaveEvery
+}
+
+// stopDropTimeout bounds how long a stopping worker tries to disconnect
+// its clients, within the time the binary waits for Run.
+const stopDropTimeout = 3 * time.Second
+
+// dropOnStop disconnects every client of a worker that stops: with no
+// process left to enforce the offline limit or a removal on the main
+// server, the interface must not go on serving them. The interface and
+// its firewall rules stay, as for a worker that serves no clients.
+func (w *Worker) dropOnStop() {
+	w.mu.Lock()
+	served := w.st != nil && w.st.Snapshot != nil
+	w.mu.Unlock()
+	if !served {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), stopDropTimeout)
+	defer cancel()
+	if err := w.Applier.DropPeers(ctx); err != nil {
+		w.Log.Error("the worker stops and could not disconnect its clients", "err", err)
+		return
+	}
+	w.Log.Info("the worker stops; its clients were disconnected")
 }
 
 // dropOnError disconnects every client of a worker that stops because of
@@ -561,22 +679,28 @@ func (w *Worker) revoke(ctx context.Context) {
 
 // offlineSaveAfter is how long without its configuration the worker runs
 // before it saves that time, then every offlineSaveEvery: a long poll ends
-// well before. It is also saved when the worker starts and stops. The time
-// saved at start and by saveOffline counts offlineSaveEvery ahead, so a
-// worker that is killed loses none of it.
+// well before. Once saved, also by a start without contact, it is saved
+// whenever the time saved ahead is reached. It is also saved when the
+// worker starts and stops. Within a boot, a worker that is killed loses
+// none of it: the boot clock counts the time since the last save. After a
+// reboot the time saved ahead counts, which loses at most the first
+// offlineSaveAfter of an offline period.
 const (
 	offlineSaveAfter = 2 * 60
 	offlineSaveEvery = 30
 )
 
-// offline returns how many seconds the worker has run without its
+// offlineTime returns how long the worker has run without its
 // configuration, by the monotonic clock (mu held).
-func (w *Worker) offline() int64 {
+func (w *Worker) offlineTime() time.Duration {
 	if !w.haveContact {
 		return 0
 	}
-	return int64((w.monotonic() - w.contactMono) / time.Second)
+	return w.monotonic() - w.contactMono
 }
+
+// offline returns offlineTime in seconds (mu held).
+func (w *Worker) offline() int64 { return int64(w.offlineTime() / time.Second) }
 
 // saveOffline saves how long the worker has run without its configuration
 // (mu held).
@@ -585,7 +709,7 @@ func (w *Worker) saveOffline() {
 		return
 	}
 	off := w.offline()
-	if off >= offlineSaveAfter && off >= w.st.OfflineFor {
+	if off >= w.st.OfflineFor && (w.st.OfflineFor > 0 || off >= offlineSaveAfter) {
 		w.st.OfflineFor = off + offlineSaveEvery
 		w.persist()
 	}
@@ -620,10 +744,17 @@ func (w *Worker) sleep(ctx context.Context, d time.Duration) bool {
 
 func (w *Worker) configLoop(ctx context.Context) {
 	backoff := w.retry
+	// Until it has its configuration, a run asks without the hash it has,
+	// so the main server answers at once rather than at the end of a long
+	// poll: a short run that reaches it still gets its contact.
+	fresh := true
 	for ctx.Err() == nil {
 		w.mu.Lock()
 		have, client, addr := w.st.Hash, w.client, w.mainAddress(w.st)
 		w.mu.Unlock()
+		if fresh {
+			have = ""
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+pathConfig+"?have="+url.QueryEscape(have), nil)
 		if err != nil {
 			w.Log.Error("invalid main server address", "err", err)
@@ -643,12 +774,13 @@ func (w *Worker) configLoop(ctx context.Context) {
 			backoff = min(backoff*2, 60*w.retry)
 			continue
 		}
-		ok := w.handleConfig(ctx, resp)
+		a := readAnswer(resp)
 		resp.Body.Close()
+		ok := w.handleConfig(ctx, a)
 		switch {
 		case ok:
-			backoff = w.retry
-		case resp.StatusCode == http.StatusUnauthorized:
+			backoff, fresh = w.retry, false
+		case a.code == http.StatusUnauthorized:
 			if !w.sleep(ctx, 300*w.retry) {
 				return
 			}
@@ -665,21 +797,31 @@ func (w *Worker) configLoop(ctx context.Context) {
 const maxConfigBody = 64 << 20
 
 // handleConfig takes the main server's answer to a config request; it
-// reports whether the worker now has its current configuration.
-func (w *Worker) handleConfig(ctx context.Context, resp *http.Response) bool {
+// reports whether the worker now has its current configuration. The
+// snapshot is decoded and checked before w.mu is taken, as its body was
+// read: neither may hold up the watchdog.
+func (w *Worker) handleConfig(ctx context.Context, a answer) bool {
+	var cr configResponse
+	var invalid, unusable error
+	if a.code == http.StatusOK {
+		if err := a.decode(&cr); err != nil || cr.Snapshot == nil || cr.Hash == "" {
+			invalid = fmt.Errorf("invalid configuration response: %v", err)
+		} else if _, err := core.PlanFromSnapshot(cr.Snapshot, w.Implementation, w.clock(), slog.New(slog.DiscardHandler)); err != nil {
+			unusable = fmt.Errorf("the main server sent an invalid configuration: %w", err)
+		}
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	switch resp.StatusCode {
+	switch a.code {
 	case http.StatusOK:
-		var cr configResponse
-		if err := json.NewDecoder(io.LimitReader(resp.Body, maxConfigBody)).Decode(&cr); err != nil || cr.Snapshot == nil || cr.Hash == "" {
-			w.failed(fmt.Errorf("invalid configuration response: %v", err))
+		if invalid != nil {
+			w.failed(invalid)
 			return false
 		}
 		// A configuration this worker cannot apply is not taken: it keeps
 		// the last one, and the offline limit runs on.
-		if _, err := core.PlanFromSnapshot(cr.Snapshot, w.Implementation, w.clock(), slog.New(slog.DiscardHandler)); err != nil {
-			w.applyErr = fmt.Errorf("the main server sent an invalid configuration: %w", err)
+		if unusable != nil {
+			w.applyErr = unusable
 			w.failed(w.applyErr)
 			return false
 		}
@@ -694,10 +836,10 @@ func (w *Worker) handleConfig(ctx context.Context, resp *http.Response) bool {
 		w.contact(ctx, true)
 		return true
 	case http.StatusUnauthorized:
-		w.Log.Error("the main server refused this worker", "reason", readError(resp))
+		w.Log.Error("the main server refused this worker", "reason", a.errorText())
 		w.revoke(ctx)
 	default:
-		w.failed(errors.New(readError(resp)))
+		w.failed(errors.New(a.errorText()))
 	}
 	return false
 }
@@ -754,16 +896,17 @@ func (w *Worker) report(ctx context.Context) {
 		}
 		return
 	}
-	defer resp.Body.Close()
+	a := readAnswer(resp)
+	resp.Body.Close()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	switch resp.StatusCode {
+	switch a.code {
 	case http.StatusNoContent:
 		w.contact(ctx, false)
 	case http.StatusUnauthorized:
 		w.revoke(ctx)
 	default:
-		w.failed(errors.New(readError(resp)))
+		w.failed(errors.New(a.errorText()))
 	}
 }
 

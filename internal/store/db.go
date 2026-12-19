@@ -14,7 +14,8 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql" // MySQL driver
+	"github.com/go-sql-driver/mysql"   // MySQL driver
+	"github.com/jackc/pgx/v5/pgconn"   // PostgreSQL errors
 	_ "github.com/jackc/pgx/v5/stdlib" // PostgreSQL driver
 	_ "modernc.org/sqlite"             // pure Go SQLite driver
 )
@@ -191,6 +192,46 @@ func (s *Store) tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// retryTx runs fn in a transaction, and again, up to twice, when the
+// database aborts it as a deadlock or a serialization failure: fn must be
+// safe to run again.
+func (s *Store) retryTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	return retry(ctx, func() error { return s.tx(ctx, fn) })
+}
+
+// retry runs the transaction run, and again, up to twice, as retryTx does.
+func retry(ctx context.Context, run func() error) error {
+	var err error
+	for attempt := range 3 {
+		if err = run(); err == nil || !isTransient(err) {
+			return err
+		}
+		t := time.NewTimer(time.Duration(attempt+1) * 25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return err
+		case <-t.C:
+		}
+	}
+	return err
+}
+
+// isTransient detects a transaction aborted by the database to resolve a
+// deadlock (MySQL 1213, PostgreSQL 40P01) or a serialization failure
+// (PostgreSQL 40001), which may succeed when run again.
+func isTransient(err error) bool {
+	var my *mysql.MySQLError
+	if errors.As(err, &my) {
+		return my.Number == 1213
+	}
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) {
+		return pg.Code == "40P01" || pg.Code == "40001"
+	}
+	return false
 }
 
 // lockedTx runs fn in a transaction that runs alone: one that changes

@@ -85,7 +85,11 @@ private keys, so the web UI is treated as a high-value target.
   to local paths, with no backslashes or control characters anywhere (no open
   redirects).
 - `X-Forwarded-For` is honoured only from configured trusted proxies. IPv6
-  zones are dropped from client addresses, direct or forwarded.
+  zones are dropped from client addresses, direct or forwarded. A
+  link-local address names a host only with its interface, so a link-local
+  proxy is trusted only when given with one (`fe80::1%eth0`), and a
+  link-local range, or a link-local address forwarded without an interface,
+  trusts nobody.
 
 ### Secrets at rest
 - WireGuard private keys, preshared keys and TOTP secrets are encrypted with
@@ -102,7 +106,10 @@ private keys, so the web UI is treated as a high-value target.
   or QR request (link previews do not consume them). A link is created,
   emailed and consumed only together with its audit entry: while the entry
   cannot be written, no link is created or sent, and using one fails and
-  leaves it working.
+  leaves it working. A link whose email cannot be queued is deleted. New
+  keys or a new preshared key revoke the client's links in the same
+  transaction, and a revocation that fails is reported as an error, never
+  as done.
 - Devices can keep their own private key (*register device key*); the server
   then never sees it.
 
@@ -238,17 +245,26 @@ private keys, so the web UI is treated as a high-value target.
   than the offline limit (24 hours by default, at most 30 days), it removes
   all its clients until it receives its configuration again, also when the
   stored configuration cannot be applied. The limit is counted on a clock
-  that does not jump with the system time, a restart does not reset it, the
-  time without contact is saved when the worker starts and stops (a
-  stopping worker waits up to 5 seconds for that) and, once it exceeds 2
-  minutes, every 30 seconds. The time saved counts 30 seconds ahead, so a
+  that does not jump with the system time, and a restart does not reset
+  it: each save of the state records the host's boot ID and boot clock, so
+  a start within the same boot counts all the time since, also while the
+  worker was stopped or killed. A boot clock behind the last save counts as
+  past the limit until the configuration arrives. For a start after a
+  reboot, the time without contact is saved when the worker starts and
+  stops (a stopping worker waits up to 5 seconds for that) and, once it
+  exceeds 2 minutes, every 30 seconds, counting 30 seconds ahead, so a
   clock set back before a restart does not extend the limit either,
-  however short the runs and also when the worker is killed (each restart
-  without contact can bring the limit forward by up to 30 seconds). A last
-  contact recorded in the future counts as none. A new configuration and a refusal by the main
-  server are saved, and saved again later if that fails. It applies firewall rules before
-  peers and never removes them while the interface is up, as the main server
-  does.
+  however short the runs (each reboot without contact can bring the limit
+  forward by up to 30 seconds). A last contact recorded in the future
+  counts as none. A starting worker asks for its configuration at once,
+  without waiting for a change. A worker that stops removes all its
+  clients, keeping its interface and firewall rules, since no process is
+  left to enforce the limit or a removal; a worker that is killed cannot,
+  and its clients stay connected until it starts again. A new
+  configuration and a refusal by the main server are saved, and saved
+  again later if that fails; a worker that cannot save its state at start
+  serves no clients. It applies firewall rules before peers and never
+  removes them while the interface is up, as the main server does.
 - A worker has no database, web UI, users, backups or email. Its health
   endpoint listens on the loopback interface only and says only `ok` or
   `unhealthy`.
@@ -327,15 +343,19 @@ several entries if needed. A sign-in is recorded and counted towards the
 lockout even when the browser closes its side of the connection early.
 Viewing or downloading a client configuration, QR code or backup, also
 through a one-time link, is recorded however the request ends, and refused
-when the record cannot be written. These writes still end with the
-caller's deadline, such as the shutdown's; the summary written when the
-server stops gets at least a second even when that deadline has passed.
+when the record cannot be written. An entry gets up to 30 seconds of its
+own, also when the request that writes it has gone or run up to its
+deadline; only the shutdown's deadline ends it sooner, and the summary
+written when the server stops gets at least a second even when that
+deadline has passed. Names, addresses and other text are stored as valid
+UTF-8 without NUL characters and cut to the column's length, so a
+malformed name is recorded rather than refused by the database.
 
 ## Hardening checklist
 
 - [ ] Put the UI behind HTTPS (reverse proxy or built-in ACME) and set `WGSUI_BASE_URL=https://…`.
 - [ ] Do not expose port 5000 publicly; bind it to localhost or a management network.
-- [ ] Set `WGSUI_TRUSTED_PROXIES` to your proxy's address only.
+- [ ] Set `WGSUI_TRUSTED_PROXIES` to your proxy's address only (a link-local one with its interface, such as `fe80::1%eth0`).
 - [ ] Keep 2FA mandatory for admins (and consider operators).
 - [ ] Use SSO allowlists and a low `default_role` for auto-provisioned users.
 - [ ] Store `WGSUI_SECRET_KEY` as a secret separate from the data volume, and back it up.

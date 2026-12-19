@@ -483,7 +483,8 @@ func (svc *Service) DeleteClients(ctx context.Context, clients []*store.Client, 
 }
 
 // RotateKeys generates a new managed key pair (or registers a new device
-// public key when newPublic is set). Existing one-time links are revoked.
+// public key when newPublic is set). Existing one-time links are revoked
+// with the change.
 func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic string) error {
 	newPublic = strings.TrimSpace(newPublic)
 	if newPublic != "" {
@@ -512,11 +513,11 @@ func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic s
 		}
 		return saveErr(err)
 	}
-	_ = svc.Store.RevokeOneTimeLinks(ctx, c.ID)
 	return svc.Sync(ctx)
 }
 
-// SetPresharedKey adds/rotates (enable=true) or removes the PSK.
+// SetPresharedKey adds/rotates (enable=true) or removes the PSK. Existing
+// one-time links are revoked with the change.
 func (svc *Service) SetPresharedKey(ctx context.Context, c *store.Client, enable bool) error {
 	if enable {
 		sealed, err := svc.Box.SealString(wg.GeneratePresharedKey(), aadPSK(c.ID))
@@ -533,7 +534,6 @@ func (svc *Service) SetPresharedKey(ctx context.Context, c *store.Client, enable
 		}
 		return saveErr(err)
 	}
-	_ = svc.Store.RevokeOneTimeLinks(ctx, c.ID)
 	return svc.Sync(ctx)
 }
 

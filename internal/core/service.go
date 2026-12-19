@@ -360,17 +360,32 @@ func (svc *Service) Audit(ctx context.Context, actor *store.User, ip, action, ta
 // auditTimeout bounds writing an audit entry.
 const auditTimeout = 30 * time.Second
 
+type boundAuditKey struct{}
+
+// BoundAudit marks ctx as one whose end also ends the audit writes made
+// with it, such as a shutdown's, whose time is counted: its deadline and
+// its cancellation then bound them.
+func BoundAudit(ctx context.Context) context.Context {
+	return context.WithValue(ctx, boundAuditKey{}, true)
+}
+
+// auditContext returns the context to write an entry with: for up to
+// auditTimeout, and within ctx's deadline and cancellation only when ctx
+// is marked by BoundAudit.
+func auditContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx.Value(boundAuditKey{}) == nil {
+		ctx = context.WithoutCancel(ctx)
+	}
+	return context.WithTimeout(ctx, auditTimeout)
+}
+
 // AuditErr is Audit, returning whether the entry was written. The entry is
 // written whatever happens to ctx meanwhile, so that a request whose
-// client goes away is still recorded, but within ctx's deadline when it
-// has one, such as the shutdown's.
+// client goes away, or that runs up to its deadline, is still recorded;
+// only a context marked by BoundAudit ends the write with it.
 func (svc *Service) AuditErr(ctx context.Context, actor *store.User, ip, action, target, details string) error {
 	e := auditEntry(actor, ip, action, target, details)
-	timeout := auditTimeout
-	if dl, ok := ctx.Deadline(); ok {
-		timeout = min(timeout, time.Until(dl))
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	ctx, cancel := auditContext(ctx)
 	defer cancel()
 	err := svc.Store.AddAudit(ctx, e)
 	if err != nil {

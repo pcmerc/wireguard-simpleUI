@@ -47,9 +47,13 @@ type Server struct {
 	loginIP   *auth.RateLimiter
 	loginUser *auth.RateLimiter
 	failures  failureLimit
-	mfa       *auth.RateLimiter
-	mfaUser   *auth.RateLimiter // second-factor and re-authentication attempts per account
-	otl       *auth.RateLimiter
+	// reports bounds the summaries the failure window's timer writes; Close
+	// ends it at its own deadline.
+	reports    context.Context
+	endReports context.CancelFunc
+	mfa        *auth.RateLimiter
+	mfaUser    *auth.RateLimiter // second-factor and re-authentication attempts per account
+	otl        *auth.RateLimiter
 
 	resetIP    *auth.RateLimiter // forgot-password requests per IP
 	resetIdent *auth.RateLimiter // forgot-password requests per username/email
@@ -102,8 +106,9 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 		backupDL:   auth.NewRateLimiterPer(backupsPerHour, time.Hour),
 		now:        time.Now,
 	}
+	s.reports, s.endReports = context.WithCancel(core.BoundAudit(context.Background()))
 	s.failures.report = func(sum *failureSummary) {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(s.reports, 10*time.Second)
 		defer cancel()
 		s.auditSummary(ctx, sum)
 	}

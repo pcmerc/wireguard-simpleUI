@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 func (s *Store) CreateSession(ctx context.Context, ss *Session) error {
 	_, err := s.exec(ctx, s.db, `INSERT INTO sessions (id_hash, user_id, mfa_pending, created_at, last_seen, expires_at, ip, user_agent)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		ss.IDHash, ss.UserID, ss.MFAPending, ss.CreatedAt, ss.LastSeen, ss.ExpiresAt, ss.IP, truncate(ss.UserAgent, 500))
+		ss.IDHash, ss.UserID, ss.MFAPending, ss.CreatedAt, ss.LastSeen, ss.ExpiresAt, clean(ss.IP, 64), clean(ss.UserAgent, 500))
 	return wrapErr(err)
 }
 
@@ -60,10 +61,11 @@ func (s *Store) PurgeSessions(ctx context.Context, at int64, idleBefore int64) e
 
 // CreateOneTimeLink stores a link to the client c, with the errors of
 // SetClientKeys, and writes e (when not nil) in the same transaction: a
-// link whose creation cannot be recorded is not created.
+// link whose creation cannot be recorded is not created. Like every
+// change to one-time links, it is run again after a deadlock.
 func (s *Store) CreateOneTimeLink(ctx context.Context, l *OneTimeLink, c *Client, e *AuditEntry) error {
 	l.CreatedAt, l.ClientID = now(), c.ID
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.retryTx(ctx, func(tx *sql.Tx) error {
 		if err := s.checkClientScope(ctx, tx, c); err != nil {
 			return err
 		}
@@ -94,7 +96,7 @@ func (s *Store) GetOneTimeLink(ctx context.Context, tokenHash string, at int64) 
 // expired.
 func (s *Store) ConsumeOneTimeLink(ctx context.Context, tokenHash string, at int64, e *AuditEntry) (bool, error) {
 	used := false
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.retryTx(ctx, func(tx *sql.Tx) error {
 		res, err := s.exec(ctx, tx, `UPDATE one_time_links SET used_at = ? WHERE token_hash = ? AND used_at = 0 AND expires_at > ?`, at, tokenHash, at)
 		if err != nil {
 			return err
@@ -121,16 +123,72 @@ func (s *Store) CountActiveOneTimeLinks(ctx context.Context, clientID string, at
 	return n, err
 }
 
-// RevokeOneTimeLinks expires all active links for a client.
+// RevokeOneTimeLinks deletes every link of the client clientID. It locks
+// the client's row first, as link creation does, so that the two take
+// turns rather than deadlock, and it tries again when the database aborts
+// it as a deadlock or a serialization failure all the same.
 func (s *Store) RevokeOneTimeLinks(ctx context.Context, clientID string) error {
-	_, err := s.exec(ctx, s.db, `DELETE FROM one_time_links WHERE client_id = ?`, clientID)
+	return s.retryTx(ctx, func(tx *sql.Tx) error {
+		var one int
+		err := s.queryRow(ctx, tx, `SELECT 1 FROM clients WHERE id = ?`+s.forUpdate(), clientID).Scan(&one)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		_, err = s.exec(ctx, tx, `DELETE FROM one_time_links WHERE client_id = ?`, clientID)
+		return err
+	})
+}
+
+// DeleteOneTimeLink deletes the link with tokenHash, used or not.
+func (s *Store) DeleteOneTimeLink(ctx context.Context, tokenHash string) error {
+	_, err := s.exec(ctx, s.db, `DELETE FROM one_time_links WHERE token_hash = ?`, tokenHash)
 	return err
 }
 
-// PurgeOneTimeLinks deletes used or expired links older than before.
+// purgeBatch bounds how many links PurgeOneTimeLinks deletes at once.
+const purgeBatch = 500
+
+// PurgeOneTimeLinks deletes used or expired links older than before. The
+// links are found without locks and deleted by their key, the condition
+// checked again: a delete that scans the table would lock every link on
+// MySQL, and deadlock with their creation and use.
 func (s *Store) PurgeOneTimeLinks(ctx context.Context, before int64) error {
-	_, err := s.exec(ctx, s.db, `DELETE FROM one_time_links WHERE expires_at < ? OR (used_at > 0 AND used_at < ?)`, before, before)
-	return err
+	const cond = `(expires_at < ? OR (used_at > 0 AND used_at < ?))`
+	for {
+		rows, err := s.query(ctx, s.db, `SELECT token_hash FROM one_time_links WHERE `+cond+` ORDER BY token_hash LIMIT `+strconv.Itoa(purgeBatch), before, before)
+		if err != nil {
+			return err
+		}
+		var args []any
+		for rows.Next() {
+			var h string
+			if err := rows.Scan(&h); err != nil {
+				rows.Close()
+				return err
+			}
+			args = append(args, h)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		if len(args) == 0 {
+			return nil
+		}
+		var n int64
+		err = s.retryTx(ctx, func(tx *sql.Tx) error {
+			res, err := s.exec(ctx, tx, `DELETE FROM one_time_links WHERE token_hash IN (`+placeholders(len(args))+`) AND `+cond, append(args, before, before)...)
+			if err != nil {
+				return err
+			}
+			n, err = res.RowsAffected()
+			return err
+		})
+		// A batch that deleted nothing changed meanwhile; the next purge
+		// takes it.
+		if err != nil || len(args) < purgeBatch || n == 0 {
+			return err
+		}
+	}
 }
 
 // ---- audit ----
@@ -151,8 +209,11 @@ func (s *Store) addAudit(ctx context.Context, q querier, e *AuditEntry) error {
 	if e.At == 0 {
 		e.At = time.Now().UnixNano()
 	}
+	// Text from requests may be any bytes, which PostgreSQL and MySQL
+	// refuse when they are not UTF-8 or hold a NUL: the entry would be
+	// lost.
 	_, err := s.exec(ctx, q, `INSERT INTO audit_log (id, at, actor_id, actor, action, target, details, ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		e.ID, e.At, e.ActorID, truncate(e.Actor, 250), e.Action, truncate(e.Target, 250), truncate(e.Details, 4000), truncate(e.IP, 64))
+		e.ID, e.At, clean(e.ActorID, 64), clean(e.Actor, 250), clean(e.Action, 64), clean(e.Target, 250), clean(e.Details, 4000), clean(e.IP, 64))
 	return err
 }
 
@@ -230,6 +291,14 @@ func (s *Store) setSetting(ctx context.Context, tx *sql.Tx, name, val string) er
 		_, err = s.exec(ctx, tx, `INSERT INTO app_settings (name, val) VALUES (?, ?)`, name, val)
 	}
 	return err
+}
+
+// clean returns s as valid UTF-8 without NUL, at most n bytes long: each
+// invalid byte sequence and each NUL becomes U+FFFD.
+func clean(s string, n int) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	s = strings.ReplaceAll(s, "\x00", "\uFFFD")
+	return truncate(s, n)
 }
 
 func truncate(s string, n int) string {

@@ -96,3 +96,69 @@ func TestClientIPDropsZone(t *testing.T) {
 		}
 	}
 }
+
+// A link-local proxy is trusted only on its own interface: the same
+// address on another link is another host. A forwarded address with a
+// zone is never a trusted proxy, and a range without a zone does not
+// match a sender with one.
+func TestClientIPZonedProxy(t *testing.T) {
+	for _, tc := range []struct {
+		trusted           []string
+		remote, xff, want string
+	}{
+		{[]string{"fe80::1%eth0"}, "[fe80::1%eth0]:4000", "203.0.113.99", "203.0.113.99"},
+		{[]string{"fe80::1%eth0"}, "[fe80::1%eth1]:4000", "203.0.113.99", "fe80::1"},
+		{[]string{"fe80::1%eth0"}, "[fe80::2%eth0]:4000", "203.0.113.99", "fe80::2"},
+		{[]string{"fe80::1%eth0"}, "[fe80::1%eth0]:4000", "203.0.113.9, fe80::1%eth0", "fe80::1"},
+		{[]string{"127.0.0.1/32", "fe80::1%eth0"}, "127.0.0.1:4000", "203.0.113.9, fe80::1%eth0", "fe80::1"},
+		{[]string{"127.0.0.1/32", "fd00::/8"}, "127.0.0.1:4000", "203.0.113.9, fd00::1%eth0", "fd00::1"},
+		{[]string{"127.0.0.1/32", "fd00::/8"}, "127.0.0.1:4000", "203.0.113.9, fd00::1", "203.0.113.9"},
+		{[]string{"fe80::/10"}, "[fe80::1%eth0]:4000", "203.0.113.99", "fe80::1"},
+		{[]string{"fe80::1"}, "[fe80::1%eth0]:4000", "203.0.113.99", "fe80::1"},
+		{[]string{"127.0.0.1/32", "fe80::/10"}, "127.0.0.1:4000", "203.0.113.9, fe80::5", "fe80::5"},
+	} {
+		e := newEnv(t)
+		e.srv.cfg.TrustedProxies = tc.trusted
+		if err := e.srv.cfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.RemoteAddr = tc.remote
+		r.Header.Set("X-Forwarded-For", tc.xff)
+		if got := e.srv.clientIP(r); got != tc.want {
+			t.Errorf("trusted %v, %s / %q: %q, want %q", tc.trusted, tc.remote, tc.xff, got, tc.want)
+		}
+	}
+}
+
+// A revocation that fails is answered as an error, not reported or
+// recorded as done.
+func TestRevokeFailureNotReported(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	c := e.client("laptop", "", "")
+	if _, _, err := e.svc.CreateOneTimeLink(ctx, c, e.users["admin"], ""); err != nil {
+		t.Fatal(err)
+	}
+	admin := e.login("admin")
+	admin.get("/clients/" + c.ID)
+	storetest.Exec(t, e.svc.Store, "ALTER TABLE one_time_links RENAME TO otl_away")
+	r := admin.post("/clients/"+c.ID+"/otl", url.Values{"action": {"revoke"}})
+	storetest.Exec(t, e.svc.Store, "ALTER TABLE otl_away RENAME TO one_time_links")
+	if r.StatusCode != http.StatusInternalServerError {
+		t.Errorf("a failed revocation answered %d %s", r.StatusCode, r.Header.Get("Location"))
+	}
+	if n := e.auditCount("client.links_revoked", c.Name); n != 0 {
+		t.Errorf("%d client.links_revoked entries for a failed revocation", n)
+	}
+	r = admin.post("/clients/"+c.ID+"/otl", url.Values{"action": {"revoke"}})
+	if loc := r.Header.Get("Location"); !strings.Contains(loc, "flash.links_revoked") {
+		t.Errorf("revocation answered %d %s", r.StatusCode, loc)
+	}
+	if n, err := e.svc.Store.CountActiveOneTimeLinks(ctx, c.ID, time.Now().Unix()); err != nil || n != 0 {
+		t.Errorf("%d links left (%v)", n, err)
+	}
+	if n := e.auditCount("client.links_revoked", c.Name); n != 1 {
+		t.Errorf("%d client.links_revoked entries, want 1", n)
+	}
+}

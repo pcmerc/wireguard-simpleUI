@@ -55,9 +55,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	username := core.NormalizeUsername(r.PostFormValue("username"))
 	password := r.PostFormValue("password")
-	if len(username) > 128 {
-		username = username[:128]
-	}
+	username = truncateStr(username, 128)
 	if !s.loginIP.Allow(ipKey(rc.ip)) || !s.loginUser.Allow(username) {
 		// Counted in the summary, by account, whether the account
 		// exists or not: the same work either way.
@@ -474,9 +472,14 @@ func (s *Server) uniqueUsername(r *http.Request, id *auth.Identity) (string, err
 	return "", errors.New("could not allocate a username")
 }
 
+// truncateStr cuts s to at most n bytes, without cutting a UTF-8 sequence
+// in half.
 func truncateStr(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+	if len(s) <= n {
+		return s
 	}
-	return s
+	for n > 0 && s[n]&0xC0 == 0x80 {
+		n--
+	}
+	return s[:n]
 }

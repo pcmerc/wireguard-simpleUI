@@ -136,3 +136,50 @@ func TestAccountLinksUseBaseURLOnly(t *testing.T) {
 		t.Fatal("mail ready without base_url")
 	}
 }
+
+// When the email with a link cannot be queued, only that link is revoked:
+// the client's other links keep working.
+func TestSendClientLinkFailureRevokesOnlyItsLink(t *testing.T) {
+	svc, rec := mailService(t)
+	ctx := context.Background()
+	// A mailer that delivers nothing: once its queue is full, nothing more
+	// can be queued.
+	svc.Mailer = mail.NewMailer(svc.MailConfig, rec, svc.Log)
+	for svc.Mailer.Enqueue(ctx, mail.Message{To: "filler@example.test"}) {
+	}
+	by := &store.User{Username: "admin", Role: "admin"}
+	if err := svc.Store.CreateUser(ctx, by); err != nil {
+		t.Fatal(err)
+	}
+	c := &store.Client{Name: "laptop", PublicKey: "pk", Email: "laptop@example.test", Enabled: true}
+	if err := svc.Store.CreateClient(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := svc.CreateOneTimeLink(ctx, c, by, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SendClientLink(ctx, c, by, "", "en"); err == nil {
+		t.Fatal("the link was sent")
+	}
+	now := time.Now().Unix()
+	if _, err := svc.Store.GetOneTimeLink(ctx, secure.HashToken(tok), now); err != nil {
+		t.Errorf("the client's other link was revoked: %v", err)
+	}
+	if n, err := svc.Store.CountActiveOneTimeLinks(ctx, c.ID, now); err != nil || n != 1 {
+		t.Errorf("%d links, want only the earlier one (%v)", n, err)
+	}
+	entries, _, err := svc.Store.ListAudit(ctx, "", 100, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoked := 0
+	for _, e := range entries {
+		if e.Action == "client.links_revoked" && strings.Contains(e.Details, "only that link") {
+			revoked++
+		}
+	}
+	if revoked != 1 {
+		t.Errorf("%d client.links_revoked entries, want 1", revoked)
+	}
+}

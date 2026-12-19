@@ -405,15 +405,32 @@ func TestMovedClientNeedsAccessAgain(t *testing.T) {
 	}
 }
 
-// The deadline of the caller's context still bounds the write, such as the
-// shutdown's.
-func TestAuditKeepsDeadline(t *testing.T) {
+// A context marked by BoundAudit, such as the shutdown's, bounds the
+// write by its deadline and its cancellation.
+func TestBoundAuditKeepsDeadline(t *testing.T) {
+	var fail atomic.Bool
+	svc := syncService(t, &fail)
+	ctx, cancel := context.WithDeadline(BoundAudit(context.Background()), time.Now().Add(-time.Second))
+	defer cancel()
+	if err := svc.AuditErr(ctx, nil, "192.0.2.1", "auth.summary", "", ""); err == nil {
+		t.Fatal("entry written after its context's deadline")
+	}
+	ctx, cancel = context.WithCancel(BoundAudit(context.Background()))
+	cancel()
+	if err := svc.AuditErr(ctx, nil, "192.0.2.1", "auth.summary", "", ""); err == nil {
+		t.Fatal("entry written with its context cancelled")
+	}
+}
+
+// Any other context's deadline does not bound the write: a request that
+// ran up to its deadline is still recorded.
+func TestAuditOutlivesRequestDeadline(t *testing.T) {
 	var fail atomic.Bool
 	svc := syncService(t, &fail)
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
-	if err := svc.AuditErr(ctx, nil, "192.0.2.1", "auth.summary", "", ""); err == nil {
-		t.Fatal("entry written after its context's deadline")
+	if err := svc.AuditErr(ctx, nil, "192.0.2.1", "client.deleted", "c", ""); err != nil {
+		t.Fatalf("entry not written after the request's deadline: %v", err)
 	}
 }
 

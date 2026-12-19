@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -120,6 +121,9 @@ func run(configPath string) error {
 	for _, p := range cfg.TrustedProxyPrefixes() {
 		if (p.Addr().Is4() && p.Bits() < 24) || (!p.Addr().Is4() && p.Bits() < 64) {
 			log.Warn("broad trusted proxy range: anyone in it can set their client address with X-Forwarded-For; trust only the proxy's own address", "range", p)
+		}
+		if p.Overlaps(linkLocal) {
+			log.Warn("link-local trusted proxy without an interface: a link-local sender is trusted only as an address with its interface, such as fe80::1%eth0", "range", p)
 		}
 	}
 	log.Info("opening the database", "driver", cfg.Database.Driver)
@@ -241,7 +245,7 @@ func run(configPath string) error {
 	// Requests that kept the HTTP server waiting must not leave the
 	// rest without time: the summary of left-out sign-in failures and the
 	// record that this server runs are written after it.
-	closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	closeCtx, closeCancel := context.WithTimeout(core.BoundAudit(context.Background()), 10*time.Second)
 	defer closeCancel()
 	srv.Close(closeCtx)
 	bgCancel()
@@ -316,15 +320,19 @@ func runWorker(ctx context.Context, cfg *config.Config, log *slog.Logger, box *s
 	return runErr
 }
 
+// linkLocal is the IPv6 link-local range, whose addresses name a host
+// only together with an interface.
+var linkLocal = netip.MustParsePrefix("fe80::/10")
+
 // workerStopTimeout bounds how long a stopping worker waits for Run, which
-// saves the time spent without configuration as it returns. With the
-// health endpoint's 3 s it stays within Docker's default stop timeout of
-// 10 s.
+// disconnects its clients and saves the time spent without configuration
+// as it returns. With the health endpoint's 3 s it stays within Docker's
+// default stop timeout of 10 s.
 const workerStopTimeout = 5 * time.Second
 
 // waitRun returns Run's result from errCh. Once ctx is done it still waits
 // for it, at most timeout: the process exits when runWorker returns, which
-// would cut Run's last save short.
+// would cut Run's disconnect and last save short.
 func waitRun(ctx context.Context, errCh <-chan error, timeout time.Duration, log *slog.Logger) error {
 	select {
 	case err := <-errCh:
@@ -337,7 +345,7 @@ func waitRun(ctx context.Context, errCh <-chan error, timeout time.Duration, log
 	case err := <-errCh:
 		return err
 	case <-t.C:
-		log.Error("the worker did not stop in time; the time without configuration since its last save is not saved", "timeout", timeout)
+		log.Error("the worker did not stop in time; its clients may still be connected until it starts again", "timeout", timeout)
 		return nil
 	}
 }

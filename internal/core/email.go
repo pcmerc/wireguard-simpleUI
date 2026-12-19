@@ -332,9 +332,13 @@ func (svc *Service) SendClientLink(ctx context.Context, c *store.Client, by *sto
 		svc.tr(lang, "mail.link_valid", mailTime(exp)), svc.Cfg.BaseURL+"/l/"+token,
 		svc.tr(lang, "mail.link.import"))
 	if err := svc.enqueue(ctx, m); err != nil {
-		// Do not leave a working link behind that nobody received.
-		_ = svc.Store.RevokeOneTimeLinks(ctx, c.ID)
-		svc.Audit(ctx, by, ip, "client.links_revoked", c.Name, "the email with the link could not be sent")
+		// Do not leave a working link behind that nobody received; the
+		// client's other links stay.
+		if derr := svc.Store.DeleteOneTimeLink(ctx, secure.HashToken(token)); derr != nil {
+			svc.Log.Error("removing a one-time link whose email could not be sent failed", "client", c.Name, "err", derr)
+		} else {
+			svc.Audit(ctx, by, ip, "client.links_revoked", c.Name, "the email with the link could not be sent; only that link was revoked")
+		}
 		return time.Time{}, err
 	}
 	return exp, nil

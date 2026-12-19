@@ -83,3 +83,49 @@ func Exec(t testing.TB, s *store.Store, query string) {
 		t.Fatalf("%s: %v", query, err)
 	}
 }
+
+// StallAudit makes writes to the audit log of s, a store opened by Open,
+// wait until the returned function runs (or the test ends): a connection
+// of its own holds a lock on the table.
+func StallAudit(t testing.TB, s *store.Store) (release func()) {
+	t.Helper()
+	v, ok := raw.Load(s)
+	if !ok {
+		t.Fatal("storetest.StallAudit: the store was not opened by storetest.Open")
+	}
+	d := v.([2]string)
+	db, err := sql.Open(d[0], d[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lock []string
+	unlock := "ROLLBACK"
+	switch d[0] {
+	case "pgx":
+		lock = []string{"BEGIN", "LOCK TABLE audit_log IN EXCLUSIVE MODE"}
+	case "mysql":
+		lock, unlock = []string{"LOCK TABLES audit_log WRITE"}, "UNLOCK TABLES"
+	default:
+		lock = []string{"BEGIN IMMEDIATE"}
+	}
+	for _, q := range lock {
+		if _, err := conn.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			_, _ = conn.ExecContext(ctx, unlock)
+			conn.Close()
+			db.Close()
+		})
+	}
+	t.Cleanup(release)
+	return release
+}

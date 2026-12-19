@@ -52,7 +52,8 @@ may still change.
 - Sign-in with Google, GitHub or any OpenID Connect provider (Authelia, Authentik, Keycloak, …), with allowlists and claim-to-role/group mapping.
 - Audit log of every change, failed sign-in and password reset request; those
   from the public pages are recorded within limits, so nobody can fill the
-  database through them.
+  database through them. A failed sign-in is recorded and counts towards the
+  lockout even when the browser closes the connection early.
 - Encrypted backups of the database and the secret key: scheduled, downloaded by administrators or made on the command line, and restored with one command, also onto a new server or another database.
 
 **Email (SMTP)**
@@ -604,7 +605,9 @@ connected to each other.
   keep the main server for management only.
 - **Workers connect out** to the main server, over HTTPS with mutual TLS 1.3
   on a port of its own (5001). Only WireGuard clients connect to a worker. A
-  change on the main server reaches the workers within a second.
+  change on the main server reaches the workers within a second. Other hosts
+  that reach the port get one request per connection and limits per address,
+  so they cannot keep a worker out, even from the same address.
 - **While the main server is down**, workers keep serving the last
   configuration they received, which they keep encrypted on disk. When they
   have not received their configuration for 24 hours, they disconnect their
@@ -807,10 +810,14 @@ stay intact:
 - **nftables**: an `inet wgsimpleui` table, replaced atomically on every change.
 - **iptables**: `WGSUI-FORWARD`, `WGSUI-INPUT` and `WGSUI-POSTROUTING` chains
   (IPv4 and IPv6) loaded with `iptables-restore --noflush`, plus jump rules.
+  Each address family is replaced atomically.
 - **auto**: nftables if `nft` works, else iptables, else none.
 - **Fail closed**: rules are applied before WireGuard peers. If they cannot be
   applied, clients whose rules are not already active are disconnected, and
-  the error is shown on the dashboard. Clients that may no longer connect, or
+  the error is shown on the dashboard. After a change that failed halfway
+  (with iptables, one address family may have taken it), only the rules that
+  the old and the new configuration share count as active until a change
+  succeeds. Clients that may no longer connect, or
   whose addresses change, are disconnected before the rules change, also when
   the WireGuard configuration cannot be applied (for example because its
   listen port is in use), on the main server and on workers. A backend switch

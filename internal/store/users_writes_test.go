@@ -366,3 +366,42 @@ func TestLinkSSOIdentityDuringDelete(t *testing.T) {
 		}
 	}
 }
+
+// Every field the user form shows and saves, and the groups, change the
+// version, each flag on its own; the fields it leaves as stored do not.
+func TestUserVersionCoversFormFields(t *testing.T) {
+	base := User{ID: "u1", Username: "bob", Email: "bob@example.test", DisplayName: "Bob", Role: "operator", ClientQuota: -1}
+	v := UserVersion(&base, []string{"g1"})
+	changed := map[string]func(u *User){
+		"id":          func(u *User) { u.ID = "u2" },
+		"username":    func(u *User) { u.Username = "rob" },
+		"email":       func(u *User) { u.Email = "rob@example.test" },
+		"verified":    func(u *User) { u.EmailVerified = true },
+		"name":        func(u *User) { u.DisplayName = "Rob" },
+		"role":        func(u *User) { u.Role = "admin" },
+		"disabled":    func(u *User) { u.Disabled = true },
+		"must change": func(u *User) { u.MustChangePassword = true },
+		"quota":       func(u *User) { u.ClientQuota = 3 },
+	}
+	seen := map[string]string{v: "base"}
+	for name, change := range changed {
+		u := base
+		change(&u)
+		got := UserVersion(&u, []string{"g1"})
+		if other, ok := seen[got]; ok {
+			t.Errorf("%s: same version as %s", name, other)
+		}
+		seen[got] = name
+	}
+	for _, g := range [][]string{nil, {"g2"}, {"g1", "g2"}} {
+		if UserVersion(&base, g) == v {
+			t.Errorf("groups %v: same version as [g1]", g)
+		}
+	}
+	kept := base
+	kept.PasswordHash, kept.Language, kept.TOTPSecret, kept.TOTPEnabled = "h", "fr", "s", true
+	kept.LastLoginAt, kept.UpdatedAt = 5, 6
+	if UserVersion(&kept, []string{"g1"}) != v {
+		t.Error("a field the form does not save changes the version")
+	}
+}

@@ -417,6 +417,14 @@ build, test, lint and the dev server.
   another change. When a client was moved to another group or owner
   meanwhile, deleting, enabling or disabling it checks your access to it
   again, and a one-time link for it is refused.
+- **Account changes**: saving a user's form is refused in the same way when
+  the account or its groups changed after the form was opened, for example by
+  another administrator or by a sign-in that synced the user's role or
+  groups. A user's own changes (the profile, a password change, a password
+  set through an invitation or reset link) write only what they change, so
+  they never undo an administrator's change made meanwhile, such as
+  disabling the account, a new role or a password reset; a password change
+  started before an administrator reset the password is refused.
 - **Self-service users** see only clients they own. Their limit comes from the
   user, else the highest group limit, else the default (Settings, default 3).
 - Out-of-scope objects return *404 Not Found*, so existence is not revealed.
@@ -851,9 +859,14 @@ doesn't start, and `docker compose logs` says why.
   `allowed_domains` also requires the account to belong to that Google
   Workspace domain (the `hd` claim): a personal Google account that uses an
   address at the domain isn't enough. List such accounts in `allowed_emails`.
-  Addresses are compared exactly after lower-casing; one with a character
-  that lower-cases to an ASCII letter (such as `İ`), or a domain not written
-  in its normal form, is refused.
+  The provider must send a single plain address (no display name, quotes or
+  second `@`). Addresses are compared exactly after lower-casing; one with a
+  character that lower-cases to an ASCII letter (such as `İ`), or a domain
+  not written in its normal form, is refused. `allowed_emails` and
+  `allowed_domains` entries are normalized the same way (`@Example.COM`
+  becomes `example.com`), and an entry that does not compare safely stops
+  the server at start. An internationalized domain matches in either
+  spelling (`bücher.example` or `xn--bcher-kva.example`).
 - **Provisioning**: with `auto_create`, allowed users are created with
   `default_role` (keep it low, e.g. `user`). An existing local account with the
   same email is linked automatically, but only if an administrator confirmed
@@ -861,11 +874,19 @@ doesn't start, and `docker compose logs` says why.
   has no identity from the same provider yet. Addresses users enter
   themselves are never used for linking. To move an account to a new identity
   at the provider, remove the old one with *Unlink SSO* on the user's page
-  first. Email addresses are unique, and a disabled account is refused before
-  anything about it changes, also when it is disabled during the sign-in.
+  first. Email addresses are unique, in either spelling of an
+  internationalized domain. Linking checks the account again as it links: a
+  sign-in during which an administrator disabled the account or withdrew its
+  confirmed address is refused, and nothing is linked to an account that is
+  being deleted. A disabled account is refused before anything about it
+  changes, and the account is read again before the session starts.
 - **Claim mapping**: `role_mappings` maps group-claim values to roles (the
   highest match wins); `group_mappings` maps them to application groups.
-  `sync_on_login` re-applies the mappings on every sign-in.
+  `sync_on_login` re-applies the mappings on every sign-in. The sync writes
+  only the role and groups: a new role only while the account still has the
+  role the sign-in read and is enabled, groups only while it is enabled.
+  Otherwise the sign-in is refused, so it does not undo an administrator's
+  role change or disable made meanwhile.
 - Uses Authorization Code with PKCE, `state` and `nonce`; ID tokens are
   verified against the provider's keys.
 

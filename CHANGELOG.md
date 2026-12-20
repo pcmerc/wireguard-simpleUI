@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.7.11] - 2026-12-19
+## [0.7.11] - 2026-12-20
 
 Security and reliability fixes for accounts, single sign-on and distributed mode. No database schema changes. A single sign-on allowlist entry that does not compare safely now stops the server at start, and user forms opened before the upgrade must be reloaded (see the upgrade notes in the README).
 

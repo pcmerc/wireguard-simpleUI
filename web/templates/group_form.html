@@ -2,6 +2,7 @@
 {{$f := .Data}}
 <form method="post" action="{{if $f.IsNew}}/groups{{else}}/groups/{{$f.G.ID}}{{end}}" class="form form-wide">
   {{template "csrf" .}}
+  {{if and (not $f.IsNew) $f.Shown}}<input type="hidden" name="shown" value="{{$f.Shown}}">{{end}}
   <section class="card">
     <div class="grid-2">
       <label class="field"><span>{{.T "group.name"}} *</span><input type="text" name="name" value="{{$f.G.Name}}" required maxlength="128"></label>

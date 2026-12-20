@@ -153,8 +153,9 @@ type userForm struct {
 	QuotaInherited bool
 	MailReady      bool
 	Invite         bool // "send invitation" checked on the new-user form
-	// Version is store.UserVersion of the account as the form shows it.
-	Version string
+	// Shown is the account's fields as the form shows them (encodeShown of
+	// store.FormFields), sent back with the form.
+	Shown string
 }
 
 func (s *Server) userFormPage(w http.ResponseWriter, r *http.Request, status int, f *userForm, errs []string, flash string) {
@@ -287,7 +288,7 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "user.created", u.Username, fmt.Sprintf("role=%s groups=%d", u.Role, len(groups)))
-	f := &userForm{U: u, GroupIDs: groups, Version: store.UserVersion(u, groups)}
+	f := &userForm{U: u, GroupIDs: groups, Shown: encodeShown(store.FormFields(u, groups))}
 	if generated {
 		f.NewPassword = password // shown once
 	}
@@ -324,20 +325,7 @@ func (s *Server) handleUserEdit(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	s.userFormPage(w, r, http.StatusOK, &userForm{U: u, GroupIDs: ids, Version: store.UserVersion(u, ids)}, nil, "")
-}
-
-// wouldRemoveLastAdmin reports whether changing u to (role, disabled)
-// removes the last active administrator.
-func (s *Server) wouldRemoveLastAdmin(r *http.Request, u *store.User, role string, disabled bool) bool {
-	if u.Role != rbac.RoleAdmin || u.Disabled {
-		return false
-	}
-	if role == rbac.RoleAdmin && !disabled {
-		return false
-	}
-	n, err := s.svc.Store.CountActiveAdmins(r.Context())
-	return err != nil || n <= 1
+	s.userFormPage(w, r, http.StatusOK, &userForm{U: u, GroupIDs: ids, Shown: encodeShown(store.FormFields(u, ids))}, nil, "")
 }
 
 func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
@@ -347,35 +335,38 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	before := *u
 	updated := *u
 	groups, errs := s.parseUserForm(r, &updated)
+	want := store.FormFields(&updated, groups)
+	// The form sends the fields as it showed them: the save writes only
+	// what the administrator changed, so a form opened before someone else
+	// changed the account (another administrator, its user, a sign-in)
+	// does not undo that. A form without them (from before an upgrade) is
+	// refused like a stale one.
+	var shown store.UserFields
+	if !decodeShown(r.PostFormValue("shown"), &shown) {
+		errs = append(errs, "user.err_changed")
+	}
 	// Changes to administrator accounts, making someone an administrator,
 	// and changing where an account's password resets go (or which SSO
 	// identity it links to) need a recent sign-in.
-	emailChanged := !mail.SameAddress(before.Email, updated.Email) || before.EmailVerified != updated.EmailVerified
-	if (before.Role == rbac.RoleAdmin || updated.Role == rbac.RoleAdmin || emailChanged) && !s.requireRecentAuth(w, r, "/users/"+u.ID) {
+	emailChanged := !mail.SameAddress(shown.Email, want.Email) || shown.EmailVerified != want.EmailVerified
+	if (u.Role == rbac.RoleAdmin || want.Role == rbac.RoleAdmin || emailChanged) && !s.requireRecentAuth(w, r, "/users/"+u.ID) {
 		return
 	}
-	if s.wouldRemoveLastAdmin(r, u, updated.Role, updated.Disabled) {
-		errs = append(errs, "user.err_last_admin")
-	}
-	if u.ID == getRC(r).user.ID && (updated.Disabled || updated.Role != u.Role) {
+	if u.ID == getRC(r).user.ID && (want.Disabled != shown.Disabled || want.Role != shown.Role) {
 		errs = append(errs, "user.err_self")
 	}
-	// The form saves only over the account it showed: a form opened before
-	// another administrator disabled or demoted the account, or a save
-	// racing with that, must not undo it. A form without a version (from
-	// before an upgrade) is refused like a stale one.
-	version := r.PostFormValue("version")
-	if len(errs) == 0 && version == "" {
-		errs = append(errs, "user.err_changed")
-	}
+	var before, after *store.User
+	var saved []string
 	if len(errs) == 0 {
-		err := s.svc.Store.UpdateUserForm(ctx, &updated, version, groups)
+		var err error
+		before, after, saved, err = s.svc.Store.UpdateUserForm(ctx, u.ID, shown, want)
 		switch {
 		case errors.Is(err, store.ErrUserChanged):
 			errs = append(errs, "user.err_changed")
+		case errors.Is(err, store.ErrLastAdmin):
+			errs = append(errs, "user.err_last_admin")
 		case errors.Is(err, store.ErrNotFound):
 			s.notFound(w, r)
 			return
@@ -389,21 +380,21 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(errs) > 0 {
-		// As sent, with the version it was sent with: a refused stale form
-		// stays refused until it is reloaded.
-		s.userFormPage(w, r, http.StatusUnprocessableEntity, &userForm{U: &updated, GroupIDs: groups, Version: version}, errs, "")
+		// As sent, with the fields as shown that it was sent with: a field
+		// refused as changed meanwhile stays refused until the form is
+		// reloaded.
+		s.userFormPage(w, r, http.StatusUnprocessableEntity, &userForm{U: &updated, GroupIDs: groups, Shown: r.PostFormValue("shown")}, errs, "")
 		return
 	}
 	// Privilege changes and disabling end existing sessions.
-	if before.Role != updated.Role || (!before.Disabled && updated.Disabled) {
+	if before.Role != after.Role || (!before.Disabled && after.Disabled) {
 		_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, "")
 	}
-	if !mail.SameAddress(before.Email, updated.Email) {
-		// A pending link must not keep working for the old address.
-		_ = s.svc.Store.DeleteAccountTokens(ctx, u.ID)
-		s.notifyEmailChange(r, &before, &updated)
+	// A new address also revoked the pending links (UpdateUserForm).
+	if !mail.SameAddress(before.Email, after.Email) {
+		s.notifyEmailChange(r, before, after)
 	}
-	s.audit(r, "user.updated", updated.Username, fmt.Sprintf("role=%s disabled=%t groups=%d", updated.Role, updated.Disabled, len(groups)))
+	s.audit(r, "user.updated", after.Username, fmt.Sprintf("role=%s disabled=%t groups=%d", after.Role, after.Disabled, len(saved)))
 	redirect(w, r, "/users/"+u.ID+"?flash=flash.user_updated")
 }
 
@@ -432,6 +423,8 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		}
 		// Only the password: the rest of u was loaded before and may be
 		// out of date.
+		// It also revokes the pending links, in the same transaction, so
+		// a link in use cannot set its password over this one.
 		if err := s.svc.Store.SetPassword(ctx, u.ID, h, true); errors.Is(err, store.ErrNotFound) {
 			s.notFound(w, r)
 			return
@@ -444,7 +437,6 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		if !self {
 			_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, "")
 		}
-		_ = s.svc.Store.DeleteAccountTokens(ctx, u.ID)
 		s.audit(r, "user.password_reset", u.Username, "")
 		if !self {
 			s.svc.NotifySecurity(ctx, u, "", core.NoticePasswordResetAdmin, getRC(r).ip)
@@ -454,11 +446,13 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 			u = cur
 		}
 		ids, _ := s.svc.Store.UserGroupIDs(ctx, u.ID)
-		s.userFormPage(w, r, http.StatusOK, &userForm{U: u, GroupIDs: ids, NewPassword: pw, Version: store.UserVersion(u, ids)}, nil, "flash.password_reset")
+		s.userFormPage(w, r, http.StatusOK, &userForm{U: u, GroupIDs: ids, NewPassword: pw, Shown: encodeShown(store.FormFields(u, ids))}, nil, "flash.password_reset")
 		return
 	case "reset_2fa":
-		_ = s.svc.Store.SetTOTP(ctx, u.ID, "", false)
-		_ = s.svc.Store.ReplaceRecoveryCodes(ctx, u.ID, nil)
+		if err := s.svc.Store.ResetTOTP(ctx, u.ID); err != nil {
+			s.serverError(w, r, err)
+			return
+		}
 		if !self {
 			_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, "")
 		}
@@ -506,11 +500,16 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 			redirect(w, r, "/users/"+u.ID+"?flash=flash.err_self")
 			return
 		}
-		if s.wouldRemoveLastAdmin(r, u, "", true) {
+		// The store refuses to delete the last enabled administrator,
+		// counted in the same transaction.
+		switch err := s.svc.Store.DeleteUser(ctx, u.ID); {
+		case errors.Is(err, store.ErrLastAdmin):
 			redirect(w, r, "/users/"+u.ID+"?flash=flash.err_last_admin")
 			return
-		}
-		if err := s.svc.Store.DeleteUser(ctx, u.ID); err != nil {
+		case errors.Is(err, store.ErrNotFound):
+			s.notFound(w, r)
+			return
+		case err != nil:
 			s.serverError(w, r, err)
 			return
 		}
@@ -543,6 +542,9 @@ type groupForm struct {
 	G       *store.Group
 	Members []string
 	Users   []*store.User
+	// Shown is the group's fields as the form shows them (encodeShown of
+	// store.GroupFormFields), sent back with the form.
+	Shown string
 }
 
 func (s *Server) groupFormPage(w http.ResponseWriter, r *http.Request, status int, f *groupForm, errs []string) {
@@ -584,43 +586,13 @@ func (s *Server) parseGroupForm(r *http.Request, g *store.Group) (members []stri
 	return members, errs
 }
 
-func (s *Server) setGroupMembers(r *http.Request, groupID string, members []string) error {
-	ctx := r.Context()
-	users, err := s.svc.Store.ListUsers(ctx)
-	if err != nil {
-		return err
-	}
-	for _, u := range users {
-		ids, err := s.svc.Store.UserGroupIDs(ctx, u.ID)
-		if err != nil {
-			return err
-		}
-		has, want := slices.Contains(ids, groupID), slices.Contains(members, u.ID)
-		if has == want {
-			continue
-		}
-		if want {
-			ids = append(ids, groupID)
-		} else {
-			ids = slices.DeleteFunc(ids, func(x string) bool { return x == groupID })
-		}
-		if err := s.svc.Store.SetUserGroups(ctx, u.ID, ids); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (s *Server) handleGroupCreate(w http.ResponseWriter, r *http.Request) {
 	g := &store.Group{}
 	members, errs := s.parseGroupForm(r, g)
 	if len(errs) == 0 {
-		if err := s.svc.Store.CreateGroup(r.Context(), g); errors.Is(err, store.ErrConflict) {
+		if err := s.svc.Store.CreateGroupWithMembers(r.Context(), g, members); errors.Is(err, store.ErrConflict) {
 			errs = append(errs, "a group with this name already exists")
 		} else if err != nil {
-			s.serverError(w, r, err)
-			return
-		} else if err := s.setGroupMembers(r, g.ID, members); err != nil {
 			s.serverError(w, r, err)
 			return
 		}
@@ -640,7 +612,7 @@ func (s *Server) handleGroupEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	members, _ := s.svc.Store.GroupMemberIDs(r.Context(), g.ID)
-	s.groupFormPage(w, r, http.StatusOK, &groupForm{G: g, Members: members}, nil)
+	s.groupFormPage(w, r, http.StatusOK, &groupForm{G: g, Members: members, Shown: encodeShown(store.GroupFormFields(g, members))}, nil)
 }
 
 func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
@@ -650,19 +622,33 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	members, errs := s.parseGroupForm(r, g)
+	// As the user form: only what the administrator changed is written,
+	// and only the accounts they checked or unchecked join or leave the
+	// group, so a form opened before another administrator changed the
+	// group or its members does not undo that.
+	var shown store.GroupFields
+	if !decodeShown(r.PostFormValue("shown"), &shown) {
+		errs = append(errs, "group.err_changed")
+	}
 	if len(errs) == 0 {
-		if err := s.svc.Store.UpdateGroup(r.Context(), g); errors.Is(err, store.ErrConflict) {
+		after, saved, err := s.svc.Store.UpdateGroupForm(r.Context(), g.ID, shown, store.GroupFormFields(g, members))
+		switch {
+		case errors.Is(err, store.ErrGroupChanged):
+			errs = append(errs, "group.err_changed")
+		case errors.Is(err, store.ErrNotFound):
+			s.notFound(w, r)
+			return
+		case errors.Is(err, store.ErrConflict):
 			errs = append(errs, "a group with this name already exists")
-		} else if err != nil {
+		case err != nil:
 			s.serverError(w, r, err)
 			return
-		} else if err := s.setGroupMembers(r, g.ID, members); err != nil {
-			s.serverError(w, r, err)
-			return
+		default:
+			g, members = after, saved
 		}
 	}
 	if len(errs) > 0 {
-		s.groupFormPage(w, r, http.StatusUnprocessableEntity, &groupForm{G: g, Members: members}, errs)
+		s.groupFormPage(w, r, http.StatusUnprocessableEntity, &groupForm{G: g, Members: members, Shown: r.PostFormValue("shown")}, errs)
 		return
 	}
 	s.audit(r, "group.updated", g.Name, fmt.Sprintf("members=%d quota=%d", len(members), g.ClientQuota))
@@ -679,7 +665,7 @@ func (s *Server) handleGroupDelete(w http.ResponseWriter, r *http.Request) {
 	if err := s.svc.DeleteGroup(r.Context(), g.ID); errors.As(err, &we) {
 		members, _ := s.svc.Store.GroupMemberIDs(r.Context(), g.ID)
 		msg := s.i18n.T(getRC(r).lang, "group.err_widen", strings.Join(we.Clients, ", "))
-		s.groupFormPage(w, r, http.StatusConflict, &groupForm{G: g, Members: members}, []string{msg})
+		s.groupFormPage(w, r, http.StatusConflict, &groupForm{G: g, Members: members, Shown: encodeShown(store.GroupFormFields(g, members))}, []string{msg})
 		return
 	} else if err != nil {
 		s.serverError(w, r, err)

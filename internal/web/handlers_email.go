@@ -146,14 +146,13 @@ func (s *Server) handleAccountSet(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	// Consume first: of two concurrent submissions only one wins.
-	if used, err := s.svc.Store.ConsumeAccountToken(ctx, t.TokenHash, time.Now().Unix()); err != nil || !used {
-		s.errorPage(w, r, http.StatusGone, "account.invalid")
-		return
-	}
-	// Only the password is written: what an administrator changed on the
-	// account meanwhile stays.
-	if err := s.svc.Store.SetPassword(ctx, u.ID, h, false); errors.Is(err, store.ErrNotFound) {
+	// The token is consumed and the password set in one transaction, and
+	// only while the token is unused: of two concurrent submissions only
+	// one wins, and a link in use does not set its password over an
+	// administrator's reset (or an address change) that revoked it
+	// meanwhile. Only the password is written: what an administrator
+	// changed on the account meanwhile stays.
+	if set, err := s.svc.Store.SetPasswordWithToken(ctx, t.TokenHash, u.ID, h, time.Now().Unix()); errors.Is(err, store.ErrNotFound) || (err == nil && !set) {
 		s.errorPage(w, r, http.StatusGone, "account.invalid")
 		return
 	} else if err != nil {
@@ -167,8 +166,8 @@ func (s *Server) handleAccountSet(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.svc.Store.UnlockUser(ctx, u.ID)
 	// Whoever held the old password (or a session) is signed out.
+	// The account's other links were revoked with the password.
 	_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, "")
-	_ = s.svc.Store.DeleteAccountTokens(ctx, u.ID)
 	s.svc.Audit(ctx, nil, getRC(r).ip, "password.set_via_link", u.Username, t.Purpose)
 	if t.Purpose == store.TokenReset {
 		s.svc.NotifySecurity(ctx, u, "", core.NoticePasswordChanged, getRC(r).ip)

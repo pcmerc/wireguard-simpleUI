@@ -1,0 +1,299 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"slices"
+)
+
+// ErrLastAdmin is returned for a change that would leave no enabled
+// administrator: a demotion, a disable or the deletion of the last one.
+var ErrLastAdmin = errors.New("store: the last enabled administrator")
+
+// ErrGroupChanged is returned when a group form changes a field that
+// someone else changed since the form was opened.
+var ErrGroupChanged = errors.New("store: the group was changed meanwhile")
+
+// The user and group forms send, along with what the administrator
+// entered, the fields as the form showed them. A save then writes only
+// what the administrator changed, and leaves the rest as stored: a form
+// opened before someone else changed the account or group (another
+// administrator, the account's own user, a sign-in's role or group sync)
+// does not undo that change, and a change nobody else touched cannot be
+// held off by someone who keeps changing another field. A field both
+// changed, to different values, refuses the save and writes nothing.
+
+// merge returns what to store for a field a form showed as shown and sends
+// as want, and that is cur now: want where the form changed it, cur where
+// it did not. ok is false where the form and someone else both changed it,
+// to different values.
+func merge[T comparable](shown, want, cur T) (v T, ok bool) {
+	switch {
+	case want == shown || want == cur:
+		return cur, true
+	case cur == shown:
+		return want, true
+	default:
+		return cur, false
+	}
+}
+
+// idSet returns ids sorted, without duplicates or empty entries.
+func idSet(ids []string) []string {
+	out := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return id == "" })
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// setChanges returns the ids in want but not in shown (added) and those in
+// shown but not in want (removed).
+func setChanges(shown, want []string) (added, removed []string) {
+	shown, want = idSet(shown), idSet(want)
+	for _, id := range want {
+		if !slices.Contains(shown, id) {
+			added = append(added, id)
+		}
+	}
+	for _, id := range shown {
+		if !slices.Contains(want, id) {
+			removed = append(removed, id)
+		}
+	}
+	return added, removed
+}
+
+// UserFields is what the user form shows and edits of an account.
+type UserFields struct {
+	Username      string   `json:"username"`
+	Email         string   `json:"email"`
+	EmailVerified bool     `json:"email_verified"`
+	DisplayName   string   `json:"display_name"`
+	Role          string   `json:"role"`
+	Disabled      bool     `json:"disabled"`
+	MustChange    bool     `json:"must_change"`
+	ClientQuota   int64    `json:"client_quota"`
+	Groups        []string `json:"groups"`
+}
+
+// FormFields returns the user form's fields of u, a member of the groups
+// groupIDs.
+func FormFields(u *User, groupIDs []string) UserFields {
+	return UserFields{Username: u.Username, Email: u.Email, EmailVerified: u.EmailVerified, DisplayName: u.DisplayName,
+		Role: u.Role, Disabled: u.Disabled, MustChange: u.MustChangePassword, ClientQuota: u.ClientQuota,
+		Groups: idSet(groupIDs)}
+}
+
+// address is an email address with its confirmation: the user form changes
+// them as one field.
+type address struct {
+	email    string
+	verified bool
+}
+
+// UpdateUserForm saves the user form of the account id: shown is what the
+// form showed, want what the administrator sent. Only the fields the
+// administrator changed are written, and only the groups they checked or
+// unchecked are joined or left; a field someone else changed meanwhile to
+// another value refuses the save (ErrUserChanged) and nothing is written.
+// The password, 2FA and language are never written.
+//
+// It returns the account before and after the save, and its groups after.
+// It returns ErrNotFound for a deleted account, ErrConflict for a username
+// that exists, ErrEmailInUse for another account's address, and
+// ErrLastAdmin when the save would leave no enabled administrator. A new
+// address revokes the account's pending links, in the same transaction.
+func (s *Store) UpdateUserForm(ctx context.Context, id string, shown, want UserFields) (before, after *User, groups []string, err error) {
+	t := now()
+	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
+		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userColumns+` FROM app_users WHERE id = ?`+s.forUpdate(), id))
+		if err != nil {
+			return err
+		}
+		curGroups, err := s.groupIDs(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		u := *cur
+		var ok [7]bool
+		u.Username, ok[0] = merge(shown.Username, want.Username, cur.Username)
+		var a address
+		a, ok[1] = merge(address{shown.Email, shown.EmailVerified}, address{want.Email, want.EmailVerified},
+			address{cur.Email, cur.EmailVerified})
+		u.Email, u.EmailVerified = a.email, a.verified && a.email != ""
+		u.DisplayName, ok[2] = merge(shown.DisplayName, want.DisplayName, cur.DisplayName)
+		u.Role, ok[3] = merge(shown.Role, want.Role, cur.Role)
+		u.Disabled, ok[4] = merge(shown.Disabled, want.Disabled, cur.Disabled)
+		u.MustChangePassword, ok[5] = merge(shown.MustChange, want.MustChange, cur.MustChangePassword)
+		u.ClientQuota, ok[6] = merge(shown.ClientQuota, want.ClientQuota, cur.ClientQuota)
+		if slices.Contains(ok[:], false) {
+			return ErrUserChanged
+		}
+		if err := s.keepAnAdmin(ctx, tx, cur, u.Role, u.Disabled); err != nil {
+			return err
+		}
+		if u.Email != cur.Email {
+			if err := s.emailFree(ctx, tx, u.Email, id); err != nil {
+				return err
+			}
+			// A link sent to the old address must not keep working.
+			if _, err := s.exec(ctx, tx, `DELETE FROM account_tokens WHERE user_id = ?`, id); err != nil {
+				return err
+			}
+		}
+		u.UpdatedAt = t
+		if _, err := s.exec(ctx, tx, `UPDATE app_users SET username = ?, email = ?, email_verified = ?, display_name = ?,
+			role = ?, disabled = ?, must_change_password = ?, client_quota = ?, updated_at = ? WHERE id = ?`,
+			u.Username, u.Email, u.EmailVerified, u.DisplayName, u.Role, u.Disabled, u.MustChangePassword,
+			u.ClientQuota, u.UpdatedAt, id); err != nil {
+			return wrapErr(err)
+		}
+		added, removed := setChanges(shown.Groups, want.Groups)
+		for _, g := range removed {
+			if _, err := s.exec(ctx, tx, `DELETE FROM group_members WHERE user_id = ? AND group_id = ?`, id, g); err != nil {
+				return err
+			}
+		}
+		for _, g := range added {
+			if slices.Contains(curGroups, g) {
+				continue
+			}
+			// A group deleted meanwhile is skipped.
+			var n int
+			if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM app_groups WHERE id = ?`, g).Scan(&n); err != nil {
+				return err
+			}
+			if n == 0 {
+				continue
+			}
+			if _, err := s.exec(ctx, tx, `INSERT INTO group_members (user_id, group_id) VALUES (?, ?)`, id, g); err != nil {
+				return wrapErr(err)
+			}
+		}
+		if groups, err = s.groupIDs(ctx, tx, id); err != nil {
+			return err
+		}
+		before, after = cur, &u
+		return nil
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return before, after, groups, nil
+}
+
+// keepAnAdmin returns ErrLastAdmin when changing the account cur to role
+// and disabled would leave no enabled administrator. It runs in a lockedTx,
+// as every change of a role, a disable and a deletion does, so that two
+// administrators demoting each other cannot each count the other.
+func (s *Store) keepAnAdmin(ctx context.Context, q querier, cur *User, role string, disabled bool) error {
+	if cur.Role != "admin" || cur.Disabled || (role == "admin" && !disabled) {
+		return nil
+	}
+	var n int
+	if err := s.queryRow(ctx, q, `SELECT COUNT(*) FROM app_users WHERE role = ? AND disabled = ? AND id <> ?`,
+		"admin", false, cur.ID).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrLastAdmin
+	}
+	return nil
+}
+
+// GroupFields is what the group form shows and edits of a group.
+type GroupFields struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	ClientQuota int64    `json:"client_quota"`
+	Members     []string `json:"members"`
+}
+
+// GroupFormFields returns the group form's fields of g with the members
+// members.
+func GroupFormFields(g *Group, members []string) GroupFields {
+	return GroupFields{Name: g.Name, Description: g.Description, ClientQuota: g.ClientQuota, Members: idSet(members)}
+}
+
+// CreateGroupWithMembers creates g with the accounts members as its
+// members, in one transaction. An account deleted meanwhile is skipped.
+func (s *Store) CreateGroupWithMembers(ctx context.Context, g *Group, members []string) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		if err := s.createGroup(ctx, tx, g); err != nil {
+			return err
+		}
+		for _, id := range idSet(members) {
+			if err := s.addMember(ctx, tx, g.ID, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// addMember makes the account userID a member of the group groupID, unless
+// the account no longer exists (call in a lockedTx).
+func (s *Store) addMember(ctx context.Context, tx *sql.Tx, groupID, userID string) error {
+	var n int
+	if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM app_users WHERE id = ?`, userID).Scan(&n); err != nil || n == 0 {
+		return err
+	}
+	_, err := s.exec(ctx, tx, `INSERT INTO group_members (user_id, group_id) VALUES (?, ?)`, userID, groupID)
+	return wrapErr(err)
+}
+
+// UpdateGroupForm saves the group form of the group id, as UpdateUserForm
+// does the user form: shown is what the form showed, want what the
+// administrator sent. Only the fields the administrator changed are
+// written, and only the accounts they checked or unchecked join or leave
+// the group; the memberships of other groups are not touched. A field
+// someone else changed meanwhile to another value refuses the save
+// (ErrGroupChanged). It returns the group and its members after the save,
+// ErrNotFound for a deleted group and ErrConflict for a name that exists.
+func (s *Store) UpdateGroupForm(ctx context.Context, id string, shown, want GroupFields) (after *Group, members []string, err error) {
+	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
+		cur := &Group{}
+		if err := s.queryRow(ctx, tx, `SELECT id, name, description, client_quota, created_at FROM app_groups WHERE id = ?`+s.forUpdate(), id).
+			Scan(&cur.ID, &cur.Name, &cur.Description, &cur.ClientQuota, &cur.CreatedAt); err != nil {
+			return wrapErr(err)
+		}
+		curMembers, err := s.memberIDs(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		g := *cur
+		var ok [3]bool
+		g.Name, ok[0] = merge(shown.Name, want.Name, cur.Name)
+		g.Description, ok[1] = merge(shown.Description, want.Description, cur.Description)
+		g.ClientQuota, ok[2] = merge(shown.ClientQuota, want.ClientQuota, cur.ClientQuota)
+		if slices.Contains(ok[:], false) {
+			return ErrGroupChanged
+		}
+		if _, err := s.exec(ctx, tx, `UPDATE app_groups SET name = ?, description = ?, client_quota = ? WHERE id = ?`,
+			g.Name, g.Description, g.ClientQuota, id); err != nil {
+			return wrapErr(err)
+		}
+		added, removed := setChanges(shown.Members, want.Members)
+		for _, u := range removed {
+			if _, err := s.exec(ctx, tx, `DELETE FROM group_members WHERE user_id = ? AND group_id = ?`, u, id); err != nil {
+				return err
+			}
+		}
+		for _, u := range added {
+			if !slices.Contains(curMembers, u) {
+				if err := s.addMember(ctx, tx, id, u); err != nil {
+					return err
+				}
+			}
+		}
+		if members, err = s.memberIDs(ctx, tx, id); err != nil {
+			return err
+		}
+		after = &g
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return after, members, nil
+}

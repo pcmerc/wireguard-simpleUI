@@ -484,19 +484,39 @@ func TestUserQuota(t *testing.T) {
 
 func TestLastAdminProtection(t *testing.T) {
 	e := newEnv(t)
+	ctx := context.Background()
 	b := e.login("admin")
 	admin := e.users["admin"]
 	r := b.post("/users/"+admin.ID+"/action", url.Values{"action": {"delete"}})
 	if !strings.Contains(r.Header.Get("Location"), "err_self") {
 		t.Errorf("self delete: %s", r.Header.Get("Location"))
 	}
-	r = b.saveUser(admin.ID, url.Values{"username": {"admin"}, "role": {rbac.RoleViewer}})
-	if r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "last") {
-		t.Errorf("last admin demoted: %d", r.StatusCode)
+	// Not even with another administrator left.
+	ann := e.user("ann", rbac.RoleAdmin)
+	for _, v := range []url.Values{{"role": {rbac.RoleViewer}}, {"role": {rbac.RoleAdmin}, "disabled": {"on"}}} {
+		v.Set("username", "admin")
+		r = b.saveUser(admin.ID, v)
+		if r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "disable your own account") {
+			t.Errorf("self change %v: %d", v, r.StatusCode)
+		}
+		if u, _ := e.svc.Store.GetUser(ctx, admin.ID); u.Role != rbac.RoleAdmin || u.Disabled {
+			t.Fatalf("role = %s, disabled %t", u.Role, u.Disabled)
+		}
 	}
-	u, _ := e.svc.Store.GetUser(context.Background(), admin.ID)
-	if u.Role != rbac.RoleAdmin {
-		t.Fatalf("role = %s", u.Role)
+
+	// Two administrators demoting each other at the same moment: the
+	// second change is refused, as the count runs with the change.
+	form := url.Values{"username": {"ann"}, "email": {""}, "role": {rbac.RoleViewer}, "shown": {b.shown("/users/" + ann.ID)}}
+	w := b.postDuringChange("/users/"+ann.ID, form, func() {
+		if err := e.svc.Store.SetUserRole(ctx, admin.ID, rbac.RoleAdmin, rbac.RoleViewer); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "last active administrator") {
+		t.Fatalf("demotion of the last administrator: %d", w.Code)
+	}
+	if u, _ := e.svc.Store.GetUser(ctx, ann.ID); u.Role != rbac.RoleAdmin {
+		t.Fatalf("last administrator demoted to %s", u.Role)
 	}
 }
 

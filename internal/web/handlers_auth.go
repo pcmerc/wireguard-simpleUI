@@ -459,24 +459,20 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 func (s *Server) applySSOMappings(r *http.Request, u *store.User, d auth.Decision, created, hasGroupMappings bool) error {
 	ctx := r.Context()
 	if !created && rbac.ValidRole(d.Role) && d.Role != u.Role {
-		if u.Role == rbac.RoleAdmin {
-			if n, err := s.svc.Store.CountActiveAdmins(ctx); err == nil && n <= 1 {
-				s.log.Warn("SSO role sync would remove the last administrator; skipped", "user", u.Username)
-				d.Role = u.Role
-			}
-		}
-		if d.Role != u.Role {
-			// Only the role is written, and only while the account still
-			// has the role read and is enabled: an administrator's change
-			// meanwhile is kept, and the sign-in is refused.
-			switch err := s.svc.Store.SetUserRole(ctx, u.ID, u.Role, d.Role); {
-			case errors.Is(err, store.ErrUserChanged):
-				return &ssoAccountError{u, "account " + u.Username + " was changed during the sign-in; try again"}
-			case errors.Is(err, store.ErrNotFound):
-				return errors.New("account " + u.Username + " no longer exists")
-			case err != nil:
-				return err
-			}
+		// Only the role is written, and only while the account still has
+		// the role read and is enabled: an administrator's change meanwhile
+		// is kept, and the sign-in is refused. The last enabled
+		// administrator, counted in the same transaction, keeps the role.
+		switch err := s.svc.Store.SetUserRole(ctx, u.ID, u.Role, d.Role); {
+		case errors.Is(err, store.ErrLastAdmin):
+			s.log.Warn("SSO role sync would remove the last administrator; skipped", "user", u.Username)
+		case errors.Is(err, store.ErrUserChanged):
+			return &ssoAccountError{u, "account " + u.Username + " was changed during the sign-in; try again"}
+		case errors.Is(err, store.ErrNotFound):
+			return errors.New("account " + u.Username + " no longer exists")
+		case err != nil:
+			return err
+		default:
 			s.audit(r, "user.role_synced", u.Username, u.Role+" -> "+d.Role)
 			u.Role = d.Role
 		}

@@ -223,7 +223,12 @@ func (s *Server) handle2FAPage(w http.ResponseWriter, r *http.Request) {
 			s.serverError(w, r, err)
 			return
 		}
-		if err := s.svc.Store.SetTOTP(ctx, u.ID, sealed, false); err != nil {
+		// Not over an enrolment confirmed since this request loaded the
+		// account (in another tab, say): that would turn 2FA off.
+		if err := s.svc.Store.SetPendingTOTP(ctx, u.ID, sealed); errors.Is(err, store.ErrUserChanged) {
+			redirect(w, r, "/profile/2fa")
+			return
+		} else if err != nil {
 			s.serverError(w, r, err)
 			return
 		}
@@ -263,13 +268,15 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 		redirect(w, r, "/profile/2fa?flash=flash.err_code_invalid")
 		return
 	}
-	if err := s.svc.Store.SetTOTP(ctx, u.ID, u.TOTPSecret, true); err != nil {
-		s.serverError(w, r, err)
+	// Enabled with the secret the code was checked against, together with
+	// the recovery codes, and only while that secret is still the pending
+	// one: an administrator's 2FA reset (or another enrolment) made while
+	// the code was checked is not undone.
+	codes, hashes := s.newRecoveryCodes(u.ID)
+	if err := s.svc.Store.EnableTOTP(ctx, u.ID, u.TOTPSecret, step, hashes); errors.Is(err, store.ErrUserChanged) {
+		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_changed")
 		return
-	}
-	_, _ = s.svc.Store.AdvanceTOTPStep(ctx, u.ID, step)
-	codes, err := s.newRecoveryCodes(r, u.ID)
-	if err != nil {
+	} else if err != nil {
 		s.serverError(w, r, err)
 		return
 	}
@@ -279,13 +286,15 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 		Data: &twoFAData{Enabled: true, Codes: codes}})
 }
 
-func (s *Server) newRecoveryCodes(r *http.Request, userID string) ([]string, error) {
-	codes := auth.NewRecoveryCodes(10)
-	hashes := make([]string, len(codes))
+// newRecoveryCodes returns new recovery codes for the account userID and
+// the hashes to store.
+func (s *Server) newRecoveryCodes(userID string) (codes, hashes []string) {
+	codes = auth.NewRecoveryCodes(10)
+	hashes = make([]string, len(codes))
 	for i, c := range codes {
 		hashes[i] = auth.HashRecoveryCode(s.svc.Box, userID, c)
 	}
-	return codes, s.svc.Store.ReplaceRecoveryCodes(r.Context(), userID, hashes)
+	return codes, hashes
 }
 
 // verifySecondFactorOrPassword re-authenticates a sensitive change.
@@ -321,8 +330,10 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 		redirect(w, r, "/profile/2fa?flash=flash.err_reauth")
 		return
 	}
-	_ = s.svc.Store.SetTOTP(r.Context(), rc.user.ID, "", false)
-	_ = s.svc.Store.ReplaceRecoveryCodes(r.Context(), rc.user.ID, nil)
+	if err := s.svc.Store.ResetTOTP(r.Context(), rc.user.ID); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
 	s.audit(r, "2fa.disabled", rc.user.Username, "")
 	s.svc.NotifySecurity(r.Context(), rc.user, "", core.Notice2FADisabled, rc.ip)
 	redirect(w, r, "/profile?flash=flash.2fa_disabled")
@@ -338,8 +349,8 @@ func (s *Server) handle2FARecovery(w http.ResponseWriter, r *http.Request) {
 		redirect(w, r, "/profile/2fa?flash=flash.err_reauth")
 		return
 	}
-	codes, err := s.newRecoveryCodes(r, rc.user.ID)
-	if err != nil {
+	codes, hashes := s.newRecoveryCodes(rc.user.ID)
+	if err := s.svc.Store.ReplaceRecoveryCodes(r.Context(), rc.user.ID, hashes); err != nil {
 		s.serverError(w, r, err)
 		return
 	}

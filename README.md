@@ -8,18 +8,20 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.7.11](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.11)**, with
-security and reliability fixes for accounts, single sign-on and
-[distributed mode](#distributed-mode). A user's own changes no longer undo an
-administrator's change made at the same time, the user form saves only over
-the account it showed, and single sign-on allowlist entries are checked at
-start (see [Upgrading](#upgrading)). 0.7.0 added distributed mode: one
+**Latest release: [v0.7.12](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.12)**, with
+security and reliability fixes for accounts, groups and
+[distributed mode](#distributed-mode). The user and group forms save only
+what the administrator changed, so a change made by someone else at the
+same time is kept, the last administrator is kept also when two
+administrators change each other at once, and a worker saves the time a
+host was suspended as soon as it resumes (see [Upgrading](#upgrading)).
+0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.7.11`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.7.12`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -132,7 +134,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.7.11` in production so upgrades happen only when
+Pin a release tag such as `0.7.12` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -172,6 +174,17 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.7.12.** No configuration or database schema changes.
+
+- A user or group form that was open in a browser during the upgrade
+  cannot be saved: reload it and make the change again. A form opened after
+  the upgrade saves only the fields changed in it, and is refused only when
+  someone else changed one of those fields to another value meanwhile.
+- A worker with a saved configuration it cannot apply, such as one saved by
+  an earlier version with laxer checks, now disconnects its clients at once
+  instead of at the offline limit, until the main server sends one it can
+  apply.
 
 **Upgrading to 0.7.11.** No database schema changes.
 
@@ -294,7 +307,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.7.11
+VERSION=0.7.12
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -707,7 +720,8 @@ connected to each other.
   reboot it uses
   the time it saved, 30 seconds ahead, when it started and stopped and,
   once the main server has not answered for two minutes, every 30 seconds,
-  so an unclean reboot loses at most about 4 minutes. Where the host's boot clock cannot be
+  so an unclean reboot loses at most about 4 minutes; the time the host was
+  suspended is saved within about a second of the resume. Where the host's boot clock cannot be
   read, the worker says so in a warning at start, and every start counts as
   one after a reboot. A worker that stops disconnects its
   clients and leaves its interface and firewall rules in place; it serves
@@ -721,7 +735,8 @@ connected to each other.
   future, after a clock error or on a host that starts with its clock behind,
   counts as none: the worker serves no clients until the main server answers.
   A worker never takes a configuration it cannot apply: it keeps the last
-  good one.
+  good one. A saved configuration it cannot apply (from an earlier version
+  with laxer checks) serves no clients until one it can apply arrives.
 - The dashboard, the client list and the metrics add up traffic across
   locations. The **Locations** page shows whether each worker is online and
   up to date, and its version.

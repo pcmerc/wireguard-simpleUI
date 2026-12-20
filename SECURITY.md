@@ -30,6 +30,10 @@ private keys, so the web UI is treated as a high-value target.
   the settings cannot be read, 2FA is mandatory for every role, and it
   cannot be turned off.
 - Disabling 2FA or regenerating recovery codes requires re-authentication.
+  An enrolment is enabled only with the secret it started with, together
+  with its recovery codes: an administrator's 2FA reset, or another
+  enrolment, made while the code was checked is not undone, and opening the
+  enrolment page again does not restart an enrolment completed meanwhile.
 - **SSO** uses the authorization code flow with PKCE (S256), `state` and
   `nonce`, verified ID tokens, and requires a verified email. Users must match
   an allowlist (emails, domains, GitHub organizations or mapped groups). A
@@ -69,9 +73,13 @@ private keys, so the web UI is treated as a high-value target.
   administrator's change made meanwhile (disabling, a new role, a password
   reset, the address or its confirmation) is kept. A password change goes
   through only from the password it checked, and an address change only
-  from the address the user saw. The user form saves only over the account
-  as it showed it, groups included: after another change it is refused and
-  must be reloaded.
+  from the address the user saw. The user and group forms send the fields
+  as they showed them, and a save writes only what the administrator
+  changed; groups and members join or leave one at a time. A change someone
+  else made since the form was opened (another administrator, the
+  account's own user, a sign-in's role or group sync) is kept, and nobody
+  can hold off an administrator's change by changing another field. A field
+  both changed, to different values, refuses the save.
 
 ### Sessions
 - 256-bit random session tokens. Only their SHA-256 hash is stored, so a
@@ -108,7 +116,10 @@ private keys, so the web UI is treated as a high-value target.
   client is still in the group and with the owner it was read with; when it
   moved, enabling, disabling and deleting check the user's access to it
   again.
-- The last active administrator cannot be removed, disabled or demoted.
+- The last active administrator cannot be removed, disabled or demoted,
+  also not by two administrators demoting, disabling or deleting each other
+  at the same moment, or by a sign-in's role sync: the count runs in the
+  same locked transaction as the change.
 
 ### Request protection
 - **CSRF**: double-submit token (`SameSite=Strict` cookie plus form field or
@@ -287,9 +298,11 @@ private keys, so the web UI is treated as a high-value target.
   encrypted with its own master key, so it can keep serving while the main
   server is down. When it has not received its configuration for longer
   than the offline limit (24 hours by default, at most 30 days), it removes
-  all its clients until it receives its configuration again, also when the
-  stored configuration cannot be applied, and removes again any that are
-  put on its interface meanwhile. The limit is counted on a clock
+  all its clients until it receives its configuration again, and removes
+  again any that are put on its interface meanwhile. A stored configuration
+  it cannot apply (one saved by an earlier version with laxer checks)
+  serves no clients either, within the limit too, until one it can apply
+  arrives. The limit is counted on a clock
   that does not jump with the system time, and a restart does not reset
   it: each save of the state records the host's boot ID and boot clock, so
   a start within the same boot counts all the time since, also while the
@@ -308,7 +321,10 @@ private keys, so the web UI is treated as a high-value target.
   every 30 seconds, counting 30 seconds ahead. An unclean reboot thus
   loses at most about 4 minutes at the start of an offline period, as an
   answer held on the way cannot be told from a slow one until the request
-  times out after 90 seconds. As the time is saved ahead, a
+  times out after 90 seconds. The time a host was suspended is saved, and
+  the limit applied, within about a second of the resume: the worker
+  compares the boot clock with the monotonic clock every second, as its
+  timers stand while the host sleeps. As the time is saved ahead, a
   clock set back before a restart does not extend the limit either,
   however short the runs (each reboot without contact can bring the limit
   forward by up to 30 seconds). A last contact recorded in the future
@@ -346,8 +362,13 @@ private keys, so the web UI is treated as a high-value target.
   hashes. They are single-use, expire (invitations after 72 hours by default,
   resets after 30 minutes), and issuing a new link invalidates the user's
   older ones. Viewing a link does not consume it; setting the password does,
-  atomically. Setting a password through a link signs out all of the user's
-  sessions, and 2FA is still required at the next sign-in.
+  in the same transaction as the new password, and only while the link is
+  still unused and unrevoked. Every new password (an administrator's reset,
+  a password change) and every new address revokes the account's pending
+  links in the same transaction, so a link in use cannot set its password
+  over a reset made at the same moment. Setting a password through a link
+  signs out all of the user's sessions, and 2FA is still required at the
+  next sign-in.
 - The *Forgot password?* form gives the same response, with the same timing,
   whether or not an account exists. It is rate-limited per IP and per
   identifier, sends at most one link per account every 5 minutes, and never

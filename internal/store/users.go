@@ -127,11 +127,12 @@ func (s *Store) countEmail(ctx context.Context, q querier, email, exceptID strin
 // Security counters (login failures, lockout, TOTP replay step, last login)
 // are only changed through their dedicated methods.
 //
-// It overwrites what changed since u was loaded, so request handlers do not
-// use it: the user form uses UpdateUserForm, which refuses a stale form, and
-// other changes write only their own fields (UpdateProfile, ChangePassword,
-// SetPassword, SetUserRole), so a request that started before an
-// administrator disabled or demoted the account cannot undo that.
+// It overwrites what changed since u was loaded, and does not keep an
+// enabled administrator, so request handlers do not use it: the user form
+// uses UpdateUserForm, which writes only the fields the administrator
+// changed, and other changes write only their own fields (UpdateProfile,
+// ChangePassword, SetPassword, SetUserRole), so a request that started
+// before an administrator disabled or demoted the account cannot undo that.
 //
 // A new email address must not be another account's (ErrEmailInUse); the
 // check and the update run alone, as in CreateUser. An unchanged address is

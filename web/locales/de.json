@@ -609,6 +609,7 @@
   "user.edit": "Benutzer bearbeiten",
   "user.email_hint": "Wird für Gravatar und zur Verknüpfung von Single-Sign-on-Konten mit derselben verifizierten Adresse verwendet.",
   "user.email_verified": "E-Mail-Adresse von einem Administrator bestätigt (erlaubt die Verknüpfung eines Single-Sign-on-Kontos mit dieser Adresse)",
+  "user.err_changed": "Das Konto wurde geändert, während Sie es bearbeitet haben. Laden Sie die Seite neu und nehmen Sie Ihre Änderungen erneut vor.",
   "user.err_email_in_use": "Diese E-Mail-Adresse wird bereits von einem anderen Konto verwendet.",
   "user.err_invite_email": "Für eine Einladung ist eine E-Mail-Adresse erforderlich.",
   "user.err_last_admin": "Diese Änderung würde den letzten aktiven Administrator entfernen.",

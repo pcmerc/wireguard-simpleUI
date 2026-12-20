@@ -151,13 +151,17 @@ func (s *Server) handleAccountSet(w http.ResponseWriter, r *http.Request) {
 		s.errorPage(w, r, http.StatusGone, "account.invalid")
 		return
 	}
-	u, err = s.svc.Store.GetUser(ctx, u.ID)
-	if err != nil {
+	// Only the password is written: what an administrator changed on the
+	// account meanwhile stays.
+	if err := s.svc.Store.SetPassword(ctx, u.ID, h, false); errors.Is(err, store.ErrNotFound) {
+		s.errorPage(w, r, http.StatusGone, "account.invalid")
+		return
+	} else if err != nil {
 		s.serverError(w, r, err)
 		return
 	}
-	u.PasswordHash, u.MustChangePassword = h, false
-	if err := s.svc.Store.UpdateUser(ctx, u); err != nil {
+	u, err = s.svc.Store.GetUser(ctx, u.ID)
+	if err != nil {
 		s.serverError(w, r, err)
 		return
 	}

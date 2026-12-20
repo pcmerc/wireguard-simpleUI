@@ -702,6 +702,16 @@ func TestConnectionFloodKeepsWorkersIn(t *testing.T) {
 	}
 	c.Close()
 
+	// A closed connection leaves the count only once its server goroutine
+	// gets there, which can take a while on a loaded runner. Start the
+	// flood from none: every connection over the limit then replaces one
+	// of the flood's, so it fills the slots exactly.
+	ln := m.srv.limit.Load()
+	eventually(t, "the closed connections to leave the count", func() bool {
+		n, _ := ln.counts()
+		return n == 0
+	})
+
 	// Fill every unverified slot with connections that never send a
 	// request.
 	var mu sync.Mutex
@@ -729,6 +739,9 @@ func TestConnectionFloodKeepsWorkersIn(t *testing.T) {
 	}()
 	if len(held) < total {
 		t.Fatalf("only %d connections opened", len(held))
+	}
+	if n, _ := ln.counts(); n != total {
+		t.Fatalf("%d unverified connections after the flood, want %d", n, total)
 	}
 	if err := honest(); err != nil {
 		t.Fatalf("a worker could not connect during the flood: %v", err)

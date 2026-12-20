@@ -153,6 +153,8 @@ type userForm struct {
 	QuotaInherited bool
 	MailReady      bool
 	Invite         bool // "send invitation" checked on the new-user form
+	// Version is store.UserVersion of the account as the form shows it.
+	Version string
 }
 
 func (s *Server) userFormPage(w http.ResponseWriter, r *http.Request, status int, f *userForm, errs []string, flash string) {
@@ -190,8 +192,12 @@ func (s *Server) parseUserForm(r *http.Request, u *store.User) (groups []string,
 	if u.DisplayName, ok = core.CleanText(r.PostFormValue("display_name"), 128); !ok {
 		errs = append(errs, "display name is invalid")
 	}
+	prev := u.Email
 	if u.Email, ok = core.NormalizeEmail(r.PostFormValue("email")); !ok {
 		errs = append(errs, "email address is invalid")
+	} else if u.ID != "" && mail.SameAddress(u.Email, prev) {
+		// An account keeps its address, also one it shares from before
+		// addresses were unique.
 	} else if inUse, err := s.svc.Store.EmailInUse(r.Context(), u.Email, u.ID); err != nil || inUse {
 		errs = append(errs, "user.err_email_in_use")
 	}
@@ -281,7 +287,7 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "user.created", u.Username, fmt.Sprintf("role=%s groups=%d", u.Role, len(groups)))
-	f := &userForm{U: u, GroupIDs: groups}
+	f := &userForm{U: u, GroupIDs: groups, Version: store.UserVersion(u, groups)}
 	if generated {
 		f.NewPassword = password // shown once
 	}
@@ -313,8 +319,12 @@ func (s *Server) handleUserEdit(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ids, _ := s.svc.Store.UserGroupIDs(r.Context(), u.ID)
-	s.userFormPage(w, r, http.StatusOK, &userForm{U: u, GroupIDs: ids}, nil, "")
+	ids, err := s.svc.Store.UserGroupIDs(r.Context(), u.ID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.userFormPage(w, r, http.StatusOK, &userForm{U: u, GroupIDs: ids, Version: store.UserVersion(u, ids)}, nil, "")
 }
 
 // wouldRemoveLastAdmin reports whether changing u to (role, disabled)
@@ -353,22 +363,35 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	if u.ID == getRC(r).user.ID && (updated.Disabled || updated.Role != u.Role) {
 		errs = append(errs, "user.err_self")
 	}
+	// The form saves only over the account it showed: a form opened before
+	// another administrator disabled or demoted the account, or a save
+	// racing with that, must not undo it. A form without a version (from
+	// before an upgrade) is refused like a stale one.
+	version := r.PostFormValue("version")
+	if len(errs) == 0 && version == "" {
+		errs = append(errs, "user.err_changed")
+	}
 	if len(errs) == 0 {
-		err := s.svc.Store.UpdateUser(ctx, &updated)
-		if errors.Is(err, store.ErrConflict) {
-			errs = append(errs, "username already exists")
-		} else if errors.Is(err, store.ErrEmailInUse) {
-			errs = append(errs, "user.err_email_in_use")
-		} else if err != nil {
-			s.serverError(w, r, err)
+		err := s.svc.Store.UpdateUserForm(ctx, &updated, version, groups)
+		switch {
+		case errors.Is(err, store.ErrUserChanged):
+			errs = append(errs, "user.err_changed")
+		case errors.Is(err, store.ErrNotFound):
+			s.notFound(w, r)
 			return
-		} else if err := s.svc.Store.SetUserGroups(ctx, u.ID, groups); err != nil {
+		case errors.Is(err, store.ErrConflict):
+			errs = append(errs, "username already exists")
+		case errors.Is(err, store.ErrEmailInUse):
+			errs = append(errs, "user.err_email_in_use")
+		case err != nil:
 			s.serverError(w, r, err)
 			return
 		}
 	}
 	if len(errs) > 0 {
-		s.userFormPage(w, r, http.StatusUnprocessableEntity, &userForm{U: &updated, GroupIDs: groups}, errs, "")
+		// As sent, with the version it was sent with: a refused stale form
+		// stays refused until it is reloaded.
+		s.userFormPage(w, r, http.StatusUnprocessableEntity, &userForm{U: &updated, GroupIDs: groups, Version: version}, errs, "")
 		return
 	}
 	// Privilege changes and disabling end existing sessions.
@@ -407,11 +430,16 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 			s.serverError(w, r, err)
 			return
 		}
-		u.PasswordHash, u.MustChangePassword = h, true
-		if err := s.svc.Store.UpdateUser(ctx, u); err != nil {
+		// Only the password: the rest of u was loaded before and may be
+		// out of date.
+		if err := s.svc.Store.SetPassword(ctx, u.ID, h, true); errors.Is(err, store.ErrNotFound) {
+			s.notFound(w, r)
+			return
+		} else if err != nil {
 			s.serverError(w, r, err)
 			return
 		}
+		u.PasswordHash, u.MustChangePassword = h, true
 		_ = s.svc.Store.UnlockUser(ctx, u.ID)
 		if !self {
 			_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, "")
@@ -421,8 +449,12 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		if !self {
 			s.svc.NotifySecurity(ctx, u, "", core.NoticePasswordResetAdmin, getRC(r).ip)
 		}
+		// Reloaded, so the form shows (and saves over) the account as it is.
+		if cur, err := s.svc.Store.GetUser(ctx, u.ID); err == nil {
+			u = cur
+		}
 		ids, _ := s.svc.Store.UserGroupIDs(ctx, u.ID)
-		s.userFormPage(w, r, http.StatusOK, &userForm{U: u, GroupIDs: ids, NewPassword: pw}, nil, "flash.password_reset")
+		s.userFormPage(w, r, http.StatusOK, &userForm{U: u, GroupIDs: ids, NewPassword: pw, Version: store.UserVersion(u, ids)}, nil, "flash.password_reset")
 		return
 	case "reset_2fa":
 		_ = s.svc.Store.SetTOTP(ctx, u.ID, "", false)

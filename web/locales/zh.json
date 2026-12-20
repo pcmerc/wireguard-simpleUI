@@ -609,6 +609,7 @@
   "user.edit": "编辑用户",
   "user.email_hint": "用于 Gravatar 头像,以及关联具有相同已验证邮箱的单点登录账户。",
   "user.email_verified": "邮箱地址已由管理员确认（允许关联使用此地址的单点登录账户）",
+  "user.err_changed": "您编辑期间该账户已被更改。请重新加载页面并再次进行更改。",
   "user.err_email_in_use": "另一个账户已在使用此邮箱地址。",
   "user.err_invite_email": "发送邀请需要邮箱地址。",
   "user.err_last_admin": "此更改将移除最后一个有效的管理员。",

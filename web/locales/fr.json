@@ -609,6 +609,7 @@
   "user.edit": "Modifier l'utilisateur",
   "user.email_hint": "Utilisé pour Gravatar et pour lier les comptes d'authentification unique ayant la même adresse vérifiée.",
   "user.email_verified": "Adresse e-mail confirmée par un administrateur (permet de lier un compte d'authentification unique ayant cette adresse)",
+  "user.err_changed": "Le compte a été modifié pendant que vous le modifiiez. Rechargez la page et refaites vos modifications.",
   "user.err_email_in_use": "Un autre compte utilise déjà cette adresse e-mail.",
   "user.err_invite_email": "Une adresse e-mail est nécessaire pour envoyer une invitation.",
   "user.err_last_admin": "Cette modification retirerait le dernier administrateur actif.",

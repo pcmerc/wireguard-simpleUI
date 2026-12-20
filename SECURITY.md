@@ -35,8 +35,16 @@ private keys, so the web UI is treated as a high-value target.
   an allowlist (emails, domains, GitHub organizations or mapped groups). A
   subject longer than 255 bytes or an email address longer than 254 bytes
   is refused, so every account fits each supported database, and so is a
-  subject with surrounding white space or control characters. A disabled
-  account is refused before it is linked or changed.
+  subject with surrounding white space or control characters, and an email
+  address that is not a single plain address (such as `a@b@corp.example`).
+  Allowlist entries are normalized like the addresses they are compared
+  with, and an entry that does not compare safely stops the server at
+  start. A disabled account is refused before it is linked or changed, also
+  when an administrator disables it, changes its role or withdraws its
+  address while the sign-in runs: the link by email address and the role
+  and group sync check the account again when they write, and change
+  nothing then. The account is read again before the session starts, and
+  an identity cannot be linked to an account that is being deleted.
 - An SSO identity is linked to an existing local account only if an
   administrator confirmed that account's email address; addresses users enter
   themselves never link. An account has at most one identity per provider:
@@ -50,9 +58,20 @@ private keys, so the web UI is treated as a high-value target.
   lower-cases to an ASCII letter, invalid UTF-8 or a control character is
   refused, in forms, imports and SSO alike, so the allowlist, account links
   and the checks whether an address is a user's own all see the same
-  address. Email addresses are unique across accounts: the check and the
-  write run alone, also when accounts are created or changed at the same
-  time or by SSO.
+  address. The two spellings of an internationalized domain (U-labels and
+  A-labels, `bücher.example` and `xn--bcher-kva.example`) are one mailbox,
+  for the allowlist and account lookups alike. Email addresses are unique
+  across accounts, in either spelling: the check and the write run alone,
+  also when accounts are created or changed at the same time or by SSO.
+- A user's own changes write only what they change: a profile save, a
+  password change and a password set through a link do not write back the
+  rest of the account as it was when the request started, so an
+  administrator's change made meanwhile (disabling, a new role, a password
+  reset, the address or its confirmation) is kept. A password change goes
+  through only from the password it checked, and an address change only
+  from the address the user saw. The user form saves only over the account
+  as it showed it, groups included: after another change it is refused and
+  must be reloaded.
 
 ### Sessions
 - 256-bit random session tokens. Only their SHA-256 hash is stored, so a
@@ -269,7 +288,8 @@ private keys, so the web UI is treated as a high-value target.
   server is down. When it has not received its configuration for longer
   than the offline limit (24 hours by default, at most 30 days), it removes
   all its clients until it receives its configuration again, also when the
-  stored configuration cannot be applied. The limit is counted on a clock
+  stored configuration cannot be applied, and removes again any that are
+  put on its interface meanwhile. The limit is counted on a clock
   that does not jump with the system time, and a restart does not reset
   it: each save of the state records the host's boot ID and boot clock, so
   a start within the same boot counts all the time since, also while the
@@ -283,8 +303,12 @@ private keys, so the web UI is treated as a high-value target.
   arrives. For a start after a
   reboot, the time without contact is saved when the worker starts and
   stops (a stopping worker waits up to 5 seconds for that) and, once the
-  main server has not answered for 2 minutes, every 30 seconds, counting 30
-  seconds ahead, so a
+  main server has not answered for 2 minutes or the time without contact
+  passes 3.5 minutes (answered requests stay below that, however slow),
+  every 30 seconds, counting 30 seconds ahead. An unclean reboot thus
+  loses at most about 4 minutes at the start of an offline period, as an
+  answer held on the way cannot be told from a slow one until the request
+  times out after 90 seconds. As the time is saved ahead, a
   clock set back before a restart does not extend the limit either,
   however short the runs (each reboot without contact can bring the limit
   forward by up to 30 seconds). A last contact recorded in the future

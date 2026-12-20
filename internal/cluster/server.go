@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
@@ -121,6 +122,8 @@ type Server struct {
 	// conns are the connection limits of limitListener: unverified in all,
 	// and verified per location.
 	conns [2]int
+	// limit is the limitListener of Serve (tests).
+	limit atomic.Pointer[limitListener]
 }
 
 // NewServer returns the API of a main server.
@@ -198,7 +201,9 @@ func (s *Server) Serve(ctx context.Context, addr string, id *Identity) error {
 	if err != nil {
 		return err
 	}
-	ln = newLimitListener(ln, s.conns[0], s.conns[1])
+	limit := newLimitListener(ln, s.conns[0], s.conns[1])
+	s.limit.Store(limit)
+	ln = limit
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ServeTLS(ln, "", "") }()
 	s.Log.Info("listening for workers", "addr", addr)

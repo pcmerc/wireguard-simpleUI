@@ -37,11 +37,89 @@ func NormalizeAddress(s string) (string, bool) {
 // SameAddress reports whether a and b are the same address once normalized.
 // Unlike strings.EqualFold it does not fold letters together ("ſ" and "s",
 // the Kelvin sign and "k"), and an address that does not normalize safely
-// matches nothing, not even itself.
+// matches nothing, not even itself. An internationalized domain is the same
+// in either of its spellings ("bücher.example", "xn--bcher-kva.example").
 func SameAddress(a, b string) bool {
 	na, okA := NormalizeAddress(a)
 	nb, okB := NormalizeAddress(b)
-	return okA && okB && na == nb
+	return okA && okB && canonicalAddress(na) == canonicalAddress(nb)
+}
+
+// SameDomain reports whether a and b are the same domain once normalized,
+// in either spelling of an internationalized domain. A domain that does not
+// normalize safely matches nothing.
+func SameDomain(a, b string) bool {
+	na, okA := NormalizeDomain(a)
+	nb, okB := NormalizeDomain(b)
+	return okA && okB && canonicalDomain(na) == canonicalDomain(nb)
+}
+
+// Spellings returns the ways a normalized address can be stored: the
+// address itself and, for an internationalized domain, the same address
+// with the domain in its other spelling (U-labels or A-labels). Both name
+// one mailbox, so lookups and uniqueness checks must match either. An
+// address that does not normalize safely has no other spelling.
+func Spellings(addr string) []string {
+	at := strings.LastIndexByte(addr, '@')
+	if at < 0 {
+		return []string{addr}
+	}
+	if d := otherDomain(addr[at+1:]); d != "" {
+		return []string{addr, addr[:at+1] + d}
+	}
+	return []string{addr}
+}
+
+// canonicalAddress is addr with its domain in A-labels.
+func canonicalAddress(addr string) string {
+	at := strings.LastIndexByte(addr, '@')
+	if at < 0 {
+		return addr
+	}
+	return addr[:at+1] + canonicalDomain(addr[at+1:])
+}
+
+// canonicalDomain is the normalized domain d in A-labels.
+func canonicalDomain(d string) string {
+	if isASCII(d) {
+		return d
+	}
+	if a := otherDomain(d); a != "" {
+		return a
+	}
+	return d
+}
+
+// otherDomain returns the other spelling of the normalized domain d: its
+// A-labels for a domain in U-labels, and the U-labels for one in A-labels,
+// or "" if it has none. Both spellings must convert into each other exactly
+// and the U-label form must normalize safely, so no spelling is ever a plain
+// ASCII domain of its own.
+func otherDomain(d string) string {
+	if !isASCII(d) {
+		if n, ok := NormalizeDomain(d); !ok || n != d {
+			return ""
+		}
+		a, err := idna.Lookup.ToASCII(d)
+		if err != nil || a == d || !isASCII(a) {
+			return ""
+		}
+		return a
+	}
+	if !strings.HasPrefix(d, "xn--") && !strings.Contains(d, ".xn--") {
+		return ""
+	}
+	u, err := idna.Lookup.ToUnicode(d)
+	if err != nil || isASCII(u) {
+		return ""
+	}
+	if n, ok := NormalizeDomain(u); !ok || n != u {
+		return ""
+	}
+	if a, err := idna.Lookup.ToASCII(u); err != nil || a != d {
+		return ""
+	}
+	return u
 }
 
 // NormalizeDomain lower-cases a domain name, refusing one whose lower-cased

@@ -55,15 +55,18 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 	if u.DisplayName, ok = core.CleanText(r.PostFormValue("display_name"), 128); !ok {
 		errs = append(errs, "display name is invalid")
 	}
-	if u.Email, ok = core.NormalizeEmail(r.PostFormValue("email")); !ok {
-		errs = append(errs, "email address is invalid")
-	} else if inUse, err := s.svc.Store.EmailInUse(r.Context(), u.Email, u.ID); err != nil || inUse {
-		errs = append(errs, "user.err_email_in_use")
-	}
 	// An address the user enters is unverified: it never links SSO
 	// identities until an administrator confirms it. Addresses compare
 	// exactly: "ſam@" is not "sam@".
+	u.Email, ok = core.NormalizeEmail(r.PostFormValue("email"))
 	emailChanged := !mail.SameAddress(u.Email, rc.user.Email)
+	if !ok {
+		errs = append(errs, "email address is invalid")
+	} else if !emailChanged {
+		// Kept as stored, also when the form spells its domain the other way.
+	} else if inUse, err := s.svc.Store.EmailInUse(r.Context(), u.Email, u.ID); err != nil || inUse {
+		errs = append(errs, "user.err_email_in_use")
+	}
 	if emailChanged {
 		u.EmailVerified = false
 	}
@@ -87,12 +90,25 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 		s.profilePage(w, r, http.StatusUnprocessableEntity, errs)
 		return
 	}
-	if err := s.svc.Store.UpdateUser(r.Context(), &u); errors.Is(err, store.ErrEmailInUse) {
+	// Only the profile fields: u was loaded when the request started, and
+	// writing the rest of it back would undo an administrator's change
+	// (disabled, role, confirmation, password) made meanwhile. The address
+	// changes only from the one the user saw and re-authenticated for.
+	err := s.svc.Store.UpdateProfile(r.Context(), u.ID, store.ProfileChange{DisplayName: u.DisplayName,
+		Language: u.Language, SetEmail: emailChanged, OldEmail: rc.user.Email, Email: u.Email})
+	switch {
+	case errors.Is(err, store.ErrEmailInUse):
 		s.profilePage(w, r, http.StatusUnprocessableEntity, []string{"user.err_email_in_use"})
 		return
-	} else if err != nil {
+	case errors.Is(err, store.ErrUserChanged):
+		s.profilePage(w, r, http.StatusUnprocessableEntity, []string{"user.err_changed"})
+		return
+	case err != nil:
 		s.serverError(w, r, err)
 		return
+	}
+	if !emailChanged {
+		u.Email, u.EmailVerified = rc.user.Email, rc.user.EmailVerified
 	}
 	s.audit(r, "profile.updated", u.Username, "")
 	s.notifyEmailChange(r, rc.user, &u)
@@ -145,11 +161,16 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	u.PasswordHash, u.MustChangePassword = h, false
-	if err := s.svc.Store.UpdateUser(ctx, &u); err != nil {
+	// Only the password, and only over the one just checked: an
+	// administrator's reset made meanwhile is not undone.
+	if err := s.svc.Store.ChangePassword(ctx, u.ID, rc.user.PasswordHash, h); errors.Is(err, store.ErrUserChanged) {
+		fail("user.err_changed")
+		return
+	} else if err != nil {
 		s.serverError(w, r, err)
 		return
 	}
+	u.PasswordHash, u.MustChangePassword = h, false
 	// End every other session of this user.
 	_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, rc.session.IDHash)
 	s.audit(r, "password.changed", u.Username, "")

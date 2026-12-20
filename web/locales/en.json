@@ -609,6 +609,7 @@
   "user.edit": "Edit user",
   "user.email_hint": "Used for Gravatar and to link single sign-on accounts with the same verified address.",
   "user.email_verified": "Email address confirmed by an administrator (allows linking a single sign-on account with this address)",
+  "user.err_changed": "The account was changed while you were editing it. Reload the page and make your changes again.",
   "user.err_email_in_use": "Another account already uses this email address.",
   "user.err_invite_email": "An email address is required to send an invitation.",
   "user.err_last_admin": "This change would remove the last active administrator.",

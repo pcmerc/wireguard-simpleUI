@@ -2,11 +2,20 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"slices"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/mail"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 )
+
+// ErrUserChanged is returned when an account changed after it was loaded,
+// so that a write based on the loaded copy would undo that change.
+var ErrUserChanged = errors.New("store: the account was changed meanwhile")
 
 const userColumns = `id, username, email, display_name, password_hash, role, disabled, must_change_password,
 	totp_secret, totp_enabled, totp_last_step, language, client_quota, failed_logins, locked_until,
@@ -77,18 +86,18 @@ func (s *Store) createUser(ctx context.Context, u *User, link *SSOIdentity) erro
 			return nil
 		}
 		link.UserID = u.ID
-		return s.linkSSO(ctx, tx, link)
+		return s.linkSSO(ctx, tx, link, nil)
 	})
 }
 
 // emailFree returns ErrEmailInUse if an account other than exceptID has the
-// address email.
+// address email, in any of its spellings.
 func (s *Store) emailFree(ctx context.Context, q querier, email, exceptID string) error {
 	if email == "" {
 		return nil
 	}
-	var n int
-	if err := s.queryRow(ctx, q, `SELECT COUNT(*) FROM app_users WHERE email = ? AND id <> ?`, email, exceptID).Scan(&n); err != nil {
+	n, err := s.countEmail(ctx, q, email, exceptID)
+	if err != nil {
 		return err
 	}
 	if n > 0 {
@@ -97,10 +106,36 @@ func (s *Store) emailFree(ctx context.Context, q querier, email, exceptID string
 	return nil
 }
 
-// UpdateUser writes the profile, role and credential fields of u. Security
-// counters (login failures, lockout, TOTP replay step, last login) are only
-// changed through their dedicated methods so a stale read cannot roll them
-// back.
+// emailMatch returns the condition and arguments that match the address
+// email in any of its spellings (mail.Spellings): an internationalized
+// domain can be stored in U-labels or A-labels and names one mailbox
+// either way.
+func emailMatch(email string) (string, []any) {
+	sp := mail.Spellings(email)
+	args := make([]any, len(sp))
+	for i, e := range sp {
+		args[i] = e
+	}
+	return `email IN (` + placeholders(len(sp)) + `)`, args
+}
+
+// countEmail counts the accounts other than exceptID with the address email.
+func (s *Store) countEmail(ctx context.Context, q querier, email, exceptID string) (int, error) {
+	cond, args := emailMatch(email)
+	var n int
+	err := s.queryRow(ctx, q, `SELECT COUNT(*) FROM app_users WHERE `+cond+` AND id <> ?`, append(args, exceptID)...).Scan(&n)
+	return n, err
+}
+
+// UpdateUser writes every profile, role and credential field of u from u.
+// Security counters (login failures, lockout, TOTP replay step, last login)
+// are only changed through their dedicated methods.
+//
+// It overwrites what changed since u was loaded, so request handlers do not
+// use it: the user form uses UpdateUserForm, which refuses a stale form, and
+// other changes write only their own fields (UpdateProfile, ChangePassword,
+// SetPassword, SetUserRole), so a request that started before an
+// administrator disabled or demoted the account cannot undo that.
 //
 // A new email address must not be another account's (ErrEmailInUse); the
 // check and the update run alone, as in CreateUser. An unchanged address is
@@ -131,6 +166,181 @@ func (s *Store) UpdateUser(ctx context.Context, u *User) error {
 			u.MustChangePassword, u.Language, u.ClientQuota, u.UpdatedAt, u.ID)
 		return wrapErr(err)
 	})
+}
+
+// UserVersion identifies what the user form shows and saves of an account:
+// the fields UpdateUserForm writes and the account's groups.
+func UserVersion(u *User, groupIDs []string) string {
+	g := slices.Clone(groupIDs)
+	slices.Sort(g)
+	g = slices.Compact(g)
+	// The flags go in as letters rather than as the fields themselves: no
+	// secret is hashed here, but code scanning reads a field named like a
+	// password as one.
+	flags := ""
+	if u.EmailVerified {
+		flags += "v"
+	}
+	if u.Disabled {
+		flags += "d"
+	}
+	if u.MustChangePassword {
+		flags += "m"
+	}
+	b, _ := json.Marshal([]any{u.ID, u.Username, u.Email, u.DisplayName, u.Role, flags, u.ClientQuota, g})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16])
+}
+
+// UpdateUserForm writes what the user form edits of u (username, email and
+// its confirmation, display name, role, disabled, must_change_password,
+// quota) and sets its groups, in one transaction. version is UserVersion of
+// the account as the form showed it: if the account or its groups changed
+// since, nothing is written (ErrUserChanged), so a form opened before
+// another administrator disabled or demoted the account, or a save racing
+// with one, does not undo that. The password, 2FA and language are left as
+// stored. It returns ErrNotFound for a deleted account, ErrConflict for a
+// username that exists and ErrEmailInUse for another account's address.
+func (s *Store) UpdateUserForm(ctx context.Context, u *User, version string, groupIDs []string) error {
+	if version == "" {
+		return errors.New("store: update of an account without the version it was loaded at")
+	}
+	if u.Email == "" {
+		u.EmailVerified = false
+	}
+	t := now()
+	err := s.lockedTx(ctx, func(tx *sql.Tx) error {
+		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userColumns+` FROM app_users WHERE id = ?`+s.forUpdate(), u.ID))
+		if err != nil {
+			return err
+		}
+		groups, err := s.groupIDs(ctx, tx, u.ID)
+		if err != nil {
+			return err
+		}
+		if UserVersion(cur, groups) != version {
+			return ErrUserChanged
+		}
+		if u.Email != cur.Email {
+			if err := s.emailFree(ctx, tx, u.Email, u.ID); err != nil {
+				return err
+			}
+		}
+		if _, err := s.exec(ctx, tx, `UPDATE app_users SET username = ?, email = ?, email_verified = ?, display_name = ?,
+			role = ?, disabled = ?, must_change_password = ?, client_quota = ?, updated_at = ? WHERE id = ?`,
+			u.Username, u.Email, u.EmailVerified, u.DisplayName, u.Role, u.Disabled, u.MustChangePassword,
+			u.ClientQuota, t, u.ID); err != nil {
+			return wrapErr(err)
+		}
+		// The fields the form does not edit are whatever is stored now.
+		u.PasswordHash, u.Language = cur.PasswordHash, cur.Language
+		u.TOTPSecret, u.TOTPEnabled = cur.TOTPSecret, cur.TOTPEnabled
+		return s.setUserGroups(ctx, tx, u.ID, groupIDs)
+	})
+	if err == nil {
+		u.UpdatedAt = t
+	}
+	return err
+}
+
+// ProfileChange is what users change of their own account on the profile
+// page.
+type ProfileChange struct {
+	DisplayName string
+	Language    string
+	// SetEmail changes the address from OldEmail, the one the user saw
+	// (and re-authenticated for), to Email, which is unconfirmed.
+	SetEmail bool
+	OldEmail string
+	Email    string
+}
+
+// UpdateProfile writes the profile fields of the account id: display name,
+// language and, with SetEmail, its address. Nothing else is written, so a
+// save that started before an administrator disabled, demoted or changed
+// the account does not undo that. It returns ErrUserChanged when the
+// address is no longer OldEmail, ErrEmailInUse for another account's
+// address and ErrNotFound for a deleted account.
+func (s *Store) UpdateProfile(ctx context.Context, id string, p ProfileChange) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		var cur string
+		if err := s.queryRow(ctx, tx, `SELECT email FROM app_users WHERE id = ?`+s.forUpdate(), id).Scan(&cur); err != nil {
+			return wrapErr(err)
+		}
+		if !p.SetEmail {
+			_, err := s.exec(ctx, tx, `UPDATE app_users SET display_name = ?, language = ?, updated_at = ? WHERE id = ?`,
+				p.DisplayName, p.Language, now(), id)
+			return wrapErr(err)
+		}
+		if cur != p.OldEmail {
+			return ErrUserChanged
+		}
+		if p.Email != cur {
+			if err := s.emailFree(ctx, tx, p.Email, id); err != nil {
+				return err
+			}
+		}
+		_, err := s.exec(ctx, tx, `UPDATE app_users SET display_name = ?, language = ?, email = ?, email_verified = ?, updated_at = ? WHERE id = ?`,
+			p.DisplayName, p.Language, p.Email, false, now(), id)
+		return wrapErr(err)
+	})
+}
+
+// ChangePassword replaces the password hash oldHash of the account id with
+// newHash (and clears must_change_password), unless the password changed
+// since the caller checked it (ErrUserChanged): an administrator's reset
+// is not undone by a change that was checked against the old password.
+// oldHash is "" for an account without a password.
+func (s *Store) ChangePassword(ctx context.Context, id, oldHash, newHash string) error {
+	res, err := s.exec(ctx, s.db, `UPDATE app_users SET password_hash = ?, must_change_password = ?, updated_at = ? WHERE id = ? AND password_hash = ?`,
+		newHash, false, now(), id, oldHash)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 1 {
+		return err
+	}
+	if _, err := s.GetUser(ctx, id); err != nil {
+		return err
+	}
+	return ErrUserChanged
+}
+
+// SetPassword sets the password hash of the account id and whether it must
+// be changed at the next sign-in, and nothing else. It returns ErrNotFound
+// for a deleted account.
+func (s *Store) SetPassword(ctx context.Context, id, hash string, mustChange bool) error {
+	res, err := s.exec(ctx, s.db, `UPDATE app_users SET password_hash = ?, must_change_password = ?, updated_at = ? WHERE id = ?`,
+		hash, mustChange, now(), id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 1 {
+		return err
+	}
+	// MySQL counts changed rows only.
+	_, err = s.GetUser(ctx, id)
+	return err
+}
+
+// SetUserRole changes the role of the account id from from to to, and
+// nothing else. It returns ErrUserChanged when the account's role is no
+// longer from or the account is disabled, so a role sync that started
+// before an administrator changed or disabled the account does not undo
+// that, and ErrNotFound for a deleted account.
+func (s *Store) SetUserRole(ctx context.Context, id, from, to string) error {
+	res, err := s.exec(ctx, s.db, `UPDATE app_users SET role = ?, updated_at = ? WHERE id = ? AND role = ? AND disabled = ?`,
+		to, now(), id, from, false)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 1 {
+		return err
+	}
+	if _, err := s.GetUser(ctx, id); err != nil {
+		return err
+	}
+	return ErrUserChanged
 }
 
 // SetTOTP stores (or clears, with enabled=false and secret="") the sealed
@@ -169,9 +379,11 @@ func (s *Store) GetUserByUsername(ctx context.Context, username string) (*User, 
 	return scanUser(s.queryRow(ctx, s.db, `SELECT `+userColumns+` FROM app_users WHERE username = ?`, username))
 }
 
-// FindUsersByEmail returns users whose email matches exactly (normalized).
+// FindUsersByEmail returns users whose email matches exactly (normalized),
+// in any of its spellings (mail.Spellings).
 func (s *Store) FindUsersByEmail(ctx context.Context, email string) ([]*User, error) {
-	rows, err := s.query(ctx, s.db, `SELECT `+userColumns+` FROM app_users WHERE email = ?`, email)
+	cond, args := emailMatch(email)
+	rows, err := s.query(ctx, s.db, `SELECT `+userColumns+` FROM app_users WHERE `+cond, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -188,13 +400,12 @@ func (s *Store) FindUsersByEmail(ctx context.Context, email string) ([]*User, er
 }
 
 // EmailInUse reports whether another account (any ID but exceptID) already
-// uses the normalized email address.
+// uses the normalized email address, in any of its spellings.
 func (s *Store) EmailInUse(ctx context.Context, email, exceptID string) (bool, error) {
 	if email == "" {
 		return false, nil
 	}
-	var n int
-	err := s.queryRow(ctx, s.db, `SELECT COUNT(*) FROM app_users WHERE email = ? AND id <> ?`, email, exceptID).Scan(&n)
+	n, err := s.countEmail(ctx, s.db, email, exceptID)
 	return n > 0, err
 }
 
@@ -218,8 +429,11 @@ func (s *Store) ListUsers(ctx context.Context) ([]*User, error) {
 
 // DeleteUser removes a user and everything that belongs to their account.
 // Clients they own are kept but become unowned.
+//
+// It runs alone (lockedTx), like LinkSSOIdentity, so no identity is linked
+// to the account after it is gone.
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
-	return s.retryTx(ctx, func(tx *sql.Tx) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		for _, q := range []string{
 			`DELETE FROM group_members WHERE user_id = ?`,
 			`DELETE FROM sso_identities WHERE user_id = ?`,
@@ -245,7 +459,11 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 
 // UserGroupIDs returns the IDs of groups the user belongs to.
 func (s *Store) UserGroupIDs(ctx context.Context, userID string) ([]string, error) {
-	rows, err := s.query(ctx, s.db, `SELECT group_id FROM group_members WHERE user_id = ? ORDER BY group_id`, userID)
+	return s.groupIDs(ctx, s.db, userID)
+}
+
+func (s *Store) groupIDs(ctx context.Context, q querier, userID string) ([]string, error) {
+	rows, err := s.query(ctx, q, `SELECT group_id FROM group_members WHERE user_id = ? ORDER BY group_id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -263,22 +481,42 @@ func (s *Store) UserGroupIDs(ctx context.Context, userID string) ([]string, erro
 
 // SetUserGroups replaces the user's group memberships.
 func (s *Store) SetUserGroups(ctx context.Context, userID string, groupIDs []string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		if _, err := s.exec(ctx, tx, `DELETE FROM group_members WHERE user_id = ?`, userID); err != nil {
-			return err
+	return s.tx(ctx, func(tx *sql.Tx) error { return s.setUserGroups(ctx, tx, userID, groupIDs) })
+}
+
+// SyncUserGroups sets the groups of the account userID like SetUserGroups,
+// but only while the account is enabled: it returns ErrUserChanged for an
+// account disabled meanwhile and ErrNotFound for a deleted one. Single
+// sign-on uses it, so that a sign-in an administrator disabled the account
+// during changes nothing.
+func (s *Store) SyncUserGroups(ctx context.Context, userID string, groupIDs []string) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		var disabled bool
+		if err := s.queryRow(ctx, tx, `SELECT disabled FROM app_users WHERE id = ?`+s.forUpdate(), userID).Scan(&disabled); err != nil {
+			return wrapErr(err)
 		}
-		seen := map[string]bool{}
-		for _, g := range groupIDs {
-			if g == "" || seen[g] {
-				continue
-			}
-			seen[g] = true
-			if _, err := s.exec(ctx, tx, `INSERT INTO group_members (user_id, group_id) VALUES (?, ?)`, userID, g); err != nil {
-				return wrapErr(err)
-			}
+		if disabled {
+			return ErrUserChanged
 		}
-		return nil
+		return s.setUserGroups(ctx, tx, userID, groupIDs)
 	})
+}
+
+func (s *Store) setUserGroups(ctx context.Context, q querier, userID string, groupIDs []string) error {
+	if _, err := s.exec(ctx, q, `DELETE FROM group_members WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, g := range groupIDs {
+		if g == "" || seen[g] {
+			continue
+		}
+		seen[g] = true
+		if _, err := s.exec(ctx, q, `INSERT INTO group_members (user_id, group_id) VALUES (?, ?)`, userID, g); err != nil {
+			return wrapErr(err)
+		}
+	}
+	return nil
 }
 
 // RecordLoginFailure increments the failure counter and sets a lockout.
@@ -341,12 +579,33 @@ func (s *Store) GetSSOIdentity(ctx context.Context, provider, subject string) (*
 // already has an identity from the same provider (ErrProviderLinked): when a
 // provider gives an account's address to another person (a reused mailbox),
 // that person's new identity must not get the account. The check and the
-// insert run alone, so two sign-ins cannot both link.
+// insert run alone, so two sign-ins cannot both link. It returns
+// ErrNotFound when the account does not exist (it may have been deleted
+// meanwhile).
 func (s *Store) LinkSSOIdentity(ctx context.Context, i *SSOIdentity) error {
-	return s.lockedTx(ctx, func(tx *sql.Tx) error { return s.linkSSO(ctx, tx, i) })
+	return s.lockedTx(ctx, func(tx *sql.Tx) error { return s.linkSSO(ctx, tx, i, nil) })
 }
 
-func (s *Store) linkSSO(ctx context.Context, q querier, i *SSOIdentity) error {
+// LinkSSOIdentityByEmail is LinkSSOIdentity for an identity matched to the
+// account by its address email: it links only if the account is still
+// enabled, its address still email and confirmed (ErrUserChanged), checked
+// in the same transaction, so an administrator who disables the account or
+// withdraws the confirmation while the sign-in runs is not overtaken.
+func (s *Store) LinkSSOIdentityByEmail(ctx context.Context, i *SSOIdentity, email string) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error { return s.linkSSO(ctx, tx, i, &email) })
+}
+
+// linkSSO links i to its account (see LinkSSOIdentity), and with byEmail
+// only to an enabled account whose confirmed address is still *byEmail.
+func (s *Store) linkSSO(ctx context.Context, q querier, i *SSOIdentity, byEmail *string) error {
+	var email string
+	var verified, disabled bool
+	if err := s.queryRow(ctx, q, `SELECT email, email_verified, disabled FROM app_users WHERE id = ?`+s.forUpdate(), i.UserID).Scan(&email, &verified, &disabled); err != nil {
+		return wrapErr(err)
+	}
+	if byEmail != nil && (disabled || !verified || email != *byEmail) {
+		return ErrUserChanged
+	}
 	var n int
 	if err := s.queryRow(ctx, q, `SELECT COUNT(*) FROM sso_identities WHERE user_id = ? AND provider = ?`, i.UserID, i.Provider).Scan(&n); err != nil {
 		return err

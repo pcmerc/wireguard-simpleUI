@@ -490,9 +490,9 @@ func TestLastAdminProtection(t *testing.T) {
 	if !strings.Contains(r.Header.Get("Location"), "err_self") {
 		t.Errorf("self delete: %s", r.Header.Get("Location"))
 	}
-	r = b.post("/users/"+admin.ID, url.Values{"username": {"admin"}, "role": {rbac.RoleViewer}})
-	if r.StatusCode == http.StatusSeeOther {
-		t.Errorf("last admin demoted")
+	r = b.saveUser(admin.ID, url.Values{"username": {"admin"}, "role": {rbac.RoleViewer}})
+	if r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "last") {
+		t.Errorf("last admin demoted: %d", r.StatusCode)
 	}
 	u, _ := e.svc.Store.GetUser(context.Background(), admin.ID)
 	if u.Role != rbac.RoleAdmin {

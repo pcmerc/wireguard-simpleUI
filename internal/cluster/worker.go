@@ -258,8 +258,11 @@ func newClient(mainCert []byte, id *Identity) (*http.Client, error) {
 		IdleConnTimeout:       2 * time.Minute,
 		MaxIdleConnsPerHost:   2,
 	}
-	return &http.Client{Transport: tr, Timeout: longPoll + 40*time.Second}, nil
+	return &http.Client{Transport: tr, Timeout: clientTimeout}, nil
 }
+
+// clientTimeout bounds a request to the main server, its answer included.
+const clientTimeout = longPoll + 40*time.Second
 
 // errRefused is a refusal by the main server that retrying will not fix.
 type errRefused struct{ msg string }
@@ -593,13 +596,17 @@ func (w *Worker) reconcile(ctx context.Context, how int) {
 	if err != nil {
 		w.applyErr = fmt.Errorf("the main server sent an invalid configuration: %w", err)
 		w.Log.Error("not applying the configuration", "err", err)
-		// A worker that must not serve disconnects its clients even so.
-		if !serving && (w.serving || w.lastKey != keyDropped) {
+		// A worker that must not serve disconnects its clients even so,
+		// and again when forced: a peer added to the interface since must
+		// go too.
+		if !serving && (w.serving || w.lastKey != keyDropped || how == applyForce) {
 			if err := w.Applier.DropPeers(ctx); err != nil {
 				w.Log.Error("disconnecting the clients failed", "err", err)
 				return
 			}
-			w.Log.Error("clients were disconnected")
+			if w.serving || w.lastKey != keyDropped {
+				w.Log.Error("clients were disconnected")
+			}
 			w.lastKey, w.serving, w.applied = keyDropped, false, ""
 		}
 		return
@@ -730,12 +737,18 @@ func (w *Worker) revoke(ctx context.Context) {
 // configuration before it saves the time it has run without it, then every
 // offlineSaveEvery: while the main server answers, the time since the last
 // answer stays below, at most one long poll and the time an answer takes.
+// It is saved too once the time without configuration (which counts from
+// when the last answered request was sent) passes offlineSaveAfter plus
+// clientTimeout: answered requests stay below that, however slow, and a
+// suspend ended by an answer held across it is saved at the next tick.
 // Once saved, also by a start without contact, it is saved whenever the
-// time saved ahead is reached. It is
-// also saved when the worker starts and stops. Within a boot, a worker
-// that is killed loses none of it: the boot clock counts the time since
-// the last save. After a reboot the time saved ahead counts, which loses
-// at most the first offlineSaveAfter of an offline period.
+// time saved ahead is reached. It is also saved when the worker starts and
+// stops. Within a boot, a worker that is killed loses none of it: the boot
+// clock counts the time since the last save. After an unclean reboot the
+// time saved ahead counts, which loses at most the unsaved start of an
+// offline period: offlineSaveAfter, plus the time the last answer took
+// (up to clientTimeout, as an answer held on the way cannot be told from a
+// slow one before then), plus one watchdog tick, about 4 minutes in all.
 const (
 	offlineSaveAfter = 2 * 60
 	offlineSaveEvery = 30
@@ -810,7 +823,8 @@ func (w *Worker) saveOffline() {
 	}
 	off := w.offline()
 	quiet := int64(w.since(w.answer) / time.Second)
-	if off >= w.st.OfflineFor && (w.st.OfflineFor > 0 || quiet >= offlineSaveAfter) {
+	due := quiet >= offlineSaveAfter || off >= offlineSaveAfter+int64(clientTimeout/time.Second)
+	if off >= w.st.OfflineFor && (w.st.OfflineFor > 0 || due) {
 		w.st.OfflineFor = off + offlineSaveEvery
 		w.persist()
 	}

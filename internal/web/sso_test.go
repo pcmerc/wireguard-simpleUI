@@ -58,7 +58,7 @@ func TestSSOLinksAdminConfirmedEmail(t *testing.T) {
 	alice := e.user("alice", rbac.RoleUser)
 	admin := e.login("admin")
 	form := url.Values{"username": {"alice"}, "email": {"alice@example.test"}, "role": {rbac.RoleUser}, "email_verified": {"on"}}
-	if r := admin.post("/users/"+alice.ID, form); r.StatusCode != 303 {
+	if r := admin.saveUser(alice.ID, form); r.StatusCode != 303 {
 		t.Fatalf("user update: %d", r.StatusCode)
 	}
 	r := httptest.NewRequest("GET", "/auth/corp/callback", nil)

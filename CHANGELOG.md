@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.11] - 2026-12-20
+
+Security and reliability fixes for accounts, single sign-on and distributed mode. No database schema changes. A single sign-on allowlist entry that does not compare safely now stops the server at start, and user forms opened before the upgrade must be reloaded (see the upgrade notes in the README).
+
+### Changed
+- **User form**: saving another user's account goes through only if the account, its groups included, is still as the form showed it. Otherwise the form says so and must be reloaded. A form opened before the upgrade is refused the same way.
+- **Single sign-on allowlists**: `allowed_emails` and `allowed_domains` entries are normalized like the addresses they are compared with. An entry that lower-casing would turn into another address or domain is refused at start.
+
+### Security
+- **Account changes**: a user's own changes write only what they change. Saving the profile, changing the password or setting it through a link no longer writes back the rest of the account as it was when the request started, so an administrator's change made meanwhile (disabling the account, a new role, a password reset, the address or its confirmation) is kept. A password change goes through only from the password that was checked, and an address change only from the address the user saw.
+- **Single sign-on**: linking an identity to an account by its email address, and the role and group sync of a sign-in, check the account again when they write. A sign-in during which an administrator disabled the account, changed its role or withdrew its address is refused and changes nothing, and the account is read again before the session starts. An identity is no longer linked to an account that is being deleted. An email address from the provider must be a single plain address.
+- **Email addresses**: the two spellings of an internationalized domain (`bücher.example` and `xn--bcher-kva.example`) are one mailbox. An address is unique across both, account lookups and the single sign-on allowlist match either, and an address is kept as stored when a form gives it in the other spelling.
+- **Workers**: a worker whose stored configuration cannot be applied removes clients put on its interface after it was cut, also while it tries to join with a new token, not only the first time. The time without contact is also saved once it passes 3.5 minutes, while a slow answer is still on its way, so the time a host was suspended is saved right away; an unclean reboot loses at most about 4 minutes of an offline period.
+
+### Fixed
+- A sign-in refused because its email address does not compare safely is logged with the address as the provider sent it.
+
 ## [0.7.10] - 2026-12-19
 
 Security and reliability fixes for email addresses, single sign-on, mandatory 2FA, settings, MySQL and distributed mode. No database schema changes. MySQL and MariaDB connections must now use a strict SQL mode, and some addresses, sign-ins and settings that were accepted before are refused (see the upgrade notes in the README).

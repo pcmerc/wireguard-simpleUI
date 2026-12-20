@@ -609,6 +609,7 @@
   "user.edit": "Gebruiker bewerken",
   "user.email_hint": "Gebruikt voor Gravatar en om single sign-on-accounts met hetzelfde geverifieerde adres te koppelen.",
   "user.email_verified": "E-mailadres bevestigd door een beheerder (staat koppeling van een single sign-on-account met dit adres toe)",
+  "user.err_changed": "Het account is gewijzigd terwijl u het bewerkte. Laad de pagina opnieuw en breng uw wijzigingen opnieuw aan.",
   "user.err_email_in_use": "Een ander account gebruikt dit e-mailadres al.",
   "user.err_invite_email": "Voor een uitnodiging is een e-mailadres vereist.",
   "user.err_last_admin": "Deze wijziging zou de laatste actieve beheerder verwijderen.",

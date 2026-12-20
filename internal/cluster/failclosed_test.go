@@ -195,7 +195,9 @@ func TestWorkerRejoinServesNoneUntilConfig(t *testing.T) {
 }
 
 // A saved snapshot this worker cannot apply (saved by an earlier version)
-// does not keep clients connected past the offline limit.
+// serves nobody, within the offline limit too: the clients an earlier run
+// left on the interface are disconnected at once, and again at every
+// forced pass, until a configuration it can apply arrives.
 func TestWorkerInvalidSavedSnapshot(t *testing.T) {
 	f := newFakeMain(t)
 	dir, box := t.TempDir(), newBox(t)
@@ -224,16 +226,17 @@ func TestWorkerInvalidSavedSnapshot(t *testing.T) {
 	w.mu.Unlock()
 
 	f.phase.Store(phaseDown)
-	clock := &testClock{now: time.Now()}
 	w = mk(tok)
-	w.now = clock.Now
+	w.tick = 20 * time.Millisecond
 	start(t, w)
-	time.Sleep(200 * time.Millisecond)
-	if !slices.Equal(peersOf(t, dev), []string{f.peer}) {
-		t.Fatal("clients dropped before the offline limit")
+	eventually(t, "clients are dropped within the offline limit", func() bool { return len(peersOf(t, dev)) == 0 })
+	addPeer(t, dev)
+	eventually(t, "a peer added since is dropped at a forced pass", func() bool { return len(peersOf(t, dev)) == 0 })
+	if err := w.Health(); err == nil {
+		t.Fatal("no error reported")
 	}
-	clock.Add(2 * time.Hour)
-	eventually(t, "clients are dropped after the offline limit", func() bool { return len(peersOf(t, dev)) == 0 })
+	f.phase.Store(phaseValid)
+	eventually(t, "a valid configuration is served", func() bool { return slices.Equal(peersOf(t, dev), []string{f.peer}) })
 }
 
 // joinedClient joins a location over the API and returns an HTTP client

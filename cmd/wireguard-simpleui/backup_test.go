@@ -495,6 +495,11 @@ func TestRestoreSafetyCopy(t *testing.T) {
 	}
 	users, _ := st.ListUsers(ctx)
 	for _, u := range users {
+		// The last enabled administrator is deleted only once disabled.
+		u.Disabled = true
+		if err := st.UpdateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
 		if err := st.DeleteUser(ctx, u.ID); err != nil {
 			t.Fatal(err)
 		}

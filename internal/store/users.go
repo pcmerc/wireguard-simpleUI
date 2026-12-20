@@ -2,12 +2,8 @@ package store
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"slices"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/mail"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
@@ -131,11 +127,12 @@ func (s *Store) countEmail(ctx context.Context, q querier, email, exceptID strin
 // Security counters (login failures, lockout, TOTP replay step, last login)
 // are only changed through their dedicated methods.
 //
-// It overwrites what changed since u was loaded, so request handlers do not
-// use it: the user form uses UpdateUserForm, which refuses a stale form, and
-// other changes write only their own fields (UpdateProfile, ChangePassword,
-// SetPassword, SetUserRole), so a request that started before an
-// administrator disabled or demoted the account cannot undo that.
+// It overwrites what changed since u was loaded, and does not keep an
+// enabled administrator, so request handlers do not use it: the user form
+// uses UpdateUserForm, which writes only the fields the administrator
+// changed, and other changes write only their own fields (UpdateProfile,
+// ChangePassword, SetPassword, SetUserRole), so a request that started
+// before an administrator disabled or demoted the account cannot undo that.
 //
 // A new email address must not be another account's (ErrEmailInUse); the
 // check and the update run alone, as in CreateUser. An unchanged address is
@@ -166,81 +163,6 @@ func (s *Store) UpdateUser(ctx context.Context, u *User) error {
 			u.MustChangePassword, u.Language, u.ClientQuota, u.UpdatedAt, u.ID)
 		return wrapErr(err)
 	})
-}
-
-// UserVersion identifies what the user form shows and saves of an account:
-// the fields UpdateUserForm writes and the account's groups.
-func UserVersion(u *User, groupIDs []string) string {
-	g := slices.Clone(groupIDs)
-	slices.Sort(g)
-	g = slices.Compact(g)
-	// The flags go in as letters rather than as the fields themselves: no
-	// secret is hashed here, but code scanning reads a field named like a
-	// password as one.
-	flags := ""
-	if u.EmailVerified {
-		flags += "v"
-	}
-	if u.Disabled {
-		flags += "d"
-	}
-	if u.MustChangePassword {
-		flags += "m"
-	}
-	b, _ := json.Marshal([]any{u.ID, u.Username, u.Email, u.DisplayName, u.Role, flags, u.ClientQuota, g})
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:16])
-}
-
-// UpdateUserForm writes what the user form edits of u (username, email and
-// its confirmation, display name, role, disabled, must_change_password,
-// quota) and sets its groups, in one transaction. version is UserVersion of
-// the account as the form showed it: if the account or its groups changed
-// since, nothing is written (ErrUserChanged), so a form opened before
-// another administrator disabled or demoted the account, or a save racing
-// with one, does not undo that. The password, 2FA and language are left as
-// stored. It returns ErrNotFound for a deleted account, ErrConflict for a
-// username that exists and ErrEmailInUse for another account's address.
-func (s *Store) UpdateUserForm(ctx context.Context, u *User, version string, groupIDs []string) error {
-	if version == "" {
-		return errors.New("store: update of an account without the version it was loaded at")
-	}
-	if u.Email == "" {
-		u.EmailVerified = false
-	}
-	t := now()
-	err := s.lockedTx(ctx, func(tx *sql.Tx) error {
-		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userColumns+` FROM app_users WHERE id = ?`+s.forUpdate(), u.ID))
-		if err != nil {
-			return err
-		}
-		groups, err := s.groupIDs(ctx, tx, u.ID)
-		if err != nil {
-			return err
-		}
-		if UserVersion(cur, groups) != version {
-			return ErrUserChanged
-		}
-		if u.Email != cur.Email {
-			if err := s.emailFree(ctx, tx, u.Email, u.ID); err != nil {
-				return err
-			}
-		}
-		if _, err := s.exec(ctx, tx, `UPDATE app_users SET username = ?, email = ?, email_verified = ?, display_name = ?,
-			role = ?, disabled = ?, must_change_password = ?, client_quota = ?, updated_at = ? WHERE id = ?`,
-			u.Username, u.Email, u.EmailVerified, u.DisplayName, u.Role, u.Disabled, u.MustChangePassword,
-			u.ClientQuota, t, u.ID); err != nil {
-			return wrapErr(err)
-		}
-		// The fields the form does not edit are whatever is stored now.
-		u.PasswordHash, u.Language = cur.PasswordHash, cur.Language
-		u.TOTPSecret, u.TOTPEnabled = cur.TOTPSecret, cur.TOTPEnabled
-		return s.setUserGroups(ctx, tx, u.ID, groupIDs)
-	})
-	if err == nil {
-		u.UpdatedAt = t
-	}
-	return err
 }
 
 // ProfileChange is what users change of their own account on the profile
@@ -280,9 +202,16 @@ func (s *Store) UpdateProfile(ctx context.Context, id string, p ProfileChange) e
 				return err
 			}
 		}
-		_, err := s.exec(ctx, tx, `UPDATE app_users SET display_name = ?, language = ?, email = ?, email_verified = ?, updated_at = ? WHERE id = ?`,
-			p.DisplayName, p.Language, p.Email, false, now(), id)
-		return wrapErr(err)
+		if _, err := s.exec(ctx, tx, `UPDATE app_users SET display_name = ?, language = ?, email = ?, email_verified = ?, updated_at = ? WHERE id = ?`,
+			p.DisplayName, p.Language, p.Email, false, now(), id); err != nil {
+			return wrapErr(err)
+		}
+		if p.Email == cur {
+			return nil
+		}
+		// A link sent to the old address must not keep working.
+		_, err := s.exec(ctx, tx, `DELETE FROM account_tokens WHERE user_id = ?`, id)
+		return err
 	})
 }
 
@@ -290,37 +219,73 @@ func (s *Store) UpdateProfile(ctx context.Context, id string, p ProfileChange) e
 // newHash (and clears must_change_password), unless the password changed
 // since the caller checked it (ErrUserChanged): an administrator's reset
 // is not undone by a change that was checked against the old password.
-// oldHash is "" for an account without a password.
+// oldHash is "" for an account without a password. Like every new
+// password, it revokes the account's pending links in the same
+// transaction.
 func (s *Store) ChangePassword(ctx context.Context, id, oldHash, newHash string) error {
-	res, err := s.exec(ctx, s.db, `UPDATE app_users SET password_hash = ?, must_change_password = ?, updated_at = ? WHERE id = ? AND password_hash = ?`,
-		newHash, false, now(), id, oldHash)
-	if err != nil {
-		return err
-	}
-	if n, err := res.RowsAffected(); err != nil || n == 1 {
-		return err
-	}
-	if _, err := s.GetUser(ctx, id); err != nil {
-		return err
-	}
-	return ErrUserChanged
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		var cur string
+		if err := s.queryRow(ctx, tx, `SELECT password_hash FROM app_users WHERE id = ?`+s.forUpdate(), id).Scan(&cur); err != nil {
+			return wrapErr(err)
+		}
+		if cur != oldHash {
+			return ErrUserChanged
+		}
+		return s.setPassword(ctx, tx, id, newHash, false)
+	})
 }
 
 // SetPassword sets the password hash of the account id and whether it must
-// be changed at the next sign-in, and nothing else. It returns ErrNotFound
-// for a deleted account.
+// be changed at the next sign-in, and nothing else of the account. It
+// revokes the account's pending links in the same transaction, so a link in
+// use cannot set its password over this one (SetPasswordWithToken). It
+// returns ErrNotFound for a deleted account.
 func (s *Store) SetPassword(ctx context.Context, id, hash string, mustChange bool) error {
-	res, err := s.exec(ctx, s.db, `UPDATE app_users SET password_hash = ?, must_change_password = ?, updated_at = ? WHERE id = ?`,
-		hash, mustChange, now(), id)
-	if err != nil {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error { return s.setPassword(ctx, tx, id, hash, mustChange) })
+}
+
+func (s *Store) setPassword(ctx context.Context, tx *sql.Tx, id, hash string, mustChange bool) error {
+	var n int
+	if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM app_users WHERE id = ?`, id).Scan(&n); err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err != nil || n == 1 {
+	if n == 0 {
+		return ErrNotFound
+	}
+	if _, err := s.exec(ctx, tx, `UPDATE app_users SET password_hash = ?, must_change_password = ?, updated_at = ? WHERE id = ?`,
+		hash, mustChange, now(), id); err != nil {
 		return err
 	}
-	// MySQL counts changed rows only.
-	_, err = s.GetUser(ctx, id)
+	_, err := s.exec(ctx, tx, `DELETE FROM account_tokens WHERE user_id = ?`, id)
 	return err
+}
+
+// SetPasswordWithToken sets the password of the account a link was sent to,
+// as SetPassword does (must_change_password off), if the link's token
+// tokenHash is still unused and unexpired at at: it marks the token used and
+// writes the password in one transaction. It returns false, writing
+// nothing, for a token that was used, replaced or revoked meanwhile (by an
+// administrator's reset, an address change or a newer link), so a link in
+// use cannot set its password over a reset made at the same moment.
+func (s *Store) SetPasswordWithToken(ctx context.Context, tokenHash, userID, hash string, at int64) (bool, error) {
+	set := false
+	err := s.lockedTx(ctx, func(tx *sql.Tx) error {
+		set = false
+		res, err := s.exec(ctx, tx, `UPDATE account_tokens SET used_at = ? WHERE token_hash = ? AND user_id = ? AND used_at = 0 AND expires_at > ?`,
+			at, tokenHash, userID, at)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return err
+		}
+		if err := s.setPassword(ctx, tx, userID, hash, false); err != nil {
+			return err
+		}
+		set = true
+		return nil
+	})
+	return set && err == nil, err
 }
 
 // SetUserRole changes the role of the account id from from to to, and
@@ -328,23 +293,86 @@ func (s *Store) SetPassword(ctx context.Context, id, hash string, mustChange boo
 // longer from or the account is disabled, so a role sync that started
 // before an administrator changed or disabled the account does not undo
 // that, and ErrNotFound for a deleted account.
+//
+// It returns ErrLastAdmin, writing nothing, when the change would leave no
+// enabled administrator; the count runs in the same locked transaction as
+// the change, like every other change of a role or a disable.
 func (s *Store) SetUserRole(ctx context.Context, id, from, to string) error {
-	res, err := s.exec(ctx, s.db, `UPDATE app_users SET role = ?, updated_at = ? WHERE id = ? AND role = ? AND disabled = ?`,
-		to, now(), id, from, false)
-	if err != nil {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userColumns+` FROM app_users WHERE id = ?`+s.forUpdate(), id))
+		if err != nil {
+			return err
+		}
+		if cur.Role != from || cur.Disabled {
+			return ErrUserChanged
+		}
+		if err := s.keepAnAdmin(ctx, tx, cur, to, false); err != nil {
+			return err
+		}
+		_, err = s.exec(ctx, tx, `UPDATE app_users SET role = ?, updated_at = ? WHERE id = ?`, to, now(), id)
 		return err
-	}
-	if n, err := res.RowsAffected(); err != nil || n == 1 {
+	})
+}
+
+// SetPendingTOTP stores the sealed TOTP secret of an enrolment that has
+// not been confirmed yet, unless 2FA was enabled meanwhile (ErrUserChanged):
+// opening the enrolment page again does not undo an enrolment confirmed in
+// the meantime. It returns ErrNotFound for a deleted account.
+func (s *Store) SetPendingTOTP(ctx context.Context, userID, sealedSecret string) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userColumns+` FROM app_users WHERE id = ?`+s.forUpdate(), userID))
+		if err != nil {
+			return err
+		}
+		if cur.TOTPEnabled {
+			return ErrUserChanged
+		}
+		_, err = s.exec(ctx, tx, `UPDATE app_users SET totp_secret = ?, totp_last_step = 0, updated_at = ? WHERE id = ?`,
+			sealedSecret, now(), userID)
 		return err
-	}
-	if _, err := s.GetUser(ctx, id); err != nil {
-		return err
-	}
-	return ErrUserChanged
+	})
+}
+
+// EnableTOTP confirms the enrolment of the sealed secret sealedSecret: it
+// enables 2FA, records step as the last time step used and replaces the
+// recovery codes with codeHashes, in one transaction, but only while the
+// account's pending secret is still sealedSecret and 2FA is off. Otherwise
+// (ErrUserChanged) nothing is written: an administrator's 2FA reset, or
+// another enrolment, made while the code was checked is not undone. It
+// returns ErrNotFound for a deleted account.
+func (s *Store) EnableTOTP(ctx context.Context, userID, sealedSecret string, step int64, codeHashes []string) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userColumns+` FROM app_users WHERE id = ?`+s.forUpdate(), userID))
+		if err != nil {
+			return err
+		}
+		if cur.TOTPEnabled || sealedSecret == "" || cur.TOTPSecret != sealedSecret {
+			return ErrUserChanged
+		}
+		if _, err := s.exec(ctx, tx, `UPDATE app_users SET totp_enabled = ?, totp_last_step = ?, updated_at = ? WHERE id = ?`,
+			true, step, now(), userID); err != nil {
+			return err
+		}
+		return s.replaceRecoveryCodes(ctx, tx, userID, codeHashes)
+	})
+}
+
+// ResetTOTP turns 2FA off: it clears the secret and deletes the recovery
+// codes, in one transaction.
+func (s *Store) ResetTOTP(ctx context.Context, userID string) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		if _, err := s.exec(ctx, tx, `UPDATE app_users SET totp_secret = ?, totp_enabled = ?, totp_last_step = 0, updated_at = ? WHERE id = ?`,
+			"", false, now(), userID); err != nil {
+			return err
+		}
+		return s.replaceRecoveryCodes(ctx, tx, userID, nil)
+	})
 }
 
 // SetTOTP stores (or clears, with enabled=false and secret="") the sealed
-// TOTP secret and resets the replay counter.
+// TOTP secret and resets the replay counter. Request handlers use
+// SetPendingTOTP, EnableTOTP and ResetTOTP, which do not undo a change made
+// meanwhile.
 func (s *Store) SetTOTP(ctx context.Context, userID, sealedSecret string, enabled bool) error {
 	_, err := s.exec(ctx, s.db, `UPDATE app_users SET totp_secret = ?, totp_enabled = ?, totp_last_step = 0, updated_at = ? WHERE id = ?`,
 		sealedSecret, enabled, now(), userID)
@@ -431,9 +459,18 @@ func (s *Store) ListUsers(ctx context.Context) ([]*User, error) {
 // Clients they own are kept but become unowned.
 //
 // It runs alone (lockedTx), like LinkSSOIdentity, so no identity is linked
-// to the account after it is gone.
+// to the account after it is gone. It returns ErrLastAdmin, deleting
+// nothing, for the last enabled administrator, and ErrNotFound for an
+// account that does not exist.
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userColumns+` FROM app_users WHERE id = ?`+s.forUpdate(), id))
+		if err != nil {
+			return err
+		}
+		if err := s.keepAnAdmin(ctx, tx, cur, "", true); err != nil {
+			return err
+		}
 		for _, q := range []string{
 			`DELETE FROM group_members WHERE user_id = ?`,
 			`DELETE FROM sso_identities WHERE user_id = ?`,
@@ -533,17 +570,19 @@ func (s *Store) RecordLoginSuccess(ctx context.Context, userID string) error {
 
 // ReplaceRecoveryCodes stores new recovery code hashes, removing old ones.
 func (s *Store) ReplaceRecoveryCodes(ctx context.Context, userID string, hashes []string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		if _, err := s.exec(ctx, tx, `DELETE FROM recovery_codes WHERE user_id = ?`, userID); err != nil {
+	return s.tx(ctx, func(tx *sql.Tx) error { return s.replaceRecoveryCodes(ctx, tx, userID, hashes) })
+}
+
+func (s *Store) replaceRecoveryCodes(ctx context.Context, tx *sql.Tx, userID string, hashes []string) error {
+	if _, err := s.exec(ctx, tx, `DELETE FROM recovery_codes WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	for _, h := range hashes {
+		if _, err := s.exec(ctx, tx, `INSERT INTO recovery_codes (user_id, code_hash, used_at) VALUES (?, ?, 0)`, userID, h); err != nil {
 			return err
 		}
-		for _, h := range hashes {
-			if _, err := s.exec(ctx, tx, `INSERT INTO recovery_codes (user_id, code_hash, used_at) VALUES (?, ?, 0)`, userID, h); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // UseRecoveryCode marks a recovery code as used; it returns false if the code

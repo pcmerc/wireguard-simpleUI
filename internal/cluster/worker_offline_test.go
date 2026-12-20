@@ -478,3 +478,48 @@ func TestStalledConfigBodyKeepsLimit(t *testing.T) {
 		t.Fatal("the body stopped stalling before the end of the test")
 	}
 }
+
+// A resume from suspend is saved and applied within about a second, not at
+// the next tick: Go's timers stand while the host sleeps, so that tick
+// could come up to a tick after the resume, and an unclean reboot in
+// between would lose the time suspended. Time that passes on both clocks
+// is no resume.
+func TestResumeSavedAtOnce(t *testing.T) {
+	f := newFakeMain(t)
+	dir, box := t.TempDir(), newBox(t)
+	dev := mockDevice(t, "wgr")
+	w := sharedDev(t, dir, box, dev)(f.token(t))
+	clock, mono, boot := &testClock{now: time.Now()}, &monoClock{}, &fakeBoot{id: "boot-1"}
+	boot.Add(time.Hour)
+	w.now, w.mono, w.boot = clock.Now, mono.Now, boot.read
+	w.tick, w.resumeCheck = time.Hour, 20*time.Millisecond
+	start(t, w)
+	eventually(t, "serves", func() bool { return slices.Equal(peersOf(t, dev), []string{f.peer}) })
+	f.phase.Store(phaseDown)
+	time.Sleep(500 * time.Millisecond) // in-flight long polls end
+
+	// Ten minutes of running, on both clocks, in steps a reading between
+	// the two cannot take for a resume: nothing runs before the tick.
+	for range 1200 {
+		mono.Add(500 * time.Millisecond)
+		boot.Add(500 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if off := savedState(t, w).OfflineFor; off >= 5*60 {
+		t.Fatalf("time on both clocks taken for a resume: %d s saved", off)
+	}
+	if !slices.Equal(peersOf(t, dev), []string{f.peer}) {
+		t.Fatal("dropped within the limit")
+	}
+
+	// Suspended 10 hours: only the boot clock ran.
+	boot.Add(10 * time.Hour)
+	resumed := time.Now()
+	eventually(t, "the suspend is saved", func() bool {
+		return savedState(t, w).OfflineFor >= int64((10*time.Hour+10*time.Minute)/time.Second)
+	})
+	eventually(t, "the clients are dropped", func() bool { return len(peersOf(t, dev)) == 0 })
+	if d := time.Since(resumed); d > 2*time.Second {
+		t.Fatalf("saved %v after the resume", d)
+	}
+}

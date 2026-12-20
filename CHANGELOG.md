@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.12] - 2026-12-20
+
+Security and reliability fixes for accounts, groups and distributed mode. No configuration or database schema changes. User and group forms opened before the upgrade must be reloaded (see the upgrade notes in the README).
+
+### Changed
+- **User and group forms**: a save writes only the fields the administrator changed, and joins or leaves only the groups or members they checked or unchecked. A change someone else made since the form was opened (another administrator, the account's own user, a sign-in) is kept, and a save is refused only when someone else changed one of the same fields to another value. Before, the user form was refused after any change to the account, and the group form wrote back every membership as it showed them.
+- **Workers**: a worker whose saved configuration cannot be applied, such as one saved by an earlier version with laxer checks, disconnects its clients at once, and again at every forced pass, until the main server sends one it can apply. Before, it did so only once past the offline limit.
+
+### Security
+- **Last administrator**: the check that keeps an enabled administrator runs in the same locked transaction as every demotion, disable and deletion, also for a sign-in's role sync, so two administrators changing each other at the same moment can no longer leave none.
+- **Password links**: setting a password through a link marks the link used and writes the password in one transaction, and only while the link is still valid. Every new password, also one set by an administrator or changed by the user, and every new address revokes the account's pending links in the same transaction, so a link in use can no longer set its password over an administrator's reset.
+- **2FA enrolment**: confirming an enrolment enables 2FA only with the secret it started with, together with its recovery codes, so an administrator's 2FA reset made at the same time is not undone. Opening the enrolment page again no longer restarts an enrolment completed in another tab.
+- **Workers**: the time a host was suspended is saved, and the offline limit applied, within about a second of the resume instead of at the next 30-second check, so an unclean reboot right after a resume no longer loses it.
+
 ## [0.7.11] - 2026-12-20
 
 Security and reliability fixes for accounts, single sign-on and distributed mode. No database schema changes. A single sign-on allowlist entry that does not compare safely now stops the server at start, and user forms opened before the upgrade must be reloaded (see the upgrade notes in the README).

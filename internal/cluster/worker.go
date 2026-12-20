@@ -55,6 +55,9 @@ type Worker struct {
 	boot  func() (string, time.Duration, bool)
 	retry time.Duration
 	tick  time.Duration
+	// resumeCheck is how often the watchdog looks for a resume from
+	// suspend.
+	resumeCheck time.Duration
 
 	mu       sync.Mutex
 	st       *workerState
@@ -388,6 +391,9 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 	if w.tick == 0 {
 		w.tick = 30 * time.Second
 	}
+	if w.resumeCheck == 0 {
+		w.resumeCheck = time.Second
+	}
 	if w.StatsInterval <= 0 {
 		w.StatsInterval = 10 * time.Second
 	}
@@ -596,10 +602,12 @@ func (w *Worker) reconcile(ctx context.Context, how int) {
 	if err != nil {
 		w.applyErr = fmt.Errorf("the main server sent an invalid configuration: %w", err)
 		w.Log.Error("not applying the configuration", "err", err)
-		// A worker that must not serve disconnects its clients even so,
-		// and again when forced: a peer added to the interface since must
-		// go too.
-		if !serving && (w.serving || w.lastKey != keyDropped || how == applyForce) {
+		// A configuration that cannot be planned (one saved by an earlier
+		// version with laxer checks: the main server's are checked when
+		// they arrive) serves nobody, within the offline limit too: the
+		// clients are disconnected, and again when forced, so a peer left
+		// by an earlier run, or added to the interface since, goes too.
+		if w.serving || w.lastKey != keyDropped || how == applyForce {
 			if err := w.Applier.DropPeers(ctx); err != nil {
 				w.Log.Error("disconnecting the clients failed", "err", err)
 				return
@@ -740,7 +748,8 @@ func (w *Worker) revoke(ctx context.Context) {
 // It is saved too once the time without configuration (which counts from
 // when the last answered request was sent) passes offlineSaveAfter plus
 // clientTimeout: answered requests stay below that, however slow, and a
-// suspend ended by an answer held across it is saved at the next tick.
+// suspend ended by an answer held across it is saved when the watchdog
+// notices the resume, within about a second.
 // Once saved, also by a start without contact, it is saved whenever the
 // time saved ahead is reached. It is also saved when the worker starts and
 // stops. Within a boot, a worker that is killed loses none of it: the boot
@@ -749,6 +758,8 @@ func (w *Worker) revoke(ctx context.Context) {
 // offline period: offlineSaveAfter, plus the time the last answer took
 // (up to clientTimeout, as an answer held on the way cannot be told from a
 // slow one before then), plus one watchdog tick, about 4 minutes in all.
+// A suspend adds about a second to that: the watchdog saves the time
+// suspended as soon as it notices the resume.
 const (
 	offlineSaveAfter = 2 * 60
 	offlineSaveEvery = 30
@@ -1033,19 +1044,42 @@ func (w *Worker) report(ctx context.Context) {
 
 // watchdog applies the offline limit and client expiry, and re-asserts the
 // configuration every five minutes in case something else changed it.
+//
+// It also does so within about a second of a resume from suspend: Go's
+// timers run on the monotonic clock, which stands while the host sleeps,
+// so the next tick could otherwise come up to a tick after the resume,
+// and until then the time suspended (which the boot clock counts) would
+// be neither saved nor applied. A resume shows as the boot clock running
+// ahead of the monotonic clock.
 func (w *Worker) watchdog(ctx context.Context) {
 	n := 0
-	for w.sleep(ctx, w.tick) {
-		n++
+	var waited time.Duration
+	last := w.stampNow()
+	for {
+		step := min(w.tick-waited, w.resumeCheck)
+		if !w.sleep(ctx, step) {
+			return
+		}
+		waited += step
+		now := w.stampNow()
+		resumed := now.bootID != "" && now.bootID == last.bootID && (now.boot-last.boot)-(now.mono-last.mono) > time.Second
+		last = now
+		regular := waited >= w.tick
+		if !regular && !resumed {
+			continue
+		}
+		how := applyRetry
+		if regular {
+			waited = 0
+			if n++; n%10 == 0 {
+				how = applyForce
+			}
+		}
 		w.mu.Lock()
 		if w.unsaved {
 			w.persist()
 		} else {
 			w.saveOffline()
-		}
-		how := applyRetry
-		if n%10 == 0 {
-			how = applyForce
 		}
 		w.reconcile(ctx, how)
 		w.mu.Unlock()

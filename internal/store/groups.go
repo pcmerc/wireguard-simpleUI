@@ -11,22 +11,25 @@ import (
 // CreateGroup inserts g. Its clients may use the main location, like the
 // clients of every group in a standalone setup.
 func (s *Store) CreateGroup(ctx context.Context, g *Group) error {
+	return s.tx(ctx, func(tx *sql.Tx) error { return s.createGroup(ctx, tx, g) })
+}
+
+func (s *Store) createGroup(ctx context.Context, tx *sql.Tx, g *Group) error {
 	if g.ID == "" {
 		g.ID = secure.RandomID()
 	}
 	g.CreatedAt = now()
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		_, err := s.exec(ctx, tx, `INSERT INTO app_groups (id, name, description, client_quota, created_at) VALUES (?, ?, ?, ?, ?)`,
-			g.ID, g.Name, g.Description, g.ClientQuota, g.CreatedAt)
-		if err != nil {
-			return wrapErr(err)
-		}
-		_, err = s.exec(ctx, tx, `INSERT INTO group_locations (group_id, location_id) VALUES (?, ?)`, g.ID, MainLocation)
+	_, err := s.exec(ctx, tx, `INSERT INTO app_groups (id, name, description, client_quota, created_at) VALUES (?, ?, ?, ?, ?)`,
+		g.ID, g.Name, g.Description, g.ClientQuota, g.CreatedAt)
+	if err != nil {
 		return wrapErr(err)
-	})
+	}
+	_, err = s.exec(ctx, tx, `INSERT INTO group_locations (group_id, location_id) VALUES (?, ?)`, g.ID, MainLocation)
+	return wrapErr(err)
 }
 
-// UpdateGroup writes name, description and quota.
+// UpdateGroup writes name, description and quota. The group form uses
+// UpdateGroupForm, which leaves what it did not change as stored.
 func (s *Store) UpdateGroup(ctx context.Context, g *Group) error {
 	_, err := s.exec(ctx, s.db, `UPDATE app_groups SET name = ?, description = ?, client_quota = ? WHERE id = ?`,
 		g.Name, g.Description, g.ClientQuota, g.ID)
@@ -77,7 +80,11 @@ func (s *Store) ListGroups(ctx context.Context) ([]*Group, error) {
 
 // GroupMemberIDs returns user IDs belonging to a group.
 func (s *Store) GroupMemberIDs(ctx context.Context, groupID string) ([]string, error) {
-	rows, err := s.query(ctx, s.db, `SELECT user_id FROM group_members WHERE group_id = ?`, groupID)
+	return s.memberIDs(ctx, s.db, groupID)
+}
+
+func (s *Store) memberIDs(ctx context.Context, q querier, groupID string) ([]string, error) {
+	rows, err := s.query(ctx, q, `SELECT user_id FROM group_members WHERE group_id = ? ORDER BY user_id`, groupID)
 	if err != nil {
 		return nil, err
 	}

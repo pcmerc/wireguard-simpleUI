@@ -451,13 +451,16 @@ build, test, lint and the dev server.
   unticked. A change someone else made after the form was opened, for
   example by another administrator, by the user or by a sign-in that synced
   the user's role or groups, is kept. A save is refused only when someone
-  else changed one of the same fields to another value meanwhile: reload the
-  page and make the change again. A user's own changes (the profile, a
-  password change, a password set through an invitation or reset link, a 2FA
-  enrolment) write only what they change, so they never undo an
-  administrator's change made meanwhile, such as disabling the account, a
-  new role, a password reset or a 2FA reset; a password change started
-  before an administrator reset the password is refused.
+  else changed one of the same fields to another value meanwhile: the page
+  then names those fields and shows them as they are now, keeping your other
+  changes, so check them and save again. A user's own changes (the profile,
+  a password change, a password set through an invitation or reset link, a
+  2FA enrolment, new recovery codes) write only what they change, so they
+  never undo an administrator's change made meanwhile, such as disabling the
+  account, a new role, a password reset or a 2FA reset; a password change
+  started before an administrator reset the password is refused. A sign-in
+  that runs while an administrator disables the account, resets its
+  password or resets its 2FA gets no session.
 - **Self-service users** see only clients they own. Their limit comes from the
   user, else the highest group limit, else the default (Settings, default 3).
 - Out-of-scope objects return *404 Not Found*, so existence is not revealed.
@@ -738,7 +741,8 @@ connected to each other.
   host reboots, the worker counts the time on the host's boot clock, which
   also runs while the worker is stopped or killed and while the host is
   suspended. An answer of the main server counts from when the worker sent
-  its request, so one delayed on the way does not count as newer. Across a
+  its request, so one delayed on the way does not count as newer, and one
+  delayed across a suspend does not undo the time saved for it. Across a
   reboot it uses the time it saved, 30 seconds ahead, when it started and
   stopped and, once the main server has not answered for two minutes, every
   30 seconds, so an unclean reboot loses at most about 4 minutes; the time
@@ -939,9 +943,13 @@ wireguard-simpleUI can send email over SMTP for:
   72 hours by default); the administrator never sets or sees it. Administrators
   can also send a new invitation or reset link from the user's page.
 - **Password reset**: *Forgot password?* on the sign-in page emails a
-  single-use link that is valid for 30 minutes. Invitation and reset links
-  stop working as soon as the account gets a new password or email address
-  in any other way, for example when an administrator resets the password.
+  single-use link that is valid for 30 minutes, at most one every 5 minutes
+  per account, also when requests arrive at the same moment. Invitation and
+  reset links stop working as soon as the account gets a new password or
+  email address in any other way, for example when an administrator resets
+  the password, and when the account is disabled or enabled again. No link
+  works while the account is disabled, and a link requested while the
+  address changes does not work for the old address.
 - **Client links**: *Email link to client* on a client's page sends a one-time
   download link to the client's email address. The configuration and its
   private key are never attached to the email. Users with the *user* role can

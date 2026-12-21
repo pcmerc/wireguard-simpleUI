@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.16] - 2026-12-21
+
 ### Changed
 - **Sessions**: making new 2FA recovery codes, and an administrator's **Unlink SSO**, end the account's other sessions, as the other 2FA changes do, and keep the one used on one's own account.
 - **Imports and bulk actions**: a users or clients import, or a bulk action on clients, stops when its sender is signed out or disabled, or their role or groups change, while it runs. What it did until then is kept and recorded in the audit log, and the sender is sent to the sign-in page.

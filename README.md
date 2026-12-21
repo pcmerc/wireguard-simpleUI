@@ -430,19 +430,25 @@ build, test, lint and the dev server.
   another change. When a client was moved to another group or owner
   meanwhile, deleting, enabling or disabling it checks your access to it
   again, and a one-time link for it is refused.
-- **Account changes**: saving a user's form is refused in the same way when
-  the account or its groups changed after the form was opened, for example by
-  another administrator or by a sign-in that synced the user's role or
-  groups. A user's own changes (the profile, a password change, a password
-  set through an invitation or reset link) write only what they change, so
-  they never undo an administrator's change made meanwhile, such as
-  disabling the account, a new role or a password reset; a password change
-  started before an administrator reset the password is refused.
+- **Account and group changes**: the user and group forms save only what
+  was changed in them: the fields edited, and the groups or members ticked or
+  unticked. A change someone else made after the form was opened, for
+  example by another administrator, by the user or by a sign-in that synced
+  the user's role or groups, is kept. A save is refused only when someone
+  else changed one of the same fields to another value meanwhile: reload the
+  page and make the change again. A user's own changes (the profile, a
+  password change, a password set through an invitation or reset link, a 2FA
+  enrolment) write only what they change, so they never undo an
+  administrator's change made meanwhile, such as disabling the account, a
+  new role, a password reset or a 2FA reset; a password change started
+  before an administrator reset the password is refused.
 - **Self-service users** see only clients they own. Their limit comes from the
   user, else the highest group limit, else the default (Settings, default 3).
 - Out-of-scope objects return *404 Not Found*, so existence is not revealed.
-- The last active administrator cannot be deleted, disabled or demoted, and
-  administrators cannot change their own role.
+- The last active administrator cannot be deleted, disabled or demoted,
+  also when two administrators change each other at the same moment.
+  Administrators cannot change their own role, disable their own account or
+  delete it.
 
 ### Importing users
 
@@ -717,13 +723,13 @@ connected to each other.
   also runs while the worker is stopped or killed and while the host is
   suspended. An answer of the main server counts from when the worker sent
   its request, so one delayed on the way does not count as newer. Across a
-  reboot it uses
-  the time it saved, 30 seconds ahead, when it started and stopped and,
-  once the main server has not answered for two minutes, every 30 seconds,
-  so an unclean reboot loses at most about 4 minutes; the time the host was
-  suspended is saved within about a second of the resume. Where the host's boot clock cannot be
-  read, the worker says so in a warning at start, and every start counts as
-  one after a reboot. A worker that stops disconnects its
+  reboot it uses the time it saved, 30 seconds ahead, when it started and
+  stopped and, once the main server has not answered for two minutes, every
+  30 seconds, so an unclean reboot loses at most about 4 minutes; the time
+  the host was suspended is saved, and the limit applied, within about a
+  second of the resume. Where the host's boot clock cannot be read, the
+  worker says so in a warning at start, and every start counts as one after
+  a reboot. A worker that stops disconnects its
   clients and leaves its interface and firewall rules in place; it serves
   them again when it starts. A worker that has not received its
   configuration yet serves no clients, and removes any that an earlier
@@ -735,8 +741,9 @@ connected to each other.
   future, after a clock error or on a host that starts with its clock behind,
   counts as none: the worker serves no clients until the main server answers.
   A worker never takes a configuration it cannot apply: it keeps the last
-  good one. A saved configuration it cannot apply (from an earlier version
-  with laxer checks) serves no clients until one it can apply arrives.
+  good one. With a saved configuration it cannot apply (from an earlier
+  version with laxer checks), it disconnects its clients at once and reports
+  itself unhealthy until the main server sends one it can apply.
 - The dashboard, the client list and the metrics add up traffic across
   locations. The **Locations** page shows whether each worker is online and
   up to date, and its version.
@@ -901,7 +908,9 @@ doesn't start, and `docker compose logs` says why.
   only the role and groups: a new role only while the account still has the
   role the sign-in read and is enabled, groups only while it is enabled.
   Otherwise the sign-in is refused, so it does not undo an administrator's
-  role change or disable made meanwhile.
+  role change or disable made meanwhile. A new role that would leave no
+  active administrator is not applied: the account keeps its role, and the
+  server logs a warning.
 - Uses Authorization Code with PKCE, `state` and `nonce`; ID tokens are
   verified against the provider's keys.
 
@@ -914,7 +923,9 @@ wireguard-simpleUI can send email over SMTP for:
   72 hours by default); the administrator never sets or sees it. Administrators
   can also send a new invitation or reset link from the user's page.
 - **Password reset**: *Forgot password?* on the sign-in page emails a
-  single-use link that is valid for 30 minutes.
+  single-use link that is valid for 30 minutes. Invitation and reset links
+  stop working as soon as the account gets a new password or email address
+  in any other way, for example when an administrator resets the password.
 - **Client links**: *Email link to client* on a client's page sends a one-time
   download link to the client's email address. The configuration and its
   private key are never attached to the email. Users with the *user* role can

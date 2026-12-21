@@ -58,7 +58,7 @@ may still change.
 - CSV import of users, with email invitations or single sign-on, and an optional first client per user.
 - CSV import of clients, with or without an owner, and optional emailed one-time links.
 - Local accounts (Argon2id), TOTP two-factor authentication with recovery codes, mandatory 2FA per role.
-- Password and 2FA changes, and an administrator's role change or disable, sign the account out of its other sessions.
+- Password and 2FA changes, new recovery codes, and an administrator's role change, disable or *Unlink SSO*, sign the account out of its other sessions.
 - Sign-in with Google, GitHub or any OpenID Connect provider (Authelia, Authentik, Keycloak, …), with allowlists and claim-to-role/group mapping.
 - Audit log of every change, failed sign-in and password reset request; those
   from the public pages are recorded within limits, so nobody can fill the
@@ -492,7 +492,8 @@ build, test, lint and the dev server.
   account, a new role, a password reset or a 2FA reset; a password change
   started before an administrator reset the password is refused. A sign-in
   that runs while an administrator disables the account, resets its
-  password or resets its 2FA gets no session.
+  password or resets its 2FA gets no session, and neither does a sign-in
+  through a single sign-on identity that an administrator unlinks meanwhile.
 - **Sessions end with account changes**: a password change or reset, a 2FA
   enrolment, reset or removal, new recovery codes, and a new role, a
   disable or **Unlink SSO** set on the Users page end the account's
@@ -547,6 +548,9 @@ bob,bob@example.com,,operator,Engineering|Support,
   lists them by line and creates nothing.
 - Importing needs a recent sign-in, like creating a single user, and each
   created user, invitation, client and emailed link is in the audit log.
+  The import checks its sender again before each row and stops, keeping
+  what it created, once they are signed out or disabled or given another
+  role or groups; the audit log says so.
 
 ### Importing clients
 
@@ -584,7 +588,9 @@ lobby-kiosk,,,,Front desk,
   example when the address pool runs out; the results say which. The clients
   are applied to the interface and firewall once, after they are all created.
 - Importing needs a recent sign-in, and each created client and emailed link is
-  in the audit log.
+  in the audit log. The import checks its sender again before each row and
+  stops, keeping what it created, once they are signed out or disabled or
+  given another role or groups; the audit log says so.
 
 ## Configuration
 
@@ -603,7 +609,7 @@ edited on the **Settings** page.
 | `WGSUI_DATA_DIR` | `/data` | Database, master key, runtime files |
 | `WGSUI_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `WGSUI_TRUSTED_PROXIES` | – | CIDRs allowed to set `X-Forwarded-For`; a link-local proxy with its interface, such as `fe80::1%eth0` (no other entry may have one) |
-| `WGSUI_SECRET_KEY` / `_FILE` | generated | Base64 master key (≥ 32 bytes) for encryption at rest |
+| `WGSUI_SECRET_KEY` / `_FILE` | generated | Base64 master key (≥ 32 bytes) for encryption at rest; a key file that group or others can read is warned about at start |
 | `WGSUI_TLS_MODE` | `none` | `none`, `file`, `acme` |
 | `WGSUI_TLS_CERT_FILE`, `WGSUI_TLS_KEY_FILE` | – | Certificate files for `file` mode |
 | `WGSUI_ACME_DOMAINS`, `WGSUI_ACME_EMAIL` | – | Let's Encrypt (comma-separated domains) |
@@ -969,8 +975,9 @@ doesn't start, and `docker compose logs` says why.
   has no identity from the same provider yet. Addresses users enter
   themselves are never used for linking. To move an account to a new identity
   at the provider, remove the old one with *Unlink SSO* on the user's page
-  first. Email addresses are unique, in either spelling of an
-  internationalized domain. Linking checks the account again as it links: a
+  first; that also signs the account out of its sessions, except the
+  administrator's own when they unlink their own account. Email addresses
+  are unique, in either spelling of an internationalized domain. Linking checks the account again as it links: a
   sign-in during which an administrator disabled the account or withdrew its
   confirmed address is refused, and nothing is linked to an account that is
   being deleted. A disabled account is refused before anything about it
@@ -1075,7 +1082,10 @@ server itself (web UI, SSH and other services on the host). DNS to a server
 tunnel address that the client uses as its resolver stays allowed; other
 services on the server need a rule (for example `10.8.0.1 tcp 443`). Rules are
 validated and rendered from typed values, so user input never reaches the
-shell or rule files verbatim.
+shell or rule files verbatim. An IPv4 network written in its IPv4-mapped IPv6
+form (`::ffff:10.0.0.0/104`) counts as that IPv4 network (`10.0.0.0/8`), here
+and in a client's addresses and routed networks; one shorter than `/96` is
+refused.
 
 **Notes**
 - nftables evaluates every table's base chains: a `drop` verdict in another

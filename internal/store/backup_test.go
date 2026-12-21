@@ -97,7 +97,7 @@ func seedBackup(t *testing.T, s *Store, tag string) {
 	must(s.CreateGroup(ctx, g))
 	must(s.SetUserGroups(ctx, u.ID, []string{g.ID}))
 	must(s.LinkSSOIdentity(ctx, &SSOIdentity{Provider: "oidc", Subject: "sub-" + tag, UserID: u.ID, Email: u.Email, CreatedAt: 1}))
-	must(s.ReplaceRecoveryCodes(ctx, u.ID, u.TOTPSecret, []string{"hash-a" + tag, "hash-b" + tag}))
+	must(s.ReplaceRecoveryCodes(ctx, u.ID, u.TOTPSecret, []string{"hash-a" + tag, "hash-b" + tag}, ""))
 	c := &Client{
 		Name: "laptop" + tag, Enabled: true, PublicKey: "pub" + tag, PrivateKey: "sealed-private", PresharedKey: "sealed-psk",
 		Addresses: []string{"10.8.0.2/32", "fd00::2/128"}, AllowedIPs: []string{"0.0.0.0/0"}, DNS: []string{"1.1.1.1"},

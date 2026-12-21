@@ -597,8 +597,11 @@ func (s *Store) RecordLoginSuccess(ctx context.Context, userID string) error {
 // one the caller saw; otherwise it returns ErrUserChanged (ErrNotFound for
 // a deleted account) and writes nothing. It runs in a lockedTx, like the
 // 2FA enrolment and reset, so codes made just before an administrator's
-// 2FA reset are deleted by it, and none are written after it.
-func (s *Store) ReplaceRecoveryCodes(ctx context.Context, userID, sealedSecret string, hashes []string) error {
+// 2FA reset are deleted by it, and none are written after it. Like the
+// other 2FA changes it ends the account's sessions but keep (a session
+// token hash, or ""), in the same transaction: one signed in with an old
+// code does not outlive it.
+func (s *Store) ReplaceRecoveryCodes(ctx context.Context, userID, sealedSecret string, hashes []string, keep string) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		var secret string
 		var enabled bool
@@ -609,7 +612,10 @@ func (s *Store) ReplaceRecoveryCodes(ctx context.Context, userID, sealedSecret s
 		if !enabled || sealedSecret == "" || secret != sealedSecret {
 			return ErrUserChanged
 		}
-		return s.replaceRecoveryCodes(ctx, tx, userID, hashes)
+		if err := s.replaceRecoveryCodes(ctx, tx, userID, hashes); err != nil {
+			return err
+		}
+		return s.endSessions(ctx, tx, userID, keep)
 	})
 }
 
@@ -716,8 +722,20 @@ func (s *Store) ListSSOIdentities(ctx context.Context, userID string) ([]*SSOIde
 	return out, rows.Err()
 }
 
-// UnlinkSSOIdentities removes all external identities from a user.
-func (s *Store) UnlinkSSOIdentities(ctx context.Context, userID string) error {
-	_, err := s.exec(ctx, s.db, `DELETE FROM sso_identities WHERE user_id = ?`, userID)
-	return err
+// UnlinkSSOIdentities removes all external identities from a user and, if
+// there were any, ends the account's sessions but keep (a session token
+// hash, or ""), in the same lockedTx: sessions do not record how they
+// began, and one signed in through an identity that was taken over must
+// not outlive the unlink.
+func (s *Store) UnlinkSSOIdentities(ctx context.Context, userID, keep string) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		res, err := s.exec(ctx, tx, `DELETE FROM sso_identities WHERE user_id = ?`, userID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return err
+		}
+		return s.endSessions(ctx, tx, userID, keep)
+	})
 }

@@ -92,9 +92,16 @@ func (s *Server) handleClientsImportPost(w http.ResponseWriter, r *http.Request)
 	//
 	// The clients are applied to the interface and firewall once, after the
 	// loop (and before their links are emailed), not once per client.
+	//
+	// Before each row and each email the sender is checked again, as in the
+	// users import.
 	var created []*store.Client
 	var links []*clientImportRow
+	sender := s.senderCheck(r)
 	for _, row := range rows {
+		if !sender.ok() {
+			break
+		}
 		c, err := s.svc.CreateClientNoSync(ctx, row.In, rc.user.ID)
 		var ve *core.ValidationError
 		if errors.As(err, &ve) {
@@ -123,6 +130,9 @@ func (s *Server) handleClientsImportPost(w http.ResponseWriter, r *http.Request)
 		byID[c.ID] = c
 	}
 	for _, row := range links {
+		if !sender.ok() {
+			break
+		}
 		c := byID[row.ClientID]
 		// The same daily cap as links emailed one by one protects the
 		// mail server's reputation.
@@ -137,7 +147,11 @@ func (s *Server) handleClientsImportPost(w http.ResponseWriter, r *http.Request)
 		}
 		row.LinkEmailed = true
 	}
-	s.audit(r, "clients.imported", fmt.Sprintf("%d clients", f.Created), fmt.Sprintf("rows=%d links=%t", len(rows), f.Link))
+	s.audit(r, "clients.imported", fmt.Sprintf("%d clients", f.Created), fmt.Sprintf("rows=%d links=%t", len(rows), f.Link)+stoppedNote(sender))
+	if sender.stopped {
+		redirect(w, r, "/login")
+		return
+	}
 	f.Results = rows
 	f.CSV = ""
 	s.clientImportPage(w, r, http.StatusOK, f, nil)

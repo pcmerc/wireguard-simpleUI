@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"net/url"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -157,6 +158,66 @@ func (s *Server) loadSession(w http.ResponseWriter, r *http.Request, rc *reqCtx)
 	rc.subject = rbac.Subject{UserID: u.ID, Role: u.Role, GroupIDs: groups}
 }
 
+// senderCheck tells a request that writes many times (an import, a bulk
+// action) whether its sender may still write: whether the request's
+// session still exists and its account is still enabled, with the role,
+// and for a role scoped by groups the groups, it was authorized with.
+// Signing the account out, disabling it or changing its role or groups
+// then stops a request that is already running, after the write in
+// progress.
+type senderCheck struct {
+	s       *Server
+	r       *http.Request
+	stopped bool
+}
+
+func (s *Server) senderCheck(r *http.Request) *senderCheck { return &senderCheck{s: s, r: r} }
+
+// ok reports whether the sender may still write; once false it stays false.
+func (c *senderCheck) ok() bool {
+	if !c.stopped && !c.s.sameSender(c.r.Context(), getRC(c.r)) {
+		c.stopped = true
+	}
+	return !c.stopped
+}
+
+// stoppedNote marks the audit entry of a request that the sender check
+// stopped.
+func stoppedNote(c *senderCheck) string {
+	if c.stopped {
+		return " (stopped: the sender was signed out or their account changed)"
+	}
+	return ""
+}
+
+func (s *Server) sameSender(ctx context.Context, rc *reqCtx) bool {
+	if rc.session == nil || rc.user == nil {
+		return false
+	}
+	sess, err := s.svc.Store.GetSession(ctx, rc.session.IDHash)
+	if err != nil || sess.UserID != rc.user.ID || sess.MFAPending || time.Now().Unix() >= sess.ExpiresAt {
+		return false
+	}
+	u, err := s.svc.Store.GetUser(ctx, rc.user.ID)
+	if err != nil || u.Disabled || u.Role != rc.subject.Role {
+		return false
+	}
+	switch u.Role {
+	case rbac.RoleOperator, rbac.RoleViewer:
+		groups, err := s.svc.Store.UserGroupIDs(ctx, u.ID)
+		if err != nil {
+			return false
+		}
+		a, b := slices.Clone(groups), slices.Clone(rc.subject.GroupIDs)
+		slices.Sort(a)
+		slices.Sort(b)
+		if !slices.Equal(slices.Compact(a), slices.Compact(b)) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) clearSessionCookie(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{
 		Name: s.cookieName("wgsui_session"), Value: "", Path: "/", MaxAge: -1,
@@ -173,7 +234,11 @@ func (s *Server) clearSessionCookie(w http.ResponseWriter) {
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.User, mfaPending bool, want store.SessionFor) error {
 	rc := getRC(r)
 	if rc.session != nil && want.Replaces == "" {
-		_ = s.svc.Store.DeleteSession(r.Context(), rc.session.IDHash)
+		// The session the request came with ends first; a sign-in that
+		// cannot end it creates none.
+		if err := s.svc.Store.DeleteSession(r.Context(), rc.session.IDHash); err != nil {
+			return err
+		}
 	}
 	token := secure.RandomToken(32)
 	now := time.Now()

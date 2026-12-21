@@ -139,9 +139,17 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 	//
 	// Clients are applied to the interface and firewall once, after the
 	// loop (and before their links are emailed), not once per client.
+	//
+	// Before each row and each email the sender is checked again: an
+	// import that is running stops when its sender is signed out,
+	// disabled or loses the role.
 	var links []*importRow
 	clients := map[*importRow]*store.Client{}
+	sender := s.senderCheck(r)
 	for _, row := range rows {
+		if !sender.ok() {
+			break
+		}
 		u := &row.User
 		if err := s.svc.Store.CreateUser(ctx, u); err != nil {
 			u.ID = "" // CreateUser assigns the ID before inserting
@@ -195,6 +203,9 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, row := range links {
+		if !sender.ok() {
+			break
+		}
 		c := clients[row]
 		// The same daily cap as links emailed one by one protects the
 		// mail server's reputation.
@@ -210,7 +221,11 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 		row.LinkEmailed = true
 	}
 	s.audit(r, "users.imported", fmt.Sprintf("%d users", f.Created),
-		fmt.Sprintf("rows=%d access=%s clients=%t links=%t", len(rows), f.Access, f.CreateClient, f.ClientLink))
+		fmt.Sprintf("rows=%d access=%s clients=%t links=%t", len(rows), f.Access, f.CreateClient, f.ClientLink)+stoppedNote(sender))
+	if sender.stopped {
+		redirect(w, r, "/login")
+		return
+	}
 	f.Results = rows
 	f.CSV = ""
 	s.importPage(w, r, http.StatusOK, f, nil)

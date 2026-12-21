@@ -48,6 +48,8 @@ type fakeMain struct {
 	// counts the configuration requests.
 	hold    atomic.Pointer[heldConfig]
 	configs atomic.Int32
+	// expires, when set, is when the peer's access expires (Unix seconds).
+	expires atomic.Int64
 }
 
 // heldConfig is a configuration request held on the way: taken is closed
@@ -63,7 +65,7 @@ func newHeldConfig() *heldConfig {
 func (f *fakeMain) snapshot(valid bool) *core.Snapshot {
 	s := &core.Snapshot{Location: "loc", Enabled: true, ListenPort: 51820, Addresses: []string{"10.8.0.1/24"},
 		FirewallBackend: firewall.BackendNone, OfflineLimit: 3600,
-		Peers: []core.SnapshotPeer{{ID: "aa", PublicKey: f.peer, AllowedIPs: []string{"10.8.0.2/32"}}}}
+		Peers: []core.SnapshotPeer{{ID: "aa", PublicKey: f.peer, AllowedIPs: []string{"10.8.0.2/32"}, ExpiresAt: f.expires.Load()}}}
 	if !valid {
 		s.MTU = 100
 	}
@@ -505,8 +507,12 @@ type chanListener struct {
 
 func (l chanListener) Accept() (net.Conn, error) { return <-l.c, nil }
 
+// fakePort numbers the ports of fake connections: connections from one
+// address come from different ports, as real ones do.
+var fakePort atomic.Int32
+
 func fakeFrom(ip string) net.Conn {
-	return fakeConn{addr: &net.TCPAddr{IP: net.ParseIP(ip), Port: 1}}
+	return fakeConn{addr: &net.TCPAddr{IP: net.ParseIP(ip), Port: 1024 + int(fakePort.Add(1)%60000)}}
 }
 
 // The connection closed for a new one comes almost always from the

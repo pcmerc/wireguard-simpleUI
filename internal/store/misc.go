@@ -23,6 +23,10 @@ type SessionFor struct {
 	// replaces (the second sign-in step): it must still exist, and is
 	// deleted in the same transaction.
 	Replaces string
+	// SSOProvider and SSOSubject, when set, name the external identity
+	// the sign-in went through: it must still be linked to the account
+	// (an administrator may have unlinked it meanwhile).
+	SSOProvider, SSOSubject string
 }
 
 // CreateSession inserts a session for the enabled account ss.UserID, if
@@ -30,11 +34,12 @@ type SessionFor struct {
 // ErrNotFound for a deleted account. A full session that replaces no
 // pending one (a sign-in without the second factor) is created only while
 // the account's 2FA is off. It runs in a lockedTx, with the password,
-// 2FA, role and disable writes, which end the account's sessions in their
-// own transaction: a sign-in checked against the password an
-// administrator just reset, for an account just disabled, or that read
-// the account before its 2FA was enabled, gets no session, and a session
-// created a moment before such a change is ended by it.
+// 2FA, role, disable and SSO unlink writes, which end the account's
+// sessions in their own transaction: a sign-in checked against the
+// password an administrator just reset, for an account just disabled,
+// that read the account before its 2FA was enabled, or through an
+// identity just unlinked, gets no session, and a session created a moment
+// before such a change is ended by it.
 func (s *Store) CreateSession(ctx context.Context, ss *Session, want SessionFor) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		var hash string
@@ -46,6 +51,16 @@ func (s *Store) CreateSession(ctx context.Context, ss *Session, want SessionFor)
 		if disabled || (want.PasswordHash != "" && hash != want.PasswordHash) ||
 			(totp && !ss.MFAPending && want.Replaces == "") {
 			return ErrUserChanged
+		}
+		if want.SSOProvider != "" {
+			var n int
+			if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM sso_identities WHERE provider = ? AND subject = ? AND user_id = ?`,
+				want.SSOProvider, want.SSOSubject, ss.UserID).Scan(&n); err != nil {
+				return err
+			}
+			if n == 0 {
+				return ErrUserChanged
+			}
 		}
 		if want.Replaces != "" {
 			res, err := s.exec(ctx, tx, `DELETE FROM sessions WHERE id_hash = ? AND user_id = ?`, want.Replaces, ss.UserID)

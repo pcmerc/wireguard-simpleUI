@@ -51,10 +51,23 @@ func scanClient(r scanner) (*Client, error) {
 	return c, nil
 }
 
+// ErrQuota is returned when a client would give its owner more clients
+// than they may own.
+var ErrQuota = errors.New("store: the owner has as many clients as allowed")
+
 // CreateClient inserts c, narrowed to locations when there are any (none:
 // all of its group's), in one transaction. It returns ErrNoGroup when c's
 // group does not exist and ErrNoLocation for an unknown location.
 func (s *Store) CreateClient(ctx context.Context, c *Client, locations ...string) error {
+	return s.CreateClientWithin(ctx, c, -1, locations...)
+}
+
+// CreateClientWithin is CreateClient for an owner who may own at most
+// maxOwned clients (negative: no limit): it counts the clients of c's owner
+// in the same transaction and returns ErrQuota, writing nothing, when they
+// already have maxOwned. Creations at the same moment are counted one after
+// the other, on every server sharing the database.
+func (s *Store) CreateClientWithin(ctx context.Context, c *Client, maxOwned int64, locations ...string) error {
 	if c.ID == "" {
 		c.ID = secure.RandomID()
 	}
@@ -63,6 +76,15 @@ func (s *Store) CreateClient(ctx context.Context, c *Client, locations ...string
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		if err := s.checkGroup(ctx, tx, c.GroupID); err != nil {
 			return err
+		}
+		if maxOwned >= 0 {
+			var n int64
+			if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM clients WHERE owner_id = ?`, c.OwnerID).Scan(&n); err != nil {
+				return err
+			}
+			if n >= maxOwned {
+				return ErrQuota
+			}
 		}
 		_, err := s.exec(ctx, tx, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(22)+`)`,
 			c.ID, c.Name, c.Email, c.Notes, c.Enabled, c.PublicKey, c.PrivateKey, c.PresharedKey,

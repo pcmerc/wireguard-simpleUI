@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -49,7 +50,9 @@ func Open(t testing.TB) *store.Store {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tbl := range Tables {
+	// RefuseDeletes's table on MySQL, if a run ended before removing it,
+	// first: it refers to one of the others.
+	for _, tbl := range append([]string{refuseTable}, Tables...) {
 		if _, err := db.ExecContext(ctx, "DROP TABLE IF EXISTS "+tbl); err != nil {
 			t.Fatalf("drop %s: %v", tbl, err)
 		}
@@ -128,4 +131,85 @@ func StallAudit(t testing.TB, s *store.Store) (release func()) {
 	}
 	t.Cleanup(release)
 	return release
+}
+
+// refuseTable holds, on MySQL, the keys of the rows RefuseDeletes keeps.
+const refuseTable = "wgsui_test_nodel"
+
+// RefuseDeletes makes deletes of the rows table holds now in the database
+// of s, a store opened by Open, fail until the returned function runs (or
+// the test ends), as a database that refuses the statement would. On
+// PostgreSQL and SQLite a trigger refuses every delete of the table. On
+// MySQL, where a trigger needs a privilege tests do not have once binary
+// logging is on, a table of the current rows' keys refers to them, so
+// that deleting one of them fails; rows added later can be deleted.
+func RefuseDeletes(t testing.TB, s *store.Store, table string) (undo func()) {
+	t.Helper()
+	v, ok := raw.Load(s)
+	if !ok {
+		t.Fatal("storetest.RefuseDeletes: the store was not opened by storetest.Open")
+	}
+	var create, drop []string
+	switch d := v.([2]string); d[0] {
+	case "pgx":
+		create = []string{
+			`CREATE OR REPLACE FUNCTION wgsui_test_nodel() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'delete refused'; END $$ LANGUAGE plpgsql`,
+			`CREATE TRIGGER wgsui_test_nodel BEFORE DELETE ON ` + table + ` FOR EACH ROW EXECUTE FUNCTION wgsui_test_nodel()`,
+		}
+		drop = []string{`DROP TRIGGER wgsui_test_nodel ON ` + table}
+	case "mysql":
+		keys := strings.Join(primaryKey(t, d, table), ", ")
+		create = []string{
+			`CREATE TABLE ` + refuseTable + ` ENGINE=InnoDB AS SELECT ` + keys + ` FROM ` + table,
+			`ALTER TABLE ` + refuseTable + ` ADD FOREIGN KEY (` + keys + `) REFERENCES ` + table + ` (` + keys + `)`,
+		}
+		drop = []string{`DROP TABLE ` + refuseTable}
+	default:
+		create = []string{`CREATE TRIGGER wgsui_test_nodel BEFORE DELETE ON ` + table + ` BEGIN SELECT RAISE(ABORT, 'delete refused'); END`}
+		drop = []string{`DROP TRIGGER wgsui_test_nodel`}
+	}
+	for _, q := range create {
+		Exec(t, s, q)
+	}
+	var once sync.Once
+	undo = func() {
+		once.Do(func() {
+			for _, q := range drop {
+				Exec(t, s, q)
+			}
+		})
+	}
+	t.Cleanup(undo)
+	return undo
+}
+
+// primaryKey returns the primary key columns of a MySQL table, in order.
+func primaryKey(t testing.TB, d [2]string, table string) []string {
+	t.Helper()
+	db, err := sql.Open(d[0], d[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(context.Background(), `SELECT column_name FROM information_schema.key_column_usage
+		WHERE table_schema = DATABASE() AND table_name = ? AND constraint_name = 'PRIMARY' ORDER BY ordinal_position`, table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var cols []string
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			t.Fatal(err)
+		}
+		cols = append(cols, c)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(cols) == 0 {
+		t.Fatalf("storetest.RefuseDeletes: %s has no primary key", table)
+	}
+	return cols
 }

@@ -104,7 +104,7 @@ func enrol(t *testing.T, e *env, b *browser, id string) []string {
 	}
 	codes := auth.NewRecoveryCodes(2)
 	if err := e.svc.Store.ReplaceRecoveryCodes(context.Background(), id, u.TOTPSecret,
-		[]string{auth.HashRecoveryCode(e.svc.Box, id, codes[0]), auth.HashRecoveryCode(e.svc.Box, id, codes[1])}); err != nil {
+		[]string{auth.HashRecoveryCode(e.svc.Box, id, codes[0]), auth.HashRecoveryCode(e.svc.Box, id, codes[1])}, getRCSession(t, b)); err != nil {
 		t.Fatal(err)
 	}
 	return codes
@@ -195,5 +195,38 @@ func TestTwoFactorChangesEndOtherSessions(t *testing.T) {
 	}
 	if signedOut(own) {
 		t.Error("turning 2FA off ended the session used")
+	}
+}
+
+// New recovery codes end the account's other sessions, among them one
+// signed in with an old code, and keep the one used.
+func TestNewRecoveryCodesEndOtherSessions(t *testing.T) {
+	e := newEnv(t)
+	jo := e.user("jo", rbac.RoleUser)
+	own := e.login("jo")
+	codes := enrol(t, e, own, jo.ID)
+	second := e.anon()
+	second.get("/login")
+	second.post("/login", url.Values{"username": {"jo"}, "password": {testPassword}})
+	if r := second.post("/login/2fa", url.Values{"code": {codes[0]}}); r.StatusCode != http.StatusSeeOther || r.Header.Get("Location") == "/login" {
+		t.Fatalf("second step: %d %s", r.StatusCode, r.Header.Get("Location"))
+	}
+	if signedOut(second) {
+		t.Fatal("not signed in with the code")
+	}
+	if r := own.post("/profile/2fa/recovery", url.Values{"password": {testPassword}}); r.StatusCode != http.StatusOK {
+		t.Fatalf("new codes: %d %s", r.StatusCode, r.Header.Get("Location"))
+	}
+	if !signedOut(second) {
+		t.Error("new recovery codes left another session")
+	}
+	if signedOut(own) {
+		t.Error("new recovery codes ended the session used")
+	}
+	third := e.anon()
+	third.get("/login")
+	third.post("/login", url.Values{"username": {"jo"}, "password": {testPassword}})
+	if r := third.post("/login/2fa", url.Values{"code": {codes[1]}}); r.StatusCode != http.StatusUnauthorized {
+		t.Errorf("an old code after new ones: %d %s", r.StatusCode, r.Header.Get("Location"))
 	}
 }

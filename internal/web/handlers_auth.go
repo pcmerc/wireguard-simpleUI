@@ -205,7 +205,12 @@ func (s *Server) handleMFA(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
 	if rc.session != nil {
-		_ = s.svc.Store.DeleteSession(r.Context(), rc.session.IDHash)
+		// A session that could not be ended still works: say so, rather
+		// than clear the cookie and seem signed out.
+		if err := s.svc.Store.DeleteSession(r.Context(), rc.session.IDHash); err != nil {
+			s.serverError(w, r, err)
+			return
+		}
 		if rc.user != nil {
 			s.audit(r, "logout", rc.user.Username, "")
 		}
@@ -335,8 +340,9 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		failFor(u, "account disabled: "+u.Username, nil)
 		return
 	}
-	// And once more with the session: only for an enabled account.
-	switch err := s.startSession(w, r, u, u.TOTPEnabled, store.SessionFor{}); {
+	// And once more with the session: only for an enabled account, and
+	// while the identity is still linked to it.
+	switch err := s.startSession(w, r, u, u.TOTPEnabled, store.SessionFor{SSOProvider: p.Cfg.ID, SSOSubject: id.Subject}); {
 	case errors.Is(err, store.ErrUserChanged), errors.Is(err, store.ErrNotFound):
 		failFor(u, "account changed during sign-in: "+u.Username, nil)
 		return

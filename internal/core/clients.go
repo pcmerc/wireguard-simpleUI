@@ -104,6 +104,11 @@ type ClientInput struct {
 	// Creation only
 	PublicKey    string // device-held key; empty generates a key pair
 	PresharedKey bool
+	// OwnerLimit, when set, is the most clients OwnerID may own (negative:
+	// no limit). It is counted in the transaction that creates the client,
+	// so creations at the same moment cannot pass it together
+	// (store.ErrQuota).
+	OwnerLimit *int64 `json:"-"`
 }
 
 // normalize validates fields that do not depend on other clients.
@@ -257,7 +262,9 @@ func (svc *Service) CreateClient(ctx context.Context, in ClientInput, createdBy 
 // CreateClientNoSync is CreateClient without applying the change to the
 // interface and firewall. Callers creating many clients call Sync once at
 // the end. Until then the new peers are absent from the interface, so they
-// have no access at all (the firewall stays closed for them).
+// have no access at all (the firewall stays closed for them). Both return
+// store.ErrQuota, creating nothing, when the owner already has
+// in.OwnerLimit clients.
 func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, createdBy string) (*store.Client, error) {
 	v := &ValidationError{}
 	in.normalize(v)
@@ -301,7 +308,11 @@ func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, crea
 	c.CreatedBy = createdBy
 	// The client and its locations are written in one transaction: never
 	// with all of its group's locations for a moment.
-	err = svc.Store.CreateClient(ctx, c, locs...)
+	limit := int64(-1)
+	if in.OwnerLimit != nil {
+		limit = *in.OwnerLimit
+	}
+	err = svc.Store.CreateClientWithin(ctx, c, limit, locs...)
 	svc.syncMu.Unlock()
 	if err != nil {
 		return nil, saveErr(err)
@@ -426,12 +437,18 @@ func (svc *Service) retryMoved(ctx context.Context, c *store.Client, may func(*s
 // one whose group or owner changed unless may (nil for none) allows the
 // change on it as it is now; the result is store.ErrChanged (or
 // store.ErrNotFound) when that happened to any, after the others changed.
+// may is also asked before each client changes, and one it refuses is
+// left as it is too.
 func (svc *Service) SetClientsEnabled(ctx context.Context, clients []*store.Client, enabled bool, may func(*store.Client) bool) error {
 	t := time.Now()
 	var skipped error
 	for _, c := range clients {
 		if enabled && c.Expired(t) {
 			continue // must extend expiry first
+		}
+		if may != nil && !may(c) {
+			skipped = store.ErrChanged
+			continue
 		}
 		err := svc.retryMoved(ctx, c, may, func(c *store.Client) error {
 			if enabled && c.Expired(t) {
@@ -459,10 +476,15 @@ func (svc *Service) SetClientsEnabled(ctx context.Context, clients []*store.Clie
 // owner changed since it was loaded is left as it is unless may (nil for
 // none) allows deleting it as it is now; the result is store.ErrChanged
 // when that happened to any, after the others were deleted. Clients
-// deleted meanwhile are no error.
+// deleted meanwhile are no error. may is also asked before each client is
+// deleted, and one it refuses is left as it is too.
 func (svc *Service) DeleteClients(ctx context.Context, clients []*store.Client, may func(*store.Client) bool) error {
 	var skipped error
 	for _, c := range clients {
+		if may != nil && !may(c) {
+			skipped = store.ErrChanged
+			continue
+		}
 		err := svc.retryMoved(ctx, c, may, func(c *store.Client) error { return svc.Store.DeleteClient(ctx, c) })
 		switch {
 		case errors.Is(err, store.ErrChanged):

@@ -8,24 +8,24 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.7.15](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.15)**,
-with security and reliability fixes for sessions, requests and
-[distributed mode](#distributed-mode): every password, 2FA, role and
-disable change ends the account's other sessions in the same transaction,
-an administrator's reset of their own password or 2FA included, a request
-is checked against its sender's session once its whole body has arrived,
-and a worker saves the time a host was suspended also after a failed write
-(see [Upgrading](#upgrading)). 0.7.14 brought fixes for password links,
-sign-in sessions and the user and group forms, and 0.7.13 changed the
-license to the GNU General Public License v3.0 or later (see
-[License](#license)).
+**Latest release: [v0.7.16](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.16)**,
+with security fixes for accounts, imports and
+[distributed mode](#distributed-mode): a self-service user's client quota
+holds for creations sent at the same moment, an import or bulk action stops
+when its sender is signed out or their account changes, new recovery codes
+and **Unlink SSO** end the account's other sessions, and a worker that
+cannot reach the main server disconnects clients whose access has expired
+also when its clock was set back (see [Upgrading](#upgrading)). 0.7.15
+ended the account's other sessions with every password, 2FA, role and
+disable change, and 0.7.13 changed the license to the GNU General Public
+License v3.0 or later (see [License](#license)).
 0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.7.15`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.7.16`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -139,7 +139,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.7.15` in production so upgrades happen only when
+Pin a release tag such as `0.7.16` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -179,6 +179,24 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.7.16.** No configuration or database schema changes.
+
+- A users or clients import, or a bulk action on clients, now stops when
+  its sender is signed out or disabled, or their role or groups change,
+  while it runs. What it did until then is kept and recorded in the audit
+  log; the sender is sent to the sign-in page.
+- Making new 2FA recovery codes now signs the account out of its other
+  sessions, and an administrator's **Unlink SSO** signs the account out of
+  all of them (the administrator's own session stays when they unlink
+  their own account).
+- An IPv4 network entered in its IPv4-mapped IPv6 form, such as
+  `::ffff:10.0.0.0/104`, is stored as the IPv4 network it is
+  (`10.0.0.0/8`), and one shorter than `/96` is refused. A network that
+  an earlier version stored as `invalid Prefix` from such an entry stays
+  as it is: enter it again.
+- With `secret_key_file` set, a warning at start now says when group or
+  others can read that file; make it readable by the service's user only.
 
 **Upgrading to 0.7.15.** No configuration or database schema changes.
 
@@ -337,7 +355,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.7.15
+VERSION=0.7.16
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -476,18 +494,24 @@ build, test, lint and the dev server.
   that runs while an administrator disables the account, resets its
   password or resets its 2FA gets no session.
 - **Sessions end with account changes**: a password change or reset, a 2FA
-  enrolment, reset or removal, and a new role or a disable set on the Users
-  page end the account's sessions in the same transaction as the change,
-  except the session that made it. That includes a sign-in still waiting
-  for its 2FA code, and an administrator who resets their own password or
-  2FA is signed out everywhere else too. A sign-in without the 2FA code
-  that read the account just before its 2FA was enabled gets no session:
-  sign in again. A request is checked against its sender's session and
-  account once its whole body has arrived, so a request held back while its
-  sender was disabled, demoted or signed out is refused. A request body over
-  1 MiB is refused with status 413.
+  enrolment, reset or removal, new recovery codes, and a new role, a
+  disable or **Unlink SSO** set on the Users page end the account's
+  sessions in the same transaction as the change, except the session that
+  made it. That includes a sign-in still waiting for its 2FA code, and an
+  administrator who resets their own password or 2FA is signed out
+  everywhere else too. A sign-in without the 2FA code that read the
+  account just before its 2FA was enabled gets no session: sign in again.
+  A request is checked against its sender's session and account once its
+  whole body has arrived, so a request held back while its sender was
+  disabled, demoted or signed out is refused. An import or a bulk action
+  checks again before each user or client and stops, keeping what it did,
+  once its sender is signed out, disabled or given another role or groups.
+  A request body over 1 MiB is refused with status 413. A sign-out that
+  cannot end the session shows an error instead of seeming to succeed.
 - **Self-service users** see only clients they own. Their limit comes from the
   user, else the highest group limit, else the default (Settings, default 3).
+  It is counted in the same transaction that creates the client, so it also
+  holds for creations sent at the same moment.
 - Out-of-scope objects return *404 Not Found*, so existence is not revealed.
 - The last active administrator cannot be deleted, disabled or demoted,
   also when two administrators change each other at the same moment.
@@ -773,7 +797,10 @@ connected to each other.
   30 seconds, so an unclean reboot loses at most about 4 minutes; the time
   the host was suspended is saved, and the limit applied, within about a
   second of the resume, also when the previous save of the worker's state
-  failed. Where the host's boot clock cannot be read, the
+  failed; a save that failed is made again at the latest when the worker
+  stops. Clients whose access expires while the main server is down are
+  disconnected on time by the same count, also when the system clock was
+  set back or stopped meanwhile. Where the host's boot clock cannot be read, the
   worker says so in a warning at start, and every start counts as one after
   a reboot. A worker that stops disconnects its
   clients and leaves its interface and firewall rules in place; it serves

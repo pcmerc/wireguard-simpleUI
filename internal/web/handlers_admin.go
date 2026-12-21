@@ -541,7 +541,11 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		s.audit(r, "user.sessions_revoked", u.Username, "")
 		redirect(w, r, "/users/"+u.ID+"?flash=flash.sessions_revoked")
 	case "unlink_sso":
-		_ = s.svc.Store.UnlinkSSOIdentities(ctx, u.ID)
+		// It ends the account's sessions, but this one on one's own.
+		if err := s.svc.Store.UnlinkSSOIdentities(ctx, u.ID, keep); err != nil {
+			s.serverError(w, r, err)
+			return
+		}
 		s.audit(r, "user.sso_unlinked", u.Username, "")
 		redirect(w, r, "/users/"+u.ID+"?flash=flash.user_updated")
 	case "delete":

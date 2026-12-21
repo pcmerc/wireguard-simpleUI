@@ -352,3 +352,52 @@ func TestStaleSaveKeepsNarrowing(t *testing.T) {
 		t.Fatal("a save without a version was accepted")
 	}
 }
+
+// Creations for one owner at the same moment, with a limit: exactly as many
+// as the limit is are created, whatever the order, and the others are
+// refused with ErrQuota.
+func TestRaceCreateWithinQuota(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	const limit, tries = 2, 8
+	for i := range raceRounds() {
+		u := &User{Username: fmt.Sprintf("owner%d", i), Role: "user", ClientQuota: -1}
+		if err := s.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+		fns := make([]func() error, tries)
+		for j := range fns {
+			c := &Client{Name: fmt.Sprintf("c%d-%d", i, j), PublicKey: fmt.Sprintf("q%d-%d", i, j), OwnerID: u.ID}
+			fns[j] = func() error { return s.CreateClientWithin(ctx, c, limit) }
+		}
+		created := 0
+		for _, err := range together(fns...) {
+			switch {
+			case err == nil:
+				created++
+			case !errors.Is(err, ErrQuota):
+				t.Fatal(err)
+			}
+		}
+		n, err := s.CountClientsOwnedBy(ctx, u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if created != limit || n != limit {
+			t.Fatalf("round %d: %d creations succeeded and the owner has %d clients, want %d", i, created, n, limit)
+		}
+	}
+	// No limit, and a limit of none.
+	u := &User{Username: "unlimited", Role: "user", ClientQuota: -1}
+	if err := s.CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	for j := range 3 {
+		if err := s.CreateClientWithin(ctx, &Client{Name: "u", PublicKey: fmt.Sprintf("u%d", j), OwnerID: u.ID}, -1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.CreateClientWithin(ctx, &Client{Name: "z", PublicKey: "z0", OwnerID: u.ID}, 0); !errors.Is(err, ErrQuota) {
+		t.Fatalf("limit 0: %v, want ErrQuota", err)
+	}
+}

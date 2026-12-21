@@ -481,6 +481,10 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 	if off := w.offline(); off > w.st.OfflineFor {
 		w.st.OfflineFor = off
 		w.persist()
+	} else if w.unsaved {
+		// A change whose save failed (a resume, a refusal) is saved now,
+		// even when the time saved ahead already covers the time offline.
+		w.persist()
 	}
 	w.mu.Unlock()
 	return nil
@@ -580,6 +584,22 @@ func (w *Worker) desired() (*core.Snapshot, bool) {
 	return &snap, !cut
 }
 
+// planTime returns the time clients expire by (mu held): the wall clock,
+// or the time of the last contact plus the time the worker has run without
+// its configuration since, by the monotonic and boot clocks, when that is
+// later. A wall clock set back or stopped while the main server cannot be
+// reached does not keep serving a client whose access has expired, as it
+// does not extend the offline limit.
+func (w *Worker) planTime() time.Time {
+	now := w.clock()
+	if w.haveContact && w.st.LastContact > 0 {
+		if t := time.Unix(w.st.LastContact, 0).Add(w.offlineTime()); t.After(now) {
+			return t
+		}
+	}
+	return now
+}
+
 // How reconcile applies the desired snapshot.
 const (
 	// applyChanged applies it when it differs from what was applied.
@@ -598,7 +618,7 @@ func (w *Worker) reconcile(ctx context.Context, how int) {
 		w.dropUnconfigured(ctx, how)
 		return
 	}
-	plan, err := core.PlanFromSnapshot(snap, w.Implementation, w.clock(), w.Log)
+	plan, err := core.PlanFromSnapshot(snap, w.Implementation, w.planTime(), w.Log)
 	if err != nil {
 		w.applyErr = fmt.Errorf("the main server sent an invalid configuration: %w", err)
 		w.Log.Error("not applying the configuration", "err", err)

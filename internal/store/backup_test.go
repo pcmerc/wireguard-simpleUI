@@ -116,7 +116,9 @@ func seedBackup(t *testing.T, s *Store, tag string) {
 	must(s.AddAudit(ctx, &AuditEntry{ActorID: u.ID, Actor: u.Username, Action: "client.create", Target: c.Name, Details: "x", IP: "192.0.2.1"}))
 	must(s.SetSetting(ctx, "server"+tag, `{"endpoint":"vpn.example.com"}`))
 	now := time.Now().Unix()
-	must(s.CreateSession(ctx, &Session{IDHash: "session" + tag, UserID: u.ID, CreatedAt: now, LastSeen: now, ExpiresAt: now + 3600}, SessionFor{}))
+	// Through the second step, as u has 2FA on.
+	must(s.CreateSession(ctx, &Session{IDHash: "pending" + tag, UserID: u.ID, MFAPending: true, CreatedAt: now, LastSeen: now, ExpiresAt: now + 300}, SessionFor{}))
+	must(s.CreateSession(ctx, &Session{IDHash: "session" + tag, UserID: u.ID, CreatedAt: now, LastSeen: now, ExpiresAt: now + 3600}, SessionFor{Replaces: "pending" + tag}))
 	must(s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: "otl" + tag, CreatedBy: u.ID, CreatedAt: now, ExpiresAt: now + 3600}, c, nil))
 	must(s.CreateAccountToken(ctx, &AccountToken{TokenHash: "tok" + tag, UserID: u.ID, Purpose: TokenReset, CreatedAt: now, ExpiresAt: now + 3600}, LinkFor{Email: u.Email}))
 }

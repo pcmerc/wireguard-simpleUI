@@ -1,8 +1,10 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -29,6 +31,9 @@ type reqCtx struct {
 	subject  rbac.Subject
 	settings *core.Settings
 	lang     string
+	// bodyErr is why the body of a change could not be read
+	// (requestContext); the request is then refused (csrfMiddleware).
+	bodyErr error
 }
 
 func getRC(r *http.Request) *reqCtx {
@@ -52,18 +57,25 @@ func (s *Server) cookieName(base string) string {
 // client goes away.
 const detachedTimeout = 5 * time.Minute
 
-// detached reports whether r is carried out whatever its client does
-// meanwhile: changes, and the single sign-on callbacks, which create
-// sessions and accounts.
-func detached(r *http.Request) bool {
+// changes reports whether r may change something: every method but GET,
+// HEAD and OPTIONS, which the CSRF check lets through.
+func changes(r *http.Request) bool {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
-		return strings.HasPrefix(r.URL.Path, "/auth/")
+		return false
 	}
 	return true
 }
 
-// requestContext resolves the client IP, CSRF token and session.
+// detached reports whether r is carried out whatever its client does
+// meanwhile: changes, and the single sign-on callbacks, which create
+// sessions and accounts.
+func detached(r *http.Request) bool {
+	return changes(r) || strings.HasPrefix(r.URL.Path, "/auth/")
+}
+
+// requestContext resolves the client IP, CSRF token and session, and reads
+// the body of a change in full before the session.
 func (s *Server) requestContext(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if detached(r) {
@@ -78,6 +90,19 @@ func (s *Server) requestContext(next http.Handler) http.Handler {
 		}
 		rc := &reqCtx{ip: s.clientIP(r)}
 		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		if changes(r) {
+			// The whole body first, then the session: a change is made
+			// with the account and session as they are once it has
+			// arrived, so one held back while its sender was disabled,
+			// demoted or signed out is not then made with what they
+			// could do before.
+			if body, err := io.ReadAll(r.Body); err != nil {
+				rc.bodyErr = err
+				r.Body = http.NoBody
+			} else {
+				r.Body = io.NopCloser(bytes.NewReader(body))
+			}
+		}
 
 		// CSRF token (double-submit cookie, SameSite=Strict, HttpOnly).
 		if c, err := r.Cookie(s.cookieName("wgsui_csrf")); err == nil && len(c.Value) == 43 {
@@ -89,7 +114,9 @@ func (s *Server) requestContext(next http.Handler) http.Handler {
 				HttpOnly: true, Secure: s.cfg.SecureCookies(), SameSite: http.SameSiteStrictMode,
 			})
 		}
-		s.loadSession(w, r, rc)
+		if rc.bodyErr == nil {
+			s.loadSession(w, r, rc)
+		}
 		ctx := context.WithValue(r.Context(), ctxKey{}, rc)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -284,12 +311,19 @@ func (s *Server) settings(r *http.Request) *core.Settings {
 // csrfMiddleware validates the CSRF token on state-changing requests.
 func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet, http.MethodHead, http.MethodOptions:
+		if !changes(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
 		rc := getRC(r)
+		if rc.bodyErr != nil {
+			status := http.StatusBadRequest
+			if errors.As(rc.bodyErr, new(*http.MaxBytesError)) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			s.errorPage(w, r, status, "error.bad_request")
+			return
+		}
 		token := r.Header.Get("X-CSRF-Token")
 		if token == "" {
 			token = r.PostFormValue("csrf_token")

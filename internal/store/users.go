@@ -220,9 +220,10 @@ func (s *Store) UpdateProfile(ctx context.Context, id string, p ProfileChange) e
 // since the caller checked it (ErrUserChanged): an administrator's reset
 // is not undone by a change that was checked against the old password.
 // oldHash is "" for an account without a password. Like every new
-// password, it revokes the account's pending links in the same
+// password, it revokes the account's pending links and ends its sessions
+// but keep (the token hash of the session making the change) in the same
 // transaction.
-func (s *Store) ChangePassword(ctx context.Context, id, oldHash, newHash string) error {
+func (s *Store) ChangePassword(ctx context.Context, id, oldHash, newHash, keep string) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		var cur string
 		if err := s.queryRow(ctx, tx, `SELECT password_hash FROM app_users WHERE id = ?`+s.forUpdate(), id).Scan(&cur); err != nil {
@@ -231,20 +232,22 @@ func (s *Store) ChangePassword(ctx context.Context, id, oldHash, newHash string)
 		if cur != oldHash {
 			return ErrUserChanged
 		}
-		return s.setPassword(ctx, tx, id, newHash, false)
+		return s.setPassword(ctx, tx, id, newHash, false, keep)
 	})
 }
 
 // SetPassword sets the password hash of the account id and whether it must
 // be changed at the next sign-in, and nothing else of the account. It
 // revokes the account's pending links in the same transaction, so a link in
-// use cannot set its password over this one (SetPasswordWithToken). It
-// returns ErrNotFound for a deleted account.
-func (s *Store) SetPassword(ctx context.Context, id, hash string, mustChange bool) error {
-	return s.lockedTx(ctx, func(tx *sql.Tx) error { return s.setPassword(ctx, tx, id, hash, mustChange) })
+// use cannot set its password over this one (SetPasswordWithToken), and
+// ends the account's sessions but keep (a session token hash, or ""): the
+// session of an administrator resetting their own password. It returns
+// ErrNotFound for a deleted account.
+func (s *Store) SetPassword(ctx context.Context, id, hash string, mustChange bool, keep string) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error { return s.setPassword(ctx, tx, id, hash, mustChange, keep) })
 }
 
-func (s *Store) setPassword(ctx context.Context, tx *sql.Tx, id, hash string, mustChange bool) error {
+func (s *Store) setPassword(ctx context.Context, tx *sql.Tx, id, hash string, mustChange bool, keep string) error {
 	var n int
 	if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM app_users WHERE id = ?`, id).Scan(&n); err != nil {
 		return err
@@ -256,12 +259,15 @@ func (s *Store) setPassword(ctx context.Context, tx *sql.Tx, id, hash string, mu
 		hash, mustChange, now(), id); err != nil {
 		return err
 	}
-	_, err := s.exec(ctx, tx, `DELETE FROM account_tokens WHERE user_id = ?`, id)
-	return err
+	if _, err := s.exec(ctx, tx, `DELETE FROM account_tokens WHERE user_id = ?`, id); err != nil {
+		return err
+	}
+	return s.endSessions(ctx, tx, id, keep)
 }
 
 // SetPasswordWithToken sets the password of the account a link was sent to,
-// as SetPassword does (must_change_password off), if the link's token
+// as SetPassword does (must_change_password off, every session ended), if
+// the link's token
 // tokenHash is still unused and unexpired at at and the account is enabled:
 // it marks the token used and writes the password in one transaction. It
 // returns false, writing nothing, for a token that was used, replaced or
@@ -289,7 +295,7 @@ func (s *Store) SetPasswordWithToken(ctx context.Context, tokenHash, userID, has
 		if n, err := res.RowsAffected(); err != nil || n != 1 {
 			return err
 		}
-		if err := s.setPassword(ctx, tx, userID, hash, false); err != nil {
+		if err := s.setPassword(ctx, tx, userID, hash, false, ""); err != nil {
 			return err
 		}
 		set = true
@@ -344,13 +350,14 @@ func (s *Store) SetPendingTOTP(ctx context.Context, userID, sealedSecret string)
 }
 
 // EnableTOTP confirms the enrolment of the sealed secret sealedSecret: it
-// enables 2FA, records step as the last time step used and replaces the
-// recovery codes with codeHashes, in one transaction, but only while the
-// account's pending secret is still sealedSecret and 2FA is off. Otherwise
-// (ErrUserChanged) nothing is written: an administrator's 2FA reset, or
-// another enrolment, made while the code was checked is not undone. It
-// returns ErrNotFound for a deleted account.
-func (s *Store) EnableTOTP(ctx context.Context, userID, sealedSecret string, step int64, codeHashes []string) error {
+// enables 2FA, records step as the last time step used, replaces the
+// recovery codes with codeHashes and ends the account's sessions but keep
+// (the token hash of the session enrolling), in one transaction, but only
+// while the account's pending secret is still sealedSecret and 2FA is off.
+// Otherwise (ErrUserChanged) nothing is written: an administrator's 2FA
+// reset, or another enrolment, made while the code was checked is not
+// undone. It returns ErrNotFound for a deleted account.
+func (s *Store) EnableTOTP(ctx context.Context, userID, sealedSecret string, step int64, codeHashes []string, keep string) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userColumns+` FROM app_users WHERE id = ?`+s.forUpdate(), userID))
 		if err != nil {
@@ -363,19 +370,26 @@ func (s *Store) EnableTOTP(ctx context.Context, userID, sealedSecret string, ste
 			true, step, now(), userID); err != nil {
 			return err
 		}
-		return s.replaceRecoveryCodes(ctx, tx, userID, codeHashes)
+		if err := s.replaceRecoveryCodes(ctx, tx, userID, codeHashes); err != nil {
+			return err
+		}
+		return s.endSessions(ctx, tx, userID, keep)
 	})
 }
 
-// ResetTOTP turns 2FA off: it clears the secret and deletes the recovery
-// codes, in one transaction.
-func (s *Store) ResetTOTP(ctx context.Context, userID string) error {
+// ResetTOTP turns 2FA off: it clears the secret, deletes the recovery
+// codes and ends the account's sessions but keep (a session token hash,
+// or ""), in one transaction.
+func (s *Store) ResetTOTP(ctx context.Context, userID, keep string) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		if _, err := s.exec(ctx, tx, `UPDATE app_users SET totp_secret = ?, totp_enabled = ?, totp_last_step = 0, updated_at = ? WHERE id = ?`,
 			"", false, now(), userID); err != nil {
 			return err
 		}
-		return s.replaceRecoveryCodes(ctx, tx, userID, nil)
+		if err := s.replaceRecoveryCodes(ctx, tx, userID, nil); err != nil {
+			return err
+		}
+		return s.endSessions(ctx, tx, userID, keep)
 	})
 }
 

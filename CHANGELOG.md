@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Sessions**: enabling or turning off 2FA ends the account's other sessions, as a password change does, and keeps the one used.
+
+### Security
+- **Sessions**: an administrator who resets their own password or 2FA ends their other sessions, and a half-authenticated sign-in started with the old password no longer completes. Sessions now end in the same transaction as the password, 2FA, role or disable change that ends them, and a sign-in that read the account just before 2FA was enabled no longer gets a session without the second factor.
+- **Requests**: a change is checked against the sender's session and account once its whole body has arrived, so a request held back while its sender was disabled, demoted or signed out is no longer carried out.
+
 ## [0.7.14] - 2026-12-21
 
 Security and reliability fixes for accounts, sign-in and distributed mode. No configuration or database schema changes. Disabling or enabling an account now also revokes its pending invitation and password links (see the upgrade notes in the README).

@@ -96,15 +96,25 @@ private keys, so the web UI is treated as a high-value target.
 - Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` with the `__Host-`
   prefix when served over HTTPS.
 - Idle (30 min) and absolute (12 h) timeouts. The session ID is rotated at
-  login and after 2FA. Password changes, role changes and account disabling
-  end the user's other sessions.
+  login and after 2FA.
+- Every new password (a change, an administrator's reset, also of their
+  own account, or a link), every 2FA change (enabling, turning off, an
+  administrator's reset), a role change and a disable end the account's
+  sessions in the same transaction as the change. The session of the
+  account's own user making the change stays; all others end.
 - A session is created only for an account that is enabled and, after a
   password, still has the password that was checked; the check and the
   write are one step, so a sign-in that runs while the account is disabled
-  or its password reset starts no session. After 2FA the pending session
-  is replaced in the same step, and only if it still exists, so one ended
-  meanwhile (by a password reset, for example) does not become a full
-  session.
+  or its password reset starts no session. A session without the second
+  step is created only while the account's 2FA is off, so a sign-in that
+  read the account just before 2FA was enabled gets none. After 2FA the
+  pending session is replaced in the same step, and only if it still
+  exists, so one ended meanwhile (by a password reset, for example) does
+  not become a full session.
+- The body of a request that changes something is read in full before its
+  session is checked, so the change is made with the account and session
+  as they are once it has arrived: a request held back while its sender
+  was disabled, demoted or signed out is not carried out.
 - **Step-up authentication**: creating users, changes to administrator
   accounts, changing or confirming another user's email address, password
   and 2FA resets, account links, SSO unlinking, user deletion and settings

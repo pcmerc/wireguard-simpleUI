@@ -27,20 +27,24 @@ type SessionFor struct {
 
 // CreateSession inserts a session for the enabled account ss.UserID, if
 // what want requires still holds; otherwise it returns ErrUserChanged, or
-// ErrNotFound for a deleted account. It runs in a lockedTx, with the
-// password, disable and 2FA writes, which end the account's sessions after
-// they commit: a sign-in checked against the password an administrator
-// just reset, or for an account just disabled, gets no session, and a
-// session created a moment before such a change is ended by it.
+// ErrNotFound for a deleted account. A full session that replaces no
+// pending one (a sign-in without the second factor) is created only while
+// the account's 2FA is off. It runs in a lockedTx, with the password,
+// 2FA, role and disable writes, which end the account's sessions in their
+// own transaction: a sign-in checked against the password an
+// administrator just reset, for an account just disabled, or that read
+// the account before its 2FA was enabled, gets no session, and a session
+// created a moment before such a change is ended by it.
 func (s *Store) CreateSession(ctx context.Context, ss *Session, want SessionFor) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		var hash string
-		var disabled bool
-		if err := s.queryRow(ctx, tx, `SELECT password_hash, disabled FROM app_users WHERE id = ?`+s.forUpdate(), ss.UserID).
-			Scan(&hash, &disabled); err != nil {
+		var disabled, totp bool
+		if err := s.queryRow(ctx, tx, `SELECT password_hash, disabled, totp_enabled FROM app_users WHERE id = ?`+s.forUpdate(), ss.UserID).
+			Scan(&hash, &disabled, &totp); err != nil {
 			return wrapErr(err)
 		}
-		if disabled || (want.PasswordHash != "" && hash != want.PasswordHash) {
+		if disabled || (want.PasswordHash != "" && hash != want.PasswordHash) ||
+			(totp && !ss.MFAPending && want.Replaces == "") {
 			return ErrUserChanged
 		}
 		if want.Replaces != "" {
@@ -88,7 +92,15 @@ func (s *Store) DeleteSession(ctx context.Context, idHash string) error {
 
 // DeleteUserSessions removes all sessions of a user except keepHash.
 func (s *Store) DeleteUserSessions(ctx context.Context, userID, keepHash string) error {
-	_, err := s.exec(ctx, s.db, `DELETE FROM sessions WHERE user_id = ? AND id_hash <> ?`, userID, keepHash)
+	return s.endSessions(ctx, s.db, userID, keepHash)
+}
+
+// endSessions removes the sessions of the account userID except keep (a
+// session token hash, or ""), in q: the password, 2FA, role and disable
+// writes end them in their own transaction, so no session outlives the
+// change by a moment, nor for good when the deletion fails.
+func (s *Store) endSessions(ctx context.Context, q querier, userID, keep string) error {
+	_, err := s.exec(ctx, q, `DELETE FROM sessions WHERE user_id = ? AND id_hash <> ?`, userID, keep)
 	return err
 }
 

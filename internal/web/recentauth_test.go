@@ -26,10 +26,18 @@ func (e *env) sessionWithoutProof(username string) *browser {
 		e.t.Fatal(err)
 	}
 	token, now := secure.RandomToken(32), time.Now()
+	// Through a pending session, as a sign-in with 2FA makes it.
+	pending := secure.HashToken(secure.RandomToken(32))
+	if err := e.svc.Store.CreateSession(context.Background(), &store.Session{
+		IDHash: pending, UserID: u.ID, MFAPending: true, CreatedAt: now.Unix(), LastSeen: now.Unix(),
+		ExpiresAt: now.Add(5 * time.Minute).Unix(),
+	}, store.SessionFor{}); err != nil {
+		e.t.Fatal(err)
+	}
 	if err := e.svc.Store.CreateSession(context.Background(), &store.Session{
 		IDHash: secure.HashToken(token), UserID: u.ID, CreatedAt: now.Unix(), LastSeen: now.Unix(),
 		ExpiresAt: now.Add(time.Hour).Unix(),
-	}, store.SessionFor{}); err != nil {
+	}, store.SessionFor{Replaces: pending}); err != nil {
 		e.t.Fatal(err)
 	}
 	ts, _ := url.Parse(e.ts.URL)

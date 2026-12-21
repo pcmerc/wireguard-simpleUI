@@ -770,7 +770,8 @@ func (w *Worker) revoke(ctx context.Context) {
 // (up to clientTimeout, as an answer held on the way cannot be told from a
 // slow one before then), plus one watchdog tick, about 4 minutes in all.
 // A suspend adds about a second to that: the watchdog saves the time
-// suspended as soon as it notices the resume.
+// suspended as soon as it notices the resume, also when an earlier write
+// of the state failed.
 const (
 	offlineSaveAfter = 2 * 60
 	offlineSaveEvery = 30
@@ -1087,10 +1088,11 @@ func (w *Worker) watchdog(ctx context.Context) {
 			}
 		}
 		w.mu.Lock()
+		// The time without configuration first, so that a state left
+		// unsaved by a failed write is saved with it.
+		w.saveOffline()
 		if w.unsaved {
 			w.persist()
-		} else {
-			w.saveOffline()
 		}
 		w.reconcile(ctx, how)
 		w.mu.Unlock()

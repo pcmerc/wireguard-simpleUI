@@ -270,9 +270,9 @@ func TestAddressAndPasswordChangesRevokeLinks(t *testing.T) {
 			return s.UpdateProfile(ctx, u.ID, ProfileChange{SetEmail: true, OldEmail: cur.Email, Email: "bob3@example.test"})
 		}, true},
 		{"password change", func() error {
-			return s.ChangePassword(ctx, u.ID, reloadUser(t, s, u.ID).PasswordHash, "changed")
+			return s.ChangePassword(ctx, u.ID, reloadUser(t, s, u.ID).PasswordHash, "changed", "")
 		}, true},
-		{"password reset", func() error { return s.SetPassword(ctx, u.ID, "reset", true) }, true},
+		{"password reset", func() error { return s.SetPassword(ctx, u.ID, "reset", true, "") }, true},
 		{"enabled unchanged (form)", func() error {
 			shown := FormFields(reloadUser(t, s, u.ID), nil)
 			want := shown
@@ -318,7 +318,7 @@ func TestSetPasswordWithToken(t *testing.T) {
 	other := newUser(t, s, &User{Username: "eve", Role: "operator", PasswordHash: "eve"})
 
 	newToken(t, s, u.ID, "h1")
-	if err := s.SetPassword(ctx, u.ID, "admin-reset", true); err != nil {
+	if err := s.SetPassword(ctx, u.ID, "admin-reset", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if set, err := s.SetPasswordWithToken(ctx, "h1", u.ID, "from-link", 10); err != nil || set {
@@ -376,7 +376,7 @@ func TestSetPasswordWithToken(t *testing.T) {
 		hash := fmt.Sprintf("r%d", i)
 		newToken(t, s, u.ID, hash)
 		errs := at(
-			func() error { return s.SetPassword(ctx, u.ID, "admin-reset", true) },
+			func() error { return s.SetPassword(ctx, u.ID, "admin-reset", true, "") },
 			func() error { _, err := s.SetPasswordWithToken(ctx, hash, u.ID, "from-link", 10); return err },
 		)
 		if errs[0] != nil || errs[1] != nil {
@@ -499,16 +499,16 @@ func TestTOTPEnrolmentConditional(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An administrator resets 2FA while the code is checked.
-	if err := s.ResetTOTP(ctx, u.ID); err != nil {
+	if err := s.ResetTOTP(ctx, u.ID, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.EnableTOTP(ctx, u.ID, "s1", 5, []string{"c1"}); !errors.Is(err, ErrUserChanged) {
+	if err := s.EnableTOTP(ctx, u.ID, "s1", 5, []string{"c1"}, ""); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("enrolment over a reset: %v", err)
 	}
 	if got := reloadUser(t, s, u.ID); got.TOTPEnabled || got.TOTPSecret != "" {
 		t.Fatalf("enrolment undid the reset: %+v", got)
 	}
-	if err := s.EnableTOTP(ctx, u.ID, "", 5, nil); !errors.Is(err, ErrUserChanged) {
+	if err := s.EnableTOTP(ctx, u.ID, "", 5, nil, ""); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("enrolment without a secret: %v", err)
 	}
 
@@ -519,10 +519,10 @@ func TestTOTPEnrolmentConditional(t *testing.T) {
 	if err := s.SetPendingTOTP(ctx, u.ID, "s2"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.EnableTOTP(ctx, u.ID, "s1", 5, []string{"c1"}); !errors.Is(err, ErrUserChanged) {
+	if err := s.EnableTOTP(ctx, u.ID, "s1", 5, []string{"c1"}, ""); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("enrolment of a replaced secret: %v", err)
 	}
-	if err := s.EnableTOTP(ctx, u.ID, "s2", 7, []string{"c1", "c2"}); err != nil {
+	if err := s.EnableTOTP(ctx, u.ID, "s2", 7, []string{"c1", "c2"}, ""); err != nil {
 		t.Fatal(err)
 	}
 	got := reloadUser(t, s, u.ID)
@@ -537,7 +537,7 @@ func TestTOTPEnrolmentConditional(t *testing.T) {
 	if err := s.SetPendingTOTP(ctx, u.ID, "s3"); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("new enrolment over an enabled one: %v", err)
 	}
-	if err := s.EnableTOTP(ctx, u.ID, "s2", 8, nil); !errors.Is(err, ErrUserChanged) {
+	if err := s.EnableTOTP(ctx, u.ID, "s2", 8, nil, ""); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("second confirmation: %v", err)
 	}
 	if got := reloadUser(t, s, u.ID); !got.TOTPEnabled || got.TOTPSecret != "s2" {
@@ -546,7 +546,7 @@ func TestTOTPEnrolmentConditional(t *testing.T) {
 	if n, _ := s.CountRecoveryCodes(ctx, u.ID); n != 2 {
 		t.Fatalf("recovery codes after refused writes: %d", n)
 	}
-	if err := s.ResetTOTP(ctx, u.ID); err != nil {
+	if err := s.ResetTOTP(ctx, u.ID, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := reloadUser(t, s, u.ID); got.TOTPEnabled || got.TOTPSecret != "" {
@@ -555,7 +555,7 @@ func TestTOTPEnrolmentConditional(t *testing.T) {
 	if n, _ := s.CountRecoveryCodes(ctx, u.ID); n != 0 {
 		t.Fatalf("recovery codes after reset: %d", n)
 	}
-	for _, err := range []error{s.SetPendingTOTP(ctx, "missing", "s"), s.EnableTOTP(ctx, "missing", "s", 1, nil)} {
+	for _, err := range []error{s.SetPendingTOTP(ctx, "missing", "s"), s.EnableTOTP(ctx, "missing", "s", 1, nil, "")} {
 		if !errors.Is(err, ErrNotFound) {
 			t.Fatalf("deleted account: %v", err)
 		}

@@ -104,19 +104,17 @@ func (l *acceptLog) accepted() uint64 {
 	return l.n
 }
 
-// closedAfter returns how many connections were accepted after the first
-// one from remote accepted after the connection numbered before, until it
-// was closed (the one that closed it included), and whether it is known
-// and closed.
-func (l *acceptLog) closedAfter(remote string, before uint64) (uint64, bool) {
+// first returns the first connection from remote accepted after the one
+// numbered before, if any.
+func (l *acceptLog) first(remote string, before uint64) (acceptRec, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, rec := range l.from[remote] {
 		if rec.seq > before {
-			return rec.closedAt - rec.seq, rec.closedAt != 0
+			return *rec, true
 		}
 	}
-	return 0, false
+	return acceptRec{}, false
 }
 
 // reportOnNewConn is one status report of the known worker on a new
@@ -158,12 +156,13 @@ func reportOnNewConn(st *workerState, addr string, local net.Addr, oneWay time.D
 
 // floodTries is the outcome of floodReports.
 type floodTries struct {
-	n, failed int
-	window    int     // accepted connections within which a failure is quick
-	quick     int     // failed reports that were quick
-	expect    float64 // quick failures expected at most
-	chance    float64 // of so many quick failures or more, at most
-	last      error
+	n, failed  int
+	closed     int     // failed reports whose connection the server closed first
+	unaccepted int     // failed reports whose connection was not accepted first
+	longest    uint64  // connections accepted during the longest successful report
+	expect     float64 // failed reports expected at most
+	chance     float64 // of so many failed reports or more, at most
+	last       error
 }
 
 // floodReports makes n status reports of the known worker, each on a new
@@ -171,45 +170,74 @@ type floodTries struct {
 // connections at their limit, total. Each connection accepted while one
 // of the worker's waits to be verified closes it with a chance of at most
 // share/total, as the victim choice promises, and none closes it when it
-// is accepted, so the chance that it is closed by one of the first window
-// (total/2) accepted after it is at most q = 1-(1-share/total)^window,
-// however fast the machine is and however long the report takes. A
-// report is a quick failure when it fails and the server closed its
-// connection before window more were accepted, as accepts counts them.
-// Each report is a new trial, so under the promise the quick failures are
-// at most binomial(n, q), and floodReports gives the chance of as many or
-// more. A limiter that keeps the worker out, by refusing its connections
-// or by picking them within window connections after they are accepted,
-// makes nearly every report a quick failure; one that keeps the promise
-// makes far fewer than q of them, as a report is verified after a few
-// round trips.
+// is accepted, so a report whose connection is verified within m accepted
+// connections fails with a chance of at most q = 1-(1-share/total)^m,
+// however fast the machine is. Every report makes the same exchange, so m
+// is taken as the most connections accepted from the accept of a
+// successful report's connection to its answer, which is more than until
+// it was verified. Each report is a new trial, so under the promise the
+// failed reports are at most binomial(n, q), and floodReports gives the
+// chance of as many or more. Every failed report counts, whatever ended
+// it and whenever: a limiter that keeps the worker out, by refusing or
+// delaying its connections or by closing them when they are accepted or
+// later, makes nearly every report fail; one that keeps the promise makes
+// fewer than q of them fail. Where no report succeeds, q is 0.
 func floodReports(accepts *acceptLog, st *workerState, addr string, n, total int, share float64, oneWay time.Duration) floodTries {
-	r := floodTries{n: n, window: total / 2}
+	r := floodTries{n: n}
 	for range n {
 		before := accepts.accepted()
+		// The dial can end after a report that timed out, in the
+		// Transport's own goroutine.
+		var mu sync.Mutex
 		var local net.Addr
-		err := reportOnNewConn(st, addr, nil, oneWay, func(a net.Addr) { local = a })
+		err := reportOnNewConn(st, addr, nil, oneWay, func(a net.Addr) {
+			mu.Lock()
+			local = a
+			mu.Unlock()
+		})
+		end := accepts.accepted()
+		mu.Lock()
+		from := local
+		mu.Unlock()
+		var rec acceptRec
+		found := false
+		if from != nil {
+			rec, found = accepts.first(from.String(), before)
+		}
 		if err == nil {
+			if !found {
+				rec.seq = before // not logged: at most since the report started
+			}
+			r.longest = max(r.longest, end-rec.seq)
 			continue
 		}
 		r.failed++
 		r.last = err
-		if local == nil {
-			continue
-		}
-		if after, closed := accepts.closedAfter(local.String(), before); closed && after <= uint64(r.window) {
-			r.quick++
+		switch {
+		case !found || rec.seq > end:
+			r.unaccepted++
+		case rec.closedAt != 0 && rec.closedAt <= end:
+			r.closed++
 		}
 	}
-	q := 1 - math.Pow(1-share/float64(total), float64(r.window))
+	q := 0.0
+	if r.n > r.failed {
+		q = 1 - math.Pow(1-share/float64(total), float64(r.longest))
+	}
 	r.expect = float64(n) * q
-	r.chance = binomialTail(n, r.quick, q)
+	r.chance = binomialTail(n, r.failed, q)
 	return r
 }
 
 // binomialTail returns the chance of k or more successes in n trials of
 // chance p.
 func binomialTail(n, k int, p float64) float64 {
+	switch {
+	case k <= 0 || p >= 1:
+		return 1
+	case k > n || p <= 0:
+		return 0
+	}
 	sum := 0.0
 	for i := k; i <= n; i++ {
 		lc, _ := math.Lgamma(float64(n + 1))
@@ -286,9 +314,9 @@ func TestSameAddressCannotHoldOutWorker(t *testing.T) {
 	rate := float64(opened.Load()-start) / time.Since(t0).Seconds()
 	cancel()
 	wg.Wait()
-	t.Logf("%.0f connects/s from the worker's address: %d/%d new worker connections failed, %d of them within %d accepted connections (at most %.1f expected); last error: %v", rate, r.failed, r.n, r.quick, r.window, r.expect, r.last)
+	t.Logf("%.0f connects/s from the worker's address: %d/%d new worker connections failed (%d closed by the server, %d not accepted in time), at most %.1f expected with %d connections accepted during the longest that did not; last error: %v", rate, r.failed, r.n, r.closed, r.unaccepted, r.expect, r.longest, r.last)
 	if r.chance < 1e-4 {
-		t.Fatalf("%d of %d new worker connections failed within %d accepted connections while a host at its address opened %.0f connections a second (limit %d): a chance of %.1g if the connection to close were picked at random from all; last error: %v", r.quick, r.n, r.window, rate, total, r.chance, r.last)
+		t.Fatalf("%d of %d new worker connections failed while a host at its address opened %.0f connections a second (limit %d): a chance of %.1g if the connection to close were picked at random from all; last error: %v", r.failed, r.n, rate, total, r.chance, r.last)
 	}
 }
 
@@ -373,9 +401,9 @@ func TestFloodLetsWorkerIn(t *testing.T) {
 	rate := float64(opened.Load()-start) / time.Since(t0).Seconds()
 	fcancel()
 	wg.Wait()
-	t.Logf("flood from %d addresses (%.0f connects/s): %d/%d new worker connections failed, %d of them within %d accepted connections (at most %.1f expected); last error: %v", addrs, rate, r.failed, r.n, r.quick, r.window, r.expect, r.last)
+	t.Logf("flood from %d addresses (%.0f connects/s): %d/%d new worker connections failed (%d closed by the server, %d not accepted in time), at most %.1f expected with %d connections accepted during the longest that did not; last error: %v", addrs, rate, r.failed, r.n, r.closed, r.unaccepted, r.expect, r.longest, r.last)
 	if r.chance < 1e-4 {
-		t.Errorf("a %.0f connects/s flood from %d addresses closed %d of %d new worker connections within %d accepted connections (limit %d): a chance of %.1g with the victim choice promised; last error: %v", rate, addrs, r.quick, r.n, r.window, total, r.chance, r.last)
+		t.Errorf("a %.0f connects/s flood from %d addresses made %d of %d new worker connections fail (limit %d): a chance of %.1g with the victim choice promised; last error: %v", rate, addrs, r.failed, r.n, total, r.chance, r.last)
 	}
 }
 

@@ -71,11 +71,11 @@ func TestCreateSessionRacesReset(t *testing.T) {
 				return err
 			},
 			func() error {
-				// As the administrator's reset and disable do: the write,
-				// then the account's sessions end.
+				// The administrator's reset and disable, which end the
+				// account's sessions in their own transaction.
 				var err error
 				if i%2 == 0 {
-					err = s.SetPassword(ctx, u.ID, fmt.Sprintf("pw%d", i+1), true)
+					err = s.SetPassword(ctx, u.ID, fmt.Sprintf("pw%d", i+1), true, "")
 				} else {
 					cur, gerr := s.GetUser(ctx, u.ID)
 					if gerr != nil {
@@ -86,10 +86,7 @@ func TestCreateSessionRacesReset(t *testing.T) {
 					want.Disabled = true
 					_, _, _, err = s.UpdateUserForm(ctx, u.ID, shown, want)
 				}
-				if err != nil {
-					return err
-				}
-				return s.DeleteUserSessions(ctx, u.ID, "")
+				return err
 			},
 		)
 		if errs[0] != nil || errs[1] != nil {
@@ -106,9 +103,118 @@ func TestCreateSessionRacesReset(t *testing.T) {
 			if _, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.SetPassword(ctx, u.ID, fmt.Sprintf("pw%d", i+1), false); err != nil {
+			if err := s.SetPassword(ctx, u.ID, fmt.Sprintf("pw%d", i+1), false, ""); err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+}
+
+// A sign-in without the second factor gets a full session only while the
+// account's 2FA is off: one that read the account just before 2FA was
+// enabled gets none, and the second step still makes one.
+func TestFullSessionNeeds2FAOff(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	u := newUser(t, s, &User{Username: "bob", Role: "user", PasswordHash: "pw"})
+	if err := s.CreateSession(ctx, newSession("before", u.ID), SessionFor{PasswordHash: "pw"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPendingTOTP(ctx, u.ID, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnableTOTP(ctx, u.ID, "s1", 5, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if sessionLeft(s, "before") {
+		t.Fatal("a session signed in without the second factor outlived its enabling")
+	}
+	for _, want := range []SessionFor{{PasswordHash: "pw"}, {}} {
+		if err := s.CreateSession(ctx, newSession("full", u.ID), want); !errors.Is(err, ErrUserChanged) {
+			t.Fatalf("a full session without the second step, %+v: %v", want, err)
+		}
+	}
+	pending := newSession("pending", u.ID)
+	pending.MFAPending = true
+	if err := s.CreateSession(ctx, pending, SessionFor{PasswordHash: "pw"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateSession(ctx, newSession("second", u.ID), SessionFor{PasswordHash: "pw", Replaces: "pending"}); err != nil {
+		t.Fatal(err)
+	}
+	if sessionLeft(s, "full") || sessionLeft(s, "pending") || !sessionLeft(s, "second") {
+		t.Fatal("sessions left wrong")
+	}
+}
+
+// Every change of the password or of 2FA, a new role and a disable end the
+// account's sessions in their own transaction, except the one kept: that
+// of the account's user making the change.
+func TestAccountChangesEndSessions(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	form := func(u *User, change func(*UserFields)) error {
+		shown := FormFields(reloadUser(t, s, u.ID), nil)
+		want := shown
+		change(&want)
+		_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+		return err
+	}
+	enrol := func(u *User, keep string) error {
+		if err := s.SetPendingTOTP(ctx, u.ID, "s-"+u.ID); err != nil {
+			return err
+		}
+		return s.EnableTOTP(ctx, u.ID, "s-"+u.ID, 5, nil, keep)
+	}
+	for i, c := range []struct {
+		what string
+		ends bool // the account's other sessions
+		keep bool // the session kept
+		do   func(u *User, keep string) error
+	}{
+		{"password change", true, true, func(u *User, keep string) error { return s.ChangePassword(ctx, u.ID, "pw", "new", keep) }},
+		{"password reset", true, false, func(u *User, _ string) error { return s.SetPassword(ctx, u.ID, "new", true, "") }},
+		{"own password reset", true, true, func(u *User, keep string) error { return s.SetPassword(ctx, u.ID, "new", true, keep) }},
+		{"password set through a link", true, false, func(u *User, _ string) error {
+			if err := s.CreateAccountToken(ctx, &AccountToken{TokenHash: "tok-" + u.ID, UserID: u.ID, Purpose: TokenReset, ExpiresAt: 1 << 40},
+				LinkFor{Email: u.Email}); err != nil {
+				return err
+			}
+			if set, err := s.SetPasswordWithToken(ctx, "tok-"+u.ID, u.ID, "new", 1); err != nil || !set {
+				return fmt.Errorf("link: %t %v", set, err)
+			}
+			return nil
+		}},
+		{"2FA enabled", true, true, enrol},
+		{"2FA reset", true, false, func(u *User, _ string) error {
+			if err := enrol(u, ""); err != nil {
+				return err
+			}
+			if err := s.CreateSession(ctx, newSession("other-"+u.ID, u.ID), SessionFor{}); err == nil {
+				return errors.New("a full session without the second step")
+			}
+			return s.ResetTOTP(ctx, u.ID, "")
+		}},
+		{"2FA turned off", true, true, func(u *User, keep string) error { return s.ResetTOTP(ctx, u.ID, keep) }},
+		{"new role", true, false, func(u *User, _ string) error { return form(u, func(f *UserFields) { f.Role = "viewer" }) }},
+		{"disable", true, false, func(u *User, _ string) error { return form(u, func(f *UserFields) { f.Disabled = true }) }},
+		{"new display name", false, true, func(u *User, _ string) error { return form(u, func(f *UserFields) { f.DisplayName = "Bob" }) }},
+	} {
+		u := newUser(t, s, &User{Username: fmt.Sprintf("u%d", i), Email: fmt.Sprintf("u%d@example.com", i), Role: "user", PasswordHash: "pw"})
+		keep, other := "kept-"+u.ID, "other-"+u.ID
+		for _, id := range []string{keep, other} {
+			if err := s.CreateSession(ctx, newSession(id, u.ID), SessionFor{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := c.do(u, keep); err != nil {
+			t.Fatalf("%s: %v", c.what, err)
+		}
+		if sessionLeft(s, other) == c.ends {
+			t.Errorf("%s: another session left %t", c.what, !c.ends)
+		}
+		if sessionLeft(s, keep) != c.keep {
+			t.Errorf("%s: the kept session left %t", c.what, !c.keep)
 		}
 	}
 }
@@ -128,7 +234,7 @@ func TestReplaceRecoveryCodesNeeds2FA(t *testing.T) {
 	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "s1", []string{"c1"}); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("during enrolment: %v", err)
 	}
-	if err := s.EnableTOTP(ctx, u.ID, "s1", 5, []string{"c1", "c2"}); err != nil {
+	if err := s.EnableTOTP(ctx, u.ID, "s1", 5, []string{"c1", "c2"}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "other", []string{"c3"}); !errors.Is(err, ErrUserChanged) {
@@ -144,7 +250,7 @@ func TestReplaceRecoveryCodesNeeds2FA(t *testing.T) {
 		t.Fatalf("%d codes", n)
 	}
 	// An administrator resets 2FA while new codes are made.
-	if err := s.ResetTOTP(ctx, u.ID); err != nil {
+	if err := s.ResetTOTP(ctx, u.ID, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "s1", []string{"c6"}); !errors.Is(err, ErrUserChanged) {

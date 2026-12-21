@@ -8,22 +8,24 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.7.14](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.14)**,
-with security and reliability fixes for accounts, sign-in and
-[distributed mode](#distributed-mode): password links and sign-in sessions
-are created only for an account that is still as it was checked, a form
-refused because someone else changed the same field names it and keeps the
-other changes, disabling or enabling an account revokes its pending links,
-and a worker keeps the time a host was suspended saved (see
-[Upgrading](#upgrading)). 0.7.13 changed the license to the GNU General
-Public License v3.0 or later (see [License](#license)).
+**Latest release: [v0.7.15](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.15)**,
+with security and reliability fixes for sessions, requests and
+[distributed mode](#distributed-mode): every password, 2FA, role and
+disable change ends the account's other sessions in the same transaction,
+an administrator's reset of their own password or 2FA included, a request
+is checked against its sender's session once its whole body has arrived,
+and a worker saves the time a host was suspended also after a failed write
+(see [Upgrading](#upgrading)). 0.7.14 brought fixes for password links,
+sign-in sessions and the user and group forms, and 0.7.13 changed the
+license to the GNU General Public License v3.0 or later (see
+[License](#license)).
 0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.7.14`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.7.15`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -136,7 +138,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.7.14` in production so upgrades happen only when
+Pin a release tag such as `0.7.15` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -176,6 +178,17 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.7.15.** No configuration or database schema changes.
+
+- Enabling or turning off 2FA now signs the account out of its other
+  sessions, as a password change does. The session that made the change
+  stays signed in.
+- An administrator who resets their own password or 2FA on the Users page
+  is signed out everywhere else too.
+- A form is checked against the session once its whole body has arrived.
+  A body over the 1 MiB limit is refused with status 413 before anything
+  else is done with it.
 
 **Upgrading to 0.7.14.** No configuration or database schema changes.
 
@@ -323,7 +336,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.7.14
+VERSION=0.7.15
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -461,6 +474,12 @@ build, test, lint and the dev server.
   started before an administrator reset the password is refused. A sign-in
   that runs while an administrator disables the account, resets its
   password or resets its 2FA gets no session.
+- **Sessions end with account changes**: a password change or reset, a 2FA
+  enrolment, reset or removal, a new role and a disable end the account's
+  sessions in the same transaction as the change, except the session that
+  made it. A request is checked against its sender's session and account
+  once its whole body has arrived, so a request held back while its sender
+  was disabled, demoted or signed out is refused.
 - **Self-service users** see only clients they own. Their limit comes from the
   user, else the highest group limit, else the default (Settings, default 3).
 - Out-of-scope objects return *404 Not Found*, so existence is not revealed.

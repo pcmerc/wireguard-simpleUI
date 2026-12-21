@@ -430,10 +430,8 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 		s.userFormPage(w, r, http.StatusUnprocessableEntity, &userForm{U: &updated, GroupIDs: groups, Shown: sentShown}, errs, "")
 		return
 	}
-	// Privilege changes and disabling end existing sessions.
-	if before.Role != after.Role || (!before.Disabled && after.Disabled) {
-		_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, "")
-	}
+	// A new role and a disable also ended the account's sessions
+	// (UpdateUserForm).
 	// A new address also revoked the pending links (UpdateUserForm).
 	if !mail.SameAddress(before.Email, after.Email) {
 		s.notifyEmailChange(r, before, after)
@@ -449,6 +447,11 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	self := u.ID == getRC(r).user.ID
+	// The session a change of the administrator's own account keeps.
+	keep := ""
+	if self {
+		keep = getRC(r).session.IDHash
+	}
 	switch r.PostFormValue("action") {
 	case "reset_password", "reset_2fa", "send_link", "unlink_sso", "delete":
 		// Actions that hand over or remove someone's access need a recent
@@ -468,8 +471,10 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		// Only the password: the rest of u was loaded before and may be
 		// out of date.
 		// It also revokes the pending links, in the same transaction, so
-		// a link in use cannot set its password over this one.
-		if err := s.svc.Store.SetPassword(ctx, u.ID, h, true); errors.Is(err, store.ErrNotFound) {
+		// a link in use cannot set its password over this one, and ends
+		// the account's sessions: whoever held the old password is signed
+		// out, also when administrators reset their own.
+		if err := s.svc.Store.SetPassword(ctx, u.ID, h, true, keep); errors.Is(err, store.ErrNotFound) {
 			s.notFound(w, r)
 			return
 		} else if err != nil {
@@ -478,9 +483,6 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		}
 		u.PasswordHash, u.MustChangePassword = h, true
 		_ = s.svc.Store.UnlockUser(ctx, u.ID)
-		if !self {
-			_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, "")
-		}
 		s.audit(r, "user.password_reset", u.Username, "")
 		if !self {
 			s.svc.NotifySecurity(ctx, u, "", core.NoticePasswordResetAdmin, getRC(r).ip)
@@ -493,12 +495,10 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		s.userFormPage(w, r, http.StatusOK, &userForm{U: u, GroupIDs: ids, NewPassword: pw, Shown: encodeShown(store.FormFields(u, ids))}, nil, "flash.password_reset")
 		return
 	case "reset_2fa":
-		if err := s.svc.Store.ResetTOTP(ctx, u.ID); err != nil {
+		// It ends the account's sessions, but this one on one's own.
+		if err := s.svc.Store.ResetTOTP(ctx, u.ID, keep); err != nil {
 			s.serverError(w, r, err)
 			return
-		}
-		if !self {
-			_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, "")
 		}
 		s.audit(r, "user.2fa_reset", u.Username, "")
 		if !self {
@@ -534,11 +534,10 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		s.audit(r, "user.unlocked", u.Username, "")
 		redirect(w, r, "/users/"+u.ID+"?flash=flash.user_unlocked")
 	case "revoke_sessions":
-		keep := ""
-		if self {
-			keep = getRC(r).session.IDHash
+		if err := s.svc.Store.DeleteUserSessions(ctx, u.ID, keep); err != nil {
+			s.serverError(w, r, err)
+			return
 		}
-		_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, keep)
 		s.audit(r, "user.sessions_revoked", u.Username, "")
 		redirect(w, r, "/users/"+u.ID+"?flash=flash.sessions_revoked")
 	case "unlink_sso":

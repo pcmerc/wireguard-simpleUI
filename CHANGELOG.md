@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.15] - 2026-12-21
+
+Security and reliability fixes for sessions, requests and distributed mode. No configuration or database schema changes. Enabling or turning off 2FA now signs the account out of its other sessions (see the upgrade notes in the README).
+
+### Changed
+- **Sessions**: enabling or turning off 2FA ends the account's other sessions, as a password change does, and keeps the one used.
+
+### Security
+- **Sessions**: an administrator who resets their own password or 2FA ends their other sessions, and a half-authenticated sign-in started with the old password no longer completes. Sessions now end in the same transaction as the password, 2FA, role or disable change that ends them, and a sign-in that read the account just before 2FA was enabled no longer gets a session without the second factor.
+- **Requests**: a change is checked against the sender's session and account once its whole body has arrived, so a request held back while its sender was disabled, demoted or signed out is no longer carried out.
+- **Workers**: a resume from suspend noticed while a failed save of the worker state was still to be made is saved with the time suspended, so an unclean reboot right after it still counts the suspend.
+
+### Fixed
+- The connection limit tests count every report of the worker that fails, whatever ended it and whenever, against the connections accepted during the longest successful report, so a limiter that closes the worker's connections late or delays accepting them fails them. A report that times out no longer makes them fail with a data race under the race detector, and a new test checks that a full limit never makes accepting a connection wait.
+
 ## [0.7.14] - 2026-12-21
 
 Security and reliability fixes for accounts, sign-in and distributed mode. No configuration or database schema changes. Disabling or enabling an account now also revokes its pending invitation and password links (see the upgrade notes in the README).

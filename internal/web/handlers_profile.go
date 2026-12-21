@@ -162,8 +162,9 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Only the password, and only over the one just checked: an
-	// administrator's reset made meanwhile is not undone.
-	if err := s.svc.Store.ChangePassword(ctx, u.ID, rc.user.PasswordHash, h); errors.Is(err, store.ErrUserChanged) {
+	// administrator's reset made meanwhile is not undone. Every other
+	// session of this user ends with it.
+	if err := s.svc.Store.ChangePassword(ctx, u.ID, rc.user.PasswordHash, h, rc.session.IDHash); errors.Is(err, store.ErrUserChanged) {
 		fail("user.err_changed")
 		return
 	} else if err != nil {
@@ -171,8 +172,6 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u.PasswordHash, u.MustChangePassword = h, false
-	// End every other session of this user.
-	_ = s.svc.Store.DeleteUserSessions(ctx, u.ID, rc.session.IDHash)
 	s.audit(r, "password.changed", u.Username, "")
 	s.svc.NotifySecurity(ctx, &u, "", core.NoticePasswordChanged, rc.ip)
 	redirect(w, r, "/profile?flash=flash.password_changed")
@@ -271,9 +270,10 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 	// Enabled with the secret the code was checked against, together with
 	// the recovery codes, and only while that secret is still the pending
 	// one: an administrator's 2FA reset (or another enrolment) made while
-	// the code was checked is not undone.
+	// the code was checked is not undone. The account's other sessions,
+	// signed in without the second factor, end with it.
 	codes, hashes := s.newRecoveryCodes(u.ID)
-	if err := s.svc.Store.EnableTOTP(ctx, u.ID, u.TOTPSecret, step, hashes); errors.Is(err, store.ErrUserChanged) {
+	if err := s.svc.Store.EnableTOTP(ctx, u.ID, u.TOTPSecret, step, hashes, rc.session.IDHash); errors.Is(err, store.ErrUserChanged) {
 		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_changed")
 		return
 	} else if err != nil {
@@ -330,7 +330,8 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 		redirect(w, r, "/profile/2fa?flash=flash.err_reauth")
 		return
 	}
-	if err := s.svc.Store.ResetTOTP(r.Context(), rc.user.ID); err != nil {
+	// The account's other sessions end with it.
+	if err := s.svc.Store.ResetTOTP(r.Context(), rc.user.ID, rc.session.IDHash); err != nil {
 		s.serverError(w, r, err)
 		return
 	}

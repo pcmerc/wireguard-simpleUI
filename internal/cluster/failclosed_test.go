@@ -566,6 +566,41 @@ func TestLimitListenerVictim(t *testing.T) {
 	}
 }
 
+// A full listener does not make Accept wait: a connection over the limit
+// replaces one at once, so a flood that keeps the limit full cannot leave
+// a worker's connection waiting in the kernel's queue behind its own.
+func TestLimitListenerAcceptNeverWaits(t *testing.T) {
+	const total, replace = 128, 2000
+	l := newLimitListener(nil, total, 8)
+	l.ttl = time.Hour
+	ch := make(chan net.Conn, total+replace)
+	l.Listener = chanListener{c: ch}
+	for i := range total + replace {
+		ch <- fakeFrom(fmt.Sprintf("10.0.%d.%d", i/256, i%256))
+	}
+	done := make(chan time.Duration, 1)
+	go func() {
+		for range total {
+			l.Accept()
+		}
+		start := time.Now()
+		for range replace {
+			l.Accept()
+		}
+		done <- time.Since(start)
+	}()
+	select {
+	case d := <-done:
+		// Microseconds each: a wait of a millisecond per connection takes
+		// two seconds.
+		if d > time.Second {
+			t.Fatalf("%d connections over the limit took %v to accept", replace, d)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Accept waits while the listener is full")
+	}
+}
+
 // The listener's bookkeeping stays consistent whatever happens to its
 // connections, in any order, also concurrently.
 func TestLimitListenerBookkeeping(t *testing.T) {

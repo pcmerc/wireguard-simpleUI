@@ -97,11 +97,11 @@ func TestChangePasswordComparesOldHash(t *testing.T) {
 	s := open(t)
 	m := newUser(t, s, &User{Username: "mallory", Role: "admin", PasswordHash: "old"})
 	adminChange(t, s, m)
-	if err := s.ChangePassword(ctx, m.ID, "old", "mine"); !errors.Is(err, ErrUserChanged) {
+	if err := s.ChangePassword(ctx, m.ID, "old", "mine", ""); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("change from a reset password: %v", err)
 	}
 	checkAdminChangeKept(t, s, m.ID)
-	if err := s.ChangePassword(ctx, m.ID, "admin-reset", "mine"); err != nil {
+	if err := s.ChangePassword(ctx, m.ID, "admin-reset", "mine", ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := reloadUser(t, s, m.ID); got.PasswordHash != "mine" || got.MustChangePassword || got.Role != "viewer" || !got.Disabled {
@@ -109,10 +109,10 @@ func TestChangePasswordComparesOldHash(t *testing.T) {
 	}
 	// Accounts without a password.
 	sso := newUser(t, s, &User{Username: "sso", Role: "user"})
-	if err := s.ChangePassword(ctx, sso.ID, "", "first"); err != nil {
+	if err := s.ChangePassword(ctx, sso.ID, "", "first", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ChangePassword(ctx, "missing", "", "x"); !errors.Is(err, ErrNotFound) {
+	if err := s.ChangePassword(ctx, "missing", "", "x", ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted account: %v", err)
 	}
 }
@@ -121,17 +121,17 @@ func TestSetPasswordWritesPasswordOnly(t *testing.T) {
 	ctx := context.Background()
 	s := open(t)
 	u := newUser(t, s, &User{Username: "bob", Role: "operator", PasswordHash: "old", Disabled: true})
-	if err := s.SetPassword(ctx, u.ID, "new", true); err != nil {
+	if err := s.SetPassword(ctx, u.ID, "new", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := reloadUser(t, s, u.ID); got.PasswordHash != "new" || !got.MustChangePassword || !got.Disabled || got.Role != "operator" {
 		t.Fatalf("after set: %+v", got)
 	}
 	// The same values again are no error (MySQL counts changed rows only).
-	if err := s.SetPassword(ctx, u.ID, "new", true); err != nil {
+	if err := s.SetPassword(ctx, u.ID, "new", true, ""); err != nil {
 		t.Fatalf("same password again: %v", err)
 	}
-	if err := s.SetPassword(ctx, "missing", "x", false); !errors.Is(err, ErrNotFound) {
+	if err := s.SetPassword(ctx, "missing", "x", false, ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted account: %v", err)
 	}
 }

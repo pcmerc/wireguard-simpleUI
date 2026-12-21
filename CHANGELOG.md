@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.13] - 2026-12-21
+
+A license change. No changes to the program, its configuration or the database schema.
+
+### Changed
+- **License**: wireguard-simpleUI is now licensed under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`) instead of the MIT License. Releases up to and including 0.7.12 were published under the MIT License, and copies of those releases keep it. The container images now include the license text, in `/usr/share/licenses/wireguard-simpleui/LICENSE`, and name the license in the `org.opencontainers.image.licenses` label.
+
 ## [0.7.12] - 2026-12-20
 
 Security and reliability fixes for accounts, groups and distributed mode. No configuration or database schema changes. User and group forms opened before the upgrade must be reloaded (see the upgrade notes in the README).

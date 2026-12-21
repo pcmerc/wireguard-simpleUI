@@ -2,15 +2,17 @@
 
 [![Release](https://img.shields.io/github/v/release/pcmerc/wireguard-simpleUI?sort=semver)](https://github.com/pcmerc/wireguard-simpleUI/releases/latest)
 [![CI](https://github.com/pcmerc/wireguard-simpleUI/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pcmerc/wireguard-simpleUI/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: GPL v3 or later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
 An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.7.12](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.12)**, with
-security and reliability fixes for accounts, groups and
-[distributed mode](#distributed-mode). The user and group forms save only
+**Latest release: [v0.7.13](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.13)**,
+which changes the license to the GNU General Public License v3.0 or later
+(see [License](#license)), with no other changes to the program. 0.7.12
+brought security and reliability fixes for accounts, groups and
+[distributed mode](#distributed-mode): the user and group forms save only
 what the administrator changed, so a change made by someone else at the
 same time is kept, the last administrator is kept also when two
 administrators change each other at once, and a worker saves the time a
@@ -21,7 +23,7 @@ configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.7.12`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.7.13`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -134,7 +136,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.7.12` in production so upgrades happen only when
+Pin a release tag such as `0.7.13` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -174,6 +176,11 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.7.13.** No configuration, database schema or behaviour
+changes. From this release on, wireguard-simpleUI is licensed under the GNU
+General Public License v3.0 or later instead of the MIT License (see
+[License](#license)).
 
 **Upgrading to 0.7.12.** No configuration or database schema changes.
 
@@ -307,7 +314,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.7.12
+VERSION=0.7.13
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -1089,4 +1096,18 @@ pushing a tag by hand publishes nothing.
 
 ## License
 
-MIT. Bundled third-party assets are listed in `web/static/vendor/`.
+Copyright (C) 2026 pcmerc
+
+wireguard-simpleUI is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by the
+Free Software Foundation, either version 3 of the License, or (at your
+option) any later version (SPDX: `GPL-3.0-or-later`).
+
+This program is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+or FITNESS FOR A PARTICULAR PURPOSE. See the
+[GNU General Public License](LICENSE) for more details.
+
+Releases up to and including 0.7.12 were published under the MIT License,
+and copies of those releases keep it. Bundled third-party assets keep their
+own licenses, listed in `web/static/vendor/`.

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -219,8 +218,12 @@ func (s *Server) parseUserForm(r *http.Request, u *store.User) (groups []string,
 		u.ClientQuota = n
 	}
 	all, _ := s.svc.Store.ListGroups(r.Context())
+	known := make(map[string]bool, len(all))
+	for _, g := range all {
+		known[g.ID] = true
+	}
 	for _, id := range r.PostForm["groups"] {
-		if slices.ContainsFunc(all, func(g *store.Group) bool { return g.ID == id }) {
+		if known[id] {
 			groups = append(groups, id)
 		}
 	}
@@ -295,7 +298,9 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 	flash := "flash.user_created"
 	if invite {
 		rc := getRC(r)
-		if exp, err := s.svc.SendAccountLink(ctx, u, rc.user, s.i18n.Resolve(rc.user.Language, r)); err != nil {
+		if exp, err := s.svc.SendAccountLink(ctx, u, rc.user, s.i18n.Resolve(rc.user.Language, r)); errors.Is(err, store.ErrUserChanged) || errors.Is(err, store.ErrNotFound) {
+			flash = "flash.err_link_changed"
+		} else if err != nil {
 			s.log.Warn("invitation not sent", "user", u.Username, "err", err)
 			flash = "flash.err_invite_not_sent"
 		} else {
@@ -304,6 +309,33 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.userFormPage(w, r, http.StatusOK, f, nil, flash)
+}
+
+// userFieldLabels and groupFieldLabels are the form labels of the fields,
+// by their names in store.ChangedError.
+var (
+	userFieldLabels = map[string]string{
+		"username": "user.username", "email": "client.email", "display_name": "user.display_name", "role": "user.role",
+		"disabled": "user.disabled", "must_change": "user.must_change", "client_quota": "user.quota",
+	}
+	groupFieldLabels = map[string]string{"name": "group.name", "description": "group.description", "client_quota": "user.quota"}
+)
+
+// changedFields is the message key, translated with the labels of the
+// fields someone else changed.
+func (s *Server) changedFields(r *http.Request, key string, labels map[string]string, fields []string) string {
+	lang := getRC(r).lang
+	names := make([]string, 0, len(fields))
+	for _, f := range fields {
+		names = append(names, s.i18n.T(lang, labels[f]))
+	}
+	return s.i18n.T(lang, key, strings.Join(names, ", "))
+}
+
+// setUserFields writes the user form's fields f, except the groups, into u.
+func setUserFields(u *store.User, f store.UserFields) {
+	u.Username, u.Email, u.EmailVerified, u.DisplayName = f.Username, f.Email, f.EmailVerified, f.DisplayName
+	u.Role, u.Disabled, u.MustChangePassword, u.ClientQuota = f.Role, f.Disabled, f.MustChange, f.ClientQuota
 }
 
 func (s *Server) loadUser(w http.ResponseWriter, r *http.Request) (*store.User, bool) {
@@ -359,10 +391,23 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	var before, after *store.User
 	var saved []string
+	sentShown := r.PostFormValue("shown")
 	if len(errs) == 0 {
 		var err error
 		before, after, saved, err = s.svc.Store.UpdateUserForm(ctx, u.ID, shown, want)
+		var ce *store.ChangedError
 		switch {
+		case errors.As(err, &ce):
+			// Named, and shown again as they are now (as shown, too), so
+			// that saving again writes the administrator's other changes.
+			errs = append(errs, s.changedFields(r, "user.err_changed_fields", userFieldLabels, ce.Fields))
+			if cur, err := s.svc.Store.GetUser(ctx, u.ID); err == nil {
+				now := store.FormFields(cur, nil)
+				shown.Refresh(now, ce.Fields)
+				want.Refresh(now, ce.Fields)
+				setUserFields(&updated, want)
+				sentShown = encodeShown(shown)
+			}
 		case errors.Is(err, store.ErrUserChanged):
 			errs = append(errs, "user.err_changed")
 		case errors.Is(err, store.ErrLastAdmin):
@@ -380,10 +425,9 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(errs) > 0 {
-		// As sent, with the fields as shown that it was sent with: a field
-		// refused as changed meanwhile stays refused until the form is
-		// reloaded.
-		s.userFormPage(w, r, http.StatusUnprocessableEntity, &userForm{U: &updated, GroupIDs: groups, Shown: r.PostFormValue("shown")}, errs, "")
+		// As sent, with the fields as shown that it was sent with, except
+		// those refused as changed meanwhile.
+		s.userFormPage(w, r, http.StatusUnprocessableEntity, &userForm{U: &updated, GroupIDs: groups, Shown: sentShown}, errs, "")
 		return
 	}
 	// Privilege changes and disabling end existing sessions.
@@ -467,7 +511,13 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 			redirect(w, r, "/users/"+u.ID+"?flash=flash.err_rate_limited")
 			return
 		}
+		// Sent only if the account is still as read: the same address and
+		// password state, and enabled (store.CreateAccountToken).
 		exp, err := s.svc.SendAccountLink(ctx, u, rc.user, s.i18n.Resolve(rc.user.Language, r))
+		if errors.Is(err, store.ErrUserChanged) || errors.Is(err, store.ErrNotFound) {
+			redirect(w, r, "/users/"+u.ID+"?flash=flash.err_link_changed")
+			return
+		}
 		if err != nil {
 			s.log.Warn("account link not sent", "user", u.Username, "err", err)
 			redirect(w, r, "/users/"+u.ID+"?flash=flash.err_invite_not_sent")
@@ -578,8 +628,12 @@ func (s *Server) parseGroupForm(r *http.Request, g *store.Group) (members []stri
 		g.ClientQuota = n
 	}
 	users, _ := s.svc.Store.ListUsers(r.Context())
+	known := make(map[string]bool, len(users))
+	for _, u := range users {
+		known[u.ID] = true
+	}
 	for _, id := range r.PostForm["members"] {
-		if slices.ContainsFunc(users, func(u *store.User) bool { return u.ID == id }) {
+		if known[id] {
 			members = append(members, id)
 		}
 	}
@@ -630,9 +684,22 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 	if !decodeShown(r.PostFormValue("shown"), &shown) {
 		errs = append(errs, "group.err_changed")
 	}
+	sentShown := r.PostFormValue("shown")
 	if len(errs) == 0 {
-		after, saved, err := s.svc.Store.UpdateGroupForm(r.Context(), g.ID, shown, store.GroupFormFields(g, members))
+		want := store.GroupFormFields(g, members)
+		after, saved, err := s.svc.Store.UpdateGroupForm(r.Context(), g.ID, shown, want)
+		var ce *store.ChangedError
 		switch {
+		case errors.As(err, &ce):
+			// As on the user form.
+			errs = append(errs, s.changedFields(r, "group.err_changed_fields", groupFieldLabels, ce.Fields))
+			if cur, err := s.svc.Store.GetGroup(r.Context(), g.ID); err == nil {
+				now := store.GroupFormFields(cur, nil)
+				shown.Refresh(now, ce.Fields)
+				want.Refresh(now, ce.Fields)
+				g.Name, g.Description, g.ClientQuota = want.Name, want.Description, want.ClientQuota
+				sentShown = encodeShown(shown)
+			}
 		case errors.Is(err, store.ErrGroupChanged):
 			errs = append(errs, "group.err_changed")
 		case errors.Is(err, store.ErrNotFound):
@@ -648,7 +715,7 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(errs) > 0 {
-		s.groupFormPage(w, r, http.StatusUnprocessableEntity, &groupForm{G: g, Members: members, Shown: r.PostFormValue("shown")}, errs)
+		s.groupFormPage(w, r, http.StatusUnprocessableEntity, &groupForm{G: g, Members: members, Shown: sentShown}, errs)
 		return
 	}
 	s.audit(r, "group.updated", g.Name, fmt.Sprintf("members=%d quota=%d", len(members), g.ClientQuota))

@@ -97,7 +97,7 @@ func seedBackup(t *testing.T, s *Store, tag string) {
 	must(s.CreateGroup(ctx, g))
 	must(s.SetUserGroups(ctx, u.ID, []string{g.ID}))
 	must(s.LinkSSOIdentity(ctx, &SSOIdentity{Provider: "oidc", Subject: "sub-" + tag, UserID: u.ID, Email: u.Email, CreatedAt: 1}))
-	must(s.ReplaceRecoveryCodes(ctx, u.ID, []string{"hash-a" + tag, "hash-b" + tag}))
+	must(s.ReplaceRecoveryCodes(ctx, u.ID, u.TOTPSecret, []string{"hash-a" + tag, "hash-b" + tag}))
 	c := &Client{
 		Name: "laptop" + tag, Enabled: true, PublicKey: "pub" + tag, PrivateKey: "sealed-private", PresharedKey: "sealed-psk",
 		Addresses: []string{"10.8.0.2/32", "fd00::2/128"}, AllowedIPs: []string{"0.0.0.0/0"}, DNS: []string{"1.1.1.1"},
@@ -116,9 +116,9 @@ func seedBackup(t *testing.T, s *Store, tag string) {
 	must(s.AddAudit(ctx, &AuditEntry{ActorID: u.ID, Actor: u.Username, Action: "client.create", Target: c.Name, Details: "x", IP: "192.0.2.1"}))
 	must(s.SetSetting(ctx, "server"+tag, `{"endpoint":"vpn.example.com"}`))
 	now := time.Now().Unix()
-	must(s.CreateSession(ctx, &Session{IDHash: "session" + tag, UserID: u.ID, CreatedAt: now, LastSeen: now, ExpiresAt: now + 3600}))
+	must(s.CreateSession(ctx, &Session{IDHash: "session" + tag, UserID: u.ID, CreatedAt: now, LastSeen: now, ExpiresAt: now + 3600}, SessionFor{}))
 	must(s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: "otl" + tag, CreatedBy: u.ID, CreatedAt: now, ExpiresAt: now + 3600}, c, nil))
-	must(s.CreateAccountToken(ctx, &AccountToken{TokenHash: "tok" + tag, UserID: u.ID, Purpose: TokenInvite, CreatedAt: now, ExpiresAt: now + 3600}))
+	must(s.CreateAccountToken(ctx, &AccountToken{TokenHash: "tok" + tag, UserID: u.ID, Purpose: TokenReset, CreatedAt: now, ExpiresAt: now + 3600}, LinkFor{Email: u.Email}))
 }
 
 // canonical renders a dump with rows in a fixed order, so two dumps of the

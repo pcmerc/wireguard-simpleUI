@@ -30,6 +30,9 @@ private keys, so the web UI is treated as a high-value target.
   the settings cannot be read, 2FA is mandatory for every role, and it
   cannot be turned off.
 - Disabling 2FA or regenerating recovery codes requires re-authentication.
+  New recovery codes are saved only while 2FA is on with the secret the
+  request was checked against, so they never undo a disable, an
+  administrator's 2FA reset or a new enrolment made meanwhile.
   An enrolment is enabled only with the secret it started with, together
   with its recovery codes: an administrator's 2FA reset, or another
   enrolment, made while the code was checked is not undone, and opening the
@@ -48,7 +51,9 @@ private keys, so the web UI is treated as a high-value target.
   address while the sign-in runs: the link by email address and the role
   and group sync check the account again when they write, and change
   nothing then. The account is read again before the session starts, and
-  an identity cannot be linked to an account that is being deleted.
+  the session is created only if it is still enabled then, the check and
+  the write in one step; an identity cannot be linked to an account that
+  is being deleted.
 - An SSO identity is linked to an existing local account only if an
   administrator confirmed that account's email address; addresses users enter
   themselves never link. An account has at most one identity per provider:
@@ -79,7 +84,11 @@ private keys, so the web UI is treated as a high-value target.
   else made since the form was opened (another administrator, the
   account's own user, a sign-in's role or group sync) is kept, and nobody
   can hold off an administrator's change by changing another field. A field
-  both changed, to different values, refuses the save.
+  both changed, to different values, refuses the save: the page names those
+  fields and shows their current values, with the administrator's other
+  changes kept, to check and save again. Groups and members that are not
+  there, or not in the form, change nothing, and they are checked against
+  one reading each, so a long list of them costs no more than the form.
 
 ### Sessions
 - 256-bit random session tokens. Only their SHA-256 hash is stored, so a
@@ -89,6 +98,13 @@ private keys, so the web UI is treated as a high-value target.
 - Idle (30 min) and absolute (12 h) timeouts. The session ID is rotated at
   login and after 2FA. Password changes, role changes and account disabling
   end the user's other sessions.
+- A session is created only for an account that is enabled and, after a
+  password, still has the password that was checked; the check and the
+  write are one step, so a sign-in that runs while the account is disabled
+  or its password reset starts no session. After 2FA the pending session
+  is replaced in the same step, and only if it still exists, so one ended
+  meanwhile (by a password reset, for example) does not become a full
+  session.
 - **Step-up authentication**: creating users, changes to administrator
   accounts, changing or confirming another user's email address, password
   and 2FA resets, account links, SSO unlinking, user deletion and settings
@@ -310,7 +326,9 @@ private keys, so the web UI is treated as a high-value target.
   boot clock, which runs on while the host is suspended. An answer of the
   main server counts from when the worker sent its request, so one delayed
   on the way, also while the host is suspended, does not count as newer,
-  and the answer to a request sent before a refusal does not undo it. A
+  and the answer to a request sent before a refusal does not undo it. Nor
+  does such an answer clear the time without contact saved for a suspend:
+  that is saved again with the answer's contact. A
   new configuration is saved together with its contact. A boot clock
   behind the last save counts as past the limit until the configuration
   arrives. For a start after a
@@ -361,12 +379,19 @@ private keys, so the web UI is treated as a high-value target.
 - Invitation and reset links carry 256-bit random tokens stored as SHA-256
   hashes. They are single-use, expire (invitations after 72 hours by default,
   resets after 30 minutes), and issuing a new link invalidates the user's
-  older ones. Viewing a link does not consume it; setting the password does,
-  in the same transaction as the new password, and only while the link is
-  still unused and unrevoked. Every new password (an administrator's reset,
-  a password change) and every new address revokes the account's pending
-  links in the same transaction, so a link in use cannot set its password
-  over a reset made at the same moment. Setting a password through a link
+  older ones. A link is issued only for the account as it was chosen: still
+  enabled, with the address it is sent to, and, for an invitation, without
+  a password, for a reset, with one. The check, the limit on reset links
+  and the write are one step, so a link is never sent to an address
+  replaced, or for an account disabled, meanwhile. Viewing a link does not
+  consume it; setting the password does, in the same transaction as the
+  new password, and only while the link is still unused and unrevoked and
+  the account is enabled. Every new password (an administrator's reset, a
+  password change), every new address, and disabling or enabling the
+  account revokes its pending links in the same transaction, so a link in
+  use cannot set its password over a reset made at the same moment, and a
+  link sent before an account was disabled does not work once it is
+  enabled again. Setting a password through a link
   signs out all of the user's sessions, and 2FA is still required at the
   next sign-in.
 - The *Forgot password?* form gives the same response, with the same timing,

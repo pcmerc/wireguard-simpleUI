@@ -6,13 +6,56 @@ import (
 	"errors"
 )
 
+// ErrCooldown is returned by CreateAccountToken when the account's newest
+// link is younger than the cooldown asked for.
+var ErrCooldown = errors.New("store: a link was created for the account a moment ago")
+
+// LinkFor is what CreateAccountToken requires of the account, checked in
+// the transaction that stores the link: a link must reach only the mailbox
+// it was meant for, of an enabled account in the state it was read in.
+type LinkFor struct {
+	// Email is the address the link is mailed to: still the account's.
+	Email string
+	// Cooldown, in seconds, refuses the link (ErrCooldown) when the
+	// account's newest link is younger: self-service resets.
+	Cooldown int64
+}
+
 // CreateAccountToken stores a token and invalidates every other unused token
 // of the same user, so only the most recent link works.
-func (s *Store) CreateAccountToken(ctx context.Context, t *AccountToken) error {
+//
+// It runs in a lockedTx, with the account's address and password changes,
+// and stores the token only for an enabled account whose address is still
+// want.Email and whose password state still fits the purpose (a reset needs
+// a password, an invitation an account without one); otherwise it returns
+// ErrUserChanged, or ErrNotFound for a deleted account. A token stored a
+// moment before such a change is deleted by it, and one that would be
+// stored a moment after is refused, so a link never outlives the address,
+// the password or the enabled account it was sent for.
+func (s *Store) CreateAccountToken(ctx context.Context, t *AccountToken, want LinkFor) error {
 	if t.CreatedAt == 0 {
 		t.CreatedAt = now()
 	}
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		var email, hash string
+		var disabled bool
+		if err := s.queryRow(ctx, tx, `SELECT email, password_hash, disabled FROM app_users WHERE id = ?`+s.forUpdate(), t.UserID).
+			Scan(&email, &hash, &disabled); err != nil {
+			return wrapErr(err)
+		}
+		fits := (t.Purpose == TokenReset && hash != "") || (t.Purpose == TokenInvite && hash == "")
+		if disabled || email != want.Email || !fits {
+			return ErrUserChanged
+		}
+		if want.Cooldown > 0 {
+			var last int64
+			if err := s.queryRow(ctx, tx, `SELECT COALESCE(MAX(created_at), 0) FROM account_tokens WHERE user_id = ?`, t.UserID).Scan(&last); err != nil {
+				return err
+			}
+			if t.CreatedAt-last < want.Cooldown {
+				return ErrCooldown
+			}
+		}
 		if _, err := s.exec(ctx, tx, `DELETE FROM account_tokens WHERE user_id = ? AND used_at = 0`, t.UserID); err != nil {
 			return err
 		}

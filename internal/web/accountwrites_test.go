@@ -216,8 +216,9 @@ func TestStaleUserFormKeepsOtherChanges(t *testing.T) {
 	}
 
 	// A field both changed, to different values, is refused and writes
-	// nothing; the refused form keeps the fields it was sent with, so
-	// sending it again is refused again.
+	// nothing. The refused form names the field and shows it as it is now
+	// (as shown, too), keeping the other changes, so sending it again
+	// saves those.
 	shown = admin.shown("/users/" + bob.ID)
 	cur, _ := e.svc.Store.GetUser(ctx, bob.ID)
 	cur.Role = rbac.RoleUser
@@ -226,11 +227,15 @@ func TestStaleUserFormKeepsOtherChanges(t *testing.T) {
 	}
 	form = url.Values{"username": {"bob"}, "email": {""}, "role": {rbac.RoleOperator}, "display_name": {"Robert"}, "disabled": {"on"}, "shown": {shown}}
 	r := admin.post("/users/"+bob.ID, form)
-	if r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "changed while you were editing") {
+	if r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "changed these fields while you were editing: Role.") {
 		t.Fatalf("both changed: %d", r.StatusCode)
 	}
-	if m := shownRe.FindStringSubmatch(r.Body); m == nil || m[1] != shown {
-		t.Fatalf("refused form shows other fields: %v", m)
+	again := shownRe.FindStringSubmatch(r.Body)
+	if again == nil || again[1] == shown {
+		t.Fatalf("refused form shows the fields it was sent with: %v", again)
+	}
+	if !strings.Contains(r.Body, `<option value="user" selected>`) || !strings.Contains(r.Body, `value="Robert"`) {
+		t.Fatal("refused form does not show the role as it is now, or lost the other changes")
 	}
 	if got, _ := e.svc.Store.GetUser(ctx, bob.ID); got.Role != rbac.RoleUser || got.DisplayName != "Bob" {
 		t.Fatalf("refused form wrote: %+v", got)
@@ -249,6 +254,21 @@ func TestStaleUserFormKeepsOtherChanges(t *testing.T) {
 		if got, _ := e.svc.Store.GetUser(ctx, bob.ID); got.DisplayName != "Bob" || got.Role != rbac.RoleUser {
 			t.Fatalf("form with shown %q wrote: %+v", v, got)
 		}
+	}
+
+	// The refused form, sent again as it shows the fields now, saves the
+	// other changes, also while the role keeps changing.
+	cur, _ = e.svc.Store.GetUser(ctx, bob.ID)
+	cur.Role = rbac.RoleViewer
+	if err := e.svc.Store.UpdateUser(ctx, cur); err != nil {
+		t.Fatal(err)
+	}
+	form = url.Values{"username": {"bob"}, "email": {""}, "role": {rbac.RoleUser}, "display_name": {"Robert"}, "disabled": {"on"}, "shown": {again[1]}}
+	if r := admin.post("/users/"+bob.ID, form); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("refused form sent again: %d", r.StatusCode)
+	}
+	if got, _ := e.svc.Store.GetUser(ctx, bob.ID); !got.Disabled || got.Role != rbac.RoleViewer || got.DisplayName != "Robert" {
+		t.Fatalf("after the second save: %+v", got)
 	}
 
 	// Reloaded, it saves.
@@ -293,7 +313,7 @@ func TestAccountLinkKeepsAdministratorChange(t *testing.T) {
 	e.enableMail()
 	bob := e.user("bob", rbac.RoleOperator)
 	e.confirmEmail(bob, "bob@example.test")
-	tok, _, err := e.svc.IssueAccountToken(context.Background(), bob, store.TokenReset, "", time.Hour)
+	tok, _, err := e.svc.IssueAccountToken(context.Background(), bob, store.TokenReset, "", time.Hour, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +391,7 @@ func TestAccountLinkAfterAdministratorReset(t *testing.T) {
 	e.enableMail()
 	bob := e.user("bob", rbac.RoleOperator)
 	e.confirmEmail(bob, "bob@example.test")
-	tok, _, err := e.svc.IssueAccountToken(ctx, bob, store.TokenReset, "", time.Hour)
+	tok, _, err := e.svc.IssueAccountToken(ctx, bob, store.TokenReset, "", time.Hour, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -505,23 +525,31 @@ func TestStaleGroupFormKeepsOtherChanges(t *testing.T) {
 		t.Fatalf("ben's groups: %v", ids)
 	}
 
-	// A field both changed is refused, and keeps the fields it was sent with.
+	// A field both changed is refused and named, and shown as it is now.
 	shown = admin.shown("/groups/" + staff.ID)
 	cur, _ := e.svc.Store.GetGroup(ctx, staff.ID)
 	cur.Description = "theirs"
 	if err := e.svc.Store.UpdateGroup(ctx, cur); err != nil {
 		t.Fatal(err)
 	}
-	form = url.Values{"name": {"staff"}, "description": {"mine"}, "shown": {shown}}
+	form = url.Values{"name": {"staff"}, "description": {"mine"}, "members": {ann.ID, cat.ID, ben.ID}, "shown": {shown}}
 	r := admin.post("/groups/"+staff.ID, form)
-	if r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "group was changed") {
+	if r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "changed these fields while you were editing: Description.") {
 		t.Fatalf("both changed: %d", r.StatusCode)
 	}
-	if m := shownRe.FindStringSubmatch(r.Body); m == nil || m[1] != shown {
-		t.Fatalf("refused form shows other fields: %v", m)
+	again := shownRe.FindStringSubmatch(r.Body)
+	if again == nil || again[1] == shown || !strings.Contains(r.Body, `value="theirs"`) {
+		t.Fatalf("refused form does not show the description as it is now: %v", again)
 	}
 	if members, _ := e.svc.Store.GroupMemberIDs(ctx, staff.ID); len(members) != 2 {
 		t.Fatalf("refused form wrote members: %v", members)
+	}
+	// Sent again as it shows the fields now, it saves the other changes.
+	if r := admin.post("/groups/"+staff.ID, url.Values{"name": {"staff"}, "description": {"theirs"}, "members": {ann.ID, cat.ID, ben.ID}, "shown": {again[1]}}); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("refused form sent again: %d", r.StatusCode)
+	}
+	if members, _ := e.svc.Store.GroupMemberIDs(ctx, staff.ID); !sameSet(members, []string{ann.ID, ben.ID, cat.ID}) {
+		t.Fatalf("members after the second save: %v", members)
 	}
 	// Without the shown fields it is refused like a stale one.
 	form.Del("shown")

@@ -43,6 +43,21 @@ type fakeMain struct {
 	peer  string
 	addr  string
 	id    *Identity
+	// hold, when set, holds the next configuration request until release
+	// is closed, then answers it as the phase was when it came; configs
+	// counts the configuration requests.
+	hold    atomic.Pointer[heldConfig]
+	configs atomic.Int32
+}
+
+// heldConfig is a configuration request held on the way: taken is closed
+// when it arrives.
+type heldConfig struct {
+	taken, release chan struct{}
+}
+
+func newHeldConfig() *heldConfig {
+	return &heldConfig{taken: make(chan struct{}), release: make(chan struct{})}
 }
 
 func (f *fakeMain) snapshot(valid bool) *core.Snapshot {
@@ -68,7 +83,13 @@ func newFakeMain(t *testing.T) *fakeMain {
 		writeJSON(w, http.StatusOK, joinResponse{Location: "loc", Name: "loc"})
 	})
 	mux.HandleFunc("GET /v1/config", func(w http.ResponseWriter, r *http.Request) {
-		switch p := f.phase.Load(); p {
+		f.configs.Add(1)
+		p := f.phase.Load()
+		if h := f.hold.Swap(nil); h != nil {
+			close(h.taken)
+			<-h.release
+		}
+		switch p {
 		case phaseValid, phaseInvalid:
 			s := f.snapshot(p == phaseValid)
 			if r.URL.Query().Get("have") == s.Hash() {

@@ -29,7 +29,7 @@ func (e *env) sessionWithoutProof(username string) *browser {
 	if err := e.svc.Store.CreateSession(context.Background(), &store.Session{
 		IDHash: secure.HashToken(token), UserID: u.ID, CreatedAt: now.Unix(), LastSeen: now.Unix(),
 		ExpiresAt: now.Add(time.Hour).Unix(),
-	}); err != nil {
+	}, store.SessionFor{}); err != nil {
 		e.t.Fatal(err)
 	}
 	ts, _ := url.Parse(e.ts.URL)

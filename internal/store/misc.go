@@ -13,12 +13,53 @@ import (
 
 // ---- sessions ----
 
-// CreateSession inserts a session.
-func (s *Store) CreateSession(ctx context.Context, ss *Session) error {
-	_, err := s.exec(ctx, s.db, `INSERT INTO sessions (id_hash, user_id, mfa_pending, created_at, last_seen, expires_at, ip, user_agent)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		ss.IDHash, ss.UserID, ss.MFAPending, ss.CreatedAt, ss.LastSeen, ss.ExpiresAt, clean(ss.IP, 64), clean(ss.UserAgent, 500))
-	return wrapErr(err)
+// SessionFor is what CreateSession requires of the account, checked in the
+// transaction that stores the session.
+type SessionFor struct {
+	// PasswordHash, when set, must still be the account's password hash:
+	// the one the sign-in checked the password against.
+	PasswordHash string
+	// Replaces, when set, is the token hash of the session the new one
+	// replaces (the second sign-in step): it must still exist, and is
+	// deleted in the same transaction.
+	Replaces string
+}
+
+// CreateSession inserts a session for the enabled account ss.UserID, if
+// what want requires still holds; otherwise it returns ErrUserChanged, or
+// ErrNotFound for a deleted account. It runs in a lockedTx, with the
+// password, disable and 2FA writes, which end the account's sessions after
+// they commit: a sign-in checked against the password an administrator
+// just reset, or for an account just disabled, gets no session, and a
+// session created a moment before such a change is ended by it.
+func (s *Store) CreateSession(ctx context.Context, ss *Session, want SessionFor) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		var hash string
+		var disabled bool
+		if err := s.queryRow(ctx, tx, `SELECT password_hash, disabled FROM app_users WHERE id = ?`+s.forUpdate(), ss.UserID).
+			Scan(&hash, &disabled); err != nil {
+			return wrapErr(err)
+		}
+		if disabled || (want.PasswordHash != "" && hash != want.PasswordHash) {
+			return ErrUserChanged
+		}
+		if want.Replaces != "" {
+			res, err := s.exec(ctx, tx, `DELETE FROM sessions WHERE id_hash = ? AND user_id = ?`, want.Replaces, ss.UserID)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil || n != 1 {
+				if err == nil {
+					err = ErrUserChanged
+				}
+				return err
+			}
+		}
+		_, err := s.exec(ctx, tx, `INSERT INTO sessions (id_hash, user_id, mfa_pending, created_at, last_seen, expires_at, ip, user_agent)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			ss.IDHash, ss.UserID, ss.MFAPending, ss.CreatedAt, ss.LastSeen, ss.ExpiresAt, clean(ss.IP, 64), clean(ss.UserAgent, 500))
+		return wrapErr(err)
+	})
 }
 
 // GetSession returns a session by its token hash.

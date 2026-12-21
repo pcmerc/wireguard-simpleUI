@@ -108,11 +108,19 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.loginPage(w, r, http.StatusUnauthorized, username, "login.err_invalid")
 		return
 	}
-	_ = s.svc.Store.RecordLoginSuccess(ctx, u.ID)
-	if err := s.startSession(w, r, u, u.TOTPEnabled); err != nil {
+	// Only if the password is still the one checked, and the account
+	// still enabled: a sign-in that checked the password an administrator
+	// reset meanwhile, or that ran into a disable, gets no session.
+	switch err := s.startSession(w, r, u, u.TOTPEnabled, store.SessionFor{PasswordHash: u.PasswordHash}); {
+	case errors.Is(err, store.ErrUserChanged), errors.Is(err, store.ErrNotFound):
+		s.auditAccountFailure(r, u, "login.failed", "account changed during sign-in")
+		s.loginPage(w, r, http.StatusUnauthorized, username, "login.err_invalid")
+		return
+	case err != nil:
 		s.serverError(w, r, err)
 		return
 	}
+	_ = s.svc.Store.RecordLoginSuccess(ctx, u.ID)
 	next := safeNext(r.PostFormValue("next"))
 	if u.TOTPEnabled {
 		s.audit(r, "login.password_ok", username, "awaiting second factor")
@@ -175,7 +183,17 @@ func (s *Server) handleMFA(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusUnauthorized, "mfa.err_invalid")
 		return
 	}
-	if err := s.startSession(w, r, u, false); err != nil { // rotate session id
+	// Rotate the session id, replacing the half-authenticated session: only
+	// if it still exists (a password reset, a 2FA reset or a disable ends
+	// it) and the password is still the one it was created for.
+	switch err := s.startSession(w, r, u, false, store.SessionFor{PasswordHash: u.PasswordHash, Replaces: rc.session.IDHash}); {
+	case errors.Is(err, store.ErrUserChanged), errors.Is(err, store.ErrNotFound):
+		_ = s.svc.Store.DeleteSession(ctx, rc.session.IDHash)
+		s.clearSessionCookie(w)
+		s.audit(r, "login.mfa_failed", u.Username, "account changed during sign-in")
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	case err != nil:
 		s.serverError(w, r, err)
 		return
 	}
@@ -317,11 +335,16 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		failFor(u, "account disabled: "+u.Username, nil)
 		return
 	}
-	_ = s.svc.Store.RecordLoginSuccess(ctx, u.ID)
-	if err := s.startSession(w, r, u, u.TOTPEnabled); err != nil {
+	// And once more with the session: only for an enabled account.
+	switch err := s.startSession(w, r, u, u.TOTPEnabled, store.SessionFor{}); {
+	case errors.Is(err, store.ErrUserChanged), errors.Is(err, store.ErrNotFound):
+		failFor(u, "account changed during sign-in: "+u.Username, nil)
+		return
+	case err != nil:
 		s.serverError(w, r, err)
 		return
 	}
+	_ = s.svc.Store.RecordLoginSuccess(ctx, u.ID)
 	if u.TOTPEnabled {
 		http.Redirect(w, r, "/login/2fa?next="+urlQueryEscape(st.Next), http.StatusSeeOther)
 		return

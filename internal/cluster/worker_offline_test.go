@@ -571,3 +571,56 @@ func TestHeldAnswerKeepsResumeSave(t *testing.T) {
 		t.Fatal("the held answer brought the clients back")
 	}
 }
+
+// A resume that comes while the state is unsaved, after a failed write,
+// saves the time suspended with the state, not the state as it was: an
+// unclean reboot right after the resume still counts the suspend.
+func TestResumeSavedAfterFailedSave(t *testing.T) {
+	f := newFakeMain(t)
+	dir, box := t.TempDir(), newBox(t)
+	dev := mockDevice(t, "wgu")
+	w := sharedDev(t, dir, box, dev)(f.token(t))
+	clock, mono, boot := &testClock{now: time.Now()}, &monoClock{}, &fakeBoot{id: "boot-1"}
+	boot.Add(time.Hour)
+	w.now, w.mono, w.boot = clock.Now, mono.Now, boot.read
+	// No regular save comes in time to hide a lost one.
+	w.tick, w.resumeCheck = time.Hour, 20*time.Millisecond
+	start(t, w)
+	eventually(t, "serves", func() bool { return slices.Equal(peersOf(t, dev), []string{f.peer}) })
+	f.phase.Store(phaseDown)
+	time.Sleep(500 * time.Millisecond) // in-flight long polls end
+
+	// Writing the state fails (a directory where its temporary file goes)
+	// when a first suspend of ten minutes is saved.
+	tmp := filepath.Join(dir, StateFile+".tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	boot.Add(10 * time.Minute)
+	eventually(t, "the save fails", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.unsaved
+	})
+
+	// Writing works again, and the host is suspended 10 hours (all at
+	// once, under the lock, so that no check comes between).
+	w.mu.Lock()
+	err := os.Remove(tmp)
+	boot.Add(10 * time.Hour)
+	clock.Add(10 * time.Hour)
+	w.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	suspended := int64(10 * time.Hour / time.Second)
+	eventually(t, "the state is saved", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return !w.unsaved
+	})
+	if off := savedState(t, w).OfflineFor; off < suspended {
+		t.Fatalf("after the resume %d s are saved, not the %d s suspended", off, suspended)
+	}
+	eventually(t, "the clients are dropped", func() bool { return len(peersOf(t, dev)) == 0 })
+}

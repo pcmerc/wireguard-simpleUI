@@ -350,7 +350,8 @@ private keys, so the web UI is treated as a high-value target.
   loses at most about 4 minutes at the start of an offline period, as an
   answer held on the way cannot be told from a slow one until the request
   times out after 90 seconds. The time a host was suspended is saved, and
-  the limit applied, within about a second of the resume: the worker
+  the limit applied, within about a second of the resume, also while an
+  earlier save of the state that failed is still to be made: the worker
   compares the boot clock with the monotonic clock every second, as its
   timers stand while the host sleeps. As the time is saved ahead, a
   clock set back before a restart does not extend the limit either,

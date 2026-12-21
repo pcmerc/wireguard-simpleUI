@@ -58,6 +58,7 @@ may still change.
 - CSV import of users, with email invitations or single sign-on, and an optional first client per user.
 - CSV import of clients, with or without an owner, and optional emailed one-time links.
 - Local accounts (Argon2id), TOTP two-factor authentication with recovery codes, mandatory 2FA per role.
+- Password and 2FA changes, and an administrator's role change or disable, sign the account out of its other sessions.
 - Sign-in with Google, GitHub or any OpenID Connect provider (Authelia, Authentik, Keycloak, …), with allowlists and claim-to-role/group mapping.
 - Audit log of every change, failed sign-in and password reset request; those
   from the public pages are recorded within limits, so nobody can fill the
@@ -475,11 +476,16 @@ build, test, lint and the dev server.
   that runs while an administrator disables the account, resets its
   password or resets its 2FA gets no session.
 - **Sessions end with account changes**: a password change or reset, a 2FA
-  enrolment, reset or removal, a new role and a disable end the account's
-  sessions in the same transaction as the change, except the session that
-  made it. A request is checked against its sender's session and account
-  once its whole body has arrived, so a request held back while its sender
-  was disabled, demoted or signed out is refused.
+  enrolment, reset or removal, and a new role or a disable set on the Users
+  page end the account's sessions in the same transaction as the change,
+  except the session that made it. That includes a sign-in still waiting
+  for its 2FA code, and an administrator who resets their own password or
+  2FA is signed out everywhere else too. A sign-in without the 2FA code
+  that read the account just before its 2FA was enabled gets no session:
+  sign in again. A request is checked against its sender's session and
+  account once its whole body has arrived, so a request held back while its
+  sender was disabled, demoted or signed out is refused. A request body over
+  1 MiB is refused with status 413.
 - **Self-service users** see only clients they own. Their limit comes from the
   user, else the highest group limit, else the default (Settings, default 3).
 - Out-of-scope objects return *404 Not Found*, so existence is not revealed.
@@ -766,7 +772,8 @@ connected to each other.
   stopped and, once the main server has not answered for two minutes, every
   30 seconds, so an unclean reboot loses at most about 4 minutes; the time
   the host was suspended is saved, and the limit applied, within about a
-  second of the resume. Where the host's boot clock cannot be read, the
+  second of the resume, also when the previous save of the worker's state
+  failed. Where the host's boot clock cannot be read, the
   worker says so in a warning at start, and every start counts as one after
   a reboot. A worker that stops disconnects its
   clients and leaves its interface and firewall rules in place; it serves

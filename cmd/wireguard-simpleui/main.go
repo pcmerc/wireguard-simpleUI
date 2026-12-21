@@ -487,7 +487,8 @@ func restrictDataPermissions(log *slog.Logger, dataDir, keyFile string) {
 	}
 	if keyFile != "" {
 		if loose, _ := secure.RestrictPermissions(keyFile, false); loose {
-			log.Warn("the secret key file is readable by group or others", "path", keyFile)
+			// The setting names the file; its path is left out of the log.
+			log.Warn("the secret key file is readable by group or others; make the file named by secret_key_file readable by the service's user only")
 		}
 	}
 }

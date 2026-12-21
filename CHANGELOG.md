@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.15] - 2026-12-21
+
+Security and reliability fixes for sessions, requests and distributed mode. No configuration or database schema changes. Enabling or turning off 2FA now signs the account out of its other sessions (see the upgrade notes in the README).
+
 ### Changed
 - **Sessions**: enabling or turning off 2FA ends the account's other sessions, as a password change does, and keeps the one used.
 

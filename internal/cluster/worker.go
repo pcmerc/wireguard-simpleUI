@@ -706,13 +706,23 @@ func (w *Worker) contact(ctx context.Context, config bool, at stamp) {
 // noteContact records an exchange of the configuration whose request was
 // sent at (mu held): a refusal this run took after it was sent stands. It
 // reports whether the state changed beyond the contact time.
+//
+// The time without configuration then counts from at. Where that is
+// already offlineSaveAfter plus clientTimeout, which no answer to a request
+// that was not held across a suspend reaches, it stays saved, ahead as
+// saveOffline saves it: an answer held across a suspend and delivered
+// after the watchdog saved the time suspended does not undo that save.
 func (w *Worker) noteContact(at stamp) bool {
 	w.st.LastContact = at.wall.Unix()
 	w.markContactAt(at)
 	w.answer = w.stampNow()
 	revoked := w.st.Revoked && w.haveRevoked && at.mono <= w.revokedMono
-	if w.st.Revoked != revoked || w.st.OfflineFor != 0 {
-		w.st.Revoked, w.st.OfflineFor = revoked, 0
+	var offlineFor int64
+	if off := w.offline(); off >= offlineSaveAfter+int64(clientTimeout/time.Second) {
+		offlineFor = off + offlineSaveEvery
+	}
+	if w.st.Revoked != revoked || w.st.OfflineFor != offlineFor {
+		w.st.Revoked, w.st.OfflineFor = revoked, offlineFor
 		return true
 	}
 	return false
@@ -749,7 +759,8 @@ func (w *Worker) revoke(ctx context.Context) {
 // when the last answered request was sent) passes offlineSaveAfter plus
 // clientTimeout: answered requests stay below that, however slow, and a
 // suspend ended by an answer held across it is saved when the watchdog
-// notices the resume, within about a second.
+// notices the resume, within about a second, or with the answer, which
+// keeps it saved (noteContact) if it comes after that.
 // Once saved, also by a start without contact, it is saved whenever the
 // time saved ahead is reached. It is also saved when the worker starts and
 // stops. Within a boot, a worker that is killed loses none of it: the boot

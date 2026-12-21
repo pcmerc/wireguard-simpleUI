@@ -46,3 +46,11 @@ func DumpUpgradeVersions() map[int64]bool {
 
 // RowSize is about the size of a row as JSON, as Export counts it.
 func RowSize(row map[string]any) int64 { return rowSize(row) }
+
+// ImportAccountToken stores a link without checking the account, as one
+// stored by an earlier version.
+func (s *Store) ImportAccountToken(ctx context.Context, t *AccountToken) error {
+	_, err := s.exec(ctx, s.db, `INSERT INTO account_tokens (token_hash, user_id, purpose, created_by, created_at, expires_at, used_at)
+		VALUES (?, ?, ?, ?, ?, ?, 0)`, t.TokenHash, t.UserID, t.Purpose, t.CreatedBy, t.CreatedAt, t.ExpiresAt)
+	return wrapErr(err)
+}

@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.14] - 2026-12-21
+
+Security and reliability fixes for accounts, sign-in and distributed mode. No configuration or database schema changes. Disabling or enabling an account now also revokes its pending invitation and password links (see the upgrade notes in the README).
+
+### Changed
+- **User and group forms**: a save refused because someone else changed one of the same fields names those fields, and the form then shows them as they are now and keeps the administrator's other changes, so saving it again writes those. Before, the form had to be reloaded and every change made again.
+- **Disabling or enabling an account** revokes its pending invitation and password links, and a link no longer sets the password of a disabled account. After enabling an account, send it a new link.
+
+### Security
+- **Password links**: a link is created only for an enabled account that still has the address it is mailed to and a password state that fits the link, in the same locked transaction as address, password and disable changes, so a link requested while the address changes can no longer reach the old address. The self-service reset cooldown is checked in that transaction too, so requests made at the same moment send one email.
+- **Sign-in**: a session is created only if the account is still enabled and its password is still the one that was checked, and the second sign-in step only replaces a half-authenticated session that still exists, so a sign-in running while an administrator resets the password, resets 2FA or disables the account gets no session.
+- **2FA recovery codes**: new codes are written only while 2FA is on with the secret that was checked, so an administrator's 2FA reset made at the same time is kept.
+- **User and group forms**: group and member IDs that a form sends but could not have shown are ignored, so a save no longer holds the database lock for long whatever the form sends.
+- **Workers**: an answer from the main server held up across a suspend of the worker's host, and delivered after the worker saved the time suspended, no longer undoes that save.
+
+### Fixed
+- The connection limit tests judge each of the worker's reports on its own, by the connections the server accepted until it closed the report's connection, so a limiter that keeps a worker out almost entirely fails them.
+
 ## [0.7.13] - 2026-12-21
 
 A license change. No changes to the program, its configuration or the database schema.

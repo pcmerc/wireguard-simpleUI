@@ -259,7 +259,8 @@ func TestAuditCleansText(t *testing.T) {
 	if err := s.AddAudit(ctx, e); err != nil {
 		t.Fatalf("entry refused: %v", err)
 	}
-	if err := s.CreateSession(ctx, &Session{IDHash: "h", UserID: "u", CreatedAt: 1, LastSeen: 1, ExpiresAt: 2, IP: "192.0.2.1", UserAgent: "agent\xc3"}); err != nil {
+	u := newUser(t, s, &User{Username: "u", Role: "user"})
+	if err := s.CreateSession(ctx, &Session{IDHash: "h", UserID: u.ID, CreatedAt: 1, LastSeen: 1, ExpiresAt: 2, IP: "192.0.2.1", UserAgent: "agent\xc3"}, SessionFor{}); err != nil {
 		t.Fatalf("session refused: %v", err)
 	}
 	all, _, err := s.ListAudit(ctx, "", 10, 0)

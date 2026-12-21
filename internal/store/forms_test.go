@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	. "github.com/pcmerc/wireguard-simpleui/internal/store"
 )
@@ -122,15 +123,16 @@ func TestUpdateUserFormRefusesBothChanged(t *testing.T) {
 	u := newUser(t, s, &User{Username: "bob", Email: "bob@example.test", Role: "operator"})
 	for _, c := range []struct {
 		field  string
+		named  string
 		mine   func(f *UserFields)
 		theirs func(u *User)
 	}{
-		{"username", func(f *UserFields) { f.Username = "rob" }, func(u *User) { u.Username = "robert" }},
-		{"email", func(f *UserFields) { f.Email = "rob@example.test" }, func(u *User) { u.Email = "robert@example.test" }},
-		{"confirmation", func(f *UserFields) { f.Email = "rob@example.test" }, func(u *User) { u.EmailVerified = true }},
-		{"name", func(f *UserFields) { f.DisplayName = "Rob" }, func(u *User) { u.DisplayName = "Robert" }},
-		{"role", func(f *UserFields) { f.Role = "viewer" }, func(u *User) { u.Role = "user" }},
-		{"quota", func(f *UserFields) { f.ClientQuota = 3 }, func(u *User) { u.ClientQuota = 5 }},
+		{"username", "username", func(f *UserFields) { f.Username = "rob" }, func(u *User) { u.Username = "robert" }},
+		{"email", "email", func(f *UserFields) { f.Email = "rob@example.test" }, func(u *User) { u.Email = "robert@example.test" }},
+		{"confirmation", "email", func(f *UserFields) { f.Email = "rob@example.test" }, func(u *User) { u.EmailVerified = true }},
+		{"name", "display_name", func(f *UserFields) { f.DisplayName = "Rob" }, func(u *User) { u.DisplayName = "Robert" }},
+		{"role", "role", func(f *UserFields) { f.Role = "viewer" }, func(u *User) { u.Role = "user" }},
+		{"quota", "client_quota", func(f *UserFields) { f.ClientQuota = 3 }, func(u *User) { u.ClientQuota = 5 }},
 	} {
 		base := reloadUser(t, s, u.ID)
 		shown := FormFields(base, nil)
@@ -143,7 +145,9 @@ func TestUpdateUserFormRefusesBothChanged(t *testing.T) {
 		want := shown
 		want.Groups = []string{g[0].ID}
 		c.mine(&want)
-		if _, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want); !errors.Is(err, ErrUserChanged) {
+		_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+		var ce *ChangedError
+		if !errors.Is(err, ErrUserChanged) || !errors.As(err, &ce) || !slices.Equal(ce.Fields, []string{c.named}) {
 			t.Fatalf("%s changed by both: %v", c.field, err)
 		}
 		if got := FormFields(reloadUser(t, s, u.ID), userGroups(t, s, u.ID)); !reflect.DeepEqual(got, stored) {
@@ -205,7 +209,25 @@ func TestUpdateUserFormErrors(t *testing.T) {
 
 func newToken(t *testing.T, s *Store, userID, hash string) {
 	t.Helper()
-	if err := s.CreateAccountToken(context.Background(), &AccountToken{TokenHash: hash, UserID: userID, Purpose: TokenReset, ExpiresAt: 1 << 40}); err != nil {
+	u, err := s.GetUser(context.Background(), userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	purpose := TokenReset
+	if u.PasswordHash == "" {
+		purpose = TokenInvite
+	}
+	if err := s.CreateAccountToken(context.Background(), &AccountToken{TokenHash: hash, UserID: userID, Purpose: purpose, ExpiresAt: 1 << 40},
+		LinkFor{Email: u.Email}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// newTokenUnchecked stores a link as one stored before CreateAccountToken
+// checked the account.
+func newTokenUnchecked(t *testing.T, s *Store, userID, hash string) {
+	t.Helper()
+	if err := s.ImportAccountToken(context.Background(), &AccountToken{TokenHash: hash, UserID: userID, Purpose: TokenReset, ExpiresAt: 1 << 40}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -251,8 +273,33 @@ func TestAddressAndPasswordChangesRevokeLinks(t *testing.T) {
 			return s.ChangePassword(ctx, u.ID, reloadUser(t, s, u.ID).PasswordHash, "changed")
 		}, true},
 		{"password reset", func() error { return s.SetPassword(ctx, u.ID, "reset", true) }, true},
+		{"enabled unchanged (form)", func() error {
+			shown := FormFields(reloadUser(t, s, u.ID), nil)
+			want := shown
+			want.Disabled = false
+			_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+			return err
+		}, false},
+		{"disable (form)", func() error {
+			shown := FormFields(reloadUser(t, s, u.ID), nil)
+			want := shown
+			want.Disabled = true
+			_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+			return err
+		}, true},
+		{"enable (form)", func() error {
+			// A link left from before an upgrade, of a disabled account.
+			newTokenUnchecked(t, s, u.ID, "h-enable (form)")
+			shown := FormFields(reloadUser(t, s, u.ID), nil)
+			want := shown
+			want.Disabled = false
+			_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+			return err
+		}, true},
 	} {
-		newToken(t, s, u.ID, "h-"+c.what)
+		if !reloadUser(t, s, u.ID).Disabled {
+			newToken(t, s, u.ID, "h-"+c.what)
+		}
 		if err := c.change(); err != nil {
 			t.Fatalf("%s: %v", c.what, err)
 		}
@@ -299,6 +346,28 @@ func TestSetPasswordWithToken(t *testing.T) {
 	}
 	if set, err := s.SetPasswordWithToken(ctx, "h2", u.ID, "again", 11); err != nil || set {
 		t.Fatalf("used link: %t %v", set, err)
+	}
+
+	// Not for a disabled account, even with a link left from before the
+	// disable (UpdateUserForm deletes them; UpdateUser does not).
+	newToken(t, s, u.ID, "h3")
+	dis := reloadUser(t, s, u.ID)
+	dis.Disabled = true
+	if err := s.UpdateUser(ctx, dis); err != nil {
+		t.Fatal(err)
+	}
+	if set, err := s.SetPasswordWithToken(ctx, "h3", u.ID, "disabled", 10); err != nil || set {
+		t.Fatalf("disabled account: %t %v", set, err)
+	}
+	if got := reloadUser(t, s, u.ID); got.PasswordHash != "from-link" {
+		t.Fatalf("disabled account written: %+v", got)
+	}
+	dis.Disabled = false
+	if err := s.UpdateUser(ctx, dis); err != nil {
+		t.Fatal(err)
+	}
+	if !tokenLeft(s, "h3") {
+		t.Fatal("a refused link was used up")
 	}
 
 	// At the same time as a reset: either the link is used before the reset
@@ -605,5 +674,112 @@ func TestUpdateGroupFormKeepsOtherChanges(t *testing.T) {
 	}
 	if err := s.CreateGroupWithMembers(ctx, &Group{Name: "new", ClientQuota: -1}, nil); !errors.Is(err, ErrConflict) {
 		t.Fatalf("name in use at create: %v", err)
+	}
+}
+
+// Every conflicting field is named, and a form refreshed with the named
+// fields as they are now saves the other changes, however often someone
+// else keeps changing the named fields.
+func TestFormConflictsNamedAndRefreshed(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	u := newUser(t, s, &User{Username: "bob", Email: "bob@example.test", Role: "operator"})
+	shown := FormFields(reloadUser(t, s, u.ID), nil)
+	other := reloadUser(t, s, u.ID)
+	other.DisplayName, other.ClientQuota = "Theirs", 5
+	if err := s.UpdateUser(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	want := shown
+	want.DisplayName, want.ClientQuota, want.Disabled = "Mine", 3, true
+	_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+	var ce *ChangedError
+	if !errors.As(err, &ce) || !slices.Equal(ce.Fields, []string{"display_name", "client_quota"}) || !errors.Is(err, ErrUserChanged) {
+		t.Fatalf("two conflicts: %v", err)
+	}
+	now := FormFields(reloadUser(t, s, u.ID), nil)
+	shown.Refresh(now, ce.Fields)
+	want.Refresh(now, ce.Fields)
+	// They keep changing the name.
+	other.DisplayName = "Theirs again"
+	if err := s.UpdateUser(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
+		t.Fatalf("refreshed form: %v", err)
+	}
+	if got := reloadUser(t, s, u.ID); !got.Disabled || got.DisplayName != "Theirs again" || got.ClientQuota != 5 {
+		t.Fatalf("after the refreshed save: %+v", got)
+	}
+
+	g := newGroups(t, s, "staff")[0]
+	gShown := GroupFormFields(g, nil)
+	cur, _ := s.GetGroup(ctx, g.ID)
+	cur.Name, cur.Description = "theirs", "theirs"
+	if err := s.UpdateGroup(ctx, cur); err != nil {
+		t.Fatal(err)
+	}
+	gWant := gShown
+	gWant.Name, gWant.Description, gWant.ClientQuota, gWant.Members = "mine", "mine", 4, []string{u.ID}
+	_, _, err = s.UpdateGroupForm(ctx, g.ID, gShown, gWant)
+	if !errors.As(err, &ce) || !slices.Equal(ce.Fields, []string{"name", "description"}) || !errors.Is(err, ErrGroupChanged) {
+		t.Fatalf("group conflicts: %v", err)
+	}
+	cur, _ = s.GetGroup(ctx, g.ID)
+	gNow := GroupFormFields(cur, nil)
+	gShown.Refresh(gNow, ce.Fields)
+	gWant.Refresh(gNow, ce.Fields)
+	if _, members, err := s.UpdateGroupForm(ctx, g.ID, gShown, gWant); err != nil || !slices.Equal(members, []string{u.ID}) {
+		t.Fatalf("refreshed group form: %v %v", members, err)
+	}
+	if got, _ := s.GetGroup(ctx, g.ID); got.Name != "theirs" || got.ClientQuota != 4 {
+		t.Fatalf("group after the refreshed save: %+v", got)
+	}
+}
+
+// IDs in shown that are not memberships, and IDs in want that do not
+// exist, are ignored, whatever their number: the save stays as quick as one
+// that sends only real IDs.
+func TestFormIgnoresUnknownIDs(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	gs := newGroups(t, s, "a", "b", "c")
+	u := newUser(t, s, &User{Username: "bob", Role: "user"})
+	v := newUser(t, s, &User{Username: "eve", Role: "user"})
+	if err := s.SetUserGroups(ctx, u.ID, []string{gs[0].ID, gs[1].ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetUserGroups(ctx, v.ID, []string{gs[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	bogus := make([]string, 100_000)
+	for i := range bogus {
+		bogus[i] = fmt.Sprintf("x%d", i)
+	}
+	shown := FormFields(reloadUser(t, s, u.ID), userGroups(t, s, u.ID))
+	shown.Groups = append(slices.Clone(shown.Groups), bogus...)
+	want := FormFields(reloadUser(t, s, u.ID), nil)
+	want.Groups = append([]string{gs[1].ID, gs[2].ID}, bogus[:1000]...)
+	start := time.Now()
+	if _, _, groups, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil || !slices.Equal(groups, sorted(gs[1].ID, gs[2].ID)) {
+		t.Fatalf("user form: %v %v", groups, err)
+	}
+	took := time.Since(start)
+
+	gShown := GroupFormFields(gs[0], []string{u.ID, v.ID})
+	gShown.Members = append(gShown.Members, bogus...)
+	gWant := GroupFormFields(gs[0], []string{v.ID})
+	gStart := time.Now()
+	if _, members, err := s.UpdateGroupForm(ctx, gs[0].ID, gShown, gWant); err != nil || !slices.Equal(members, []string{v.ID}) {
+		t.Fatalf("group form: %v %v", members, err)
+	}
+	gTook := time.Since(gStart)
+	t.Logf("user form %v, group form %v", took, gTook)
+	// One statement per unknown ID took seconds (12 s on PostgreSQL).
+	if took > 5*time.Second || gTook > 5*time.Second {
+		t.Fatalf("saves with unknown IDs took %v and %v", took, gTook)
+	}
+	if got := userGroups(t, s, v.ID); !slices.Equal(got, []string{gs[0].ID}) {
+		t.Fatalf("other account's groups: %v", got)
 	}
 }

@@ -235,14 +235,17 @@ func (svc *Service) SendTestEmail(ctx context.Context, to, toName, lang string) 
 
 // ---- account links ----
 
-// IssueAccountToken creates a single-use token that lets u set a password.
-// Any earlier unused token of u stops working.
-func (svc *Service) IssueAccountToken(ctx context.Context, u *store.User, purpose, createdBy string, ttl time.Duration) (string, time.Time, error) {
+// IssueAccountToken creates a single-use token that lets u set a password,
+// for a link mailed to u.Email. Any earlier unused token of u stops working.
+// It returns store.ErrUserChanged when the account changed since u was read
+// (its address or password, or a disable; see store.CreateAccountToken),
+// and store.ErrCooldown when cooldown is set and u's newest link is younger.
+func (svc *Service) IssueAccountToken(ctx context.Context, u *store.User, purpose, createdBy string, ttl, cooldown time.Duration) (string, time.Time, error) {
 	token := secure.RandomToken(32)
 	exp := time.Now().Add(ttl)
 	err := svc.Store.CreateAccountToken(ctx, &store.AccountToken{
 		TokenHash: secure.HashToken(token), UserID: u.ID, Purpose: purpose, CreatedBy: createdBy, ExpiresAt: exp.Unix(),
-	})
+	}, store.LinkFor{Email: u.Email, Cooldown: int64(cooldown / time.Second)})
 	return token, exp, err
 }
 
@@ -261,7 +264,7 @@ func (svc *Service) SendAccountLink(ctx context.Context, u, by *store.User, lang
 	if u.PasswordHash != "" {
 		purpose = store.TokenReset
 	}
-	token, exp, err := svc.IssueAccountToken(ctx, u, purpose, by.ID, time.Duration(st.InviteLinkHours)*time.Hour)
+	token, exp, err := svc.IssueAccountToken(ctx, u, purpose, by.ID, time.Duration(st.InviteLinkHours)*time.Hour, 0)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -292,11 +295,17 @@ func (svc *Service) RequestPasswordReset(ctx context.Context, u *store.User, lan
 	if u.Disabled || u.Email == "" || u.PasswordHash == "" {
 		return false
 	}
+	// A cheap first check; the one that counts is made with the token
+	// (IssueAccountToken), as are the address, the password and the disable,
+	// which may have changed since u was read.
 	if last, err := svc.Store.LatestAccountToken(ctx, u.ID); err != nil || time.Since(time.Unix(last, 0)) < ResetCooldown {
 		return false
 	}
-	token, exp, err := svc.IssueAccountToken(ctx, u, store.TokenReset, "", ResetLinkTTL)
-	if err != nil {
+	token, exp, err := svc.IssueAccountToken(ctx, u, store.TokenReset, "", ResetLinkTTL, ResetCooldown)
+	switch {
+	case errors.Is(err, store.ErrCooldown), errors.Is(err, store.ErrUserChanged), errors.Is(err, store.ErrNotFound):
+		return false
+	case err != nil:
 		svc.Log.Error("creating password reset token failed", "err", err)
 		return false
 	}

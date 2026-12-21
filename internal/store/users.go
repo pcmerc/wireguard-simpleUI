@@ -262,15 +262,25 @@ func (s *Store) setPassword(ctx context.Context, tx *sql.Tx, id, hash string, mu
 
 // SetPasswordWithToken sets the password of the account a link was sent to,
 // as SetPassword does (must_change_password off), if the link's token
-// tokenHash is still unused and unexpired at at: it marks the token used and
-// writes the password in one transaction. It returns false, writing
-// nothing, for a token that was used, replaced or revoked meanwhile (by an
-// administrator's reset, an address change or a newer link), so a link in
-// use cannot set its password over a reset made at the same moment.
+// tokenHash is still unused and unexpired at at and the account is enabled:
+// it marks the token used and writes the password in one transaction. It
+// returns false, writing nothing, for a token that was used, replaced or
+// revoked meanwhile (by an administrator's reset, an address change, a
+// disable or a newer link) and for a disabled or deleted account, so a link
+// in use cannot set its password over a reset made at the same moment.
 func (s *Store) SetPasswordWithToken(ctx context.Context, tokenHash, userID, hash string, at int64) (bool, error) {
 	set := false
 	err := s.lockedTx(ctx, func(tx *sql.Tx) error {
 		set = false
+		var disabled bool
+		switch err := s.queryRow(ctx, tx, `SELECT disabled FROM app_users WHERE id = ?`+s.forUpdate(), userID).Scan(&disabled); {
+		case errors.Is(err, sql.ErrNoRows):
+			return nil
+		case err != nil:
+			return err
+		case disabled:
+			return nil
+		}
 		res, err := s.exec(ctx, tx, `UPDATE account_tokens SET used_at = ? WHERE token_hash = ? AND user_id = ? AND used_at = 0 AND expires_at > ?`,
 			at, tokenHash, userID, at)
 		if err != nil {
@@ -568,9 +578,25 @@ func (s *Store) RecordLoginSuccess(ctx context.Context, userID string) error {
 	return err
 }
 
-// ReplaceRecoveryCodes stores new recovery code hashes, removing old ones.
-func (s *Store) ReplaceRecoveryCodes(ctx context.Context, userID string, hashes []string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error { return s.replaceRecoveryCodes(ctx, tx, userID, hashes) })
+// ReplaceRecoveryCodes stores new recovery code hashes, removing old ones,
+// while the account's 2FA is on with the sealed secret sealedSecret, the
+// one the caller saw; otherwise it returns ErrUserChanged (ErrNotFound for
+// a deleted account) and writes nothing. It runs in a lockedTx, like the
+// 2FA enrolment and reset, so codes made just before an administrator's
+// 2FA reset are deleted by it, and none are written after it.
+func (s *Store) ReplaceRecoveryCodes(ctx context.Context, userID, sealedSecret string, hashes []string) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		var secret string
+		var enabled bool
+		if err := s.queryRow(ctx, tx, `SELECT totp_secret, totp_enabled FROM app_users WHERE id = ?`+s.forUpdate(), userID).
+			Scan(&secret, &enabled); err != nil {
+			return wrapErr(err)
+		}
+		if !enabled || sealedSecret == "" || secret != sealedSecret {
+			return ErrUserChanged
+		}
+		return s.replaceRecoveryCodes(ctx, tx, userID, hashes)
+	})
 }
 
 func (s *Store) replaceRecoveryCodes(ctx context.Context, tx *sql.Tx, userID string, hashes []string) error {

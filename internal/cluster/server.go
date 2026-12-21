@@ -124,6 +124,9 @@ type Server struct {
 	conns [2]int
 	// limit is the limitListener of Serve (tests).
 	limit atomic.Pointer[limitListener]
+	// wrap, when set, wraps the listener of Serve under its limitListener
+	// (tests).
+	wrap func(net.Listener) net.Listener
 }
 
 // NewServer returns the API of a main server.
@@ -200,6 +203,9 @@ func (s *Server) Serve(ctx context.Context, addr string, id *Identity) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
+	}
+	if s.wrap != nil {
+		ln = s.wrap(ln)
 	}
 	limit := newLimitListener(ln, s.conns[0], s.conns[1])
 	s.limit.Store(limit)

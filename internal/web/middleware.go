@@ -138,10 +138,14 @@ func (s *Server) clearSessionCookie(w http.ResponseWriter) {
 }
 
 // startSession creates a new session (always a fresh token, preventing
-// fixation) and sets the cookie. Any session in the request is destroyed.
-func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.User, mfaPending bool) error {
+// fixation) and sets the cookie. Any session in the request is destroyed:
+// with want.Replaces, in the transaction that creates the new one. The
+// session is created only if the account is still enabled and as want
+// requires (store.CreateSession); otherwise it returns store.ErrUserChanged
+// or store.ErrNotFound, and sets no cookie.
+func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.User, mfaPending bool, want store.SessionFor) error {
 	rc := getRC(r)
-	if rc.session != nil {
+	if rc.session != nil && want.Replaces == "" {
 		_ = s.svc.Store.DeleteSession(r.Context(), rc.session.IDHash)
 	}
 	token := secure.RandomToken(32)
@@ -155,7 +159,12 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.U
 		CreatedAt: now.Unix(), LastSeen: now.Unix(), ExpiresAt: exp.Unix(),
 		IP: rc.ip, UserAgent: r.UserAgent(),
 	}
-	if err := s.svc.Store.CreateSession(r.Context(), sess); err != nil {
+	if err := s.svc.Store.CreateSession(r.Context(), sess, want); err != nil {
+		if rc.session != nil && want.Replaces == "" {
+			// Destroyed above.
+			s.clearSessionCookie(w)
+			rc.session, rc.rawToken, rc.user = nil, "", nil
+		}
 		return err
 	}
 	http.SetCookie(w, &http.Cookie{

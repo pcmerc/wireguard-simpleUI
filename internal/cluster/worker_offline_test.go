@@ -523,3 +523,51 @@ func TestResumeSavedAtOnce(t *testing.T) {
 		t.Fatalf("saved %v after the resume", d)
 	}
 }
+
+// An answer held on the way across a suspend, and delivered after the
+// watchdog saved the time suspended, keeps that time saved: the contact it
+// brings counts from before the suspend, and an unclean reboot right after
+// it still counts the suspend.
+func TestHeldAnswerKeepsResumeSave(t *testing.T) {
+	f := newFakeMain(t)
+	dir, box := t.TempDir(), newBox(t)
+	dev := mockDevice(t, "wgh")
+	w := sharedDev(t, dir, box, dev)(f.token(t))
+	clock, mono, boot := &testClock{now: time.Now()}, &monoClock{}, &fakeBoot{id: "boot-1"}
+	boot.Add(time.Hour)
+	w.now, w.mono, w.boot = clock.Now, mono.Now, boot.read
+	// No regular save comes in time to hide a lost one.
+	w.tick, w.resumeCheck = time.Hour, 20*time.Millisecond
+	start(t, w)
+	eventually(t, "serves", func() bool { return slices.Equal(peersOf(t, dev), []string{f.peer}) })
+
+	// The next long poll is held on the way, and everything after it fails.
+	h := newHeldConfig()
+	f.hold.Store(h)
+	select {
+	case <-h.taken:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no configuration request")
+	}
+	f.phase.Store(phaseDown)
+
+	// Suspended 10 hours: the boot clock and the wall clock ran.
+	boot.Add(10 * time.Hour)
+	clock.Add(10 * time.Hour)
+	suspended := int64(10 * time.Hour / time.Second)
+	eventually(t, "the suspend is saved", func() bool { return savedState(t, w).OfflineFor >= suspended })
+	eventually(t, "the clients are dropped", func() bool { return len(peersOf(t, dev)) == 0 })
+
+	// Then the held answer comes. The worker asks again only once it has
+	// taken it, and saved what it changed.
+	time.Sleep(300 * time.Millisecond)
+	n := f.configs.Load()
+	close(h.release)
+	eventually(t, "the held answer is taken", func() bool { return f.configs.Load() > n })
+	if off := savedState(t, w).OfflineFor; off < suspended {
+		t.Fatalf("after the held answer %d s are saved, not the %d s suspended", off, suspended)
+	}
+	if len(peersOf(t, dev)) != 0 {
+		t.Fatal("the held answer brought the clients back")
+	}
+}

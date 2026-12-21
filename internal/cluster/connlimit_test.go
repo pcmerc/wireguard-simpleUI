@@ -20,11 +20,17 @@ import (
 )
 
 // serveAPI starts the real worker API (limitListener included) with the
-// given connection limits and returns a joined worker's state.
-func serveAPI(t *testing.T, conns [2]int) (*mainSetup, string, *workerState) {
+// given connection limits and returns a joined worker's state, and the
+// log of the connections the API accepted.
+func serveAPI(t *testing.T, conns [2]int) (*mainSetup, string, *workerState, *acceptLog) {
 	t.Helper()
 	m := newMain(t)
 	m.srv.conns = conns
+	accepts := &acceptLog{from: map[string][]*acceptRec{}}
+	m.srv.wrap = func(ln net.Listener) net.Listener {
+		accepts.Listener = ln
+		return accepts
+	}
 	addr := freeAddr(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -43,12 +49,81 @@ func serveAPI(t *testing.T, conns [2]int) (*mainSetup, string, *workerState) {
 	if st == nil {
 		t.Fatal("the worker could not join")
 	}
-	return m, addr, st
+	return m, addr, st, accepts
+}
+
+// acceptLog numbers the connections that the limitListener above it
+// accepts, and notes for each the number of the last one accepted when
+// it was first closed. The limitListener accepts one connection at a
+// time and closes the one it replaces before it accepts the next, so a
+// connection it closes for a new one is noted with that one's number.
+type acceptLog struct {
+	net.Listener
+	mu   sync.Mutex
+	n    uint64
+	from map[string][]*acceptRec // by remote address, oldest first
+}
+
+type acceptRec struct {
+	seq, closedAt uint64 // closedAt is 0 while it is open
+}
+
+type loggedConn struct {
+	net.Conn
+	log *acceptLog
+	rec *acceptRec
+}
+
+func (l *acceptLog) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.n++
+	rec := &acceptRec{seq: l.n}
+	a := c.RemoteAddr().String()
+	l.from[a] = append(l.from[a], rec)
+	return &loggedConn{Conn: c, log: l, rec: rec}, nil
+}
+
+func (c *loggedConn) Close() error {
+	c.log.mu.Lock()
+	if c.rec.closedAt == 0 {
+		c.rec.closedAt = c.log.n
+	}
+	c.log.mu.Unlock()
+	return c.Conn.Close()
+}
+
+// accepted returns the number of the last connection accepted.
+func (l *acceptLog) accepted() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.n
+}
+
+// closedAfter returns how many connections were accepted after the first
+// one from remote accepted after the connection numbered before, until it
+// was closed (the one that closed it included), and whether it is known
+// and closed.
+func (l *acceptLog) closedAfter(remote string, before uint64) (uint64, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, rec := range l.from[remote] {
+		if rec.seq > before {
+			return rec.closedAt - rec.seq, rec.closedAt != 0
+		}
+	}
+	return 0, false
 }
 
 // reportOnNewConn is one status report of the known worker on a new
 // connection, from local (nil: any), with oneWay latency on each write.
-func reportOnNewConn(st *workerState, addr string, local net.Addr, oneWay time.Duration) error {
+// dialed, when set, is called with the local address of each connection
+// dialled.
+func reportOnNewConn(st *workerState, addr string, local net.Addr, oneWay time.Duration, dialed func(net.Addr)) error {
 	id := &Identity{Key: ed25519.NewKeyFromSeed(st.TLSKey), Cert: st.TLSCert}
 	c, err := newClient(st.MainCert, id)
 	if err != nil {
@@ -59,6 +134,9 @@ func reportOnNewConn(st *workerState, addr string, local net.Addr, oneWay time.D
 		cn, err := (&net.Dialer{LocalAddr: local}).DialContext(ctx, network, a)
 		if err != nil {
 			return nil, err
+		}
+		if dialed != nil {
+			dialed(cn.LocalAddr())
 		}
 		if oneWay > 0 {
 			return slowConn{cn, oneWay}, nil
@@ -81,9 +159,10 @@ func reportOnNewConn(st *workerState, addr string, local net.Addr, oneWay time.D
 // floodTries is the outcome of floodReports.
 type floodTries struct {
 	n, failed int
-	accepted  int     // connections accepted during the reports, the worker's not counted
-	expect    float64 // failed reports expected at most
-	chance    float64 // of so many failed reports or more, at most
+	window    int     // accepted connections within which a failure is quick
+	quick     int     // failed reports that were quick
+	expect    float64 // quick failures expected at most
+	chance    float64 // of so many quick failures or more, at most
 	last      error
 }
 
@@ -91,37 +170,54 @@ type floodTries struct {
 // connection, during a flood that keeps the server's unverified
 // connections at their limit, total. Each connection accepted while one
 // of the worker's waits to be verified closes it with a chance of at most
-// share/total, as the victim choice promises. How many are accepted
-// meanwhile depends on the machine's speed, so it counts those accepted
-// during the reports and gives the chance, under that promise, of as many
-// failed reports or more. A report that fails ends early and counts fewer
-// connections, which only makes that chance larger.
-func floodReports(m *mainSetup, st *workerState, addr string, n, total int, share float64, oneWay time.Duration) floodTries {
-	l := m.srv.limit.Load()
-	accepted := func() uint64 {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		return l.seq
-	}
-	r := floodTries{n: n}
+// share/total, as the victim choice promises, and none closes it when it
+// is accepted, so the chance that it is closed by one of the first window
+// (total/2) accepted after it is at most q = 1-(1-share/total)^window,
+// however fast the machine is and however long the report takes. A
+// report is a quick failure when it fails and the server closed its
+// connection before window more were accepted, as accepts counts them.
+// Each report is a new trial, so under the promise the quick failures are
+// at most binomial(n, q), and floodReports gives the chance of as many or
+// more. A limiter that keeps the worker out, by refusing its connections
+// or by picking them within window connections after they are accepted,
+// makes nearly every report a quick failure; one that keeps the promise
+// makes far fewer than q of them, as a report is verified after a few
+// round trips.
+func floodReports(accepts *acceptLog, st *workerState, addr string, n, total int, share float64, oneWay time.Duration) floodTries {
+	r := floodTries{n: n, window: total / 2}
 	for range n {
-		before := accepted()
-		if err := reportOnNewConn(st, addr, nil, oneWay); err != nil {
-			r.failed++
-			r.last = err
+		before := accepts.accepted()
+		var local net.Addr
+		err := reportOnNewConn(st, addr, nil, oneWay, func(a net.Addr) { local = a })
+		if err == nil {
+			continue
 		}
-		r.accepted += max(int(accepted()-before)-1, 0) // the worker's own is no threat
+		r.failed++
+		r.last = err
+		if local == nil {
+			continue
+		}
+		if after, closed := accepts.closedAfter(local.String(), before); closed && after <= uint64(r.window) {
+			r.quick++
+		}
 	}
-	p := share / float64(total)
-	r.expect = float64(r.accepted) * p
-	// The chance of at least r.failed hits in r.accepted tries of p.
-	term, below := math.Pow(1-p, float64(r.accepted)), 0.0
-	for k := range r.failed {
-		below += term
-		term *= float64(r.accepted-k) / float64(k+1) * p / (1 - p)
-	}
-	r.chance = max(1-below, 0)
+	q := 1 - math.Pow(1-share/float64(total), float64(r.window))
+	r.expect = float64(n) * q
+	r.chance = binomialTail(n, r.quick, q)
 	return r
+}
+
+// binomialTail returns the chance of k or more successes in n trials of
+// chance p.
+func binomialTail(n, k int, p float64) float64 {
+	sum := 0.0
+	for i := k; i <= n; i++ {
+		lc, _ := math.Lgamma(float64(n + 1))
+		li, _ := math.Lgamma(float64(i + 1))
+		lr, _ := math.Lgamma(float64(n - i + 1))
+		sum += math.Exp(lc - li - lr + float64(i)*math.Log(p) + float64(n-i)*math.Log1p(-p))
+	}
+	return min(sum, 1)
 }
 
 // A host that shares the worker's address (NAT, the same IPv6 /64) and
@@ -134,7 +230,7 @@ func TestSameAddressCannotHoldOutWorker(t *testing.T) {
 		t.Skip("floods a local port")
 	}
 	total := 128 // the real limit, scaled down for the open files of CI
-	m, addr, st := serveAPI(t, [2]int{total, maxConnsPerLocation})
+	_, addr, st, accepts := serveAPI(t, [2]int{total, maxConnsPerLocation})
 	attacker, _ := NewIdentity(false)
 	cfg := &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"},
 		Certificates: []tls.Certificate{attacker.TLSCertificate()}}
@@ -186,29 +282,30 @@ func TestSameAddressCannotHoldOutWorker(t *testing.T) {
 	// From the same address, 25 ms away (one way). All the unverified
 	// connections are from that address, so each new one closes one of
 	// them picked at random.
-	r := floodReports(m, st, addr, 10, total, 1, 25*time.Millisecond)
+	r := floodReports(accepts, st, addr, 40, total, 1, 25*time.Millisecond)
 	rate := float64(opened.Load()-start) / time.Since(t0).Seconds()
 	cancel()
 	wg.Wait()
-	t.Logf("%.0f connects/s from the worker's address: %d/%d new worker connections failed, at most %.1f expected (%d accepted meanwhile); last error: %v", rate, r.failed, r.n, r.expect, r.accepted, r.last)
+	t.Logf("%.0f connects/s from the worker's address: %d/%d new worker connections failed, %d of them within %d accepted connections (at most %.1f expected); last error: %v", rate, r.failed, r.n, r.quick, r.window, r.expect, r.last)
 	if r.chance < 1e-4 {
-		t.Fatalf("%d of %d new worker connections failed while a host at its address opened %.0f connections a second (limit %d): a chance of %.1g if the connection to close were picked at random from all; last error: %v", r.failed, r.n, rate, total, r.chance, r.last)
+		t.Fatalf("%d of %d new worker connections failed within %d accepted connections while a host at its address opened %.0f connections a second (limit %d): a chance of %.1g if the connection to close were picked at random from all; last error: %v", r.quick, r.n, r.window, rate, total, r.chance, r.last)
 	}
 }
 
 // A flood from more addresses than the limit, one connection each, does
 // not keep a worker's new connections out, also when every connection
-// sends a byte so that none looks newer than the worker's.
+// sends the start of a TLS record longer than the worker's first one, so
+// that a choice by what a connection sent would pick the worker's.
 func TestFloodLetsWorkerIn(t *testing.T) {
 	if testing.Short() {
 		t.Skip("floods a local port")
 	}
 	total := 128
 	addrs := 250
-	m, addr, st := serveAPI(t, [2]int{total, maxConnsPerLocation})
+	_, addr, st, accepts := serveAPI(t, [2]int{total, maxConnsPerLocation})
 	try := func(n int) (ok int, last error) {
 		for range n {
-			if err := reportOnNewConn(st, addr, nil, 20*time.Millisecond); err != nil {
+			if err := reportOnNewConn(st, addr, nil, 20*time.Millisecond, nil); err != nil {
 				last = err
 			} else {
 				ok++
@@ -257,7 +354,7 @@ func TestFloodLetsWorkerIn(t *testing.T) {
 					continue
 				}
 				opened.Add(1)
-				c.Write([]byte{0x16}) // the first byte of a TLS record
+				c.Write(partialRecord) // and the server waits for the rest
 				stop := context.AfterFunc(fctx, func() { c.Close() })
 				c.SetReadDeadline(time.Now().Add(3 * time.Second))
 				c.Read(buf)
@@ -272,20 +369,24 @@ func TestFloodLetsWorkerIn(t *testing.T) {
 	// The worker's address holds one unverified connection, the worker's,
 	// and no address holds fewer, so a new connection closes it at most
 	// as often as one picked at random from all.
-	r := floodReports(m, st, addr, 10, total, 1, 20*time.Millisecond)
+	r := floodReports(accepts, st, addr, 40, total, 1, 20*time.Millisecond)
 	rate := float64(opened.Load()-start) / time.Since(t0).Seconds()
 	fcancel()
 	wg.Wait()
-	t.Logf("flood from %d addresses (%.0f connects/s): %d/%d new worker connections failed, at most %.1f expected (%d accepted meanwhile); last error: %v", addrs, rate, r.failed, r.n, r.expect, r.accepted, r.last)
+	t.Logf("flood from %d addresses (%.0f connects/s): %d/%d new worker connections failed, %d of them within %d accepted connections (at most %.1f expected); last error: %v", addrs, rate, r.failed, r.n, r.quick, r.window, r.expect, r.last)
 	if r.chance < 1e-4 {
-		t.Errorf("a %.0f connects/s flood from %d addresses kept %d of %d new worker connections out (limit %d): a chance of %.1g with the victim choice promised; last error: %v", rate, addrs, r.failed, r.n, total, r.chance, r.last)
+		t.Errorf("a %.0f connects/s flood from %d addresses closed %d of %d new worker connections within %d accepted connections (limit %d): a chance of %.1g with the victim choice promised; last error: %v", rate, addrs, r.quick, r.n, r.window, total, r.chance, r.last)
 	}
 }
+
+// partialRecord is the start of a TLS handshake record of 16 KiB: 4 KiB of
+// it, more than a worker's first record.
+var partialRecord = append([]byte{0x16, 0x03, 0x01, 0x40, 0x00}, make([]byte, 4096)...)
 
 // "OPTIONS *" is no way to keep an unverified connection open: it is
 // answered by the API's handler, which closes the connection after it.
 func TestOptionsStarClosesUnverified(t *testing.T) {
-	_, addr, _ := serveAPI(t, [2]int{maxUnverified, maxConnsPerLocation})
+	_, addr, _, _ := serveAPI(t, [2]int{maxUnverified, maxConnsPerLocation})
 	attacker, _ := NewIdentity(false)
 	cfg := &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"},
 		Certificates: []tls.Certificate{attacker.TLSCertificate()}}

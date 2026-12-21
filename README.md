@@ -779,7 +779,10 @@ connected to each other.
   30 seconds, so an unclean reboot loses at most about 4 minutes; the time
   the host was suspended is saved, and the limit applied, within about a
   second of the resume, also when the previous save of the worker's state
-  failed. Where the host's boot clock cannot be read, the
+  failed; a save that failed is made again at the latest when the worker
+  stops. Clients whose access expires while the main server is down are
+  disconnected on time by the same count, also when the system clock was
+  set back or stopped meanwhile. Where the host's boot clock cannot be read, the
   worker says so in a warning at start, and every start counts as one after
   a reboot. A worker that stops disconnects its
   clients and leaves its interface and firewall rules in place; it serves

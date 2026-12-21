@@ -14,9 +14,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Client quota**: a self-service user's quota is counted in the same transaction that creates the client, so creations sent at the same moment can no longer exceed it.
 - **Sign-in**: a sign-in through SSO gets a session only while its identity is still linked to the account, so one that runs while an administrator unlinks it starts none. A sign-out, or a sign-in over an existing session, that cannot end that session now answers with an error instead of seeming to succeed while the session still works, and a failed **Unlink SSO** is reported.
 - **Networks**: an IPv4 network written in its IPv4-mapped IPv6 form (`::ffff:10.0.0.0/104`) is stored as the IPv4 network it is (`10.0.0.0/8`), in addresses, routed networks and firewall filters, and one shorter than `/96` is refused, instead of being stored as a network the client configuration cannot use.
+- **Distributed mode**: while the main server cannot be reached, a worker counts its clients' expiry also by the time since its last contact on its own clocks, as it counts the offline limit, so a system clock set back or stopped does not keep a client connected after its access has expired. A refusal by the main server, or the time a host was suspended, that the worker could not save is saved when it stops, once the state can be written again.
 
 ### Fixed
 - The warning about a key file set with `secret_key_file` that group or others can read is logged at start.
+- The main server's per-address limits for workers count an IPv4-mapped IPv6 address as the IPv4 address it is, and new tests check how connections are grouped by address and which one makes room for a new connection.
 
 ## [0.7.15] - 2026-12-21
 

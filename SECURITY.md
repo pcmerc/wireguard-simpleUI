@@ -346,7 +346,11 @@ private keys, so the web UI is treated as a high-value target.
   it: each save of the state records the host's boot ID and boot clock, so
   a start within the same boot counts all the time since, also while the
   worker was stopped or killed. While it runs, the time also counts on the
-  boot clock, which runs on while the host is suspended. An answer of the
+  boot clock, which runs on while the host is suspended. Clients expire by
+  the same count: when the system clock is behind the time of the last
+  contact plus the time without contact, the latter applies, so a system
+  clock set back or stopped while the main server cannot be reached does
+  not keep a client connected after its access has expired. An answer of the
   main server counts from when the worker sent its request, so one delayed
   on the way, also while the host is suspended, does not count as newer,
   and the answer to a request sent before a refusal does not undo it. Nor
@@ -379,8 +383,9 @@ private keys, so the web UI is treated as a high-value target.
   its clients, keeping its interface and firewall rules, since no process is
   left to enforce the limit or a removal; a worker that is killed cannot,
   and its clients stay connected until it starts again. A new
-  configuration and a refusal by the main server are saved, and saved
-  again later if that fails; a worker that cannot save its state at start
+  configuration, a refusal by the main server and the time a host was
+  suspended are saved, and saved again later if that fails, at the latest
+  when the worker stops; a worker that cannot save its state at start
   serves no clients. It applies firewall rules before peers and never
   removes them while the interface is up, as the main server does.
 - A worker has no database, web UI, users, backups or email. Its health

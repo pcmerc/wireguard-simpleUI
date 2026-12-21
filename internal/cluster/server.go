@@ -239,11 +239,15 @@ func clientIP(r *http.Request) string {
 }
 
 // ipKey is the key that limits an address: IPv6 addresses per /64, since
-// one host commonly holds a whole /64.
+// one host commonly holds a whole /64, and an IPv4-mapped address as the
+// IPv4 address it is.
 func ipKey(ip string) string {
 	a, err := netip.ParseAddr(ip)
-	if err != nil || a.Unmap().Is4() {
+	if err != nil {
 		return ip
+	}
+	if a = a.Unmap(); a.Is4() {
+		return a.String()
 	}
 	p, _ := a.WithZone("").Prefix(64)
 	return p.String()

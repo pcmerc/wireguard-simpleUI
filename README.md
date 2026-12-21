@@ -298,9 +298,9 @@ WGSUI_BUILD_TARGET=amneziawg WGSUI_WG_IMPLEMENTATION=amneziawg docker compose up
 
 Each release has standalone Linux binaries for `amd64` and `arm64`, built with
 the same pinned Go toolchain as the images. An archive holds the static binary,
-a hardened systemd unit, a tmpfiles snippet, the example configuration and the
-docs. The server runs on Linux only; clients on any platform use the official
-WireGuard apps.
+a hardened systemd unit, a tmpfiles snippet, the example configuration, the
+docs and the license. The server runs on Linux only; clients on any platform
+use the official WireGuard apps.
 
 Host requirements: `iproute2`, `wireguard-tools` (`wg`) and `nftables` or
 `iptables`. The WireGuard kernel module (built into Linux 5.6 and later) is
@@ -1107,6 +1107,11 @@ This program is distributed in the hope that it will be useful, but
 WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
 or FITNESS FOR A PARTICULAR PURPOSE. See the
 [GNU General Public License](LICENSE) for more details.
+
+The license text is in `LICENSE` in each release archive. From 0.7.13 on,
+the container images include it at
+`/usr/share/licenses/wireguard-simpleui/LICENSE`, and their
+`org.opencontainers.image.licenses` label reads `GPL-3.0-or-later`.
 
 Releases up to and including 0.7.12 were published under the MIT License,
 and copies of those releases keep it. Bundled third-party assets keep their

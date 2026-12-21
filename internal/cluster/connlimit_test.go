@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -77,6 +78,52 @@ func reportOnNewConn(st *workerState, addr string, local net.Addr, oneWay time.D
 	return nil
 }
 
+// floodTries is the outcome of floodReports.
+type floodTries struct {
+	n, failed int
+	accepted  int     // connections accepted during the reports, the worker's not counted
+	expect    float64 // failed reports expected at most
+	chance    float64 // of so many failed reports or more, at most
+	last      error
+}
+
+// floodReports makes n status reports of the known worker, each on a new
+// connection, during a flood that keeps the server's unverified
+// connections at their limit, total. Each connection accepted while one
+// of the worker's waits to be verified closes it with a chance of at most
+// share/total, as the victim choice promises. How many are accepted
+// meanwhile depends on the machine's speed, so it counts those accepted
+// during the reports and gives the chance, under that promise, of as many
+// failed reports or more. A report that fails ends early and counts fewer
+// connections, which only makes that chance larger.
+func floodReports(m *mainSetup, st *workerState, addr string, n, total int, share float64, oneWay time.Duration) floodTries {
+	l := m.srv.limit.Load()
+	accepted := func() uint64 {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return l.seq
+	}
+	r := floodTries{n: n}
+	for range n {
+		before := accepted()
+		if err := reportOnNewConn(st, addr, nil, oneWay); err != nil {
+			r.failed++
+			r.last = err
+		}
+		r.accepted += max(int(accepted()-before)-1, 0) // the worker's own is no threat
+	}
+	p := share / float64(total)
+	r.expect = float64(r.accepted) * p
+	// The chance of at least r.failed hits in r.accepted tries of p.
+	term, below := math.Pow(1-p, float64(r.accepted)), 0.0
+	for k := range r.failed {
+		below += term
+		term *= float64(r.accepted-k) / float64(k+1) * p / (1 - p)
+	}
+	r.chance = max(1-below, 0)
+	return r
+}
+
 // A host that shares the worker's address (NAT, the same IPv6 /64) and
 // opens connections as fast as it can, filling the limit, does not keep
 // the worker out: requests without a known key close their connection,
@@ -87,7 +134,7 @@ func TestSameAddressCannotHoldOutWorker(t *testing.T) {
 		t.Skip("floods a local port")
 	}
 	total := 128 // the real limit, scaled down for the open files of CI
-	_, addr, st := serveAPI(t, [2]int{total, maxConnsPerLocation})
+	m, addr, st := serveAPI(t, [2]int{total, maxConnsPerLocation})
 	attacker, _ := NewIdentity(false)
 	cfg := &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"},
 		Certificates: []tls.Certificate{attacker.TLSCertificate()}}
@@ -136,22 +183,16 @@ func TestSameAddressCannotHoldOutWorker(t *testing.T) {
 	}
 	time.Sleep(500 * time.Millisecond)
 	start, t0 := opened.Load(), time.Now()
-	ok := 0
-	var last error
-	for range 10 {
-		// From the same address, 25 ms away (one way).
-		if err := reportOnNewConn(st, addr, nil, 25*time.Millisecond); err != nil {
-			last = err
-		} else {
-			ok++
-		}
-	}
+	// From the same address, 25 ms away (one way). All the unverified
+	// connections are from that address, so each new one closes one of
+	// them picked at random.
+	r := floodReports(m, st, addr, 10, total, 1, 25*time.Millisecond)
 	rate := float64(opened.Load()-start) / time.Since(t0).Seconds()
 	cancel()
 	wg.Wait()
-	t.Logf("%.0f connects/s from the worker's address: %d/10 new worker connections succeeded; last error: %v", rate, ok, last)
-	if ok < 4 {
-		t.Fatalf("%d of 10 new worker connections succeeded while a host at its address opened %.0f connections a second (limit %d); last error: %v", ok, rate, total, last)
+	t.Logf("%.0f connects/s from the worker's address: %d/%d new worker connections failed, at most %.1f expected (%d accepted meanwhile); last error: %v", rate, r.failed, r.n, r.expect, r.accepted, r.last)
+	if r.chance < 1e-4 {
+		t.Fatalf("%d of %d new worker connections failed while a host at its address opened %.0f connections a second (limit %d): a chance of %.1g if the connection to close were picked at random from all; last error: %v", r.failed, r.n, rate, total, r.chance, r.last)
 	}
 }
 
@@ -164,7 +205,7 @@ func TestFloodLetsWorkerIn(t *testing.T) {
 	}
 	total := 128
 	addrs := 250
-	_, addr, st := serveAPI(t, [2]int{total, maxConnsPerLocation})
+	m, addr, st := serveAPI(t, [2]int{total, maxConnsPerLocation})
 	try := func(n int) (ok int, last error) {
 		for range n {
 			if err := reportOnNewConn(st, addr, nil, 20*time.Millisecond); err != nil {
@@ -228,13 +269,16 @@ func TestFloodLetsWorkerIn(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	start := opened.Load()
 	t0 := time.Now()
-	ok, last := try(10)
+	// The worker's address holds one unverified connection, the worker's,
+	// and no address holds fewer, so a new connection closes it at most
+	// as often as one picked at random from all.
+	r := floodReports(m, st, addr, 10, total, 1, 20*time.Millisecond)
 	rate := float64(opened.Load()-start) / time.Since(t0).Seconds()
 	fcancel()
 	wg.Wait()
-	t.Logf("flood from %d addresses (%.0f connects/s): %d/10 new worker connections succeeded; last error: %v", addrs, rate, ok, last)
-	if ok < 3 {
-		t.Errorf("a %.0f connects/s flood from %d addresses kept %d of 10 new worker connections out (limit %d)", rate, addrs, 10-ok, total)
+	t.Logf("flood from %d addresses (%.0f connects/s): %d/%d new worker connections failed, at most %.1f expected (%d accepted meanwhile); last error: %v", addrs, rate, r.failed, r.n, r.expect, r.accepted, r.last)
+	if r.chance < 1e-4 {
+		t.Errorf("a %.0f connects/s flood from %d addresses kept %d of %d new worker connections out (limit %d): a chance of %.1g with the victim choice promised; last error: %v", rate, addrs, r.failed, r.n, total, r.chance, r.last)
 	}
 }
 

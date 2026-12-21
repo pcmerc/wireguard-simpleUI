@@ -719,8 +719,13 @@ func (s *Server) handleClientCreate(w http.ResponseWriter, r *http.Request) {
 	case rbac.RoleUser:
 		// Self-service: always owned by the user, enabled, no expiry.
 		in.OwnerID, in.GroupID, in.Enabled, in.ExpiresAt = rc.user.ID, "", true, 0
-		if limit, used := s.quota(r); limit >= 0 && used >= limit {
-			errs = append(errs, s.i18n.T(s.i18n.Resolve(rc.user.Language, r), "client.quota_reached", limit))
+		if limit, used := s.quota(r); limit >= 0 {
+			if used >= limit {
+				errs = append(errs, s.i18n.T(s.i18n.Resolve(rc.user.Language, r), "client.quota_reached", limit))
+			}
+			// Counted again with the insert: requests sent at the same
+			// moment all pass the count above.
+			in.OwnerLimit = &limit
 		}
 	case rbac.RoleOperator:
 		if in.GroupID == "" {
@@ -738,6 +743,8 @@ func (s *Server) handleClientCreate(w http.ResponseWriter, r *http.Request) {
 		var ve *core.ValidationError
 		if errors.As(err, &ve) {
 			errs = append(errs, ve.Errs...)
+		} else if errors.Is(err, store.ErrQuota) {
+			errs = append(errs, s.i18n.T(s.i18n.Resolve(rc.user.Language, r), "client.quota_reached", *in.OwnerLimit))
 		} else if err != nil {
 			s.serverError(w, r, err)
 			return
@@ -936,14 +943,23 @@ func (s *Server) handleClientsBulk(w http.ResponseWriter, r *http.Request) {
 		redirect(w, r, addFlash(back, "flash.err_nothing_selected"))
 		return
 	}
+	// As in the imports, the sender is checked again before each client.
+	sender := s.senderCheck(r)
+	onClient := mayOn(r, perm)
+	may := func(c *store.Client) bool { return sender.ok() && onClient(c) }
 	var err error
 	switch action {
 	case "enable":
-		err = s.svc.SetClientsEnabled(ctx, targets, true, mayOn(r, perm))
+		err = s.svc.SetClientsEnabled(ctx, targets, true, may)
 	case "disable":
-		err = s.svc.SetClientsEnabled(ctx, targets, false, mayOn(r, perm))
+		err = s.svc.SetClientsEnabled(ctx, targets, false, may)
 	case "delete":
-		err = s.svc.DeleteClients(ctx, targets, mayOn(r, perm))
+		err = s.svc.DeleteClients(ctx, targets, may)
+	}
+	if sender.stopped {
+		s.audit(r, "client.bulk_"+action, fmt.Sprintf("%d clients", len(targets)), strings.Join(names, ", ")+stoppedNote(sender))
+		redirect(w, r, "/login")
+		return
 	}
 	flash := "flash.bulk_done"
 	switch {

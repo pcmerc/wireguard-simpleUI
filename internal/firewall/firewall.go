@@ -110,7 +110,15 @@ func parsePrefix(s string) (netip.Prefix, error) {
 		if err != nil || p.Addr().Zone() != "" {
 			return netip.Prefix{}, fmt.Errorf("invalid CIDR %q", s)
 		}
-		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()), nil
+		if p.Addr().Is4In6() {
+			// An IPv4 network written as IPv6 (::ffff:a.b.c.d/n) is
+			// one only from n = 96 on, and is the IPv4 /(n-96).
+			if p.Bits() < 96 {
+				return netip.Prefix{}, fmt.Errorf("invalid CIDR %q", s)
+			}
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		return p, nil
 	}
 	a, err := netip.ParseAddr(s)
 	if err != nil || a.Zone() != "" {

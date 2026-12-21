@@ -352,8 +352,9 @@ func (s *Server) handle2FARecovery(w http.ResponseWriter, r *http.Request) {
 	}
 	codes, hashes := s.newRecoveryCodes(rc.user.ID)
 	// Only while 2FA is still on with the secret checked above: an
-	// administrator may have reset it meanwhile.
-	switch err := s.svc.Store.ReplaceRecoveryCodes(r.Context(), rc.user.ID, rc.user.TOTPSecret, hashes); {
+	// administrator may have reset it meanwhile. The account's other
+	// sessions end with the old codes.
+	switch err := s.svc.Store.ReplaceRecoveryCodes(r.Context(), rc.user.ID, rc.user.TOTPSecret, hashes, rc.session.IDHash); {
 	case errors.Is(err, store.ErrUserChanged):
 		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_changed")
 		return

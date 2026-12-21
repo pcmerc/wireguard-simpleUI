@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Sessions**: making new 2FA recovery codes, and an administrator's **Unlink SSO**, end the account's other sessions, as the other 2FA changes do, and keep the one used on one's own account.
+- **Imports and bulk actions**: a users or clients import, or a bulk action on clients, stops when its sender is signed out or disabled, or their role or groups change, while it runs. What it did until then is kept and recorded in the audit log, and the sender is sent to the sign-in page.
+
+### Security
+- **Client quota**: a self-service user's quota is counted in the same transaction that creates the client, so creations sent at the same moment can no longer exceed it.
+- **Sign-in**: a sign-in through SSO gets a session only while its identity is still linked to the account, so one that runs while an administrator unlinks it starts none. A sign-out, or a sign-in over an existing session, that cannot end that session now answers with an error instead of seeming to succeed while the session still works, and a failed **Unlink SSO** is reported.
+- **Networks**: an IPv4 network written in its IPv4-mapped IPv6 form (`::ffff:10.0.0.0/104`) is stored as the IPv4 network it is (`10.0.0.0/8`), in addresses, routed networks and firewall filters, and one shorter than `/96` is refused, instead of being stored as a network the client configuration cannot use.
+
+### Fixed
+- The warning about a key file set with `secret_key_file` that group or others can read is logged at start.
+
 ## [0.7.15] - 2026-12-21
 
 Security and reliability fixes for sessions, requests and distributed mode. No configuration or database schema changes. Enabling or turning off 2FA now signs the account out of its other sessions (see the upgrade notes in the README).

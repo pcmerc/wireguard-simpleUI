@@ -98,10 +98,14 @@ private keys, so the web UI is treated as a high-value target.
 - Idle (30 min) and absolute (12 h) timeouts. The session ID is rotated at
   login and after 2FA.
 - Every new password (a change, an administrator's reset, also of their
-  own account, or a link), every 2FA change (enabling, turning off, an
-  administrator's reset), a role change and a disable end the account's
-  sessions in the same transaction as the change. The session of the
-  account's own user making the change stays; all others end.
+  own account, or a link), every 2FA change (enabling, turning off, new
+  recovery codes, an administrator's reset), a role change, a disable and
+  unlinking the account's SSO identities end the account's sessions in the
+  same transaction as the change. The session of the account's own user
+  making the change stays; all others end. A sign-out whose session cannot
+  be ended answers with an error, and so does a sign-in over a session
+  that cannot be ended: neither seems to succeed while the old session
+  still works.
 - A session is created only for an account that is enabled and, after a
   password, still has the password that was checked; the check and the
   write are one step, so a sign-in that runs while the account is disabled
@@ -110,11 +114,17 @@ private keys, so the web UI is treated as a high-value target.
   read the account just before 2FA was enabled gets none. After 2FA the
   pending session is replaced in the same step, and only if it still
   exists, so one ended meanwhile (by a password reset, for example) does
-  not become a full session.
+  not become a full session. A sign-in through SSO gets a session only
+  while its identity is still linked to the account, checked in the same
+  step, so one that runs while an administrator unlinks it starts none.
 - The body of a request that changes something is read in full before its
   session is checked, so the change is made with the account and session
   as they are once it has arrived: a request held back while its sender
-  was disabled, demoted or signed out is not carried out.
+  was disabled, demoted or signed out is not carried out. A request that
+  writes many times (a users or clients import, a bulk action on clients)
+  checks its sender again before each write and stops when the session
+  has ended or the account was disabled or changed role or groups; what it
+  did until then is recorded.
 - **Step-up authentication**: creating users, changes to administrator
   accounts, changing or confirming another user's email address, password
   and 2FA resets, account links, SSO unlinking, user deletion and settings
@@ -133,6 +143,9 @@ private keys, so the web UI is treated as a high-value target.
 - Objects outside the subject's scope return 404, not 403.
 - Form fields the role may not change (state, group, owner, network,
   firewall rules) are ignored server-side, not just hidden in the UI.
+- A self-service user's client quota is counted in the same transaction
+  that creates the client, so creations sent at the same moment cannot
+  exceed it or use up the address pool.
 - A request never undoes a change made while it ran: key and preshared key
   changes write only the keys, and the client form carries a version of the
   client and its locations as shown, so saving it is refused when the client

@@ -98,15 +98,18 @@ func run(configPath string) error {
 		log.Warn("cannot lock the data directory; a restore cannot tell that the service is running", "err", err)
 	}
 	defer lock.Close()
-	keyPath := cfg.SecretKeyFile
-	if keyPath == "" || cfg.SecretKey != "" {
-		keyPath = filepath.Join(cfg.DataDir, "secret.key")
+	// The key given in the configuration (secret_key_file is read into
+	// SecretKey with it; an empty one is refused, never replaced by a new
+	// key), else the data directory's.
+	keyPath := filepath.Join(cfg.DataDir, "secret.key")
+	if cfg.SecretKeyFile != "" {
+		keyPath = cfg.SecretKeyFile
 	}
 	master, err := secure.LoadOrCreateMasterKey(keyPath, cfg.SecretKey)
 	if err != nil {
 		return fmt.Errorf("secret key: %w", err)
 	}
-	restrictDataPermissions(log, cfg.DataDir, keyPath)
+	restrictDataPermissions(log, cfg.DataDir, cfg.SecretKeyFile)
 	box, err := secure.NewBox(master)
 	if err != nil {
 		return err
@@ -467,8 +470,10 @@ func healthcheck() int {
 
 // restrictDataPermissions removes group and other access from the data
 // directory and the secrets in it (left over from older versions or created
-// by hand), and warns about a key file elsewhere that others can read.
-func restrictDataPermissions(log *slog.Logger, dataDir, keyPath string) {
+// by hand), and warns when the key file named in the configuration
+// (keyFile, "" for none) can be read by others: it is the administrator's
+// file to fix, wherever it is.
+func restrictDataPermissions(log *slog.Logger, dataDir, keyFile string) {
 	paths := []string{dataDir, filepath.Join(dataDir, "secret.key")}
 	if db, _ := filepath.Glob(filepath.Join(dataDir, "wireguard-simpleui.db*")); len(db) > 0 {
 		paths = append(paths, db...)
@@ -480,9 +485,9 @@ func restrictDataPermissions(log *slog.Logger, dataDir, keyPath string) {
 			log.Warn("removed group and other access", "path", p)
 		}
 	}
-	if rel, err := filepath.Rel(dataDir, keyPath); err != nil || strings.HasPrefix(rel, "..") {
-		if loose, _ := secure.RestrictPermissions(keyPath, false); loose {
-			log.Warn("the secret key file is readable by group or others", "path", keyPath)
+	if keyFile != "" {
+		if loose, _ := secure.RestrictPermissions(keyFile, false); loose {
+			log.Warn("the secret key file is readable by group or others", "path", keyFile)
 		}
 	}
 }

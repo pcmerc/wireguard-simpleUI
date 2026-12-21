@@ -129,3 +129,42 @@ func StallAudit(t testing.TB, s *store.Store) (release func()) {
 	t.Cleanup(release)
 	return release
 }
+
+// RefuseDeletes makes every delete of a row of table in the database of s,
+// a store opened by Open, fail until the returned function runs (or the
+// test ends), as a database that refuses the statement would.
+func RefuseDeletes(t testing.TB, s *store.Store, table string) (undo func()) {
+	t.Helper()
+	v, ok := raw.Load(s)
+	if !ok {
+		t.Fatal("storetest.RefuseDeletes: the store was not opened by storetest.Open")
+	}
+	var create, drop []string
+	switch v.([2]string)[0] {
+	case "pgx":
+		create = []string{
+			`CREATE OR REPLACE FUNCTION wgsui_test_nodel() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'delete refused'; END $$ LANGUAGE plpgsql`,
+			`CREATE TRIGGER wgsui_test_nodel BEFORE DELETE ON ` + table + ` FOR EACH ROW EXECUTE FUNCTION wgsui_test_nodel()`,
+		}
+		drop = []string{`DROP TRIGGER wgsui_test_nodel ON ` + table}
+	case "mysql":
+		create = []string{`CREATE TRIGGER wgsui_test_nodel BEFORE DELETE ON ` + table + ` FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'delete refused'`}
+		drop = []string{`DROP TRIGGER wgsui_test_nodel`}
+	default:
+		create = []string{`CREATE TRIGGER wgsui_test_nodel BEFORE DELETE ON ` + table + ` BEGIN SELECT RAISE(ABORT, 'delete refused'); END`}
+		drop = []string{`DROP TRIGGER wgsui_test_nodel`}
+	}
+	for _, q := range create {
+		Exec(t, s, q)
+	}
+	var once sync.Once
+	undo = func() {
+		once.Do(func() {
+			for _, q := range drop {
+				Exec(t, s, q)
+			}
+		})
+	}
+	t.Cleanup(undo)
+	return undo
+}

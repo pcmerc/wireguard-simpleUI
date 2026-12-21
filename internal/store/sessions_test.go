@@ -196,6 +196,30 @@ func TestAccountChangesEndSessions(t *testing.T) {
 			return s.ResetTOTP(ctx, u.ID, "")
 		}},
 		{"2FA turned off", true, true, func(u *User, keep string) error { return s.ResetTOTP(ctx, u.ID, keep) }},
+		{"new recovery codes", true, true, func(u *User, keep string) error {
+			if err := enrol(u, keep); err != nil {
+				return err
+			}
+			// Signed in again with the second step, as with an old code.
+			p := newSession("pending-"+u.ID, u.ID)
+			p.MFAPending = true
+			if err := s.CreateSession(ctx, p, SessionFor{}); err != nil {
+				return err
+			}
+			if err := s.CreateSession(ctx, newSession("other-"+u.ID, u.ID), SessionFor{Replaces: p.IDHash}); err != nil {
+				return err
+			}
+			return s.ReplaceRecoveryCodes(ctx, u.ID, "s-"+u.ID, []string{"c"}, keep)
+		}},
+		{"SSO unlinked", true, true, func(u *User, keep string) error {
+			if err := s.LinkSSOIdentity(ctx, &SSOIdentity{Provider: "corp", Subject: "sub-" + u.ID, UserID: u.ID}); err != nil {
+				return err
+			}
+			return s.UnlinkSSOIdentities(ctx, u.ID, keep)
+		}},
+		{"SSO unlinked from an account without any", false, true, func(u *User, keep string) error {
+			return s.UnlinkSSOIdentities(ctx, u.ID, keep)
+		}},
 		{"new role", true, false, func(u *User, _ string) error { return form(u, func(f *UserFields) { f.Role = "viewer" }) }},
 		{"disable", true, false, func(u *User, _ string) error { return form(u, func(f *UserFields) { f.Disabled = true }) }},
 		{"new display name", false, true, func(u *User, _ string) error { return form(u, func(f *UserFields) { f.DisplayName = "Bob" }) }},
@@ -225,25 +249,25 @@ func TestReplaceRecoveryCodesNeeds2FA(t *testing.T) {
 	ctx := context.Background()
 	s := open(t)
 	u := newUser(t, s, &User{Username: "bob", Role: "user"})
-	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "s1", []string{"c1"}); !errors.Is(err, ErrUserChanged) {
+	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "s1", []string{"c1"}, ""); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("without 2FA: %v", err)
 	}
 	if err := s.SetPendingTOTP(ctx, u.ID, "s1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "s1", []string{"c1"}); !errors.Is(err, ErrUserChanged) {
+	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "s1", []string{"c1"}, ""); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("during enrolment: %v", err)
 	}
 	if err := s.EnableTOTP(ctx, u.ID, "s1", 5, []string{"c1", "c2"}, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "other", []string{"c3"}); !errors.Is(err, ErrUserChanged) {
+	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "other", []string{"c3"}, ""); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("another secret: %v", err)
 	}
-	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "", []string{"c3"}); !errors.Is(err, ErrUserChanged) {
+	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "", []string{"c3"}, ""); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("no secret: %v", err)
 	}
-	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "s1", []string{"c3", "c4", "c5"}); err != nil {
+	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "s1", []string{"c3", "c4", "c5"}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := s.CountRecoveryCodes(ctx, u.ID); n != 3 {
@@ -253,13 +277,47 @@ func TestReplaceRecoveryCodesNeeds2FA(t *testing.T) {
 	if err := s.ResetTOTP(ctx, u.ID, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "s1", []string{"c6"}); !errors.Is(err, ErrUserChanged) {
+	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "s1", []string{"c6"}, ""); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("after a reset: %v", err)
 	}
 	if n, _ := s.CountRecoveryCodes(ctx, u.ID); n != 0 {
 		t.Fatalf("%d codes after a reset", n)
 	}
-	if err := s.ReplaceRecoveryCodes(ctx, "missing", "s1", nil); !errors.Is(err, ErrNotFound) {
+	if err := s.ReplaceRecoveryCodes(ctx, "missing", "s1", nil, ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted account: %v", err)
+	}
+}
+
+// A sign-in through an external identity gets a session only while the
+// identity is still linked to the account.
+func TestSessionNeedsLinkedIdentity(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	u := newUser(t, s, &User{Username: "bob", Role: "user"})
+	other := newUser(t, s, &User{Username: "eve", Role: "user"})
+	if err := s.LinkSSOIdentity(ctx, &SSOIdentity{Provider: "corp", Subject: "bob", UserID: u.ID}); err != nil {
+		t.Fatal(err)
+	}
+	via := SessionFor{SSOProvider: "corp", SSOSubject: "bob"}
+	if err := s.CreateSession(ctx, newSession("s1", u.ID), via); err != nil {
+		t.Fatalf("linked: %v", err)
+	}
+	if err := s.CreateSession(ctx, newSession("s2", other.ID), via); !errors.Is(err, ErrUserChanged) {
+		t.Fatalf("another account's identity: %v", err)
+	}
+	if err := s.CreateSession(ctx, newSession("s3", u.ID), SessionFor{SSOProvider: "other", SSOSubject: "bob"}); !errors.Is(err, ErrUserChanged) {
+		t.Fatalf("another provider: %v", err)
+	}
+	if err := s.UnlinkSSOIdentities(ctx, u.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if sessionLeft(s, "s1") {
+		t.Fatal("the session signed in through the identity outlived the unlink")
+	}
+	if err := s.CreateSession(ctx, newSession("s4", u.ID), via); !errors.Is(err, ErrUserChanged) {
+		t.Fatalf("unlinked: %v", err)
+	}
+	if sessionLeft(s, "s2") || sessionLeft(s, "s3") || sessionLeft(s, "s4") {
+		t.Fatal("a refused session was stored")
 	}
 }

@@ -476,18 +476,24 @@ build, test, lint and the dev server.
   that runs while an administrator disables the account, resets its
   password or resets its 2FA gets no session.
 - **Sessions end with account changes**: a password change or reset, a 2FA
-  enrolment, reset or removal, and a new role or a disable set on the Users
-  page end the account's sessions in the same transaction as the change,
-  except the session that made it. That includes a sign-in still waiting
-  for its 2FA code, and an administrator who resets their own password or
-  2FA is signed out everywhere else too. A sign-in without the 2FA code
-  that read the account just before its 2FA was enabled gets no session:
-  sign in again. A request is checked against its sender's session and
-  account once its whole body has arrived, so a request held back while its
-  sender was disabled, demoted or signed out is refused. A request body over
-  1 MiB is refused with status 413.
+  enrolment, reset or removal, new recovery codes, and a new role, a
+  disable or **Unlink SSO** set on the Users page end the account's
+  sessions in the same transaction as the change, except the session that
+  made it. That includes a sign-in still waiting for its 2FA code, and an
+  administrator who resets their own password or 2FA is signed out
+  everywhere else too. A sign-in without the 2FA code that read the
+  account just before its 2FA was enabled gets no session: sign in again.
+  A request is checked against its sender's session and account once its
+  whole body has arrived, so a request held back while its sender was
+  disabled, demoted or signed out is refused. An import or a bulk action
+  checks again before each user or client and stops, keeping what it did,
+  once its sender is signed out, disabled or given another role or groups.
+  A request body over 1 MiB is refused with status 413. A sign-out that
+  cannot end the session shows an error instead of seeming to succeed.
 - **Self-service users** see only clients they own. Their limit comes from the
   user, else the highest group limit, else the default (Settings, default 3).
+  It is counted in the same transaction that creates the client, so it also
+  holds for creations sent at the same moment.
 - Out-of-scope objects return *404 Not Found*, so existence is not revealed.
 - The last active administrator cannot be deleted, disabled or demoted,
   also when two administrators change each other at the same moment.

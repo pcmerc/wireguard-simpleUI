@@ -158,6 +158,7 @@ jobs:
             org.opencontainers.image.title=wireguard-simpleUI${{ matrix.suffix }}
             org.opencontainers.image.description=All-in-one WireGuard server and web UI with RBAC, SSO and iptables/nftables
             org.opencontainers.image.revision=${{ needs.release.outputs.sha }}
+            org.opencontainers.image.licenses=GPL-3.0-or-later
 
       - name: Build and push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

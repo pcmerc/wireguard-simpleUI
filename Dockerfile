@@ -37,6 +37,7 @@ RUN apk add --no-cache \
       iproute2 wireguard-tools-wg wireguard-go \
       iptables ip6tables nftables
 COPY --from=build /out/wireguard-simpleui /usr/local/bin/wireguard-simpleui
+COPY LICENSE /usr/share/licenses/wireguard-simpleui/LICENSE
 ENV WGSUI_DATA_DIR=/data \
     WGSUI_LISTEN=:5000
 VOLUME ["/data"]

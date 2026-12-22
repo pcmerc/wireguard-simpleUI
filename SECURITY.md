@@ -43,19 +43,30 @@ private keys, so the web UI is treated as a high-value target.
   their own a sign-in that proves both factors:
   - User verification is required at every registration and use, and an
     assertion without the UV flag is refused. Passkeys are discoverable
-    (resident) credentials; no attestation is requested.
+    (resident) credentials; no attestation is requested, and one sent
+    anyway is dropped unread.
+  - Keys are ES256, EdDSA or RS256 (RSA of 2048 to 4096 bits with the
+    usual exponent). A key is checked when it is added and again before
+    each use, so checking a signature always takes a small, bounded time.
   - The relying party ID is the host name of `WGSUI_BASE_URL`, and the only
     accepted origin is that URL's scheme, host and port. Passkeys are off
     unless it is an `https://` URL with a host name (or
     `http://localhost`); cross-origin (framed) ceremonies are refused.
+    Each passkey is stored with the relying party ID it was made for. One
+    made for another host name, which no browser offers here, does not
+    count as a factor: it meets no rule, and the last factor that works
+    here cannot be removed under a rule because of it.
   - Each challenge is 32 random bytes, kept in memory on the server only,
     bound to the session that asked for it (for a passwordless sign-in, to
-    the CSRF cookie), used once and valid for 5 minutes. At most 10000 are
-    pending at a time.
+    the CSRF cookie), used once and valid for 5 minutes. At most 10000 of
+    signed-in users and 20000 of passwordless sign-ins are pending at a
+    time, counted apart, so sign-ins that anyone can start never push out
+    a user's enrolment, second step or confirmation.
   - A credential is stored with its public key and signature counter and
     belongs to one account; it is found by a hash of its ID. A passwordless
     sign-in must name the account the credential belongs to (user handle),
-    and the account must be enabled. A counter that does not advance (other
+    and the account must be enabled; a disabled account's passkey gets the
+    same answer as an unknown one. A counter that does not advance (other
     than an authenticator that always reports 0), or the library's clone
     warning, refuses the sign-in, so a copied key is not accepted. The
     counter is checked and stored in the same transaction that creates the
@@ -70,9 +81,12 @@ private keys, so the web UI is treated as a high-value target.
     20 passkeys.
   - Administrators can require a passkey per role. Such users must add one
     before doing anything else, and once they have one an authenticator
-    app code no longer signs them in; recovery codes still do. A user
-    cannot remove the last factor a rule requires, counted in the same
-    transaction as the removal. When the settings cannot be read, a passkey
+    app code no longer signs them in or confirms their identity; recovery
+    codes still sign them in. A user cannot remove the last factor a rule
+    requires, counted in the same transaction as the removal, which is
+    refused when the account's role changed or the session ended
+    meanwhile. An administrator without a passkey cannot require one for
+    administrators, which could shut them all out. When the settings cannot be read, a passkey
     is required of every role, as 2FA is.
 - **SSO** uses the authorization code flow with PKCE (S256), `state` and
   `nonce`, verified ID tokens, and requires a verified email. Users must match
@@ -90,7 +104,9 @@ private keys, so the web UI is treated as a high-value target.
   nothing then. The account is read again before the session starts, and
   the session is created only if it is still enabled then, the check and
   the write in one step; an identity cannot be linked to an account that
-  is being deleted.
+  is being deleted. Each sign-in started is answered once, whatever the
+  browser does with its cookie, and answers are limited per address, as an
+  answer makes the server ask the provider for tokens.
 - An SSO identity is linked to an existing local account only if an
   administrator confirmed that account's email address; addresses users enter
   themselves never link. An account has at most one identity per provider:
@@ -151,7 +167,9 @@ private keys, so the web UI is treated as a high-value target.
   read the account just before 2FA was enabled gets none. After 2FA the
   pending session is replaced in the same step, and only if it still
   exists, so one ended meanwhile (by a password reset, for example) does
-  not become a full session. A sign-in through SSO gets a session only
+  not become a full session. A user's own change of their email address,
+  password, second factors or recovery codes is saved only while the
+  session that asked for it exists. A sign-in through SSO gets a session only
   while its identity is still linked to the account, checked in the same
   step, so one that runs while an administrator unlinks it starts none.
 - The body of a request that changes something is read in full before its
@@ -161,13 +179,15 @@ private keys, so the web UI is treated as a high-value target.
   writes many times (a users or clients import, a bulk action on clients)
   checks its sender again before each write and stops when the session
   has ended or the account was disabled or changed role or groups; what it
-  did until then is recorded.
+  did until then is recorded. A bulk action is recorded with the clients it
+  changed, not those that were selected.
 - **Step-up authentication**: creating users, changes to administrator
   accounts, changing or confirming another user's email address, password
   and 2FA resets, account links, SSO unlinking, user deletion and settings
   need proof of identity within the last 10 minutes. So do enrolling a second
   factor, and, for SSO-only accounts, setting a first password or changing
-  their email address. Proof is a password, an authenticator code, a
+  their email address. Proof is a password, an authenticator code (not
+  for a user who must use their passkey), a
   passkey (also a passwordless sign-in with one), or an OIDC
   sign-in that the provider was asked to repeat (`prompt=login`, `max_age=0`;
   `auth_time` is checked). An ordinary SSO sign-in doesn't count, because the
@@ -208,13 +228,15 @@ private keys, so the web UI is treated as a high-value target.
   HSTS over HTTPS, and `Cache-Control: no-store` on dynamic pages.
 - Output is escaped by Go's `html/template`. Redirect targets are restricted
   to local paths, with no backslashes or control characters anywhere (no open
-  redirects).
+  redirects). Messages named in a link are shown only when they are the
+  application's own, so a link cannot put words on a page.
 - `X-Forwarded-For` is honoured only from configured trusted proxies. IPv6
   zones are dropped from client addresses, direct or forwarded. A
   link-local address names a host only with its interface, so a link-local
   proxy is trusted only when given with one (`fe80::1%eth0`), and a
   link-local range, or a link-local address forwarded without an interface,
-  trusts nobody. No other entry may have an interface, and a forwarded
+  trusts nobody. An IPv4 network written as IPv6 (`::ffff:10.0.0.0/104`) is
+  the IPv4 network, and one shorter than `/96` is refused. No other entry may have an interface, and a forwarded
   address with one is never a trusted proxy. A warning at start names an
   entry whose interface the host does not have by that name, which trusts
   nobody.
@@ -388,7 +410,11 @@ private keys, so the web UI is treated as a high-value target.
   the same count: when the system clock is behind the time of the last
   contact plus the time without contact, the latter applies, so a system
   clock set back or stopped while the main server cannot be reached does
-  not keep a client connected after its access has expired. An answer of the
+  not keep a client connected after its access has expired. The time of the
+  last contact is kept by the main server's clock too, from the date of its
+  answer less the time since the request, and the later of the two applies,
+  so a worker's clock that was behind already at the last contact does not
+  either, and no client goes early by it. An answer of the
   main server counts from when the worker sent its request, so one delayed
   on the way, also while the host is suspended, does not count as newer,
   and the answer to a request sent before a refusal does not undo it. Nor

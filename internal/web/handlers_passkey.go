@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
@@ -63,6 +64,8 @@ func credentialField(r *http.Request) []byte {
 	return []byte(c)
 }
 
+var errAccountDisabled = errors.New("the account is disabled")
+
 // passkeyUser returns the account u with its passkeys, as the ceremonies
 // see it.
 func (s *Server) passkeyUser(ctx context.Context, u *store.User) (*auth.PasskeyUser, error) {
@@ -70,17 +73,29 @@ func (s *Server) passkeyUser(ctx context.Context, u *store.User) (*auth.PasskeyU
 	if err != nil {
 		return nil, err
 	}
+	// Only those made for this host name: no browser offers another here.
+	keys = slices.DeleteFunc(keys, func(k *store.Passkey) bool { return s.passkeys == nil || k.RPID != s.passkeys.RPID() })
 	return &auth.PasskeyUser{ID: u.ID, Name: u.Username, DisplayName: u.Name(), Passkeys: keys}, nil
 }
 
-// usesPasskey reports whether the second sign-in step of u may offer a
-// passkey.
-func (s *Server) usesPasskey(u *store.User) bool { return s.passkeys != nil && u.Passkeys > 0 }
+// setPasskeySite tells the store which passkeys can be used on this server
+// (see store.SetPasskeySite).
+func (s *Server) setPasskeySite(ctx context.Context) error {
+	rpID := ""
+	if s.passkeys != nil {
+		rpID = s.passkeys.RPID()
+	}
+	return s.svc.Store.SetPasskeySite(ctx, rpID)
+}
 
-// totpAccepted reports whether an authenticator app code signs u in: not
-// once u has a passkey and their role must use one.
+// usesPasskey reports whether u has a passkey to use on this server.
+func (s *Server) usesPasskey(u *store.User) bool { return s.passkeys != nil && u.UsablePasskeys > 0 }
+
+// totpAccepted reports whether an authenticator app code signs u in, or
+// confirms their identity: not once u has a passkey to use and their role
+// must use one.
 func (s *Server) totpAccepted(r *http.Request, u *store.User) bool {
-	return u.TOTPEnabled && !(u.Passkeys > 0 && s.requiresPasskey(r, u.Role))
+	return u.TOTPEnabled && !(s.usesPasskey(u) && s.requiresPasskey(r, u.Role))
 }
 
 // ---- sign-in with a passkey alone ----
@@ -129,6 +144,11 @@ func (s *Server) handlePasskeySignIn(w http.ResponseWriter, r *http.Request) {
 			return nil, err
 		}
 		found = u
+		// Before its signature is verified: a disabled account's passkey
+		// is refused like one that is not known.
+		if u.Disabled {
+			return nil, errAccountDisabled
+		}
 		return s.passkeyUser(ctx, u)
 	}
 	_, use, err := s.passkeys.FinishLogin(auth.CeremonySignIn, auth.SignInBinding(rc.csrf), nil, lookup, credentialField(r))
@@ -137,7 +157,11 @@ func (s *Server) handlePasskeySignIn(w http.ResponseWriter, r *http.Request) {
 		// A failed passkey never counts towards the lockout: whoever
 		// knows a credential ID could lock its account out.
 		if found != nil {
-			s.auditAccountFailure(r, found, "login.failed", "passkey not accepted")
+			reason := "passkey not accepted"
+			if found.Disabled {
+				reason = "account disabled"
+			}
+			s.auditAccountFailure(r, found, "login.failed", reason)
 		} else {
 			s.auditFailure(r, "login.failed", "", "passkey not accepted")
 		}
@@ -145,11 +169,6 @@ func (s *Server) handlePasskeySignIn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := found
-	if u.Disabled {
-		s.auditAccountFailure(r, u, "login.failed", "account disabled")
-		s.loginPage(w, r, http.StatusUnauthorized, "", "login.err_invalid")
-		return
-	}
 	// A passkey proves both factors: a full session at once, if the
 	// account is still enabled and the passkey still its own, with its
 	// counter recorded (store.CreateSession).
@@ -461,13 +480,16 @@ func (s *Server) handlePasskeyDelete(w http.ResponseWriter, r *http.Request) {
 	// Not the last second factor of a role that must keep one, nor the
 	// last passkey of a role that must use passkeys, counted in the same
 	// transaction. The account's other sessions end with it.
-	rule := store.FactorRule{Keep2FA: s.requires2FA(r, u.Role), KeepPasskey: s.requiresPasskey(r, u.Role)}
+	rule := store.FactorRule{Role: u.Role, Keep2FA: s.requires2FA(r, u.Role), KeepPasskey: s.requiresPasskey(r, u.Role)}
 	switch err := s.svc.Store.DeletePasskey(ctx, u.ID, id, rule, rc.session.IDHash); {
 	case errors.Is(err, store.ErrNotFound):
 		s.notFound(w, r)
 		return
 	case errors.Is(err, store.ErrLastFactor):
 		redirect(w, r, "/profile/2fa?flash=flash.err_passkey_last")
+		return
+	case errors.Is(err, store.ErrUserChanged):
+		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_changed")
 		return
 	case err != nil:
 		s.serverError(w, r, err)

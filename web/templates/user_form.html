@@ -62,6 +62,7 @@
     <dt>SSO</dt><dd>{{range $f.SSO}}<span class="tag">{{.Provider}}: {{.Email}}</span>{{else}}—{{end}}</dd>
     {{if $f.Locked}}<dt>{{.T "user.locked"}}</dt><dd class="text-warn">{{.T "user.locked_until"}} <time datetime="{{.ISO $u.LockedUntil}}" data-local>{{.When $u.LockedUntil}}</time></dd>{{end}}
   </dl>
+  {{if $u.Passkeys}}<p class="hint">{{.T "user.passkeys_hint"}}</p>{{end}}
   <div class="btn-row">
     {{if and $f.MailReady $u.Email (not $u.Disabled)}}
     <form method="post" action="/users/{{$u.ID}}/action" data-confirm="{{.T "user.send_link_confirm" $u.Email}}">{{template "csrf" .}}<input type="hidden" name="action" value="send_link"><button class="btn btn-sm" type="submit">{{if $u.PasswordHash}}{{.T "user.send_reset"}}{{else}}{{.T "user.send_invite_again"}}{{end}}</button></form>

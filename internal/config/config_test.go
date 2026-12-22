@@ -271,6 +271,32 @@ func TestTrustedProxyZones(t *testing.T) {
 	}
 }
 
+// An IPv4 network written as IPv6 is the IPv4 network, as an address is:
+// senders are compared as IPv4, so as written it would trust none.
+func TestTrustedProxyMappedNetworks(t *testing.T) {
+	c := Default()
+	c.TrustedProxies = []string{"::ffff:10.1.2.3/104", "::ffff:192.0.2.1/128", "::ffff:c633:6400/120"}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for addr, want := range map[string]bool{
+		"10.9.9.9": true, "::ffff:10.9.9.9": true, "11.0.0.1": false,
+		"192.0.2.1": true, "192.0.2.2": false,
+		"198.51.100.200": true, "198.51.101.1": false, "2001:db8::1": false,
+	} {
+		if got := c.TrustedProxy(netip.MustParseAddr(addr)); got != want {
+			t.Errorf("%s: %t, want %t", addr, got, want)
+		}
+	}
+	for _, s := range []string{"::ffff:10.0.0.0/95", "::ffff:0:0/64", "::ffff:10.0.0.0/129"} {
+		c := Default()
+		c.TrustedProxies = []string{s}
+		if err := c.Validate(); err == nil {
+			t.Errorf("%s accepted", s)
+		}
+	}
+}
+
 // A zone names an interface, which only an IPv6 link-local address needs:
 // a zone anywhere else, on a prefix or an invalid one is refused, rather
 // than dropped (an IPv4-mapped address would then be trusted on every

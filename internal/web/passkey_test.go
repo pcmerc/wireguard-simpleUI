@@ -25,12 +25,25 @@ func passkeyEnv(t *testing.T) *env {
 	t.Helper()
 	e := newEnv(t)
 	e.svc.Cfg.BaseURL = pkOrigin
-	pk, err := auth.NewPasskeys(pkOrigin, "test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.srv.passkeys = pk
+	e.passkeysAt(pkOrigin)
 	return e
+}
+
+// passkeysAt makes passkeys work at origin only, as a start with it as the
+// base_url would, or nowhere when it is "".
+func (e *env) passkeysAt(origin string) {
+	e.t.Helper()
+	e.srv.passkeys = nil
+	if origin != "" {
+		pk, err := auth.NewPasskeys(origin, "test")
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		e.srv.passkeys = pk
+	}
+	if err := e.srv.setPasskeySite(context.Background()); err != nil {
+		e.t.Fatal(err)
+	}
 }
 
 // begin starts a ceremony as passkey.js does: a POST with the CSRF header.

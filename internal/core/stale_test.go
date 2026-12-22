@@ -77,7 +77,7 @@ func (e *staleEnv) restrict(t *testing.T) {
 	if err := e.svc.UpdateClient(ctx, fresh, in); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{fresh}, false, nil); err != nil {
+	if _, err := e.svc.SetClientsEnabled(ctx, []*store.Client{fresh}, false, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -106,7 +106,7 @@ func TestKeyChangesKeepOtherChanges(t *testing.T) {
 	if err := e.svc.UpdateClient(ctx, fresh, in); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{fresh}, false, nil); err != nil {
+	if _, err := e.svc.SetClientsEnabled(ctx, []*store.Client{fresh}, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	kept := func() *store.Client {
@@ -154,7 +154,7 @@ func TestKeyChangesKeepOtherChanges(t *testing.T) {
 	if err := e.svc.RotateKeys(ctx, stale, ""); !errors.Is(err, store.ErrChanged) {
 		t.Fatalf("keys of a moved client: %v", err)
 	}
-	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{stale}, true, nil); !errors.Is(err, store.ErrChanged) {
+	if _, err := e.svc.SetClientsEnabled(ctx, []*store.Client{stale}, true, nil); !errors.Is(err, store.ErrChanged) {
 		t.Fatalf("enabling a moved client: %v", err)
 	}
 	if got := e.checkRestricted(t); got.HasPSK() || got.PublicKey != before.PublicKey {
@@ -375,15 +375,15 @@ func TestMovedClientNeedsAccessAgain(t *testing.T) {
 	if _, _, err := e.svc.CreateOneTimeLink(ctx, stale, e.owner, ""); !errors.Is(err, store.ErrChanged) {
 		t.Fatalf("a link to a moved client: %v", err)
 	}
-	if err := e.svc.DeleteClients(ctx, []*store.Client{stale}, nil); !errors.Is(err, store.ErrChanged) {
+	if _, err := e.svc.DeleteClients(ctx, []*store.Client{stale}, nil); !errors.Is(err, store.ErrChanged) {
 		t.Fatalf("deleting a moved client: %v", err)
 	}
 	// The owner it was loaded with may no longer change it.
 	ownerOnly := func(c *store.Client) bool { return c.OwnerID == e.owner.ID }
-	if err := e.svc.DeleteClients(ctx, []*store.Client{stale}, ownerOnly); !errors.Is(err, store.ErrChanged) {
+	if _, err := e.svc.DeleteClients(ctx, []*store.Client{stale}, ownerOnly); !errors.Is(err, store.ErrChanged) {
 		t.Fatalf("deleting a client moved out of reach: %v", err)
 	}
-	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{stale}, false, ownerOnly); !errors.Is(err, store.ErrChanged) {
+	if _, err := e.svc.SetClientsEnabled(ctx, []*store.Client{stale}, false, ownerOnly); !errors.Is(err, store.ErrChanged) {
 		t.Fatalf("disabling a client moved out of reach: %v", err)
 	}
 	if got := e.load(t); !got.Enabled || got.GroupID != e.narrow.ID {
@@ -391,13 +391,13 @@ func TestMovedClientNeedsAccessAgain(t *testing.T) {
 	}
 	// An administrator still may.
 	all := func(*store.Client) bool { return true }
-	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{stale}, false, all); err != nil {
+	if _, err := e.svc.SetClientsEnabled(ctx, []*store.Client{stale}, false, all); err != nil {
 		t.Fatalf("an administrator disabling a moved client: %v", err)
 	}
 	if got := e.load(t); got.Enabled || got.GroupID != e.narrow.ID || got.OwnerID != e.other.ID {
 		t.Fatalf("after the disable: enabled %t, moved %t", got.Enabled, got.GroupID == e.narrow.ID && got.OwnerID == e.other.ID)
 	}
-	if err := e.svc.DeleteClients(ctx, []*store.Client{stale}, all); err != nil {
+	if _, err := e.svc.DeleteClients(ctx, []*store.Client{stale}, all); err != nil {
 		t.Fatalf("an administrator deleting a moved client: %v", err)
 	}
 	if _, err := e.svc.Store.GetClient(ctx, e.c.ID); !errors.Is(err, store.ErrNotFound) {

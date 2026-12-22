@@ -120,7 +120,7 @@ func seedBackup(t *testing.T, s *Store, tag string) {
 	must(s.CreateSession(ctx, &Session{IDHash: "pending" + tag, UserID: u.ID, MFAPending: true, CreatedAt: now, LastSeen: now, ExpiresAt: now + 300}, SessionFor{}))
 	must(s.CreateSession(ctx, &Session{IDHash: "session" + tag, UserID: u.ID, CreatedAt: now, LastSeen: now, ExpiresAt: now + 3600}, SessionFor{Replaces: "pending" + tag}))
 	_, err = s.AddPasskey(ctx, &Passkey{ID: "pk" + tag, UserID: u.ID, CredentialID: []byte("cred\x00\xff" + tag), PublicKey: []byte{0xa5, 1, 2},
-		Name: "Laptop ✓", SignCount: 7, Transports: []string{"usb", "nfc"}, AttestationFormat: "none", BackupEligible: true}, nil, "session"+tag)
+		Name: "Laptop ✓", SignCount: 7, Transports: []string{"usb", "nfc"}, AttestationFormat: "none", BackupEligible: true, RPID: "vpn.example.com"}, nil, "session"+tag)
 	must(err)
 	must(s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: "otl" + tag, CreatedBy: u.ID, CreatedAt: now, ExpiresAt: now + 3600}, c, nil))
 	must(s.CreateAccountToken(ctx, &AccountToken{TokenHash: "tok" + tag, UserID: u.ID, Purpose: TokenReset, CreatedAt: now, ExpiresAt: now + 3600}, LinkFor{Email: u.Email}))
@@ -238,7 +238,7 @@ func TestExportImportRoundTrip(t *testing.T) {
 		t.Fatalf("data added after the backup survived the restore: %v", err)
 	}
 	k, err := s.GetPasskeyByCredential(ctx, []byte("cred\x00\xff1"))
-	if err != nil || k.UserID != u.ID || k.SignCount != 7 || k.Name != "Laptop ✓" || !bytes.Equal(k.PublicKey, []byte{0xa5, 1, 2}) ||
+	if err != nil || k.UserID != u.ID || k.SignCount != 7 || k.Name != "Laptop ✓" || k.RPID != "vpn.example.com" || !bytes.Equal(k.PublicKey, []byte{0xa5, 1, 2}) ||
 		strings.Join(k.Transports, ",") != "usb,nfc" || u.Passkeys != 1 {
 		t.Fatalf("restored passkey: %+v %v", k, err)
 	}
@@ -282,6 +282,32 @@ func TestImportSchema3(t *testing.T) {
 	d.Tables["app_groups"][0]["id"] = json.Number("1")
 	if err := s.Import(ctx, d, nil); err == nil {
 		t.Fatal("a group without a string id was accepted")
+	}
+}
+
+// A backup from schema 5 (0.8.0) does not say which host name its passkeys
+// are for: they are taken to be for the first one used after the restore.
+func TestImportSchema5(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	seedBackup(t, s, "1")
+	raw, _ := exportJSON(t, s)
+	d := reload(t, raw)
+	d.SchemaVersion = 5
+	for _, p := range d.Tables["passkeys"] {
+		delete(p, "rp_id")
+	}
+	if err := s.Import(ctx, d, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, site := range []string{"vpn.example.com", "other.example.com"} {
+		if err := s.SetPasskeySite(ctx, site); err != nil {
+			t.Fatal(err)
+		}
+		k, err := s.GetPasskeyByCredential(ctx, []byte("cred\x00\xff1"))
+		if err != nil || k.RPID != "vpn.example.com" {
+			t.Fatalf("at %s: %+v %v", site, k, err)
+		}
 	}
 }
 

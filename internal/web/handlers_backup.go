@@ -52,12 +52,11 @@ func (s *Server) handleBackupDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	// The backup holds every secret: require proof of the administrator's
 	// password or second factor, or a recent sign-in for SSO-only accounts.
-	if (rc.user.PasswordHash != "" || rc.user.TOTPEnabled) && !s.reauth(r, rc.user) {
+	if ok, handled := s.confirmChange(w, r, "/backup"); handled {
+		return
+	} else if !ok {
 		s.audit(r, "backup.download_failed", "", "re-authentication failed")
 		s.backupPage(w, r, http.StatusUnprocessableEntity, []string{"settings.err_reauth"})
-		return
-	}
-	if rc.user.PasswordHash == "" && !rc.user.TOTPEnabled && !s.requireRecentAuth(w, r, "/backup") {
 		return
 	}
 	if !s.backupDL.Allow(rc.user.ID) {

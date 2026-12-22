@@ -766,7 +766,19 @@ func parsePrefixOrAddr(s string) (netip.Prefix, error) {
 	s = strings.TrimSpace(s)
 	if strings.Contains(s, "/") {
 		p, err := netip.ParsePrefix(s)
-		return p.Masked(), err
+		if err != nil {
+			return netip.Prefix{}, err
+		}
+		if p.Addr().Is4In6() {
+			// An IPv4 network written as IPv6 (::ffff:a.b.c.d/n) is one
+			// only from n = 96 on, and is the IPv4 /(n-96): addresses
+			// are compared as IPv4, so as written it would match none.
+			if p.Bits() < 96 {
+				return netip.Prefix{}, errors.New("not an IPv4 network: write it as a.b.c.d/n")
+			}
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		return p.Masked(), nil
 	}
 	a, err := netip.ParseAddr(s)
 	if err != nil {

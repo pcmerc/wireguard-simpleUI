@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-22
+
+Security and reliability fixes for passkeys, single sign-on and distributed mode; upgrading is recommended. The `passkeys` table gains a column, added automatically at start; a backup made by 0.8.1 can be restored only by 0.8.1 or later. When several servers share a database, stop all of them before starting the first on the new version (see the upgrade notes in the README).
+
+### Changed
+- **Passkeys and host names**: each passkey records the host name it was made for. One made for another name than `WGSUI_BASE_URL` now has is marked on the 2FA page and no longer meets the 2FA rules; its owner signs in with their authenticator app or a recovery code, never with the password alone. Passkeys added under 0.8.0 are taken to be for the host name at the first start of 0.8.1.
+- **Require a passkey**: for users who must use their passkey, an authenticator app code no longer confirms a sensitive change either; a password or passkey does. An administrator can require passkeys for administrators only once they have one themselves.
+- The user page says that passkeys stay after a password reset or **Unlink SSO**, and that **Reset 2FA** removes them.
+
+### Security
+- **Passkeys**: only ES256, EdDSA and RS256 keys of the usual sizes are accepted, when a passkey is added and before each use, and attestation statements are dropped unread. Passwordless sign-ins that were started count apart from the enrolments, second steps and confirmations of signed-in users. A disabled account's passkey gets the same answer as an unknown one.
+- **Account changes**: a user's own change of their email address, password, 2FA, passkeys or recovery codes is saved only while the session that asked for it exists, and removing a second factor only while the account has the role whose rules were checked.
+- **Single sign-on**: each sign-in started is answered once, and answers are limited per address.
+- **Sign-in page**: a link to it can show only the application's own messages.
+- **Distributed mode**: while the main server cannot be reached, a worker's clients also expire by the main server's clock at the last contact, so a worker whose own clock was behind does not keep a client connected after its access has expired.
+
+### Fixed
+- A bulk action on clients is recorded in the audit log with the clients it changed, not with all that were selected, also when it was stopped or failed. Deleting, enabling or disabling a client is recorded when it was done, also when the interface could not be updated right away, and a delete that failed shows an error.
+- An IPv4 network in `WGSUI_TRUSTED_PROXIES` written as IPv6 (`::ffff:10.0.0.0/104`) is the IPv4 network it names, instead of matching nothing, and one shorter than `/96` is refused at start.
+- Passkey names in Chinese, Japanese and other scripts are no longer cut short.
+
 ## [0.8.0] - 2026-12-22
 
 Passkeys. The database schema gains a `passkeys` table, created automatically at start; a backup made by 0.8.0 can be restored only by 0.8.0 or later.

@@ -461,7 +461,7 @@ func TestStaleFormRefused(t *testing.T) {
 	if err := e.svc.Store.SetClientLocations(ctx, c.ID, []string{store.MainLocation}); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.svc.SetClientsEnabled(ctx, []*store.Client{e.reload(c)}, false, nil); err != nil {
+	if _, err := e.svc.SetClientsEnabled(ctx, []*store.Client{e.reload(c)}, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	restricted := func() {

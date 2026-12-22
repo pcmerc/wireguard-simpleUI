@@ -851,14 +851,22 @@ func (s *Server) handleClientDelete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.svc.DeleteClients(r.Context(), []*store.Client{c}, mayOn(r, rbac.ClientsDelete)); err != nil {
-		if errors.Is(err, store.ErrChanged) { // moved out of reach meanwhile
-			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_client_changed")
-			return
-		}
+	deleted, err := s.svc.DeleteClients(r.Context(), []*store.Client{c}, mayOn(r, rbac.ClientsDelete))
+	// Recorded once it is gone, also when the interface could not be
+	// synced; not when someone else deleted it meanwhile.
+	if len(deleted) > 0 {
+		s.audit(r, "client.deleted", c.Name, "id="+c.ID)
+	}
+	switch {
+	case errors.Is(err, store.ErrChanged): // moved out of reach meanwhile
+		redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_client_changed")
+		return
+	case err != nil && len(deleted) == 0:
+		s.serverError(w, r, err)
+		return
+	case err != nil:
 		s.log.Error("delete client", "err", err)
 	}
-	s.audit(r, "client.deleted", c.Name, "id="+c.ID)
 	redirect(w, r, "/clients?flash=flash.client_deleted")
 }
 
@@ -871,7 +879,15 @@ func (s *Server) setEnabled(w http.ResponseWriter, r *http.Request, enabled bool
 		redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_expired")
 		return
 	}
-	if err := s.svc.SetClientsEnabled(r.Context(), []*store.Client{c}, enabled, mayOn(r, rbac.ClientsState)); err != nil {
+	changed, err := s.svc.SetClientsEnabled(r.Context(), []*store.Client{c}, enabled, mayOn(r, rbac.ClientsState))
+	if len(changed) > 0 { // also when the interface could not be synced
+		action := "client.disabled"
+		if enabled {
+			action = "client.enabled"
+		}
+		s.audit(r, action, c.Name, "id="+c.ID)
+	}
+	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound): // deleted meanwhile
 			s.notFound(w, r)
@@ -882,11 +898,6 @@ func (s *Server) setEnabled(w http.ResponseWriter, r *http.Request, enabled bool
 		}
 		return
 	}
-	action := "client.disabled"
-	if enabled {
-		action = "client.enabled"
-	}
-	s.audit(r, action, c.Name, "id="+c.ID)
 	back := safeNext(r.PostFormValue("next"))
 	if back == "/" {
 		back = "/clients/" + c.ID
@@ -926,14 +937,12 @@ func (s *Server) handleClientsBulk(w http.ResponseWriter, r *http.Request) {
 		ids = ids[:1000]
 	}
 	var targets []*store.Client
-	var names []string
 	for _, id := range ids {
 		c, err := s.svc.Store.GetClient(ctx, id)
 		if err != nil || !rc.subject.CanOnClient(perm, c) {
 			continue // silently skip out-of-scope ids
 		}
 		targets = append(targets, c)
-		names = append(names, c.Name)
 	}
 	back := "/clients"
 	if ref := safeNext(r.PostFormValue("next")); strings.HasPrefix(ref, "/clients") {
@@ -947,17 +956,30 @@ func (s *Server) handleClientsBulk(w http.ResponseWriter, r *http.Request) {
 	sender := s.senderCheck(r)
 	onClient := mayOn(r, perm)
 	may := func(c *store.Client) bool { return sender.ok() && onClient(c) }
+	var changed []*store.Client
 	var err error
 	switch action {
 	case "enable":
-		err = s.svc.SetClientsEnabled(ctx, targets, true, may)
+		changed, err = s.svc.SetClientsEnabled(ctx, targets, true, may)
 	case "disable":
-		err = s.svc.SetClientsEnabled(ctx, targets, false, may)
+		changed, err = s.svc.SetClientsEnabled(ctx, targets, false, may)
 	case "delete":
-		err = s.svc.DeleteClients(ctx, targets, may)
+		changed, err = s.svc.DeleteClients(ctx, targets, may)
+	}
+	// The clients that changed, not those that were selected: the action
+	// can stop, or fail, at any of them.
+	record := func(note string) {
+		names := make([]string, len(changed))
+		for i, c := range changed {
+			names[i] = c.Name
+		}
+		s.audit(r, "client.bulk_"+action, fmt.Sprintf("%d clients", len(changed)), strings.Join(names, ", ")+note)
 	}
 	if sender.stopped {
-		s.audit(r, "client.bulk_"+action, fmt.Sprintf("%d clients", len(targets)), strings.Join(names, ", ")+stoppedNote(sender))
+		if err != nil && !errors.Is(err, store.ErrChanged) && !errors.Is(err, store.ErrNotFound) {
+			s.log.Error("bulk action", "action", action, "err", err)
+		}
+		record(stoppedNote(sender))
 		redirect(w, r, "/login")
 		return
 	}
@@ -970,7 +992,7 @@ func (s *Server) handleClientsBulk(w http.ResponseWriter, r *http.Request) {
 		s.log.Error("bulk action", "action", action, "err", err)
 		flash = "flash.err_bulk_failed"
 	}
-	s.audit(r, "client.bulk_"+action, fmt.Sprintf("%d clients", len(targets)), strings.Join(names, ", ")+bulkNote(err))
+	record(bulkNote(err))
 	redirect(w, r, addFlash(back, flash))
 }
 

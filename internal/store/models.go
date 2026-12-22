@@ -26,14 +26,22 @@ type User struct {
 	LastLoginAt        int64
 	CreatedAt          int64
 	UpdatedAt          int64
-	// Passkeys is how many passkeys the account has. It is read with the
+	// Passkeys is how many passkeys the account has, UsablePasskeys how many
+	// of them can be used on this server: a passkey works only under the
+	// host name it was made for (see SetPasskeySite). They are read with the
 	// account and never written through it (see AddPasskey).
-	Passkeys int
+	Passkeys       int
+	UsablePasskeys int
 }
 
 // Has2FA reports whether the account has a second factor: an authenticator
-// app or a passkey.
+// app or a passkey, also one that cannot be used here. A password alone
+// never signs such an account in.
 func (u *User) Has2FA() bool { return u.TOTPEnabled || u.Passkeys > 0 }
+
+// Usable2FA reports whether the account has a second factor it can use on
+// this server: what a role that must have one needs.
+func (u *User) Usable2FA() bool { return u.TOTPEnabled || u.UsablePasskeys > 0 }
 
 // Name returns the best human readable name.
 func (u *User) Name() string {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -44,8 +45,12 @@ func TestBulkAsksBeforeEachClient(t *testing.T) {
 		}
 		return enabled, left
 	}
-	if err := svc.SetClientsEnabled(ctx, cs, false, upTo(2)); !errors.Is(err, store.ErrChanged) {
-		t.Fatalf("disable: %v", err)
+	// The clients that changed are returned, in order.
+	first := func(got []*store.Client, n int) bool {
+		return slices.EqualFunc(got, cs[:n], func(a, b *store.Client) bool { return a.ID == b.ID })
+	}
+	if got, err := svc.SetClientsEnabled(ctx, cs, false, upTo(2)); !errors.Is(err, store.ErrChanged) || !first(got, 2) {
+		t.Fatalf("disable: %d changed, %v", len(got), err)
 	}
 	if enabled, _ := state(); enabled != 3 {
 		t.Fatalf("%d of 5 left enabled, want 3", enabled)
@@ -60,15 +65,15 @@ func TestBulkAsksBeforeEachClient(t *testing.T) {
 		}
 	}
 	reload()
-	if err := svc.SetClientsEnabled(ctx, cs, true, upTo(1)); !errors.Is(err, store.ErrChanged) {
-		t.Fatalf("enable: %v", err)
+	if got, err := svc.SetClientsEnabled(ctx, cs, true, upTo(1)); !errors.Is(err, store.ErrChanged) || !first(got, 1) {
+		t.Fatalf("enable: %d changed, %v", len(got), err)
 	}
 	if enabled, _ := state(); enabled != 4 {
 		t.Fatalf("%d of 5 enabled, want 4", enabled)
 	}
 	reload()
-	if err := svc.DeleteClients(ctx, cs, upTo(3)); !errors.Is(err, store.ErrChanged) {
-		t.Fatalf("delete: %v", err)
+	if got, err := svc.DeleteClients(ctx, cs, upTo(3)); !errors.Is(err, store.ErrChanged) || !first(got, 3) {
+		t.Fatalf("delete: %d deleted, %v", len(got), err)
 	}
 	if _, left := state(); left != 2 {
 		t.Fatalf("%d of 5 left, want 2", left)

@@ -50,6 +50,8 @@ type fakeMain struct {
 	configs atomic.Int32
 	// expires, when set, is when the peer's access expires (Unix seconds).
 	expires atomic.Int64
+	// ahead is how far its clock is ahead of the test's (nanoseconds).
+	ahead atomic.Int64
 }
 
 // heldConfig is a configuration request held on the way: taken is closed
@@ -87,6 +89,7 @@ func newFakeMain(t *testing.T) *fakeMain {
 	mux.HandleFunc("GET /v1/config", func(w http.ResponseWriter, r *http.Request) {
 		f.configs.Add(1)
 		p := f.phase.Load()
+		w.Header().Set("Date", time.Now().Add(time.Duration(f.ahead.Load())).UTC().Format(http.TimeFormat))
 		if h := f.hold.Swap(nil); h != nil {
 			close(h.taken)
 			<-h.release

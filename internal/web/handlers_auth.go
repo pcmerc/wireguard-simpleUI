@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/i18n"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 )
 
@@ -43,8 +46,10 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
+	// Only a key there is a text for: any other would be shown as sent,
+	// and a link could put words on the sign-in page.
 	errKey := ""
-	if e := r.URL.Query().Get("error"); strings.HasPrefix(e, "login.err_") {
+	if e := r.URL.Query().Get("error"); strings.HasPrefix(e, "login.err_") && s.i18n.T(i18n.Fallback, e) != e {
 		errKey = e
 	}
 	s.loginPage(w, r, http.StatusOK, "", errKey)
@@ -254,6 +259,46 @@ func (s *Server) handleLang(w http.ResponseWriter, r *http.Request) {
 
 // ---- SSO ----
 
+// maxAnswered bounds the single sign-ons remembered as answered; when there
+// are more, the oldest are forgotten first.
+const maxAnswered = 20000
+
+// answeredSSO remembers the single sign-ons whose callback was answered, by
+// their state, for as long as a state is valid: each is answered once.
+type answeredSSO struct {
+	mu    sync.Mutex
+	seen  map[string]bool // by hash, so that a long state takes no more room
+	order []answeredState
+}
+
+type answeredState struct {
+	key string
+	at  time.Time
+}
+
+// first records that the sign-on with state is answered at now, and reports
+// whether it was not before.
+func (a *answeredSSO) first(state string, now time.Time) bool {
+	k := secure.HashToken("sso:" + state)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	drop := 0
+	for drop < len(a.order) && (len(a.order)-drop >= maxAnswered || now.Sub(a.order[drop].at) > 2*auth.StateTTL) {
+		delete(a.seen, a.order[drop].key)
+		drop++
+	}
+	a.order = a.order[drop:]
+	if a.seen[k] {
+		return false
+	}
+	if a.seen == nil {
+		a.seen = map[string]bool{}
+	}
+	a.seen[k] = true
+	a.order = append(a.order, answeredState{k, now})
+	return true
+}
+
 type ssoCookie struct {
 	auth.LoginState
 	Next string `json:"x"`
@@ -301,6 +346,13 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
+	// Apart from the limit of sign-ins started, which one user's failed
+	// passwords may have reached while they were at the provider.
+	if !s.ssoCallback.Allow(ipKey(getRC(r).ip)) {
+		s.countRateLimited(r, "")
+		http.Redirect(w, r, "/login?error=login.err_rate_limited", http.StatusSeeOther)
+		return
+	}
 	// fail records a refused sign-in; account is the existing account it
 	// was for, if known.
 	failFor := func(account *store.User, reason string, err error) {
@@ -333,6 +385,12 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	if e := r.URL.Query().Get("error"); e != "" {
 		fail("provider returned an error", errors.New(truncateStr(e, 100)))
+		return
+	}
+	// A cleared cookie can be sent again: the server remembers which
+	// sign-ins were answered, as each answer asks the provider for tokens.
+	if !s.ssoAnswered.first(st.State, s.now()) {
+		fail("the sign-in was answered before", nil)
 		return
 	}
 	id, err := p.Exchange(ctx, &st.LoginState, r.URL.Query().Get("state"), r.URL.Query().Get("code"))

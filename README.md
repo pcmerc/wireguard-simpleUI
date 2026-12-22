@@ -469,6 +469,10 @@ make docker-dev   # the dev stack in Docker
 VS Code: *Run and Debug → "Run (mock WireGuard, no root)"*, and tasks for
 build, test, lint and the dev server.
 
+To try passkeys locally, start the dev server with
+`WGSUI_BASE_URL=http://localhost:5000 make dev` and open
+`http://localhost:5000` (not `127.0.0.1`: passkeys need a host name).
+
 ## Roles and access
 
 | Permission | Admin | Operator | Viewer | User |
@@ -493,8 +497,8 @@ build, test, lint and the dev server.
   another change. When a client was moved to another group or owner
   meanwhile, deleting, enabling or disabling it checks your access to it
   again, and a one-time link for it is refused.
-- **Account and group changes**: the user and group forms save only what
-  was changed in them: the fields edited, and the groups or members ticked or
+- **Account and group changes**: the user and group forms save only what was
+  changed in them: the fields edited, and the groups or members ticked or
   unticked. A change someone else made after the form was opened, for
   example by another administrator, by the user or by a sign-in that synced
   the user's role or groups, is kept. A save is refused only when someone
@@ -502,28 +506,31 @@ build, test, lint and the dev server.
   then names those fields and shows them as they are now, keeping your other
   changes, so check them and save again. A user's own changes (the profile,
   a password change, a password set through an invitation or reset link, a
-  2FA enrolment, new recovery codes) write only what they change, so they
-  never undo an administrator's change made meanwhile, such as disabling the
-  account, a new role, a password reset or a 2FA reset; a password change
-  started before an administrator reset the password is refused. A sign-in
-  that runs while an administrator disables the account, resets its
-  password or resets its 2FA gets no session, and neither does a sign-in
-  through a single sign-on identity that an administrator unlinks meanwhile.
+  2FA enrolment, a new passkey, new recovery codes) write only what they
+  change, so they never undo an administrator's change made meanwhile, such
+  as disabling the account, a new role, a password reset or a 2FA reset; a
+  password change started before an administrator reset the password is
+  refused. A sign-in that runs while an administrator disables the account,
+  resets its password or resets its 2FA gets no session, and neither does a
+  sign-in through a single sign-on identity that an administrator unlinks
+  meanwhile.
 - **Sessions end with account changes**: a password change or reset, a 2FA
-  enrolment, reset or removal, new recovery codes, and a new role, a
-  disable or **Unlink SSO** set on the Users page end the account's
-  sessions in the same transaction as the change, except the session that
-  made it. That includes a sign-in still waiting for its 2FA code, and an
-  administrator who resets their own password or 2FA is signed out
-  everywhere else too. A sign-in without the 2FA code that read the
-  account just before its 2FA was enabled gets no session: sign in again.
-  A request is checked against its sender's session and account once its
-  whole body has arrived, so a request held back while its sender was
-  disabled, demoted or signed out is refused. An import or a bulk action
+  enrolment, reset or removal, a passkey added or removed, new recovery
+  codes, and a new role, a disable or **Unlink SSO** set on the Users page
+  end the account's sessions in the same transaction as the change, except
+  the session that made it. That includes a sign-in still waiting for its
+  second step, and an administrator who resets their own password or 2FA is
+  signed out everywhere else too. A sign-in without the second step that
+  read the account just before its 2FA was enabled gets no session: sign in
+  again. A passkey sign-in gets a session only while the passkey still
+  belongs to the account, so one that runs while the passkey is removed
+  starts none. A request is checked against its sender's session and account
+  once its whole body has arrived, so a request held back while its sender
+  was disabled, demoted or signed out is refused. An import or a bulk action
   checks again before each user or client and stops, keeping what it did,
-  once its sender is signed out, disabled or given another role or groups.
-  A request body over 1 MiB is refused with status 413. A sign-out that
-  cannot end the session shows an error instead of seeming to succeed.
+  once its sender is signed out, disabled or given another role or groups. A
+  request body over 1 MiB is refused with status 413. A sign-out that cannot
+  end the session shows an error instead of seeming to succeed.
 - **Self-service users** see only clients they own. Their limit comes from the
   user, else the highest group limit, else the default (Settings, default 3).
   It is counted in the same transaction that creates the client, so it also
@@ -626,11 +633,14 @@ the others are lost.
   password or a single sign-on.
 - **Settings → Security** has two rules, each a list of roles: *Require
   two-factor authentication for* (either factor meets it; admins by
-  default) and *Require a passkey for*. Users in a
-  role that requires a passkey must add one before doing anything else, and
-  once they have one, an authenticator app code no longer signs them in;
-  their recovery codes still do. Neither rule lets a user remove the last
-  factor it requires.
+  default) and *Require a passkey for*. Users in a role that requires a
+  passkey must add one before doing anything else, and once they have one,
+  an authenticator app code no longer signs them in; their recovery codes
+  still do. Neither rule lets a user remove the last factor it requires.
+- *Sign in with a passkey* is shown only while password sign-in is allowed
+  (`WGSUI_LOCAL_LOGIN`, on by default). Users who sign in with
+  [single sign-on](#single-sign-on) can still add passkeys and use them as
+  their second step.
 - An administrator's **Reset 2FA** on the Users page removes the user's
   passkeys, authenticator app and recovery codes.
 
@@ -694,7 +704,8 @@ edited on the **Settings** page.
 
 **Back up regularly** (see [Backup and restore](#backup-and-restore)).
 Private keys, preshared keys and TOTP secrets are encrypted with the secret
-key; without it they cannot be recovered.
+key; without it they cannot be recovered. Passkeys are stored as public
+keys only.
 
 ## Backup and restore
 
@@ -1068,8 +1079,8 @@ wireguard-simpleUI can send email over SMTP for:
   send links only to their own confirmed address. At most 50 link emails per
   user and 500 in total are sent per day.
 - **Security notices**: password changed or reset, 2FA enabled, disabled or
-  reset, a passkey added or removed, email address changed (sent to the previous address), and account
-  lockouts.
+  reset, a passkey added or removed, email address changed (sent to the
+  previous address), and account lockouts.
 - **Expiry warnings**: the owner of a client (or the client's own address) is
   warned a configurable number of days before it expires.
 
@@ -1197,6 +1208,9 @@ unauthenticated health check (it reports only `ok`/`unhealthy`).
 - **Certificate files**: `WGSUI_TLS_MODE=file` with `WGSUI_TLS_CERT_FILE` and `WGSUI_TLS_KEY_FILE`.
 - **Let's Encrypt**: `WGSUI_TLS_MODE=acme`, `WGSUI_ACME_DOMAINS=vpn.example.com`,
   `WGSUI_LISTEN=:443` and `WGSUI_HTTP_REDIRECT_LISTEN=:80`.
+
+Whichever you use, set `WGSUI_BASE_URL` to the `https://` address users open
+the UI with: passkeys, secure cookies and links depend on it.
 
 The built-in TLS server requires TLS 1.2+ and prefers the hybrid post-quantum
 X25519MLKEM768 key exchange.

@@ -27,7 +27,7 @@
   <h2>{{.T "user.security"}}</h2>
   <dl class="kv">
     <dt>{{.T "login.password"}}</dt><dd>{{if $u.PasswordHash}}<a class="btn btn-sm" href="/profile/password">{{.T "password.change"}}</a>{{else}}<span class="muted">{{.T "user.sso_only"}}</span> <a class="btn btn-sm" href="/profile/password">{{.T "password.set"}}</a>{{end}}</dd>
-    <dt>{{.T "mfa.two_factor"}}</dt><dd>{{if $u.TOTPEnabled}}<span class="badge badge-ok">{{.T "status.enabled"}}</span> <small class="muted">{{.T "user.recovery_left" $d.Recovery}}</small>{{else}}<span class="badge badge-idle">{{.T "user.no_2fa"}}</span>{{end}} <a class="btn btn-sm" href="/profile/2fa">{{.T "mfa.manage"}}</a></dd>
+    <dt>{{.T "mfa.two_factor"}}</dt><dd>{{if $u.Has2FA}}<span class="badge badge-ok">{{.T "status.enabled"}}</span> {{if $u.TOTPEnabled}}<span class="tag">{{.T "mfa.app"}}</span> {{end}}{{if $u.Passkeys}}<span class="tag">{{.T "passkey.count" $u.Passkeys}}</span> {{end}}<small class="muted">{{.T "user.recovery_left" $d.Recovery}}</small>{{else}}<span class="badge badge-idle">{{.T "user.no_2fa"}}</span>{{end}} <a class="btn btn-sm" href="/profile/2fa">{{.T "mfa.manage"}}</a></dd>
     <dt>SSO</dt><dd>{{range $d.SSO}}<span class="tag">{{.Provider}}: {{.Email}}</span>{{else}}—{{end}}</dd>
     <dt>{{.T "user.last_login"}}</dt><dd>{{.AgoUnix $u.LastLoginAt}}</dd>
   </dl>

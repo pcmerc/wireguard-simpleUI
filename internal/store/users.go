@@ -17,13 +17,17 @@ const userColumns = `id, username, email, display_name, password_hash, role, dis
 	totp_secret, totp_enabled, totp_last_step, language, client_quota, failed_logins, locked_until,
 	last_login_at, created_at, updated_at, email_verified`
 
+// userSelect is userColumns and the number of the account's passkeys, for
+// reading accounts (scanUser).
+const userSelect = userColumns + `, (SELECT COUNT(*) FROM passkeys WHERE passkeys.user_id = app_users.id)`
+
 type scanner interface{ Scan(dest ...any) error }
 
 func scanUser(r scanner) (*User, error) {
 	u := &User{}
 	err := r.Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.PasswordHash, &u.Role, &u.Disabled,
 		&u.MustChangePassword, &u.TOTPSecret, &u.TOTPEnabled, &u.TOTPLastStep, &u.Language, &u.ClientQuota,
-		&u.FailedLogins, &u.LockedUntil, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt, &u.EmailVerified)
+		&u.FailedLogins, &u.LockedUntil, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt, &u.EmailVerified, &u.Passkeys)
 	if err != nil {
 		return nil, wrapErr(err)
 	}
@@ -315,7 +319,7 @@ func (s *Store) SetPasswordWithToken(ctx context.Context, tokenHash, userID, has
 // the change, like every other change of a role or a disable.
 func (s *Store) SetUserRole(ctx context.Context, id, from, to string) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
-		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userColumns+` FROM app_users WHERE id = ?`+s.forUpdate(), id))
+		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userSelect+` FROM app_users WHERE id = ?`+s.forUpdate(), id))
 		if err != nil {
 			return err
 		}
@@ -336,7 +340,7 @@ func (s *Store) SetUserRole(ctx context.Context, id, from, to string) error {
 // the meantime. It returns ErrNotFound for a deleted account.
 func (s *Store) SetPendingTOTP(ctx context.Context, userID, sealedSecret string) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
-		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userColumns+` FROM app_users WHERE id = ?`+s.forUpdate(), userID))
+		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userSelect+` FROM app_users WHERE id = ?`+s.forUpdate(), userID))
 		if err != nil {
 			return err
 		}
@@ -350,16 +354,19 @@ func (s *Store) SetPendingTOTP(ctx context.Context, userID, sealedSecret string)
 }
 
 // EnableTOTP confirms the enrolment of the sealed secret sealedSecret: it
-// enables 2FA, records step as the last time step used, replaces the
-// recovery codes with codeHashes and ends the account's sessions but keep
-// (the token hash of the session enrolling), in one transaction, but only
-// while the account's pending secret is still sealedSecret and 2FA is off.
-// Otherwise (ErrUserChanged) nothing is written: an administrator's 2FA
-// reset, or another enrolment, made while the code was checked is not
-// undone. It returns ErrNotFound for a deleted account.
-func (s *Store) EnableTOTP(ctx context.Context, userID, sealedSecret string, step int64, codeHashes []string, keep string) error {
-	return s.lockedTx(ctx, func(tx *sql.Tx) error {
-		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userColumns+` FROM app_users WHERE id = ?`+s.forUpdate(), userID))
+// enables the authenticator app, records step as the last time step used
+// and ends the account's sessions but keep (the token hash of the session
+// enrolling), in one transaction, but only while the account's pending
+// secret is still sealedSecret and the app is off. Otherwise
+// (ErrUserChanged) nothing is written: an administrator's 2FA reset, or
+// another enrolment, made while the code was checked is not undone. When
+// the account had no second factor yet (no passkey either), its recovery
+// codes are replaced with codeHashes and codes is true. It returns
+// ErrNotFound for a deleted account.
+func (s *Store) EnableTOTP(ctx context.Context, userID, sealedSecret string, step int64, codeHashes []string, keep string) (codes bool, err error) {
+	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
+		codes = false
+		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userSelect+` FROM app_users WHERE id = ?`+s.forUpdate(), userID))
 		if err != nil {
 			return err
 		}
@@ -370,20 +377,28 @@ func (s *Store) EnableTOTP(ctx context.Context, userID, sealedSecret string, ste
 			true, step, now(), userID); err != nil {
 			return err
 		}
-		if err := s.replaceRecoveryCodes(ctx, tx, userID, codeHashes); err != nil {
-			return err
+		if cur.Passkeys == 0 {
+			if err := s.replaceRecoveryCodes(ctx, tx, userID, codeHashes); err != nil {
+				return err
+			}
+			codes = true
 		}
 		return s.endSessions(ctx, tx, userID, keep)
 	})
+	return codes, err
 }
 
-// ResetTOTP turns 2FA off: it clears the secret, deletes the recovery
-// codes and ends the account's sessions but keep (a session token hash,
-// or ""), in one transaction.
-func (s *Store) ResetTOTP(ctx context.Context, userID, keep string) error {
+// Reset2FA removes every second factor of the account: it clears the
+// authenticator app's secret, deletes the passkeys and the recovery codes
+// and ends the account's sessions but keep (a session token hash, or ""),
+// in one transaction.
+func (s *Store) Reset2FA(ctx context.Context, userID, keep string) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		if _, err := s.exec(ctx, tx, `UPDATE app_users SET totp_secret = ?, totp_enabled = ?, totp_last_step = 0, updated_at = ? WHERE id = ?`,
 			"", false, now(), userID); err != nil {
+			return err
+		}
+		if _, err := s.exec(ctx, tx, `DELETE FROM passkeys WHERE user_id = ?`, userID); err != nil {
 			return err
 		}
 		if err := s.replaceRecoveryCodes(ctx, tx, userID, nil); err != nil {
@@ -393,10 +408,38 @@ func (s *Store) ResetTOTP(ctx context.Context, userID, keep string) error {
 	})
 }
 
+// DisableTOTP turns the authenticator app off: it clears the secret and
+// ends the account's sessions but keep (a session token hash, or ""), in
+// one transaction, unless it is the account's last second factor and rule
+// keeps that (ErrLastFactor), counted in the same transaction. The
+// recovery codes go with the last second factor. It returns ErrNotFound
+// for a deleted account.
+func (s *Store) DisableTOTP(ctx context.Context, userID string, rule FactorRule, keep string) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userSelect+` FROM app_users WHERE id = ?`+s.forUpdate(), userID))
+		if err != nil {
+			return err
+		}
+		if cur.Passkeys == 0 && rule.Keep2FA {
+			return ErrLastFactor
+		}
+		if _, err := s.exec(ctx, tx, `UPDATE app_users SET totp_secret = ?, totp_enabled = ?, totp_last_step = 0, updated_at = ? WHERE id = ?`,
+			"", false, now(), userID); err != nil {
+			return err
+		}
+		if cur.Passkeys == 0 {
+			if err := s.replaceRecoveryCodes(ctx, tx, userID, nil); err != nil {
+				return err
+			}
+		}
+		return s.endSessions(ctx, tx, userID, keep)
+	})
+}
+
 // SetTOTP stores (or clears, with enabled=false and secret="") the sealed
 // TOTP secret and resets the replay counter. Request handlers use
-// SetPendingTOTP, EnableTOTP and ResetTOTP, which do not undo a change made
-// meanwhile.
+// SetPendingTOTP, EnableTOTP, DisableTOTP and Reset2FA, which do not undo
+// a change made meanwhile.
 func (s *Store) SetTOTP(ctx context.Context, userID, sealedSecret string, enabled bool) error {
 	_, err := s.exec(ctx, s.db, `UPDATE app_users SET totp_secret = ?, totp_enabled = ?, totp_last_step = 0, updated_at = ? WHERE id = ?`,
 		sealedSecret, enabled, now(), userID)
@@ -423,19 +466,19 @@ func (s *Store) AdvanceTOTPStep(ctx context.Context, userID string, step int64) 
 
 // GetUser returns the user with the given ID.
 func (s *Store) GetUser(ctx context.Context, id string) (*User, error) {
-	return scanUser(s.queryRow(ctx, s.db, `SELECT `+userColumns+` FROM app_users WHERE id = ?`, id))
+	return scanUser(s.queryRow(ctx, s.db, `SELECT `+userSelect+` FROM app_users WHERE id = ?`, id))
 }
 
 // GetUserByUsername returns the user with the given (normalized) username.
 func (s *Store) GetUserByUsername(ctx context.Context, username string) (*User, error) {
-	return scanUser(s.queryRow(ctx, s.db, `SELECT `+userColumns+` FROM app_users WHERE username = ?`, username))
+	return scanUser(s.queryRow(ctx, s.db, `SELECT `+userSelect+` FROM app_users WHERE username = ?`, username))
 }
 
 // FindUsersByEmail returns users whose email matches exactly (normalized),
 // in any of its spellings (mail.Spellings).
 func (s *Store) FindUsersByEmail(ctx context.Context, email string) ([]*User, error) {
 	cond, args := emailMatch(email)
-	rows, err := s.query(ctx, s.db, `SELECT `+userColumns+` FROM app_users WHERE `+cond, args...)
+	rows, err := s.query(ctx, s.db, `SELECT `+userSelect+` FROM app_users WHERE `+cond, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -463,7 +506,7 @@ func (s *Store) EmailInUse(ctx context.Context, email, exceptID string) (bool, e
 
 // ListUsers returns all users ordered by username.
 func (s *Store) ListUsers(ctx context.Context) ([]*User, error) {
-	rows, err := s.query(ctx, s.db, `SELECT `+userColumns+` FROM app_users ORDER BY username`)
+	rows, err := s.query(ctx, s.db, `SELECT `+userSelect+` FROM app_users ORDER BY username`)
 	if err != nil {
 		return nil, err
 	}
@@ -488,7 +531,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]*User, error) {
 // account that does not exist.
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
-		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userColumns+` FROM app_users WHERE id = ?`+s.forUpdate(), id))
+		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userSelect+` FROM app_users WHERE id = ?`+s.forUpdate(), id))
 		if err != nil {
 			return err
 		}
@@ -499,6 +542,7 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 			`DELETE FROM group_members WHERE user_id = ?`,
 			`DELETE FROM sso_identities WHERE user_id = ?`,
 			`DELETE FROM recovery_codes WHERE user_id = ?`,
+			`DELETE FROM passkeys WHERE user_id = ?`,
 			`DELETE FROM sessions WHERE user_id = ?`,
 			`DELETE FROM account_tokens WHERE user_id = ?`,
 			`UPDATE clients SET owner_id = '' WHERE owner_id = ?`,
@@ -593,23 +637,24 @@ func (s *Store) RecordLoginSuccess(ctx context.Context, userID string) error {
 }
 
 // ReplaceRecoveryCodes stores new recovery code hashes, removing old ones,
-// while the account's 2FA is on with the sealed secret sealedSecret, the
-// one the caller saw; otherwise it returns ErrUserChanged (ErrNotFound for
-// a deleted account) and writes nothing. It runs in a lockedTx, like the
-// 2FA enrolment and reset, so codes made just before an administrator's
-// 2FA reset are deleted by it, and none are written after it. Like the
-// other 2FA changes it ends the account's sessions but keep (a session
-// token hash, or ""), in the same transaction: one signed in with an old
-// code does not outlive it.
-func (s *Store) ReplaceRecoveryCodes(ctx context.Context, userID, sealedSecret string, hashes []string, keep string) error {
+// while the account's second factors are as the caller saw them: with
+// totpSecret, the sealed secret of its authenticator app, that app still
+// on with that secret; with totpSecret "", the app still off and a passkey
+// left. Otherwise it returns ErrUserChanged (ErrNotFound for a deleted
+// account) and writes nothing. It runs in a lockedTx, like the 2FA
+// enrolments and reset, so codes made just before an administrator's 2FA
+// reset are deleted by it, and none are written after it. Like the other
+// 2FA changes it ends the account's sessions but keep (a session token
+// hash, or ""), in the same transaction: one signed in with an old code
+// does not outlive it.
+func (s *Store) ReplaceRecoveryCodes(ctx context.Context, userID, totpSecret string, hashes []string, keep string) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
-		var secret string
-		var enabled bool
-		if err := s.queryRow(ctx, tx, `SELECT totp_secret, totp_enabled FROM app_users WHERE id = ?`+s.forUpdate(), userID).
-			Scan(&secret, &enabled); err != nil {
-			return wrapErr(err)
+		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userSelect+` FROM app_users WHERE id = ?`+s.forUpdate(), userID))
+		if err != nil {
+			return err
 		}
-		if !enabled || sealedSecret == "" || secret != sealedSecret {
+		if totpSecret != "" && (!cur.TOTPEnabled || cur.TOTPSecret != totpSecret) ||
+			totpSecret == "" && (cur.TOTPEnabled || cur.Passkeys == 0) {
 			return ErrUserChanged
 		}
 		if err := s.replaceRecoveryCodes(ctx, tx, userID, hashes); err != nil {

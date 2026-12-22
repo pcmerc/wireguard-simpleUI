@@ -61,6 +61,14 @@
     <fieldset class="field"><legend>{{.T "settings.require_2fa"}}</legend>
       <div class="check-row">{{range $d.Roles}}<label class="check"><input type="checkbox" name="require_2fa" value="{{.}}" {{if contains $s.Require2FARoles .}}checked{{end}}> {{$.T (printf "role.%s" .)}}</label>{{end}}</div>
     </fieldset>
+    {{if $d.Passkeys}}
+    <fieldset class="field"><legend>{{.T "settings.require_passkey"}}</legend>
+      <div class="check-row">{{range $d.Roles}}<label class="check"><input type="checkbox" name="require_passkey" value="{{.}}" {{if contains $s.RequirePasskeyRoles .}}checked{{end}}> {{$.T (printf "role.%s" .)}}</label>{{end}}</div>
+      <small>{{.T "settings.require_passkey_hint"}}</small>
+    </fieldset>
+    {{else}}
+    <p class="hint">{{.T "settings.passkeys_off"}}</p>
+    {{end}}
     <div class="grid-3">
       <label class="field"><span>{{.T "settings.otl_hours"}}</span><input type="number" name="one_time_link_hours" value="{{$s.OneTimeLinkHours}}" min="1" max="720"></label>
       <label class="field"><span>{{.T "settings.default_quota"}}</span><input type="number" name="default_user_quota" value="{{$s.DefaultUserQuota}}" min="-1" max="10000"><small>{{.T "settings.default_quota_hint"}}</small></label>

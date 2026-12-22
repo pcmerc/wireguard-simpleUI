@@ -194,24 +194,66 @@ func (s *Server) notifyEmailChange(r *http.Request, before, after *store.User) {
 // ---- 2FA ----
 
 type twoFAData struct {
-	Enabled  bool
-	Required bool
+	// Enabled is the authenticator app's state; Has2FA the account's.
+	Enabled bool
+	Has2FA  bool
+	// Required: the role must use 2FA; PasskeyRequired: passkeys.
+	Required        bool
+	PasskeyRequired bool
+	// NeedPasskey: the role must use passkeys and the account has none.
+	NeedPasskey bool
+	// SetupApp shows the app's enrolment (Secret, QR); OfferApp a link to
+	// it.
+	SetupApp bool
+	OfferApp bool
 	Secret   string
 	QR       template.URL
 	Codes    []string
+	Recovery int
+	// PasskeysOn: passkeys can be used on this site.
+	PasskeysOn bool
+	Passkeys   []*store.Passkey
+	MaxReached bool
+	// Inline: the account can confirm a change with its password or an
+	// app code on the form; otherwise it signs in again first.
+	Inline bool
+	// CanDisableApp: turning the app off leaves what the role requires.
+	CanDisableApp bool
 }
 
 func (s *Server) handle2FAPage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	rc := getRC(r)
 	u := rc.user
-	d := &twoFAData{Enabled: u.TOTPEnabled}
+	d := &twoFAData{Enabled: u.TOTPEnabled, Has2FA: u.Has2FA(), PasskeysOn: s.passkeys != nil,
+		Inline: u.PasswordHash != "" || u.TOTPEnabled}
 	d.Required = s.requires2FA(r, u.Role)
-	if !u.TOTPEnabled {
+	d.PasskeyRequired = s.requiresPasskey(r, u.Role)
+	d.NeedPasskey = s.needsPasskey(r, u)
+	d.CanDisableApp = !d.Required || u.Passkeys > 0
+	var err error
+	if d.Passkeys, err = s.svc.Store.ListPasskeys(ctx, u.ID); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	d.MaxReached = len(d.Passkeys) >= store.MaxPasskeys
+	d.Recovery, _ = s.svc.Store.CountRecoveryCodes(ctx, u.ID)
+	// The app is offered unless the role must use passkeys (which an app
+	// code no longer replaces once there is one). Its enrolment starts on
+	// request, or at once without passkeys on this site and a second
+	// factor yet.
+	appOK := !u.TOTPEnabled && !d.PasskeyRequired
+	setup := appOK && (r.URL.Query().Get("setup") == "app" || (!d.PasskeysOn && !u.Has2FA()))
+	d.OfferApp = appOK && !setup
+	if setup {
 		// Enrolling a second factor needs a recent sign-in: with a stolen
 		// session alone, an attacker could otherwise add their own
 		// authenticator and use it to pass every identity confirmation.
-		if !s.requireRecentAuth(w, r, "/profile/2fa") {
+		next := "/profile/2fa"
+		if d.PasskeysOn {
+			next += "?setup=app"
+		}
+		if !s.requireRecentAuth(w, r, next) {
 			return
 		}
 		// Start (or restart) enrolment with a fresh secret stored sealed
@@ -231,7 +273,7 @@ func (s *Server) handle2FAPage(w http.ResponseWriter, r *http.Request) {
 			s.serverError(w, r, err)
 			return
 		}
-		d.Secret = secret
+		d.SetupApp, d.Secret = true, secret
 		png, err := qrcode.Encode(auth.TOTPURL("wireguard-simpleUI", u.Username, secret), qrcode.Medium, 256)
 		if err != nil {
 			s.serverError(w, r, err)
@@ -264,16 +306,17 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 	secret, err := s.svc.Box.OpenString(u.TOTPSecret, totpAAD(u.ID))
 	step, ok := auth.ValidateTOTP(secret, r.PostFormValue("code"), time.Now())
 	if err != nil || secret == "" || !ok {
-		redirect(w, r, "/profile/2fa?flash=flash.err_code_invalid")
+		redirect(w, r, "/profile/2fa?setup=app&flash=flash.err_code_invalid")
 		return
 	}
-	// Enabled with the secret the code was checked against, together with
-	// the recovery codes, and only while that secret is still the pending
-	// one: an administrator's 2FA reset (or another enrolment) made while
-	// the code was checked is not undone. The account's other sessions,
-	// signed in without the second factor, end with it.
+	// Enabled with the secret the code was checked against, and only
+	// while that secret is still the pending one: an administrator's 2FA
+	// reset (or another enrolment) made while the code was checked is not
+	// undone. The account's other sessions, signed in without it, end
+	// with it. The account's first second factor brings recovery codes.
 	codes, hashes := s.newRecoveryCodes(u.ID)
-	if err := s.svc.Store.EnableTOTP(ctx, u.ID, u.TOTPSecret, step, hashes, rc.session.IDHash); errors.Is(err, store.ErrUserChanged) {
+	first, err := s.svc.Store.EnableTOTP(ctx, u.ID, u.TOTPSecret, step, hashes, rc.session.IDHash)
+	if errors.Is(err, store.ErrUserChanged) {
 		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_changed")
 		return
 	} else if err != nil {
@@ -282,8 +325,28 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, "2fa.enabled", u.Username, "")
 	s.svc.NotifySecurity(ctx, u, "", core.Notice2FAEnabled, rc.ip)
+	if !first {
+		redirect(w, r, "/profile/2fa?flash=flash.2fa_enabled")
+		return
+	}
 	s.render(w, r, http.StatusOK, "twofa", &Page{Title: "mfa.setup_title", Active: "profile", Flash: "flash.2fa_enabled", FlashKind: "success",
-		Data: &twoFAData{Enabled: true, Codes: codes}})
+		Data: &twoFAData{Enabled: true, Has2FA: true, Codes: codes}})
+}
+
+// confirmChange confirms the identity of the signed-in user for a change
+// of their second factors, made from page: with the password or an app
+// code on the form when the account has either, otherwise with a recent
+// sign-in (it then sends them to confirm first and returns false, with
+// handled true).
+func (s *Server) confirmChange(w http.ResponseWriter, r *http.Request, page string) (ok, handled bool) {
+	u := getRC(r).user
+	if u.PasswordHash != "" || u.TOTPEnabled {
+		return s.reauth(r, u), false
+	}
+	if !s.requireRecentAuth(w, r, page) {
+		return false, true
+	}
+	return true, false
 }
 
 // newRecoveryCodes returns new recovery codes for the account userID and
@@ -321,7 +384,8 @@ func (s *Server) reauth(r *http.Request, u *store.User) bool {
 
 func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
-	if s.requires2FA(r, rc.user.Role) {
+	rule := store.FactorRule{Keep2FA: s.requires2FA(r, rc.user.Role)}
+	if rule.Keep2FA && rc.user.Passkeys == 0 {
 		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_required")
 		return
 	}
@@ -330,31 +394,52 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 		redirect(w, r, "/profile/2fa?flash=flash.err_reauth")
 		return
 	}
-	// The account's other sessions end with it.
-	if err := s.svc.Store.ResetTOTP(r.Context(), rc.user.ID, rc.session.IDHash); err != nil {
+	// Only the app: the passkeys stay, and with them the recovery codes.
+	// Not the last second factor of a role that must keep one, counted in
+	// the same transaction. The account's other sessions end with it.
+	switch err := s.svc.Store.DisableTOTP(r.Context(), rc.user.ID, rule, rc.session.IDHash); {
+	case errors.Is(err, store.ErrLastFactor):
+		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_required")
+		return
+	case err != nil:
 		s.serverError(w, r, err)
 		return
 	}
-	s.audit(r, "2fa.disabled", rc.user.Username, "")
+	s.audit(r, "2fa.disabled", rc.user.Username, "authenticator app")
 	s.svc.NotifySecurity(r.Context(), rc.user, "", core.Notice2FADisabled, rc.ip)
+	if rc.user.Passkeys > 0 {
+		redirect(w, r, "/profile/2fa?flash=flash.app_disabled")
+		return
+	}
 	redirect(w, r, "/profile?flash=flash.2fa_disabled")
+}
+
+// totpSeen is the sealed app secret of u, read with the account, if the app
+// is on; "" if it is off.
+func totpSeen(u *store.User) string {
+	if u.TOTPEnabled {
+		return u.TOTPSecret
+	}
+	return ""
 }
 
 func (s *Server) handle2FARecovery(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
-	if !rc.user.TOTPEnabled {
+	if !rc.user.Has2FA() {
 		redirect(w, r, "/profile/2fa")
 		return
 	}
-	if !s.reauth(r, rc.user) {
+	if ok, handled := s.confirmChange(w, r, "/profile/2fa"); handled {
+		return
+	} else if !ok {
 		redirect(w, r, "/profile/2fa?flash=flash.err_reauth")
 		return
 	}
 	codes, hashes := s.newRecoveryCodes(rc.user.ID)
-	// Only while 2FA is still on with the secret checked above: an
-	// administrator may have reset it meanwhile. The account's other
-	// sessions end with the old codes.
-	switch err := s.svc.Store.ReplaceRecoveryCodes(r.Context(), rc.user.ID, rc.user.TOTPSecret, hashes, rc.session.IDHash); {
+	// Only while the second factors are still as read: an administrator
+	// may have reset them meanwhile. The account's other sessions end
+	// with the old codes.
+	switch err := s.svc.Store.ReplaceRecoveryCodes(r.Context(), rc.user.ID, totpSeen(rc.user), hashes, rc.session.IDHash); {
 	case errors.Is(err, store.ErrUserChanged):
 		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_changed")
 		return
@@ -363,7 +448,7 @@ func (s *Server) handle2FARecovery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "2fa.recovery_regenerated", rc.user.Username, "")
-	s.render(w, r, http.StatusOK, "twofa", &Page{Title: "mfa.setup_title", Active: "profile", Data: &twoFAData{Enabled: true, Codes: codes}})
+	s.render(w, r, http.StatusOK, "twofa", &Page{Title: "mfa.setup_title", Active: "profile", Data: &twoFAData{Enabled: rc.user.TOTPEnabled, Has2FA: true, Codes: codes}})
 }
 
 // ---- one-time links (public) ----

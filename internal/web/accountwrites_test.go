@@ -482,7 +482,7 @@ func TestTOTPPageKeepsEnrolmentMadeMeanwhile(t *testing.T) {
 	}
 	pending, _ := e.svc.Store.GetUser(ctx, dave.ID)
 	w := b.getDuringChange("/profile/2fa", func() {
-		if err := e.svc.Store.EnableTOTP(ctx, dave.ID, pending.TOTPSecret, 1, nil, ""); err != nil {
+		if _, err := e.svc.Store.EnableTOTP(ctx, dave.ID, pending.TOTPSecret, 1, nil, ""); err != nil {
 			t.Fatal(err)
 		}
 	})

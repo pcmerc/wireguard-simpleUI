@@ -496,7 +496,8 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		return
 	case "reset_2fa":
 		// It ends the account's sessions, but this one on one's own.
-		if err := s.svc.Store.ResetTOTP(ctx, u.ID, keep); err != nil {
+		// The app, the passkeys and the recovery codes.
+		if err := s.svc.Store.Reset2FA(ctx, u.ID, keep); err != nil {
 			s.serverError(w, r, err)
 			return
 		}
@@ -789,6 +790,8 @@ type settingsData struct {
 	Roles          []string
 	LocalLogin     bool
 	Providers      []ssoProviderView
+	// Passkeys: passkeys can be used on this site.
+	Passkeys bool
 
 	// Email
 	Locks          core.SMTPLocks
@@ -802,7 +805,7 @@ type settingsData struct {
 
 func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request, status int, st core.Settings, errs []string, flash string) {
 	d := settingsData{S: st, Implementation: s.cfg.WireGuard.Implementation, Interface: s.svc.Device.Name(), Roles: rbac.Roles,
-		LocalLogin: s.cfg.Auth.LocalLogin, Providers: ssoProviderViews(s.cfg.Auth.Providers, s.cfg.BaseURL)}
+		LocalLogin: s.cfg.Auth.LocalLogin, Providers: ssoProviderViews(s.cfg.Auth.Providers, s.cfg.BaseURL), Passkeys: s.passkeys != nil}
 	d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
 	d.Locks, d.BaseURL = s.svc.SMTPLocks(), s.cfg.BaseURL
 	d.Securities = []string{mail.SecurityStartTLS, mail.SecurityTLS, mail.SecurityNone}
@@ -883,6 +886,17 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 	for _, role := range r.PostForm["require_2fa"] {
 		if rbac.ValidRole(role) {
 			st.Require2FARoles = append(st.Require2FARoles, role)
+		}
+	}
+	// Without passkeys on this site (see auth.NewPasskeys) the form has no
+	// such field, and the stored rule is kept for when they are back; it
+	// does not apply meanwhile.
+	if s.passkeys != nil {
+		st.RequirePasskeyRoles = nil
+		for _, role := range r.PostForm["require_passkey"] {
+			if rbac.ValidRole(role) {
+				st.RequirePasskeyRoles = append(st.RequirePasskeyRoles, role)
+			}
 		}
 	}
 	if s.cfg.WireGuard.Implementation == "amneziawg" {

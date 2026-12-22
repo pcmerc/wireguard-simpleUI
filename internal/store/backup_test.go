@@ -119,6 +119,9 @@ func seedBackup(t *testing.T, s *Store, tag string) {
 	// Through the second step, as u has 2FA on.
 	must(s.CreateSession(ctx, &Session{IDHash: "pending" + tag, UserID: u.ID, MFAPending: true, CreatedAt: now, LastSeen: now, ExpiresAt: now + 300}, SessionFor{}))
 	must(s.CreateSession(ctx, &Session{IDHash: "session" + tag, UserID: u.ID, CreatedAt: now, LastSeen: now, ExpiresAt: now + 3600}, SessionFor{Replaces: "pending" + tag}))
+	_, err = s.AddPasskey(ctx, &Passkey{ID: "pk" + tag, UserID: u.ID, CredentialID: []byte("cred\x00\xff" + tag), PublicKey: []byte{0xa5, 1, 2},
+		Name: "Laptop ✓", SignCount: 7, Transports: []string{"usb", "nfc"}, AttestationFormat: "none", BackupEligible: true}, nil, "session"+tag)
+	must(err)
 	must(s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: "otl" + tag, CreatedBy: u.ID, CreatedAt: now, ExpiresAt: now + 3600}, c, nil))
 	must(s.CreateAccountToken(ctx, &AccountToken{TokenHash: "tok" + tag, UserID: u.ID, Purpose: TokenReset, CreatedAt: now, ExpiresAt: now + 3600}, LinkFor{Email: u.Email}))
 }
@@ -195,6 +198,9 @@ func TestExportImportRoundTrip(t *testing.T) {
 	if len(before.Tables["recovery_codes"]) != 2 {
 		t.Errorf("recovery codes: %v", before.Tables["recovery_codes"])
 	}
+	if len(before.Tables["passkeys"]) != 1 {
+		t.Errorf("passkeys: %v", before.Tables["passkeys"])
+	}
 
 	// Change everything, then restore.
 	seedBackup(t, s, "2")
@@ -230,6 +236,11 @@ func TestExportImportRoundTrip(t *testing.T) {
 	}
 	if _, err := s.GetUserByUsername(ctx, "alice2"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("data added after the backup survived the restore: %v", err)
+	}
+	k, err := s.GetPasskeyByCredential(ctx, []byte("cred\x00\xff1"))
+	if err != nil || k.UserID != u.ID || k.SignCount != 7 || k.Name != "Laptop ✓" || !bytes.Equal(k.PublicKey, []byte{0xa5, 1, 2}) ||
+		strings.Join(k.Transports, ",") != "usb,nfc" || u.Passkeys != 1 {
+		t.Fatalf("restored passkey: %+v %v", k, err)
 	}
 }
 

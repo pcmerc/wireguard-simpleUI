@@ -29,7 +29,9 @@ private keys, so the web UI is treated as a high-value target.
   Administrators can make 2FA mandatory per role (admins by default). When
   the settings cannot be read, 2FA is mandatory for every role, and it
   cannot be turned off.
-- Disabling 2FA or regenerating recovery codes requires re-authentication.
+- Turning off the authenticator app, removing a passkey or regenerating
+  recovery codes requires re-authentication, and adding a passkey or an
+  authenticator app a recent one.
   New recovery codes are saved only while 2FA is on with the secret the
   request was checked against, so they never undo a disable, an
   administrator's 2FA reset or a new enrolment made meanwhile.
@@ -37,6 +39,41 @@ private keys, so the web UI is treated as a high-value target.
   with its recovery codes: an administrator's 2FA reset, or another
   enrolment, made while the code was checked is not undone, and opening the
   enrolment page again does not restart an enrolment completed meanwhile.
+- **Passkeys** (WebAuthn, through go-webauthn) are a second factor, and on
+  their own a sign-in that proves both factors:
+  - User verification is required at every registration and use, and an
+    assertion without the UV flag is refused. Passkeys are discoverable
+    (resident) credentials; no attestation is requested.
+  - The relying party ID is the host name of `WGSUI_BASE_URL`, and the only
+    accepted origin is that URL's scheme, host and port. Passkeys are off
+    unless it is an `https://` URL with a host name (or
+    `http://localhost`); cross-origin (framed) ceremonies are refused.
+  - Each challenge is 32 random bytes, kept in memory on the server only,
+    bound to the session that asked for it (for a passwordless sign-in, to
+    the CSRF cookie), used once and valid for 5 minutes. At most 10000 are
+    pending at a time.
+  - A credential is stored with its public key and signature counter and
+    belongs to one account; it is found by a hash of its ID. A passwordless
+    sign-in must name the account the credential belongs to (user handle),
+    and the account must be enabled. A counter that does not advance (other
+    than an authenticator that always reports 0), or the library's clone
+    warning, refuses the sign-in, so a copied key is not accepted. The
+    counter is checked and stored in the same transaction that creates the
+    session, so the same assertion cannot be used twice.
+  - Passwordless sign-in is limited per address, like a password sign-in;
+    the second step and confirmations are limited per session and per
+    account, like the other second-factor attempts. A refused passkey is
+    recorded in the audit log but does not count towards the account
+    lockout, and the lockout does not block a passkey sign-in: it slows
+    password guessing, which a passkey does not involve, and someone who
+    only knows a credential ID cannot lock its account. A user has at most
+    20 passkeys.
+  - Administrators can require a passkey per role. Such users must add one
+    before doing anything else, and once they have one an authenticator
+    app code no longer signs them in; recovery codes still do. A user
+    cannot remove the last factor a rule requires, counted in the same
+    transaction as the removal. When the settings cannot be read, a passkey
+    is required of every role, as 2FA is.
 - **SSO** uses the authorization code flow with PKCE (S256), `state` and
   `nonce`, verified ID tokens, and requires a verified email. Users must match
   an allowlist (emails, domains, GitHub organizations or mapped groups). A
@@ -98,8 +135,8 @@ private keys, so the web UI is treated as a high-value target.
 - Idle (30 min) and absolute (12 h) timeouts. The session ID is rotated at
   login and after 2FA.
 - Every new password (a change, an administrator's reset, also of their
-  own account, or a link), every 2FA change (enabling, turning off, new
-  recovery codes, an administrator's reset), a role change, a disable and
+  own account, or a link), every 2FA change (enabling, turning off, adding
+  or removing a passkey, new recovery codes, an administrator's reset), a role change, a disable and
   unlinking the account's SSO identities end the account's sessions in the
   same transaction as the change. The session of the account's own user
   making the change stays; all others end. A sign-out whose session cannot
@@ -130,7 +167,8 @@ private keys, so the web UI is treated as a high-value target.
   and 2FA resets, account links, SSO unlinking, user deletion and settings
   need proof of identity within the last 10 minutes. So do enrolling a second
   factor, and, for SSO-only accounts, setting a first password or changing
-  their email address. Proof is a password, an authenticator code, or an OIDC
+  their email address. Proof is a password, an authenticator code, a
+  passkey (also a passwordless sign-in with one), or an OIDC
   sign-in that the provider was asked to repeat (`prompt=login`, `max_age=0`;
   `auth_time` is checked). An ordinary SSO sign-in doesn't count, because the
   provider may complete it silently. GitHub can't be made to re-authenticate,
@@ -491,7 +529,7 @@ malformed name is recorded rather than refused by the database.
 - [ ] Put the UI behind HTTPS (reverse proxy or built-in ACME) and set `WGSUI_BASE_URL=https://…`.
 - [ ] Do not expose port 5000 publicly; bind it to localhost or a management network.
 - [ ] Set `WGSUI_TRUSTED_PROXIES` to your proxy's address only (a link-local one with its interface, such as `fe80::1%eth0`).
-- [ ] Keep 2FA mandatory for admins (and consider operators).
+- [ ] Keep 2FA mandatory for admins (and consider operators), and consider requiring passkeys for them.
 - [ ] Use SSO allowlists and a low `default_role` for auto-provisioned users.
 - [ ] Store `WGSUI_SECRET_KEY` as a secret separate from the data volume, and back it up.
 - [ ] Turn on scheduled backups with a long passphrase stored apart from them, and copy the backups off the server.

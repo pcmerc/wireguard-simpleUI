@@ -6,7 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-Passkeys. The database schema gains a `passkeys` table, created automatically at start; a backup made by this version can be restored only by this version or a later one.
+## [0.8.0] - 2026-12-22
+
+Passkeys. The database schema gains a `passkeys` table, created automatically at start; a backup made by 0.8.0 can be restored only by 0.8.0 or later.
 
 ### Added
 - **Passkeys** (WebAuthn): users add passkeys on **Profile → Two-factor authentication**, from a phone or computer unlocked with a fingerprint, face or PIN, a password manager, or a security key. *Sign in with a passkey* signs in without a username or password; a passkey also works as the second step after a password or a single sign-on, and to confirm your identity before a sensitive change. User verification is always required, so a passkey proves both factors. Each user can name, rename and remove up to 20 passkeys.

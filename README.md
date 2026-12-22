@@ -8,24 +8,21 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.7.16](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.16)**,
-with security fixes for accounts, imports and
-[distributed mode](#distributed-mode): a self-service user's client quota
-holds for creations sent at the same moment, an import or bulk action stops
-when its sender is signed out or their account changes, new recovery codes
-and **Unlink SSO** end the account's other sessions, and a worker that
-cannot reach the main server disconnects clients whose access has expired
-also when its clock was set back (see [Upgrading](#upgrading)). 0.7.15
-ended the account's other sessions with every password, 2FA, role and
-disable change, and 0.7.13 changed the license to the GNU General Public
-License v3.0 or later (see [License](#license)).
+**Latest release: [v0.8.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.8.0)**,
+with [passkeys](#two-factor-authentication-and-passkeys): sign in without a
+password, or use a passkey as the second factor, and require passkeys per
+role. Passkeys need `WGSUI_BASE_URL` set to an `https://` address with a
+host name (see [Upgrading](#upgrading)). 0.7.16 fixed security issues in
+accounts, imports and [distributed mode](#distributed-mode), and 0.7.13
+changed the license to the GNU General Public License v3.0 or later (see
+[License](#license)).
 0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.7.16`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.8.0`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -141,7 +138,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.7.16` in production so upgrades happen only when
+Pin a release tag such as `0.8.0` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -181,6 +178,22 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.8.0.** Adds passkeys. No configuration changes are
+needed; the database gains a `passkeys` table, created automatically at
+start.
+
+- Passkeys are on only when `WGSUI_BASE_URL` is an `https://` address with
+  a host name, such as `https://vpn.example.com` (or `http://localhost`
+  for testing). Without it the passkey buttons are hidden and everything
+  works as before. Set it to the name users open the UI with: passkeys are
+  bound to it and stop working when it changes (see
+  [Two-factor authentication and passkeys](#two-factor-authentication-and-passkeys)).
+- A backup made by 0.8.0 can be restored only by 0.8.0 or later; backups
+  from earlier versions restore as before.
+- An administrator's **Reset 2FA** also removes the user's passkeys. The
+  authenticator app can now be turned off while a passkey remains; the 2FA
+  page's *Disable 2FA* button became *Disable the authenticator app*.
 
 **Upgrading to 0.7.16.** No configuration or database schema changes.
 
@@ -357,7 +370,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.7.16
+VERSION=0.8.0
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"

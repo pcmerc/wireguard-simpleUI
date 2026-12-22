@@ -1,8 +1,16 @@
 package auth
 
 import (
+	"bytes"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -303,14 +311,235 @@ func TestPasskeyLogin(t *testing.T) {
 	}
 }
 
+// The key of a new passkey is one of the kinds asked for, of a usual size: a
+// key's size is what every later attempt with the passkey costs.
+func TestPasskeyKeys(t *testing.T) {
+	p := newTestPasskeys(t)
+	opts, err := p.BeginRegistration("session", &PasskeyUser{ID: "user-1", Name: "dave"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var o struct {
+		PublicKey struct {
+			PubKeyCredParams []struct{ Alg int }
+		} `json:"publicKey"`
+	}
+	if err := json.Unmarshal(opts, &o); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(o.PublicKey.PubKeyCredParams); got != "[{-7} {-8} {-257}]" {
+		t.Fatalf("algorithms: %s", got)
+	}
+
+	rsaKey := func(bits int) func() (crypto.Signer, error) {
+		return func() (crypto.Signer, error) { return rsa.GenerateKey(rand.Reader, bits) }
+	}
+	for name, newKey := range map[string]func() (crypto.Signer, error){
+		"ES256": nil,
+		"EdDSA": func() (crypto.Signer, error) {
+			_, k, err := ed25519.GenerateKey(rand.Reader)
+			return k, err
+		},
+		"RS256": rsaKey(2048),
+	} {
+		u := &PasskeyUser{ID: "user-1", Name: "dave", DisplayName: "Dave"}
+		a := webauthntest.New(testOrigin)
+		a.NewKey = newKey
+		register(t, p, a, u)
+		opts, err := p.BeginLogin(CeremonySecond, "session", u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := a.Get(opts, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := p.FinishLogin(CeremonySecond, "session", u, nil, body); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+
+	modulus := func(bits int) []byte {
+		n := bytes.Repeat([]byte{0xff}, bits/8)
+		return n
+	}
+	f4 := []byte{1, 0, 1}
+	p384 := func() []byte {
+		k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := k.PublicKey.ECDH()
+		raw := b.Bytes()
+		out := []byte{0xa5, 1, 2, 3, 0x38, 34, 0x20, 2, 0x21, 0x58, 48} // ES384, P-384
+		out = append(append(out, raw[1:49]...), 0x22, 0x58, 48)
+		return append(out, raw[49:97]...)
+	}()
+	for name, c := range map[string]struct {
+		key     []byte
+		offered bool // the algorithm is one asked for
+		use     bool // the key may be used once stored
+	}{
+		"RSA of 4096 bits":           {webauthntest.RSAKey(modulus(4096), f4), true, true},
+		"RSA of 1024 bits":           {webauthntest.RSAKey(modulus(1024), f4), true, false},
+		"RSA of 4104 bits":           {webauthntest.RSAKey(modulus(4104), f4), true, false},
+		"RSA of 262144 bits":         {webauthntest.RSAKey(modulus(262144), []byte{0x7f, 0xff, 0xff, 0xff}), true, false},
+		"RSA with exponent 3":        {webauthntest.RSAKey(modulus(2048), []byte{3}), true, false},
+		"RSA with a padded exponent": {webauthntest.RSAKey(modulus(2048), append(make([]byte, 500), f4...)), true, false},
+		"ES384":                      {p384, false, true},
+		"not a key":                  {[]byte{0xa0}, false, false},
+	} {
+		u := &PasskeyUser{ID: "user-1", Name: "dave", DisplayName: "Dave"}
+		a := webauthntest.New(testOrigin)
+		a.PublicKey = c.key
+		opts, err := p.BeginRegistration("session", u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, cred, err := a.Create(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = p.FinishRegistration("session", u, body, "")
+		if ok := err == nil; ok != (c.offered && c.use) || (!ok && !errors.Is(err, ErrPasskey)) {
+			t.Errorf("%s registered: %v", name, err)
+		}
+		// One stored by an earlier version is refused before its signature
+		// is looked at.
+		u.Passkeys = []*store.Passkey{{ID: "k1", UserID: u.ID, RPID: p.RPID(), PublicKey: c.key,
+			CredentialID: cred.ID, CredentialHash: store.CredentialHash(cred.ID)}}
+		opts, err = p.BeginLogin(CeremonySecond, "session", u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body, err = a.Get(opts, nil); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = p.FinishLogin(CeremonySecond, "session", u, nil, body)
+		if !errors.Is(err, ErrPasskey) {
+			t.Errorf("%s used: %v", name, err)
+		}
+		if err := checkPublicKey(c.key); (err == nil) != c.use {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Stored passkeys are checked before a signature is verified with them, in
+// every kind of sign-in.
+func TestPasskeyCheckedBeforeUse(t *testing.T) {
+	p := newTestPasskeys(t)
+	// A key that registration refuses, and that signs all the same: only
+	// the check before the use refuses it.
+	weak, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weakCOSE, err := webauthntest.COSEKey(weak.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(k *store.Passkey, c *webauthntest.Credential){
+		"for another site": func(k *store.Passkey, _ *webauthntest.Credential) { k.RPID = "old.example.com" },
+		"for no site":      func(k *store.Passkey, _ *webauthntest.Credential) { k.RPID = "" },
+		"with a weak key":  func(k *store.Passkey, c *webauthntest.Credential) { k.PublicKey, c.Key = weakCOSE, weak },
+		"with a long key": func(k *store.Passkey, _ *webauthntest.Credential) {
+			k.PublicKey = append(k.PublicKey, make([]byte, maxPublicKey)...)
+		},
+	} {
+		for _, kind := range []Ceremony{CeremonySignIn, CeremonySecond, CeremonyConfirm} {
+			u := &PasskeyUser{ID: "user-1", Name: "dave", DisplayName: "Dave"}
+			a := webauthntest.New(testOrigin)
+			k := register(t, p, a, u)
+			change(k, a.Credentials[0])
+			named, lookup := u, Lookup(nil)
+			if kind == CeremonySignIn {
+				named, lookup = nil, func([]byte, []byte) (*PasskeyUser, error) { return u, nil }
+			}
+			opts, err := p.BeginLogin(kind, "session", named)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := a.Get(opts, a.Credentials[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := p.FinishLogin(kind, "session", named, lookup, body); !errors.Is(err, ErrPasskey) {
+				t.Errorf("%s, %s: %v", name, kind, err)
+			}
+		}
+	}
+}
+
+// No attestation is asked for: one sent all the same is not verified, which
+// would cost what its certificates ask for, and not refused either.
+func TestPasskeyAttestationIgnored(t *testing.T) {
+	p := newTestPasskeys(t)
+	u := &PasskeyUser{ID: "user-1", Name: "dave", DisplayName: "Dave"}
+	a := webauthntest.New(testOrigin)
+	a.Format, a.Statement = "packed", webauthntest.Certificates([]byte("no signature"), []byte("no certificate"))
+	if k := register(t, p, a, u); k.AttestationFormat != "none" {
+		t.Fatalf("stored as %q", k.AttestationFormat)
+	}
+}
+
 func TestPasskeyCeremoniesBounded(t *testing.T) {
 	p := newTestPasskeys(t)
-	for i := range maxCeremonies + 50 {
-		if _, err := p.BeginLogin(CeremonySignIn, SignInBinding(strconv.Itoa(i)), nil); err != nil {
+	u := &PasskeyUser{ID: "user-1", Name: "dave", DisplayName: "Dave"}
+	a := webauthntest.New(testOrigin)
+	register(t, p, a, u)
+	second, err := p.BeginLogin(CeremonySecond, "session", u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signIn := func(i int) string {
+		opts, err := p.BeginLogin(CeremonySignIn, SignInBinding(strconv.Itoa(i)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(opts)
+	}
+	// Sign-ins, which anyone can start, drop the oldest of them only.
+	const extra = 50
+	for i := range maxSignIns + extra {
+		signIn(i)
+	}
+	if n, m := len(p.signIns.byKey), p.signIns.order.Len(); n != maxSignIns || m != n {
+		t.Fatalf("%d sign-ins kept, %d in order", n, m)
+	}
+	for i, want := range map[int]bool{0: false, extra - 1: false, extra: true, maxSignIns + extra - 1: true} {
+		if _, ok := p.take(CeremonySignIn, SignInBinding(strconv.Itoa(i))); ok != want {
+			t.Errorf("sign-in %d kept: %t", i, ok)
+		}
+	}
+	body, err := a.Get(second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := p.FinishLogin(CeremonySecond, "session", u, nil, body); err != nil {
+		t.Fatalf("the second step after a flood of sign-ins: %v", err)
+	}
+	// Those of sessions are bounded as well.
+	for i := range maxCeremonies + extra {
+		if _, err := p.BeginLogin(CeremonyConfirm, strconv.Itoa(i), u); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if n := len(p.pending); n > maxCeremonies {
-		t.Fatalf("%d ceremonies kept", n)
+	if n := len(p.sessions.byKey); n != maxCeremonies {
+		t.Fatalf("%d ceremonies of sessions kept", n)
+	}
+
+	// Expired ones are dropped, also below the limit; starting one again
+	// replaces it, and it can be cancelled.
+	at := time.Now().Add(PasskeyTimeout + time.Second)
+	p.now = func() time.Time { return at }
+	signIn(-1)
+	signIn(-1)
+	if n, m := len(p.signIns.byKey), p.signIns.order.Len(); n != 1 || m != 1 {
+		t.Fatalf("%d sign-ins kept, %d in order", n, m)
+	}
+	p.Cancel(CeremonySignIn, SignInBinding("-1"))
+	if n, m := len(p.signIns.byKey), p.signIns.order.Len(); n != 0 || m != 0 {
+		t.Fatalf("%d sign-ins kept after a cancel, %d in order", n, m)
 	}
 }

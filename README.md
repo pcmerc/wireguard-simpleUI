@@ -8,21 +8,22 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.8.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.8.0)**,
-with [passkeys](#two-factor-authentication-and-passkeys): sign in without a
+**Latest release: [v0.8.1](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.8.1)**,
+with security fixes for passkeys, single sign-on and
+[distributed mode](#distributed-mode); upgrading is recommended, above all
+from 0.8.0 (see [Upgrading](#upgrading)). 0.8.0 added
+[passkeys](#two-factor-authentication-and-passkeys): sign in without a
 password, or use a passkey as the second factor, and require passkeys per
 role. Passkeys need `WGSUI_BASE_URL` set to an `https://` address with a
-host name (see [Upgrading](#upgrading)). 0.7.16 fixed security issues in
-accounts, imports and [distributed mode](#distributed-mode), and 0.7.13
-changed the license to the GNU General Public License v3.0 or later (see
-[License](#license)).
+host name. 0.7.13 changed the license to the GNU General Public License
+v3.0 or later (see [License](#license)).
 0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.8.0`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.8.1`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -138,7 +139,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.8.0` in production so upgrades happen only when
+Pin a release tag such as `0.8.1` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -178,6 +179,34 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.8.1.** Security and reliability fixes. No configuration
+changes are needed; the `passkeys` table gains a column, added
+automatically at start.
+
+- If several servers share a MySQL or PostgreSQL database, stop all of them
+  before you start the first one on the new version, as for every upgrade
+  that changes the database: an earlier version left running does not know
+  the new data. One from before 0.8.0 lets users with a passkey, but no
+  authenticator app, in without a second factor, and saving the settings on
+  it removes the *Require a passkey* rule.
+- A backup made by 0.8.1 can be restored only by 0.8.1 or later; backups
+  from earlier versions restore as before.
+- Each passkey now records the host name it was made for. Passkeys added
+  under 0.8.0 are taken to be for the host name of `WGSUI_BASE_URL` at the
+  first start of 0.8.1, so upgrade first and change that name afterwards. A
+  passkey for another name is marked on its owner's 2FA page and no longer
+  counts: a user whose role requires a second factor or a passkey, and who
+  has no other, is asked to add one.
+- Users who must use their passkey can no longer confirm a sensitive change
+  with an authenticator app code; they use their password or a passkey.
+- To require a passkey for administrators, the administrator who saves the
+  setting must have one.
+- An IPv4 network in `WGSUI_TRUSTED_PROXIES` written as IPv6, such as
+  `::ffff:10.0.0.0/104`, now is the IPv4 network it names (`10.0.0.0/8`).
+  Until now it matched nothing. One shorter than `/96` stops the server at
+  start: write it as an IPv4 network.
+- Update the main server and the [workers](#distributed-mode) in any order.
 
 **Upgrading to 0.8.0.** Adds passkeys. No configuration changes are
 needed; the database gains a `passkeys` table, created automatically at
@@ -370,7 +399,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.8.0
+VERSION=0.8.1
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -635,14 +664,18 @@ the others are lost.
   two-factor authentication for* (either factor meets it; admins by
   default) and *Require a passkey for*. Users in a role that requires a
   passkey must add one before doing anything else, and once they have one,
-  an authenticator app code no longer signs them in; their recovery codes
-  still do. Neither rule lets a user remove the last factor it requires.
+  an authenticator app code no longer signs them in or confirms a sensitive
+  change; their recovery codes still sign them in. Neither rule lets a user
+  remove the last factor it requires. An administrator must have a passkey
+  before they require one for administrators.
 - *Sign in with a passkey* is shown only while password sign-in is allowed
   (`WGSUI_LOCAL_LOGIN`, on by default). Users who sign in with
   [single sign-on](#single-sign-on) can still add passkeys and use them as
   their second step.
 - An administrator's **Reset 2FA** on the Users page removes the user's
-  passkeys, authenticator app and recovery codes.
+  passkeys, authenticator app and recovery codes. A new password, or
+  *Unlink SSO*, leaves passkeys as they are: use *Reset 2FA* as well when
+  an account may be in the wrong hands.
 
 Passkeys need `WGSUI_BASE_URL` to be an `https://` address with a host name
 (not an IP address), such as `https://vpn.example.com`, or
@@ -650,9 +683,11 @@ Passkeys need `WGSUI_BASE_URL` to be an `https://` address with a host name
 the passkey buttons are hidden, and a role that requires a passkey requires
 2FA with an authenticator app instead. A passkey is bound to the host name
 of `WGSUI_BASE_URL`: when that name changes, also after restoring a backup on
-a server with another name, existing passkeys no longer work. Their users
-then sign in with a recovery code or an authenticator app, or an
-administrator resets their 2FA, and they add new passkeys.
+a server with another name, existing passkeys no longer work, nor meet the
+rules above, until the old name is back. Their users then sign in with a
+recovery code or an authenticator app after their password, never with the
+password alone, or an administrator resets their 2FA, and they add new
+passkeys. The 2FA page marks the ones for another name.
 
 ## Configuration
 
@@ -869,7 +904,8 @@ connected to each other.
   failed; a save that failed is made again at the latest when the worker
   stops. Clients whose access expires while the main server is down are
   disconnected on time by the same count, also when the system clock was
-  set back or stopped meanwhile. Where the host's boot clock cannot be read, the
+  set back or stopped meanwhile, or was behind the main server's clock
+  before. Where the host's boot clock cannot be read, the
   worker says so in a warning at start, and every start counts as one after
   a reboot. A worker that stops disconnects its
   clients and leaves its interface and firewall rules in place; it serves

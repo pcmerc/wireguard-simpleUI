@@ -5,14 +5,28 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	. "github.com/pcmerc/wireguard-simpleui/internal/store"
 )
 
+// testSite is the host name the passkeys of these tests are for.
+const testSite = "vpn.example.com"
+
+// openSite is a store of a server where passkeys work, at testSite.
+func openSite(t *testing.T) *Store {
+	t.Helper()
+	s := open(t)
+	if err := s.SetPasskeySite(context.Background(), testSite); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 func newPasskey(userID, id string) *Passkey {
 	return &Passkey{
-		ID: id, UserID: userID, CredentialID: []byte("credential-" + id), PublicKey: []byte{0xa5, 0x01, 0x02, 0x03},
+		ID: id, UserID: userID, RPID: testSite, CredentialID: []byte("credential-" + id), PublicKey: []byte{0xa5, 0x01, 0x02, 0x03},
 		Name: "key " + id, AAGUID: "00000000000000000000000000000000", Transports: []string{"internal", "hybrid"},
 		AttestationFormat: "none", BackupEligible: true, BackupState: true,
 	}
@@ -46,7 +60,7 @@ func passkeyCount(t *testing.T, s *Store, userID string) int {
 
 func TestAddPasskey(t *testing.T) {
 	ctx := context.Background()
-	s := open(t)
+	s := openSite(t)
 	u := newUser(t, s, &User{Username: "bob", Role: "user", PasswordHash: "pw"})
 	for _, id := range []string{"s1", "s2"} {
 		if err := s.CreateSession(ctx, newSession(id, u.ID), SessionFor{}); err != nil {
@@ -144,7 +158,7 @@ func TestAddPasskey(t *testing.T) {
 
 func TestPasskeyRenameAndDelete(t *testing.T) {
 	ctx := context.Background()
-	s := open(t)
+	s := openSite(t)
 	u := newUser(t, s, &User{Username: "bob", Role: "user"})
 	eve := newUser(t, s, &User{Username: "eve", Role: "user"})
 	if err := s.CreateSession(ctx, newSession("s1", u.ID), SessionFor{}); err != nil {
@@ -222,7 +236,7 @@ func TestPasskeyRenameAndDelete(t *testing.T) {
 // for synced passkeys); a use is recorded only for the account's own.
 func TestUsePasskeyCounter(t *testing.T) {
 	ctx := context.Background()
-	s := open(t)
+	s := openSite(t)
 	u := newUser(t, s, &User{Username: "bob", Role: "user"})
 	if err := s.CreateSession(ctx, newSession("s1", u.ID), SessionFor{}); err != nil {
 		t.Fatal(err)
@@ -264,7 +278,7 @@ func TestUsePasskeyCounter(t *testing.T) {
 // (whose use it records) once the account has a second factor.
 func TestCreateSessionWithPasskey(t *testing.T) {
 	ctx := context.Background()
-	s := open(t)
+	s := openSite(t)
 	u := newUser(t, s, &User{Username: "bob", Role: "user", PasswordHash: "pw"})
 	eve := newUser(t, s, &User{Username: "eve", Role: "user"})
 	if err := s.CreateSession(ctx, newSession("s0", u.ID), SessionFor{}); err != nil {
@@ -305,7 +319,7 @@ func TestCreateSessionWithPasskey(t *testing.T) {
 
 func TestTwoFactorWritesWithPasskeys(t *testing.T) {
 	ctx := context.Background()
-	s := open(t)
+	s := openSite(t)
 	u := newUser(t, s, &User{Username: "bob", Role: "user"})
 	if err := s.CreateSession(ctx, newSession("s1", u.ID), SessionFor{}); err != nil {
 		t.Fatal(err)
@@ -384,5 +398,233 @@ func TestTwoFactorWritesWithPasskeys(t *testing.T) {
 	}
 	if _, err := s.GetPasskeyByCredential(ctx, []byte("credential-k2")); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("passkey of a deleted account: %v", err)
+	}
+}
+
+// A passkey works only under the host name it was made for: others count as
+// a second factor of the account (its password alone does not sign in), but
+// not as one it can use, which is what a role's rule asks for.
+func TestPasskeySites(t *testing.T) {
+	ctx := context.Background()
+	s := openSite(t)
+	u := newUser(t, s, &User{Username: "bob", Role: "user"})
+	if err := s.CreateSession(ctx, newSession("s1", u.ID), SessionFor{}); err != nil {
+		t.Fatal(err)
+	}
+	add := func(id, site string) {
+		t.Helper()
+		k := newPasskey(u.ID, id)
+		k.RPID = site
+		if _, err := s.AddPasskey(ctx, k, codes(id), "s1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("here", testSite)
+	add("there", "old.example.com")
+	// As version 0.8.0 stored it.
+	add("unnamed", "")
+
+	check := func(site string, usable int) {
+		t.Helper()
+		if err := s.SetPasskeySite(ctx, site); err != nil {
+			t.Fatal(err)
+		}
+		all, err := s.ListUsers(ctx)
+		if err != nil || len(all) != 1 {
+			t.Fatal(err, len(all))
+		}
+		one, err := s.GetUser(ctx, u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, got := range []*User{all[0], one} {
+			if got.Passkeys != 3 || got.UsablePasskeys != usable || !got.Has2FA() || got.Usable2FA() != (usable > 0) {
+				t.Errorf("at %q: %d of %d usable", site, got.UsablePasskeys, got.Passkeys)
+			}
+		}
+	}
+	// With passkeys off none can be used, also not one without a name, and
+	// that one keeps none.
+	check("", 0)
+	// The first site there is names it, for good.
+	check(testSite, 2)
+	check("new.example.com", 0)
+	check("old.example.com", 1)
+	check(testSite, 2)
+	keys, err := s.ListPasskeys(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range keys {
+		if want := map[string]string{"here": testSite, "there": "old.example.com", "unnamed": testSite}[k.ID]; k.RPID != want {
+			t.Errorf("%s: %q", k.ID, k.RPID)
+		}
+	}
+
+	// Rules count those that can be used.
+	del := func(id string, rule FactorRule, want error) {
+		t.Helper()
+		if err := s.DeletePasskey(ctx, u.ID, id, rule, ""); !errors.Is(err, want) {
+			t.Errorf("%s, %+v: %v, want %v", id, rule, err, want)
+		}
+	}
+	both := FactorRule{Keep2FA: true, KeepPasskey: true}
+	del("unnamed", both, nil)
+	del("here", FactorRule{KeepPasskey: true}, ErrLastFactor)
+	del("here", FactorRule{Keep2FA: true}, ErrLastFactor)
+	if err := s.SetTOTP(ctx, u.ID, "sealed", true); err != nil {
+		t.Fatal(err)
+	}
+	del("here", FactorRule{KeepPasskey: true}, ErrLastFactor)
+	for _, site := range []string{"", "new.example.com"} {
+		if err := s.SetPasskeySite(ctx, site); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DisableTOTP(ctx, u.ID, FactorRule{Keep2FA: true}, ""); !errors.Is(err, ErrLastFactor) {
+			t.Errorf("the app off with only passkeys that do not work at %q: %v", site, err)
+		}
+	}
+	if err := s.SetPasskeySite(ctx, testSite); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DisableTOTP(ctx, u.ID, FactorRule{Keep2FA: true}, ""); err != nil {
+		t.Errorf("the app off with a passkey: %v", err)
+	}
+	// One of another host name can go; the last one at all stays where 2FA
+	// is required, as without it the password alone would sign in.
+	if err := s.SetPasskeySite(ctx, "new.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	del("there", both, nil)
+	del("here", FactorRule{KeepPasskey: true, Keep2FA: true}, ErrLastFactor)
+	if left := recoveryLeft(t, s, u.ID); left != 10 {
+		t.Errorf("%d recovery codes", left)
+	}
+	del("here", FactorRule{}, nil)
+	if left := recoveryLeft(t, s, u.ID); left != 0 {
+		t.Errorf("%d recovery codes after the last factor", left)
+	}
+}
+
+// A user's own changes of their second factors, password or address need
+// the session they are made from, past its second step: one signed out
+// while the change was under way writes nothing. A rule is only for the
+// role it was made for.
+func TestOwnChangesNeedTheSession(t *testing.T) {
+	ctx := context.Background()
+	s := openSite(t)
+	for name, change := range map[string]func(u *User, session string) error{
+		"passkey removed": func(u *User, session string) error {
+			return s.DeletePasskey(ctx, u.ID, "k-"+u.ID, FactorRule{}, session)
+		},
+		"app off": func(u *User, session string) error { return s.DisableTOTP(ctx, u.ID, FactorRule{}, session) },
+		"recovery codes": func(u *User, session string) error {
+			return s.ReplaceRecoveryCodes(ctx, u.ID, "sealed", codes("new"), session)
+		},
+		"password": func(u *User, session string) error { return s.ChangePassword(ctx, u.ID, "pw", "new", session) },
+		"address": func(u *User, session string) error {
+			return s.UpdateProfile(ctx, u.ID, ProfileChange{SetEmail: true, Email: "new@example.com", Session: session})
+		},
+		"name": func(u *User, session string) error {
+			return s.UpdateProfile(ctx, u.ID, ProfileChange{DisplayName: "new", Session: session})
+		},
+	} {
+		u := newUser(t, s, &User{Username: "u-" + strings.ReplaceAll(name, " ", "-"), Role: "user", PasswordHash: "pw"})
+		eve := newUser(t, s, &User{Username: "e-" + strings.ReplaceAll(name, " ", "-"), Role: "user"})
+		for _, session := range []*Session{newSession("s-"+u.ID, u.ID), newSession("e-"+u.ID, eve.ID)} {
+			if err := s.CreateSession(ctx, session, SessionFor{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := s.AddPasskey(ctx, newPasskey(u.ID, "k-"+u.ID), codes("old"), "s-"+u.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetTOTP(ctx, u.ID, "sealed", true); err != nil {
+			t.Fatal(err)
+		}
+		pending := newSession("p-"+u.ID, u.ID)
+		pending.MFAPending = true
+		if err := s.CreateSession(ctx, pending, SessionFor{}); err != nil {
+			t.Fatal(err)
+		}
+		before := reloadUser(t, s, u.ID)
+		for _, session := range []string{"gone", "e-" + u.ID, "p-" + u.ID} {
+			if err := change(u, session); !errors.Is(err, ErrUserChanged) {
+				t.Errorf("%s from session %q: %v", name, session, err)
+			}
+		}
+		if after := reloadUser(t, s, u.ID); *after != *before || !sessionLeft(s, "s-"+u.ID) {
+			t.Errorf("%s: written without the session", name)
+		}
+		if err := change(u, "s-"+u.ID); err != nil {
+			t.Errorf("%s from its session: %v", name, err)
+		}
+		if !sessionLeft(s, "s-"+u.ID) {
+			t.Errorf("%s ended its own session", name)
+		}
+	}
+
+	// The app: its enrolment has a pending secret.
+	u := newUser(t, s, &User{Username: "app", Role: "user"})
+	if err := s.CreateSession(ctx, newSession("s-app", u.ID), SessionFor{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPendingTOTP(ctx, u.ID, "sealed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnableTOTP(ctx, u.ID, "sealed", 1, codes("a"), "gone"); !errors.Is(err, ErrUserChanged) || reloadUser(t, s, u.ID).TOTPEnabled {
+		t.Errorf("app on from a session that ended: %v", err)
+	}
+	if _, err := s.EnableTOTP(ctx, u.ID, "sealed", 1, codes("a"), "s-app"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddPasskey(ctx, newPasskey(u.ID, "k-app"), nil, "s-app"); err != nil {
+		t.Fatal(err)
+	}
+	// A role given meanwhile.
+	for _, f := range []func(FactorRule) error{
+		func(r FactorRule) error { return s.DeletePasskey(ctx, u.ID, "k-app", r, "s-app") },
+		func(r FactorRule) error { return s.DisableTOTP(ctx, u.ID, r, "s-app") },
+	} {
+		if err := f(FactorRule{Role: "operator"}); !errors.Is(err, ErrUserChanged) {
+			t.Errorf("a rule for another role: %v", err)
+		}
+		if err := f(FactorRule{Role: "user"}); err != nil {
+			t.Errorf("a rule for the role: %v", err)
+		}
+	}
+	if reloadUser(t, s, u.ID).Has2FA() {
+		t.Error("factors left")
+	}
+}
+
+// A name keeps its 64 characters in any script.
+func TestPasskeyName(t *testing.T) {
+	ctx := context.Background()
+	s := openSite(t)
+	u := newUser(t, s, &User{Username: "bob", Role: "user"})
+	if err := s.CreateSession(ctx, newSession("s1", u.ID), SessionFor{}); err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range []string{strings.Repeat("x", 64), strings.Repeat("界", 64), strings.Repeat("🔑", 64)} {
+		k := newPasskey(u.ID, fmt.Sprintf("k%d", i))
+		k.Name = name
+		if _, err := s.AddPasskey(ctx, k, nil, "s1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RenamePasskey(ctx, u.ID, "k0", name); err != nil {
+			t.Fatal(err)
+		}
+		keys, err := s.ListPasskeys(ctx, u.ID)
+		if err != nil || len(keys) != i+1 {
+			t.Fatal(err, len(keys))
+		}
+		for _, k := range keys {
+			if k.ID == fmt.Sprintf("k%d", i) || k.ID == "k0" {
+				if k.Name != name {
+					t.Errorf("%s: %d bytes of %d", k.ID, len(k.Name), len(name))
+				}
+			}
+		}
 	}
 }

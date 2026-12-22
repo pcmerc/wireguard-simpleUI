@@ -151,6 +151,13 @@ var dumpUpgrades = map[int64]func(*Dump) error{
 		d.Tables["passkeys"] = []map[string]any{}
 		return nil
 	},
+	// 6: the host name of a passkey, named by SetPasskeySite.
+	6: func(d *Dump) error {
+		for _, p := range d.Tables["passkeys"] {
+			p["rp_id"] = ""
+		}
+		return nil
+	},
 }
 
 // ExportLimits bound the audit log entries Export holds: once it has read

@@ -61,10 +61,14 @@ type Server struct {
 	resetIP    *auth.RateLimiter // forgot-password requests per IP
 	resetIdent *auth.RateLimiter // forgot-password requests per username/email
 	accountIP  *auth.RateLimiter // invitation/reset link pages per IP
-	mailSend   *auth.RateLimiter // emails triggered by a signed-in user
-	linkDaily  *auth.RateLimiter // client link emails per user, per day
-	linkGlobal *auth.RateLimiter // client link emails of all users, per day
-	backupDL   *auth.RateLimiter // backup downloads per user, per hour
+	// ssoCallback limits the answers to single sign-ons per IP, and
+	// ssoAnswered knows those that were answered.
+	ssoCallback *auth.RateLimiter
+	ssoAnswered answeredSSO
+	mailSend    *auth.RateLimiter // emails triggered by a signed-in user
+	linkDaily   *auth.RateLimiter // client link emails per user, per day
+	linkGlobal  *auth.RateLimiter // client link emails of all users, per day
+	backupDL    *auth.RateLimiter // backup downloads per user, per hour
 
 	stepUp stepUps          // recent identity confirmations per session
 	now    func() time.Time // clock (replaced in tests)
@@ -103,11 +107,13 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 		resetIP:    auth.NewRateLimiter(5),
 		resetIdent: auth.NewRateLimiter(3),
 		accountIP:  auth.NewRateLimiter(20),
-		mailSend:   auth.NewRateLimiter(10),
-		linkDaily:  auth.NewRateLimiterPer(linkEmailsPerDay, 24*time.Hour),
-		linkGlobal: auth.NewRateLimiterPer(linkEmailsPerDayAll, 24*time.Hour),
-		backupDL:   auth.NewRateLimiterPer(backupsPerHour, time.Hour),
-		now:        time.Now,
+		// At least loginIP's, which the start of a single sign-on counts for.
+		ssoCallback: auth.NewRateLimiter(max(20, svc.Cfg.Auth.LoginRateLimit)),
+		mailSend:    auth.NewRateLimiter(10),
+		linkDaily:   auth.NewRateLimiterPer(linkEmailsPerDay, 24*time.Hour),
+		linkGlobal:  auth.NewRateLimiterPer(linkEmailsPerDayAll, 24*time.Hour),
+		backupDL:    auth.NewRateLimiterPer(backupsPerHour, time.Hour),
+		now:         time.Now,
 	}
 	s.reports, s.endReports = context.WithCancel(core.BoundAudit(context.Background()))
 	s.failures.report = func(sum *failureSummary) {
@@ -123,6 +129,9 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 		log.Info("passkeys are off", "reason", err.Error())
 	} else {
 		s.passkeys = pk
+	}
+	if err := s.setPasskeySite(context.Background()); err != nil {
+		return nil, err
 	}
 	for _, p := range auth.NewProviders(svc.Cfg.Auth.Providers, svc.Cfg.BaseURL) {
 		s.providers[p.Cfg.ID] = p

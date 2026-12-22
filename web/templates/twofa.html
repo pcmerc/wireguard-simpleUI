@@ -10,7 +10,7 @@
 </section>
 {{else}}
 {{if $d.NeedPasskey}}<div class="alert alert-info">{{.T "passkey.required"}}</div>
-{{else if and $d.Required (not $d.Has2FA)}}<div class="alert alert-info">{{.T "mfa.required"}}</div>{{end}}
+{{else if and $d.Required (not .User.Usable2FA)}}<div class="alert alert-info">{{.T "mfa.required"}}</div>{{end}}
 
 {{if $d.PasskeysOn}}
 <section class="card form-narrow">
@@ -21,6 +21,7 @@
     <div class="passkey-head">
       <strong>{{if .Name}}{{.Name}}{{else}}{{$.T "passkey.unnamed"}}{{end}}</strong>
       {{if .BackupEligible}}<span class="tag tag-info">{{$.T "passkey.synced"}}</span>{{end}}
+      {{if ne .RPID $d.Site}}<span class="tag tag-warn">{{$.T "passkey.other_site" .RPID}}</span>{{end}}
     </div>
     <small class="muted">{{$.T "passkey.added_at" ($.When .CreatedAt)}} · {{if .LastUsedAt}}{{$.T "passkey.used_at" ($.AgoUnix .LastUsedAt)}}{{else}}{{$.T "passkey.never_used"}}{{end}}</small>
     <div class="btn-row">
@@ -80,11 +81,11 @@
 <section class="card form-narrow">
   <h2>{{if $d.Enabled}}{{.T "mfa.app"}} <span class="badge badge-ok">{{.T "status.enabled"}}</span>{{else}}{{.T "mfa.recovery_codes"}}{{end}}</h2>
   <p class="muted">{{.T "user.recovery_left" $d.Recovery}}</p>
-  {{if $d.Inline}}<p class="hint">{{if .User.TOTPEnabled}}{{.T "mfa.reauth_hint"}}{{else}}{{.T "mfa.reauth_hint_password"}}{{end}}</p>{{end}}
+  {{if $d.Inline}}<p class="hint">{{if .Code}}{{.T "mfa.reauth_hint"}}{{else}}{{.T "mfa.reauth_hint_password"}}{{end}}</p>{{end}}
   <form method="post" action="/profile/2fa/recovery" class="form" autocomplete="off">
     {{template "csrf" .}}
-    {{if .User.TOTPEnabled}}<label class="field"><span>{{.T "mfa.code"}}</span><input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" class="code-input"></label>{{end}}
-    {{if .User.PasswordHash}}<label class="field"><span>{{if .User.TOTPEnabled}}{{.T "mfa.or_password"}}{{else}}{{.T "login.password"}}{{end}}</span><input type="password" name="password" autocomplete="current-password" maxlength="256"></label>{{end}}
+    {{if .Code}}<label class="field"><span>{{.T "mfa.code"}}</span><input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" class="code-input"></label>{{end}}
+    {{if .User.PasswordHash}}<label class="field"><span>{{if .Code}}{{.T "mfa.or_password"}}{{else}}{{.T "login.password"}}{{end}}</span><input type="password" name="password" autocomplete="current-password" maxlength="256"></label>{{end}}
     <div class="btn-row">
       <button type="submit" class="btn">{{.T "mfa.regenerate"}}</button>
       {{if and $d.Enabled $d.CanDisableApp}}<button type="submit" class="btn btn-danger" formaction="/profile/2fa/disable" data-confirm="{{.T "mfa.disable_app_confirm"}}">{{.T "mfa.disable_app"}}</button>{{end}}

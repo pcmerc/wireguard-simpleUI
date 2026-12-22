@@ -178,7 +178,6 @@ func (s *Server) handleAccountSet(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSMTPSave(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	rc := getRC(r)
 	st, err := s.svc.Settings(ctx)
 	if err != nil {
 		s.serverError(w, r, err)
@@ -186,12 +185,11 @@ func (s *Server) handleSMTPSave(w http.ResponseWriter, r *http.Request) {
 	}
 	// Mail settings decide where password reset links go: require proof of
 	// the administrator's password or second factor.
-	if (rc.user.PasswordHash != "" || rc.user.TOTPEnabled) && !s.reauth(r, rc.user) {
+	if ok, handled := s.confirmChange(w, r, "/settings"); handled {
+		return
+	} else if !ok {
 		s.audit(r, "settings.smtp_failed", "smtp", "re-authentication failed")
 		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, []string{"settings.err_reauth"}, "")
-		return
-	}
-	if rc.user.PasswordHash == "" && !rc.user.TOTPEnabled && !s.requireRecentAuth(w, r, "/settings") {
 		return
 	}
 	port := 0

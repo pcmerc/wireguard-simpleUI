@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-sql-driver/mysql"   // MySQL driver
@@ -47,6 +48,9 @@ const (
 type Store struct {
 	db *sql.DB
 	d  dialect
+	// site is the relying party ID of the passkeys that can be used here
+	// (see SetPasskeySite), "" for none.
+	site atomic.Pointer[string]
 }
 
 // Open connects to the database and runs pending migrations.

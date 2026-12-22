@@ -15,6 +15,10 @@ import (
 type Passkey struct {
 	ID     string
 	UserID string
+	// RPID is the relying party ID (the host name) it was made for, the
+	// only one it works under; "" for one stored by version 0.8.0, until
+	// SetPasskeySite names it.
+	RPID string
 	// CredentialHash is CredentialHash(CredentialID): passkeys are looked up
 	// by it, and no two accounts have the same.
 	CredentialHash string
@@ -49,6 +53,10 @@ type PasskeyUse struct {
 // MaxPasskeys is how many passkeys an account can have.
 const MaxPasskeys = 20
 
+// maxNameBytes bounds a passkey's name: the 64 characters the forms take,
+// of up to 4 bytes each (the column holds 128 characters).
+const maxNameBytes = 256
+
 var (
 	// ErrTooManyPasskeys is returned when an account already has
 	// MaxPasskeys passkeys.
@@ -61,12 +69,38 @@ var (
 	ErrPasskeyCounter = errors.New("store: the passkey's signature counter did not advance")
 )
 
-// FactorRule is what a change of an account's second factors must leave.
+// FactorRule is what a change of an account's second factors must leave,
+// among those it can use on this server (User.UsablePasskeys).
 type FactorRule struct {
+	// Role is the role the rule is for: an account that has another one by
+	// the time of the change is not changed. "" is any role.
+	Role string
 	// Keep2FA refuses to remove the account's last second factor.
 	Keep2FA bool
 	// KeepPasskey refuses to remove the account's last passkey.
 	KeepPasskey bool
+}
+
+func (r FactorRule) isFor(role string) bool { return r.Role == "" || r.Role == role }
+
+// SetPasskeySite sets the relying party ID (the host name of base_url) that
+// passkeys can be used under on this server, "" when they are off. Passkeys
+// stored by version 0.8.0, which did not record it, are taken to be for
+// rpID, the name they were most likely made under.
+func (s *Store) SetPasskeySite(ctx context.Context, rpID string) error {
+	s.site.Store(&rpID)
+	if rpID == "" {
+		return nil
+	}
+	_, err := s.exec(ctx, s.db, `UPDATE passkeys SET rp_id = ? WHERE rp_id = ''`, rpID)
+	return err
+}
+
+func (s *Store) passkeySite() string {
+	if p := s.site.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 // CredentialHash returns the hash a passkey with the raw credential ID id
@@ -79,7 +113,7 @@ func CredentialHash(id []byte) string {
 // passkeyColumns are the column names of the passkeys table (no secret:
 // a passkey's private key never leaves the authenticator).
 const passkeyColumns = `id, user_id, credential_hash, credential_id, public_key, name, sign_count, aaguid, transports, ` + //nolint:gosec // column names
-	`attestation_format, backup_eligible, backup_state, created_at, last_used_at`
+	`attestation_format, backup_eligible, backup_state, created_at, last_used_at, rp_id`
 
 var b64 = base64.RawURLEncoding
 
@@ -87,7 +121,7 @@ func scanPasskey(r scanner) (*Passkey, error) {
 	p := &Passkey{}
 	var credID, key, transports string
 	if err := r.Scan(&p.ID, &p.UserID, &p.CredentialHash, &credID, &key, &p.Name, &p.SignCount, &p.AAGUID, &transports,
-		&p.AttestationFormat, &p.BackupEligible, &p.BackupState, &p.CreatedAt, &p.LastUsedAt); err != nil {
+		&p.AttestationFormat, &p.BackupEligible, &p.BackupState, &p.CreatedAt, &p.LastUsedAt, &p.RPID); err != nil {
 		return nil, wrapErr(err)
 	}
 	var err error
@@ -130,11 +164,10 @@ func (s *Store) AddPasskey(ctx context.Context, p *Passkey, codeHashes []string,
 		if disabled {
 			return ErrUserChanged
 		}
-		var pending bool
-		if err := s.queryRow(ctx, tx, `SELECT mfa_pending FROM sessions WHERE id_hash = ? AND user_id = ?`, session, p.UserID).
-			Scan(&pending); errors.Is(err, sql.ErrNoRows) || (err == nil && pending) {
+		if session == "" {
 			return ErrUserChanged
-		} else if err != nil {
+		}
+		if err := s.ownSession(ctx, tx, p.UserID, session); err != nil {
 			return err
 		}
 		n, err := s.countPasskeys(ctx, tx, p.UserID)
@@ -149,10 +182,10 @@ func (s *Store) AddPasskey(ctx context.Context, p *Passkey, codeHashes []string,
 		if p.CreatedAt == 0 {
 			p.CreatedAt = now()
 		}
-		if _, err := s.exec(ctx, tx, `INSERT INTO passkeys (`+passkeyColumns+`) VALUES (`+placeholders(14)+`)`,
+		if _, err := s.exec(ctx, tx, `INSERT INTO passkeys (`+passkeyColumns+`) VALUES (`+placeholders(15)+`)`,
 			p.ID, p.UserID, p.CredentialHash, b64.EncodeToString(p.CredentialID), b64.EncodeToString(p.PublicKey),
-			clean(p.Name, 128), p.SignCount, clean(p.AAGUID, 64), clean(strings.Join(p.Transports, ","), 255),
-			clean(p.AttestationFormat, 64), p.BackupEligible, p.BackupState, p.CreatedAt, p.LastUsedAt); err != nil {
+			clean(p.Name, maxNameBytes), p.SignCount, clean(p.AAGUID, 64), clean(strings.Join(p.Transports, ","), 255),
+			clean(p.AttestationFormat, 64), p.BackupEligible, p.BackupState, p.CreatedAt, p.LastUsedAt, clean(p.RPID, 255)); err != nil {
 			return wrapErr(err)
 		}
 		if !totp && n == 0 {
@@ -202,7 +235,7 @@ func (s *Store) RenamePasskey(ctx context.Context, userID, id, name string) erro
 		if err := s.ownPasskey(ctx, tx, userID, id); err != nil {
 			return err
 		}
-		_, err := s.exec(ctx, tx, `UPDATE passkeys SET name = ? WHERE id = ? AND user_id = ?`, clean(name, 128), id, userID)
+		_, err := s.exec(ctx, tx, `UPDATE passkeys SET name = ? WHERE id = ? AND user_id = ?`, clean(name, maxNameBytes), id, userID)
 		return err
 	})
 }
@@ -216,30 +249,37 @@ func (s *Store) ownPasskey(ctx context.Context, tx *sql.Tx, userID, id string) e
 
 // DeletePasskey removes the passkey id of the account userID (ErrNotFound
 // when it has no such passkey), unless rule forbids it (ErrLastFactor),
-// counted in the same transaction. The recovery codes go with the last
-// second factor. The account's sessions but keep (a session token hash, or
-// "") end with it: a session signed in with a lost passkey does not
-// outlive its removal.
+// counted in the same transaction; it returns ErrUserChanged for an account
+// whose role is no longer the one rule is for. The recovery codes go with
+// the last second factor. The account's sessions but keep (the token hash
+// of the session making the change, which must still exist, or "") end with
+// it: a session signed in with a lost passkey does not outlive its removal.
 func (s *Store) DeletePasskey(ctx context.Context, userID, id string, rule FactorRule, keep string) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
-		var totp bool
-		if err := s.queryRow(ctx, tx, `SELECT totp_enabled FROM app_users WHERE id = ?`+s.forUpdate(), userID).Scan(&totp); err != nil {
-			return wrapErr(err)
-		}
-		if err := s.ownPasskey(ctx, tx, userID, id); err != nil {
-			return err
-		}
-		n, err := s.countPasskeys(ctx, tx, userID)
+		cur, err := s.selectUser(ctx, tx, `WHERE id = ?`+s.forUpdate(), userID)
 		if err != nil {
 			return err
 		}
-		if n == 1 && (rule.KeepPasskey || (rule.Keep2FA && !totp)) {
+		if !rule.isFor(cur.Role) {
+			return ErrUserChanged
+		}
+		if err := s.ownSession(ctx, tx, userID, keep); err != nil {
+			return err
+		}
+		var rpID string
+		if err := s.queryRow(ctx, tx, `SELECT rp_id FROM passkeys WHERE id = ? AND user_id = ?`+s.forUpdate(), id, userID).
+			Scan(&rpID); err != nil {
+			return wrapErr(err)
+		}
+		// The last one that can be used here, or the last one at all.
+		lastUsable := cur.UsablePasskeys == 1 && rpID != "" && rpID == s.passkeySite()
+		if last := lastUsable || cur.Passkeys == 1; (lastUsable && rule.KeepPasskey) || (last && rule.Keep2FA && !cur.TOTPEnabled) {
 			return ErrLastFactor
 		}
 		if _, err := s.exec(ctx, tx, `DELETE FROM passkeys WHERE id = ? AND user_id = ?`, id, userID); err != nil {
 			return err
 		}
-		if n == 1 && !totp {
+		if cur.Passkeys == 1 && !cur.TOTPEnabled {
 			if err := s.replaceRecoveryCodes(ctx, tx, userID, nil); err != nil {
 				return err
 			}

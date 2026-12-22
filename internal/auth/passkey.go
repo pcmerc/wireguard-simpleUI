@@ -1,10 +1,12 @@
 package auth
 
 import (
+	"container/list"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"net/url"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/go-webauthn/webauthn/protocol"
+	"github.com/go-webauthn/webauthn/protocol/webauthncose"
 	"github.com/go-webauthn/webauthn/webauthn"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
@@ -22,8 +25,34 @@ import (
 // confirmation) may take, from its options to the browser's answer.
 const PasskeyTimeout = 5 * time.Minute
 
-// maxCeremonies bounds the ceremonies waiting for an answer.
-const maxCeremonies = 10000
+// maxCeremonies bounds the ceremonies of sessions (a second step, a
+// confirmation or a registration) waiting for an answer, and maxSignIns the
+// sign-ins, which anyone can start: they are counted apart, so a flood of
+// them never drops a ceremony of someone who gave a password.
+const (
+	maxCeremonies = 10000
+	maxSignIns    = 20000
+)
+
+// Bounds of a passkey's public key. The key comes from the browser, and
+// every use verifies a signature with it, so its size is what an attempt
+// costs: authenticators make 256-bit elliptic curve or 2048-bit RSA keys.
+const (
+	maxPublicKey   = 1024 // bytes, COSE encoded
+	minRSABits     = 2048
+	maxRSABits     = 4096
+	rsaPublicExp   = 65537
+	maxRSAExpBytes = 4
+)
+
+// passkeyAlgorithms are the signature algorithms a new passkey may use, in
+// order of preference: those WebAuthn recommends, which between them every
+// authenticator supports.
+var passkeyAlgorithms = []protocol.CredentialParameter{
+	{Type: protocol.PublicKeyCredentialType, Algorithm: webauthncose.AlgES256},
+	{Type: protocol.PublicKeyCredentialType, Algorithm: webauthncose.AlgEdDSA},
+	{Type: protocol.PublicKeyCredentialType, Algorithm: webauthncose.AlgRS256},
+}
 
 // ErrPasskey is returned when a browser's answer to a passkey ceremony is
 // refused: no such ceremony, one that expired, a malformed answer, or one
@@ -54,14 +83,38 @@ type Passkeys struct {
 	rpID   string
 	origin string
 
-	mu      sync.Mutex
-	pending map[string]*ceremony
-	now     func() time.Time
+	mu sync.Mutex
+	// signIns holds the sign-ins, sessions every other ceremony.
+	signIns, sessions *ceremonies
+	now               func() time.Time
 }
 
 type ceremony struct {
+	key     string
 	session webauthn.SessionData
 	expires time.Time
+}
+
+// ceremonies are the pending ceremonies of one kind of caller, at most max.
+// They all last PasskeyTimeout, so the order they started in is also the
+// one they expire in.
+type ceremonies struct {
+	max   int
+	byKey map[string]*list.Element
+	order *list.List // of *ceremony, oldest first
+}
+
+func newCeremonies(limit int) *ceremonies {
+	return &ceremonies{max: limit, byKey: map[string]*list.Element{}, order: list.New()}
+}
+
+func (cs *ceremonies) remove(k string) *ceremony {
+	e, ok := cs.byKey[k]
+	if !ok {
+		return nil
+	}
+	delete(cs.byKey, k)
+	return cs.order.Remove(e).(*ceremony)
 }
 
 // NewPasskeys returns the passkey ceremonies of the site at baseURL. It
@@ -104,7 +157,7 @@ func NewPasskeys(baseURL, siteName string) (*Passkeys, error) {
 	if err != nil {
 		return nil, fmt.Errorf("passkeys: %w", err)
 	}
-	return &Passkeys{wa: wa, rpID: host, origin: origin, pending: map[string]*ceremony{}, now: time.Now}, nil
+	return &Passkeys{wa: wa, rpID: host, origin: origin, signIns: newCeremonies(maxSignIns), sessions: newCeremonies(maxCeremonies), now: time.Now}, nil
 }
 
 // RPID returns the relying party ID: the host name passkeys are bound to.
@@ -166,38 +219,40 @@ func key(kind Ceremony, binding string) string { return string(kind) + ":" + bin
 // with the CSRF token csrf: only that browser can answer it.
 func SignInBinding(csrf string) string { return secure.HashToken("passkey-signin:" + csrf) }
 
-// put stores a ceremony, replacing the one bound the same way. Expired
-// ceremonies are dropped first; when the map is still full, the oldest.
-func (p *Passkeys) put(k string, c *ceremony) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := p.now()
-	if len(p.pending) >= maxCeremonies {
-		for id, v := range p.pending {
-			if now.After(v.expires) {
-				delete(p.pending, id)
-			}
-		}
+// of returns the pending ceremonies those of kind are among.
+func (p *Passkeys) of(kind Ceremony) *ceremonies {
+	if kind == CeremonySignIn {
+		return p.signIns
 	}
-	for len(p.pending) >= maxCeremonies {
-		oldest := ""
-		for id, v := range p.pending {
-			if oldest == "" || v.expires.Before(p.pending[oldest].expires) {
-				oldest = id
-			}
-		}
-		delete(p.pending, oldest)
-	}
-	p.pending[k] = c
+	return p.sessions
 }
 
-// take removes and returns the ceremony k, if it has not expired.
-func (p *Passkeys) take(k string) (*ceremony, bool) {
+// put stores the ceremony of kind bound to binding, replacing the one bound
+// the same way. Expired ceremonies are dropped first; when there are still
+// too many like it, the oldest.
+func (p *Passkeys) put(kind Ceremony, binding string, session *webauthn.SessionData) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	c, ok := p.pending[k]
-	delete(p.pending, k)
-	if !ok || p.now().After(c.expires) {
+	now, cs := p.now(), p.of(kind)
+	c := &ceremony{key: key(kind, binding), session: *session, expires: now.Add(PasskeyTimeout)}
+	cs.remove(c.key)
+	for e := cs.order.Front(); e != nil; e = cs.order.Front() {
+		old := e.Value.(*ceremony)
+		if cs.order.Len() < cs.max && !now.After(old.expires) {
+			break
+		}
+		cs.remove(old.key)
+	}
+	cs.byKey[c.key] = cs.order.PushBack(c)
+}
+
+// take removes and returns the ceremony of kind bound to binding, if it has
+// not expired.
+func (p *Passkeys) take(kind Ceremony, binding string) (*ceremony, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c := p.of(kind).remove(key(kind, binding))
+	if c == nil || p.now().After(c.expires) {
 		return nil, false
 	}
 	return c, true
@@ -207,7 +262,52 @@ func (p *Passkeys) take(k string) (*ceremony, bool) {
 func (p *Passkeys) Cancel(kind Ceremony, binding string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	delete(p.pending, key(kind, binding))
+	p.of(kind).remove(key(kind, binding))
+}
+
+// checkPublicKey refuses a passkey's COSE public key whose signatures would
+// be costly to verify, or that is too weak. A key is checked when it is
+// registered and before each use, as a stored one may be from an earlier
+// version or a restored backup.
+func checkPublicKey(cose []byte) error {
+	if len(cose) == 0 || len(cose) > maxPublicKey {
+		return fmt.Errorf("a public key of %d bytes", len(cose))
+	}
+	parsed, err := webauthncose.ParsePublicKey(cose)
+	if err != nil {
+		return fmt.Errorf("the public key: %s", detail(err))
+	}
+	switch k := parsed.(type) {
+	case webauthncose.EC2PublicKeyData, webauthncose.OKPPublicKeyData:
+		return nil
+	case webauthncose.RSAPublicKeyData:
+		n := new(big.Int).SetBytes(k.Modulus)
+		if n.BitLen() < minRSABits || n.BitLen() > maxRSABits {
+			return fmt.Errorf("an RSA key of %d bits", n.BitLen())
+		}
+		if len(k.Exponent) > maxRSAExpBytes || new(big.Int).SetBytes(k.Exponent).Cmp(big.NewInt(rsaPublicExp)) != 0 {
+			return errors.New("an RSA key with an unusual exponent")
+		}
+		return nil
+	}
+	return errors.New("a public key of an unsupported type")
+}
+
+// checkUse checks, before a signature is verified with it, the passkey of u
+// with the raw credential ID id: one of this site, with a key like
+// checkPublicKey wants.
+func (p *Passkeys) checkUse(u *PasskeyUser, id []byte) error {
+	hash := store.CredentialHash(id)
+	for _, k := range u.Passkeys {
+		if k.CredentialHash != hash {
+			continue
+		}
+		if k.RPID != p.rpID {
+			return errors.New("the passkey is for another site")
+		}
+		return checkPublicKey(k.PublicKey)
+	}
+	return errors.New("unknown passkey")
 }
 
 // BeginRegistration starts adding a passkey to the account u, in the
@@ -216,6 +316,7 @@ func (p *Passkeys) Cancel(kind Ceremony, binding string) {
 func (p *Passkeys) BeginRegistration(binding string, u *PasskeyUser) (json.RawMessage, error) {
 	creation, session, err := p.wa.BeginRegistration(waUser{u},
 		webauthn.WithExclusions(descriptors(u.Passkeys)),
+		webauthn.WithCredentialParameters(passkeyAlgorithms),
 		webauthn.WithExtensions(webauthn.WithExtensionCredProps()))
 	if err != nil {
 		return nil, fmt.Errorf("passkeys: begin registration: %w", err)
@@ -228,7 +329,7 @@ func (p *Passkeys) begin(kind Ceremony, binding string, session *webauthn.Sessio
 	if err != nil {
 		return nil, err
 	}
-	p.put(key(kind, binding), &ceremony{session: *session, expires: p.now().Add(PasskeyTimeout)})
+	p.put(kind, binding, session)
 	return b, nil
 }
 
@@ -237,13 +338,20 @@ func (p *Passkeys) begin(kind Ceremony, binding string, session *webauthn.Sessio
 // returns the new passkey, named name (not stored yet: see
 // store.AddPasskey). The ceremony ends whatever the outcome.
 func (p *Passkeys) FinishRegistration(binding string, u *PasskeyUser, body []byte, name string) (*store.Passkey, error) {
-	c, ok := p.take(key(CeremonyRegister, binding))
+	c, ok := p.take(CeremonyRegister, binding)
 	if !ok {
 		return nil, fmt.Errorf("%w: no registration under way", ErrPasskey)
 	}
 	parsed, err := protocol.ParseCredentialCreationResponseBytes(body)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrPasskey, detail(err))
+	}
+	// No attestation was asked for, and none is used: a statement sent all
+	// the same is dropped, not verified with the certificates it brings.
+	att := &parsed.Response.AttestationObject
+	att.Format, att.AttStatement = string(protocol.AttestationFormatNone), nil
+	if err := checkPublicKey(att.AuthData.AttData.CredentialPublicKey); err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrPasskey, err)
 	}
 	cred, err := p.wa.CreateCredential(waUser{u}, c.session, parsed)
 	if err != nil {
@@ -253,7 +361,7 @@ func (p *Passkeys) FinishRegistration(binding string, u *PasskeyUser, body []byt
 		return nil, fmt.Errorf("%w: the user was not verified", ErrPasskey)
 	}
 	k := &store.Passkey{
-		ID: secure.RandomID(), UserID: u.ID, CredentialID: cred.ID, PublicKey: cred.PublicKey, Name: name,
+		ID: secure.RandomID(), UserID: u.ID, RPID: p.rpID, CredentialID: cred.ID, PublicKey: cred.PublicKey, Name: name,
 		SignCount: int64(cred.Authenticator.SignCount), AttestationFormat: cred.AttestationFormat,
 		BackupEligible: cred.Flags.BackupEligible, BackupState: cred.Flags.BackupState,
 	}
@@ -307,7 +415,7 @@ type Lookup func(credID, userHandle []byte) (*PasskeyUser, error)
 // passkey, for the store to record (store.PasskeyUse). The ceremony ends
 // whatever the outcome.
 func (p *Passkeys) FinishLogin(kind Ceremony, binding string, u *PasskeyUser, lookup Lookup, body []byte) (*PasskeyUser, store.PasskeyUse, error) {
-	c, ok := p.take(key(kind, binding))
+	c, ok := p.take(kind, binding)
 	if !ok {
 		return nil, store.PasskeyUse{}, fmt.Errorf("%w: no sign-in under way", ErrPasskey)
 	}
@@ -320,6 +428,9 @@ func (p *Passkeys) FinishLogin(kind Ceremony, binding string, u *PasskeyUser, lo
 		var found webauthn.User
 		found, cred, err = p.wa.ValidatePasskeyLogin(func(rawID, userHandle []byte) (webauthn.User, error) {
 			got, err := lookup(rawID, userHandle)
+			if err == nil {
+				err = p.checkUse(got, rawID)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -332,7 +443,9 @@ func (p *Passkeys) FinishLogin(kind Ceremony, binding string, u *PasskeyUser, lo
 		if u == nil {
 			return nil, store.PasskeyUse{}, errors.New("passkeys: no account")
 		}
-		cred, err = p.wa.ValidateLogin(waUser{u}, c.session, parsed)
+		if err = p.checkUse(u, parsed.RawID); err == nil {
+			cred, err = p.wa.ValidateLogin(waUser{u}, c.session, parsed)
+		}
 	}
 	if err != nil {
 		return nil, store.PasskeyUse{}, fmt.Errorf("%w: %s", ErrPasskey, detail(err))

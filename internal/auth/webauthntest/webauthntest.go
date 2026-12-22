@@ -1,18 +1,23 @@
 // Package webauthntest is a software passkey authenticator for tests: it
 // answers the options of a WebAuthn ceremony, as a browser and an
-// authenticator would, with ES256 keys and "none" attestation.
+// authenticator would, with ES256 keys and "none" attestation unless told
+// otherwise.
 package webauthntest
 
 import (
+	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 )
 
 var b64 = base64.RawURLEncoding
@@ -33,6 +38,15 @@ type Authenticator struct {
 	Counting bool
 	// Type overrides the client data type ("webauthn.create" or "webauthn.get").
 	Type string
+	// NewKey makes the key of a new passkey; nil makes an ES256 one.
+	NewKey func() (crypto.Signer, error)
+	// PublicKey, when set, is sent as the COSE public key of a new passkey
+	// in place of its own.
+	PublicKey []byte
+	// Format and Statement are the attestation sent with a new passkey: a
+	// format and a CBOR map; empty means none.
+	Format    string
+	Statement []byte
 
 	Credentials []*Credential
 }
@@ -40,7 +54,7 @@ type Authenticator struct {
 // Credential is a passkey held by the authenticator.
 type Credential struct {
 	ID         []byte
-	Key        *ecdsa.PrivateKey
+	Key        crypto.Signer
 	UserHandle []byte
 	RPID       string
 	Counter    uint32
@@ -109,9 +123,23 @@ func (a *Authenticator) Create(opts []byte) ([]byte, *Credential, error) {
 			}
 		}
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	newKey := a.NewKey
+	if newKey == nil {
+		newKey = func() (crypto.Signer, error) { return ecdsa.GenerateKey(elliptic.P256(), rand.Reader) }
+	}
+	key, err := newKey()
 	if err != nil {
 		return nil, nil, err
+	}
+	public := a.PublicKey
+	if public == nil {
+		if public, err = COSEKey(key.Public()); err != nil {
+			return nil, nil, err
+		}
+	}
+	format, statement := a.Format, a.Statement
+	if format == "" {
+		format, statement = "none", cborMap()
 	}
 	const idLen = 32
 	id := make([]byte, idLen)
@@ -127,10 +155,10 @@ func (a *Authenticator) Create(opts []byte) ([]byte, *Credential, error) {
 	auth = append(auth, make([]byte, 16)...) // AAGUID
 	auth = binary.BigEndian.AppendUint16(auth, idLen)
 	auth = append(auth, id...)
-	auth = append(auth, coseKey(&key.PublicKey)...)
+	auth = append(auth, public...)
 	att := cborMap(
-		cborText("fmt"), cborText("none"),
-		cborText("attStmt"), cborMap(),
+		cborText("fmt"), cborText(format),
+		cborText("attStmt"), statement,
 		cborText("authData"), cborBytes(auth),
 	)
 	cd := a.clientData("webauthn.create", o.PublicKey.Challenge)
@@ -194,8 +222,13 @@ func (a *Authenticator) Assert(c *Credential, challenge, rpID string) ([]byte, e
 	auth = binary.BigEndian.AppendUint32(auth, c.Counter)
 	cd := a.clientData("webauthn.get", challenge)
 	cdHash := sha256.Sum256(cd)
-	digest := sha256.Sum256(append(append([]byte{}, auth...), cdHash[:]...))
-	sig, err := ecdsa.SignASN1(rand.Reader, c.Key, digest[:])
+	signed := append(append([]byte{}, auth...), cdHash[:]...)
+	digest := sha256.Sum256(signed)
+	toSign, opt := digest[:], crypto.SignerOpts(crypto.SHA256)
+	if _, ok := c.Key.(ed25519.PrivateKey); ok { // signs the message itself
+		toSign, opt = signed, crypto.Hash(0)
+	}
+	sig, err := c.Key.Sign(rand.Reader, toSign, opt)
 	if err != nil {
 		return nil, err
 	}
@@ -253,15 +286,55 @@ func cborMap(kv ...[]byte) []byte {
 	return out
 }
 
-// coseKey encodes an EC2 P-256 public key for ES256.
-func coseKey(k *ecdsa.PublicKey) []byte {
-	b, _ := k.ECDH()
-	raw := b.Bytes() // 0x04 || x || y
+// COSEKey encodes the public key k: ECDSA P-256 (ES256), Ed25519 (EdDSA) or
+// RSA (RS256).
+func COSEKey(k crypto.PublicKey) ([]byte, error) {
+	switch k := k.(type) {
+	case *ecdsa.PublicKey:
+		b, err := k.ECDH()
+		if err != nil {
+			return nil, err
+		}
+		raw := b.Bytes() // 0x04 || x || y
+		if len(raw) != 65 {
+			return nil, errors.New("not a P-256 key")
+		}
+		return cborMap(
+			cborInt(1), cborInt(2), // kty: EC2
+			cborInt(3), cborInt(-7), // alg: ES256
+			cborInt(-1), cborInt(1), // crv: P-256
+			cborInt(-2), cborBytes(raw[1:33]),
+			cborInt(-3), cborBytes(raw[33:65]),
+		), nil
+	case ed25519.PublicKey:
+		return cborMap(
+			cborInt(1), cborInt(1), // kty: OKP
+			cborInt(3), cborInt(-8), // alg: EdDSA
+			cborInt(-1), cborInt(6), // crv: Ed25519
+			cborInt(-2), cborBytes(k),
+		), nil
+	case *rsa.PublicKey:
+		return RSAKey(k.N.Bytes(), big.NewInt(int64(k.E)).Bytes()), nil
+	}
+	return nil, fmt.Errorf("a %T is not supported", k)
+}
+
+// RSAKey encodes an RSA public key for RS256 with any modulus and exponent.
+func RSAKey(modulus, exponent []byte) []byte {
 	return cborMap(
-		cborInt(1), cborInt(2), // kty: EC2
-		cborInt(3), cborInt(-7), // alg: ES256
-		cborInt(-1), cborInt(1), // crv: P-256
-		cborInt(-2), cborBytes(raw[1:33]),
-		cborInt(-3), cborBytes(raw[33:65]),
+		cborInt(1), cborInt(3), // kty: RSA
+		cborInt(3), cborInt(-257), // alg: RS256
+		cborInt(-1), cborBytes(modulus),
+		cborInt(-2), cborBytes(exponent),
 	)
+}
+
+// Certificates encodes an attestation statement for the format packed, with
+// the signature sig and the certificates certs.
+func Certificates(sig []byte, certs ...[]byte) []byte {
+	list := cborHead(4, uint64(len(certs)))
+	for _, c := range certs {
+		list = append(list, cborBytes(c)...)
+	}
+	return cborMap(cborText("alg"), cborInt(-257), cborText("sig"), cborBytes(sig), cborText("x5c"), list)
 }

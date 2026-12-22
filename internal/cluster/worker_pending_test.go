@@ -182,3 +182,134 @@ func TestExpiryCountsOnWorkerClocks(t *testing.T) {
 		t.Fatal("the worker is past its offline limit; the test checks nothing")
 	}
 }
+
+// Clients also expire by the main server's clock, as of its last answer: a
+// worker's clock that was behind before the main server was cut off, so
+// that the last contact is dated by it, does not keep an expired client
+// connected either, also after a restart. With a right clock, nobody
+// expires early.
+func TestExpiryCountsFromMainServersClock(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		behind  time.Duration
+		after   time.Duration // without the main server
+		restart bool
+		served  bool
+	}{
+		{"right clock, not expired", 0, 18 * time.Minute, false, true},
+		{"right clock, expired", 0, 22 * time.Minute, false, false},
+		{"clock behind, not expired", 5 * time.Hour, 18 * time.Minute, false, true},
+		{"clock behind, expired", 5 * time.Hour, 22 * time.Minute, false, false},
+		{"clock behind, not expired, restarted", 5 * time.Hour, 18 * time.Minute, true, true},
+		{"clock behind, expired, restarted", 5 * time.Hour, 22 * time.Minute, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFakeMain(t)
+			t0 := time.Now()
+			f.expires.Store(t0.Add(40 * time.Minute).Unix())
+			dir, box, dev := t.TempDir(), newBox(t), mockDevice(t, "wgpm")
+			mk := sharedDev(t, dir, box, dev)
+			tok := f.token(t)
+			clock, mono, boot := &testClock{now: t0.Add(-c.behind)}, &monoClock{}, &fakeBoot{id: "boot-1"}
+			boot.Add(time.Hour)
+			w := mk(tok)
+			w.now, w.mono, w.boot = clock.Now, mono.Now, boot.read
+			stop := runStoppable(t, w)
+			eventually(t, "serves", func() bool { return slices.Equal(peersOf(t, dev), []string{f.peer}) })
+			pass := func(d time.Duration) {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				f.ahead.Add(int64(d))
+				clock.Add(d)
+				mono.Add(d)
+				boot.Add(d)
+			}
+			// 20 minutes with the main server, which has nothing new,
+			// then some without it.
+			pass(20 * time.Minute)
+			n := f.configs.Load()
+			eventually(t, "more answers", func() bool { return f.configs.Load() > n+2 })
+			f.phase.Store(phaseDown)
+			time.Sleep(300 * time.Millisecond)
+			pass(c.after)
+			if c.restart {
+				time.Sleep(300 * time.Millisecond)
+				stop()
+				w = mk(tok)
+				w.now, w.mono, w.boot = clock.Now, (&monoClock{}).Now, boot.read
+				start(t, w)
+			}
+			if c.served {
+				if c.restart {
+					eventually(t, "serves again", func() bool { return len(peersOf(t, dev)) == 1 })
+				}
+				time.Sleep(500 * time.Millisecond)
+				if len(peersOf(t, dev)) != 1 {
+					t.Fatal("a client was dropped before its access expired")
+				}
+				return
+			}
+			if c.restart {
+				time.Sleep(500 * time.Millisecond) // it serves none from the start
+			}
+			eventually(t, "the expired client is dropped", func() bool { return len(peersOf(t, dev)) == 0 })
+			w.mu.Lock()
+			_, serving := w.desired()
+			w.mu.Unlock()
+			if !serving {
+				t.Fatal("the worker is past its offline limit; the test checks nothing")
+			}
+		})
+	}
+}
+
+// The main server's clock at the last contact is taken from the date of its
+// answer less the time since the request, so an answer held on the way, or
+// across a suspend, never puts it ahead.
+func TestMainTimeIsNoLaterThanTheContact(t *testing.T) {
+	mono, boot := &monoClock{}, &fakeBoot{id: "boot-1"}
+	w := &Worker{mono: mono.Now, boot: boot.read, st: &workerState{}}
+	date := time.Unix(1_800_000_000, 0)
+	at := w.stampNow()
+	w.noteDate(date, at)
+	if got := date.Unix() - w.st.MainTime; got < 0 || got > 1 {
+		t.Fatalf("at once: %d s before the date", got)
+	}
+	mono.Add(50 * time.Second)
+	boot.Add(50 * time.Second)
+	w.noteDate(date, at)
+	if got := date.Unix() - w.st.MainTime; got < 50 || got > 51 {
+		t.Fatalf("after a long poll: %d s before the date", got)
+	}
+	boot.Add(time.Hour) // suspended
+	w.noteDate(date, at)
+	if got := date.Unix() - w.st.MainTime; got < 3650 || got > 3651 {
+		t.Fatalf("after a suspend: %d s before the date", got)
+	}
+	w.noteDate(time.Time{}, at)
+	if w.st.MainTime != 0 {
+		t.Fatal("an answer without a date left the time of the one before")
+	}
+}
+
+// The main server's clock is taken from the first answer on, before the
+// main server is asked again.
+func TestMainTimeOfFirstAnswer(t *testing.T) {
+	f := newFakeMain(t)
+	f.ahead.Store(int64(3 * time.Hour))
+	w := sharedDev(t, t.TempDir(), newBox(t), mockDevice(t, "wgpf"))(f.token(t))
+	first, second := newHeldConfig(), newHeldConfig()
+	f.hold.Store(first)
+	start(t, w)
+	<-first.taken
+	f.hold.Store(second)
+	close(first.release)
+	<-second.taken
+	defer close(second.release)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if d := w.st.MainTime - w.st.LastContact; w.st.Snapshot == nil || d < 3*3600-5 || d > 3*3600+1 {
+		t.Fatalf("the main server's clock is %d s ahead at the first contact, want 3 hours", d)
+	}
+}

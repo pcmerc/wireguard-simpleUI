@@ -432,14 +432,14 @@ func (svc *Service) retryMoved(ctx context.Context, c *store.Client, may func(*s
 	return op(cur)
 }
 
-// SetClientsEnabled enables or disables clients and re-syncs once. A
-// client that was deleted since it was loaded is left as it is, and so is
-// one whose group or owner changed unless may (nil for none) allows the
-// change on it as it is now; the result is store.ErrChanged (or
-// store.ErrNotFound) when that happened to any, after the others changed.
-// may is also asked before each client changes, and one it refuses is
-// left as it is too.
-func (svc *Service) SetClientsEnabled(ctx context.Context, clients []*store.Client, enabled bool, may func(*store.Client) bool) error {
+// SetClientsEnabled enables or disables clients, re-syncs once, and returns
+// those it changed, also with an error that ended it early. A client that
+// was deleted since it was loaded is left as it is, and so is one whose
+// group or owner changed unless may (nil for none) allows the change on it
+// as it is now; the result is store.ErrChanged (or store.ErrNotFound) when
+// that happened to any, after the others changed. may is also asked before
+// each client changes, and one it refuses is left as it is too.
+func (svc *Service) SetClientsEnabled(ctx context.Context, clients []*store.Client, enabled bool, may func(*store.Client) bool) (changed []*store.Client, err error) {
 	t := time.Now()
 	var skipped error
 	for _, c := range clients {
@@ -461,24 +461,26 @@ func (svc *Service) SetClientsEnabled(ctx context.Context, clients []*store.Clie
 			skipped = err
 		case err != nil:
 			_ = svc.Sync(ctx)
-			return err
+			return changed, err
 		default:
 			c.Enabled = enabled
+			changed = append(changed, c)
 		}
 	}
 	if err := svc.Sync(ctx); err != nil {
-		return err
+		return changed, err
 	}
-	return skipped
+	return changed, skipped
 }
 
-// DeleteClients removes clients and re-syncs once. A client whose group or
+// DeleteClients removes clients, re-syncs once, and returns those it
+// deleted, also with an error that ended it early. A client whose group or
 // owner changed since it was loaded is left as it is unless may (nil for
 // none) allows deleting it as it is now; the result is store.ErrChanged
 // when that happened to any, after the others were deleted. Clients
 // deleted meanwhile are no error. may is also asked before each client is
 // deleted, and one it refuses is left as it is too.
-func (svc *Service) DeleteClients(ctx context.Context, clients []*store.Client, may func(*store.Client) bool) error {
+func (svc *Service) DeleteClients(ctx context.Context, clients []*store.Client, may func(*store.Client) bool) (deleted []*store.Client, err error) {
 	var skipped error
 	for _, c := range clients {
 		if may != nil && !may(c) {
@@ -491,13 +493,15 @@ func (svc *Service) DeleteClients(ctx context.Context, clients []*store.Client, 
 			skipped = err
 		case err != nil && !errors.Is(err, store.ErrNotFound):
 			_ = svc.Sync(ctx)
-			return err
+			return deleted, err
+		case err == nil:
+			deleted = append(deleted, c)
 		}
 	}
 	if err := svc.Sync(ctx); err != nil {
-		return err
+		return deleted, err
 	}
-	return skipped
+	return deleted, skipped
 }
 
 // RotateKeys generates a new managed key pair (or registers a new device

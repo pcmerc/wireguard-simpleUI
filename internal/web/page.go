@@ -33,6 +33,9 @@ type Page struct {
 	r   *http.Request
 	rc  *reqCtx
 	Ver string
+	// Code: the user confirms a change with an authenticator app code, if
+	// not with their password (see totpAccepted).
+	Code bool
 	// Version of the application.
 	AppVersion string
 }
@@ -41,6 +44,7 @@ func (p *Page) init(s *Server, r *http.Request) {
 	p.s, p.r, p.rc = s, r, getRC(r)
 	p.Ver = s.assetVer
 	p.AppVersion = Version
+	p.Code = p.rc.user != nil && s.totpAccepted(r, p.rc.user)
 	if p.rc.lang == "" {
 		pref := ""
 		if p.rc.user != nil {

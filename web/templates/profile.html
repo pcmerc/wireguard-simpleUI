@@ -8,7 +8,7 @@
   <label class="field"><span>{{.T "client.email"}}</span><input type="email" name="email" value="{{$u.Email}}" maxlength="254"><small>{{.T "profile.gravatar_hint"}}</small></label>
   {{if $u.PasswordHash}}
   <label class="field"><span>{{.T "password.current"}}</span><input type="password" name="password" autocomplete="current-password" maxlength="256"><small>{{.T "profile.reauth_email_hint"}}</small></label>
-  {{else if $u.TOTPEnabled}}
+  {{else if .Code}}
   <label class="field"><span>{{.T "mfa.code"}}</span><input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6"><small>{{.T "profile.reauth_email_hint"}}</small></label>
   {{end}}
   <label class="field"><span>{{.T "profile.language"}}</span>

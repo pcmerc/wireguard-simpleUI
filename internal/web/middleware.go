@@ -372,9 +372,16 @@ func (s *Server) requiresPasskey(r *http.Request, role string) bool {
 	return st == nil || st.RequiresPasskey(role)
 }
 
-// needsPasskey reports whether u must still enrol a passkey.
+// needsPasskey reports whether u must still enrol a passkey: one made for
+// another host name (see store.SetPasskeySite) does not count.
 func (s *Server) needsPasskey(r *http.Request, u *store.User) bool {
-	return u.Passkeys == 0 && s.requiresPasskey(r, u.Role)
+	return !s.usesPasskey(u) && s.requiresPasskey(r, u.Role)
+}
+
+// needs2FA reports whether u must still enrol a second factor that can be
+// used on this server.
+func (s *Server) needs2FA(r *http.Request, u *store.User) bool {
+	return !u.Usable2FA() && s.requires2FA(r, u.Role)
 }
 
 // settings returns cached runtime settings for the request.
@@ -467,7 +474,7 @@ func (s *Server) authed(h http.HandlerFunc) http.Handler {
 				http.Redirect(w, r, "/profile/password", http.StatusSeeOther)
 				return
 			}
-			if (!rc.user.Has2FA() && s.requires2FA(r, rc.user.Role)) || s.needsPasskey(r, rc.user) {
+			if s.needs2FA(r, rc.user) || s.needsPasskey(r, rc.user) {
 				http.Redirect(w, r, "/profile/2fa", http.StatusSeeOther)
 				return
 			}

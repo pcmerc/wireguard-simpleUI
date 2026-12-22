@@ -210,6 +210,11 @@ var migrations = [][]string{
 		)`,
 		`CREATE INDEX idx_passkeys_user ON passkeys (user_id)`,
 	},
+	// 6: the relying party ID (host name) a passkey was made for, the only
+	// one it works under; '' until SetPasskeySite names those of 0.8.0.
+	{
+		`ALTER TABLE passkeys ADD COLUMN rp_id VARCHAR(255) NOT NULL DEFAULT ''`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

@@ -194,7 +194,7 @@ func TestSyncFailsClosedWhenDeviceFails(t *testing.T) {
 	in.Enabled = false
 	// Both changes are saved; applying them fails, which the status shows.
 	_ = svc.UpdateClient(ctx, filtered, in)
-	_ = svc.DeleteClients(ctx, []*store.Client{open}, nil)
+	_, _ = svc.DeleteClients(ctx, []*store.Client{open}, nil)
 	if _, err := svc.Status(); err == nil || !strings.Contains(err.Error(), "Address already in use") {
 		t.Fatal("device failure not reported")
 	}

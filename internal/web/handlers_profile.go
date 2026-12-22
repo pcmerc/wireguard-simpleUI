@@ -76,14 +76,12 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 	// Changing the address that receives password reset links requires
 	// re-authentication, so a hijacked session cannot take over the account.
 	if len(errs) == 0 && emailChanged {
-		if rc.user.PasswordHash != "" || rc.user.TOTPEnabled {
-			if !s.reauth(r, rc.user) {
-				s.audit(r, "profile.email_change_failed", u.Username, "re-authentication failed")
-				errs = append(errs, "profile.err_reauth_email")
-			}
-		} else if !s.requireRecentAuth(w, r, "/profile") {
+		if ok, handled := s.confirmChange(w, r, "/profile"); handled {
 			// SSO-only accounts confirm by signing in again.
 			return
+		} else if !ok {
+			s.audit(r, "profile.email_change_failed", u.Username, "re-authentication failed")
+			errs = append(errs, "profile.err_reauth_email")
 		}
 	}
 	if len(errs) > 0 {
@@ -95,7 +93,7 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 	// (disabled, role, confirmation, password) made meanwhile. The address
 	// changes only from the one the user saw and re-authenticated for.
 	err := s.svc.Store.UpdateProfile(r.Context(), u.ID, store.ProfileChange{DisplayName: u.DisplayName,
-		Language: u.Language, SetEmail: emailChanged, OldEmail: rc.user.Email, Email: u.Email})
+		Language: u.Language, SetEmail: emailChanged, OldEmail: rc.user.Email, Email: u.Email, Session: rc.session.IDHash})
 	switch {
 	case errors.Is(err, store.ErrEmailInUse):
 		s.profilePage(w, r, http.StatusUnprocessableEntity, []string{"user.err_email_in_use"})
@@ -213,6 +211,8 @@ type twoFAData struct {
 	// PasskeysOn: passkeys can be used on this site.
 	PasskeysOn bool
 	Passkeys   []*store.Passkey
+	// Site is the host name passkeys work under here.
+	Site       string
 	MaxReached bool
 	// Inline: the account can confirm a change with its password or an
 	// app code on the form; otherwise it signs in again first.
@@ -226,24 +226,27 @@ func (s *Server) handle2FAPage(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
 	u := rc.user
 	d := &twoFAData{Enabled: u.TOTPEnabled, Has2FA: u.Has2FA(), PasskeysOn: s.passkeys != nil,
-		Inline: u.PasswordHash != "" || u.TOTPEnabled}
+		Inline: s.confirmsOnForm(r, u)}
 	d.Required = s.requires2FA(r, u.Role)
 	d.PasskeyRequired = s.requiresPasskey(r, u.Role)
 	d.NeedPasskey = s.needsPasskey(r, u)
-	d.CanDisableApp = !d.Required || u.Passkeys > 0
+	d.CanDisableApp = !d.Required || s.usesPasskey(u)
 	var err error
 	if d.Passkeys, err = s.svc.Store.ListPasskeys(ctx, u.ID); err != nil {
 		s.serverError(w, r, err)
 		return
 	}
 	d.MaxReached = len(d.Passkeys) >= store.MaxPasskeys
+	if s.passkeys != nil {
+		d.Site = s.passkeys.RPID()
+	}
 	d.Recovery, _ = s.svc.Store.CountRecoveryCodes(ctx, u.ID)
 	// The app is offered unless the role must use passkeys (which an app
 	// code no longer replaces once there is one). Its enrolment starts on
 	// request, or at once without passkeys on this site and a second
 	// factor yet.
 	appOK := !u.TOTPEnabled && !d.PasskeyRequired
-	setup := appOK && (r.URL.Query().Get("setup") == "app" || (!d.PasskeysOn && !u.Has2FA()))
+	setup := appOK && (r.URL.Query().Get("setup") == "app" || (!d.PasskeysOn && !u.Usable2FA()))
 	d.OfferApp = appOK && !setup
 	if setup {
 		// Enrolling a second factor needs a recent sign-in: with a stolen
@@ -333,14 +336,19 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 		Data: &twoFAData{Enabled: true, Has2FA: true, Codes: codes}})
 }
 
-// confirmChange confirms the identity of the signed-in user for a change
-// of their second factors, made from page: with the password or an app
-// code on the form when the account has either, otherwise with a recent
-// sign-in (it then sends them to confirm first and returns false, with
-// handled true).
+// confirmsOnForm reports whether u confirms a sensitive change on its form:
+// with their password, or an app code where one is accepted (totpAccepted).
+func (s *Server) confirmsOnForm(r *http.Request, u *store.User) bool {
+	return u.PasswordHash != "" || s.totpAccepted(r, u)
+}
+
+// confirmChange confirms the identity of the signed-in user for a sensitive
+// change made from page: on the form where they can (confirmsOnForm),
+// otherwise with a recent sign-in, or a passkey (it then sends them to
+// confirm first and returns false, with handled true).
 func (s *Server) confirmChange(w http.ResponseWriter, r *http.Request, page string) (ok, handled bool) {
 	u := getRC(r).user
-	if u.PasswordHash != "" || u.TOTPEnabled {
+	if s.confirmsOnForm(r, u) {
 		return s.reauth(r, u), false
 	}
 	if !s.requireRecentAuth(w, r, page) {
@@ -360,7 +368,9 @@ func (s *Server) newRecoveryCodes(userID string) (codes, hashes []string) {
 	return codes, hashes
 }
 
-// verifySecondFactorOrPassword re-authenticates a sensitive change.
+// reauth confirms the identity of u with the password or the app code of
+// the request's form. A code is no proof for an account that must use its
+// passkey, as at sign-in (totpAccepted): a fake page can ask for one.
 func (s *Server) reauth(r *http.Request, u *store.User) bool {
 	ctx := r.Context()
 	if !s.mfa.Allow("reauth:"+u.ID) || !s.mfaUser.Allow(u.ID) {
@@ -369,7 +379,7 @@ func (s *Server) reauth(r *http.Request, u *store.User) bool {
 	if pw := r.PostFormValue("password"); pw != "" && u.PasswordHash != "" {
 		return auth.VerifyPassword(ctx, u.PasswordHash, pw)
 	}
-	if code := r.PostFormValue("code"); code != "" && u.TOTPEnabled {
+	if code := r.PostFormValue("code"); code != "" && s.totpAccepted(r, u) {
 		secret, err := s.svc.Box.OpenString(u.TOTPSecret, totpAAD(u.ID))
 		if err != nil {
 			return false
@@ -384,12 +394,14 @@ func (s *Server) reauth(r *http.Request, u *store.User) bool {
 
 func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
-	rule := store.FactorRule{Keep2FA: s.requires2FA(r, rc.user.Role)}
-	if rule.Keep2FA && rc.user.Passkeys == 0 {
+	rule := store.FactorRule{Role: rc.user.Role, Keep2FA: s.requires2FA(r, rc.user.Role)}
+	if rule.Keep2FA && !s.usesPasskey(rc.user) {
 		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_required")
 		return
 	}
-	if !s.reauth(r, rc.user) {
+	if ok, handled := s.confirmChange(w, r, "/profile/2fa"); handled {
+		return
+	} else if !ok {
 		s.audit(r, "2fa.disable_failed", rc.user.Username, "re-authentication failed")
 		redirect(w, r, "/profile/2fa?flash=flash.err_reauth")
 		return
@@ -400,6 +412,9 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 	switch err := s.svc.Store.DisableTOTP(r.Context(), rc.user.ID, rule, rc.session.IDHash); {
 	case errors.Is(err, store.ErrLastFactor):
 		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_required")
+		return
+	case errors.Is(err, store.ErrUserChanged):
+		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_changed")
 		return
 	case err != nil:
 		s.serverError(w, r, err)

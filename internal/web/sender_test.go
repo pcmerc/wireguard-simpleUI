@@ -14,6 +14,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 // senderRequest is a request in b's session, as the session middleware
@@ -297,7 +298,64 @@ func TestBulkStopsWhenSenderLeavesGroup(t *testing.T) {
 			t.Errorf("%s disabled by an operator no longer in its group", c.Name)
 		}
 	}
-	if e.auditCount("client.bulk_disable", "5 clients") != 1 {
-		t.Fatal("the stopped bulk action was not recorded")
+	if e.auditCount("client.bulk_disable", "0 clients") != 1 {
+		t.Fatal("the stopped bulk action was not recorded, or with clients it left as they were")
+	}
+}
+
+// A bulk action is recorded with the clients it changed, not with those
+// that were selected but moved, or were gone, by the time it got to them.
+func TestBulkRecordsWhatChanged(t *testing.T) {
+	ctx := context.Background()
+	for _, action := range []string{"disable", "delete"} {
+		e := newEnv(t)
+		g, other := e.group("g"), e.group("other")
+		e.user("op", rbac.RoleOperator, "g")
+		form := url.Values{"action": {action}}
+		var cs []*store.Client
+		for i := range 4 {
+			c := e.client(fmt.Sprintf("c%d", i), g.ID, "")
+			cs = append(cs, c)
+			form.Add("ids", c.ID)
+		}
+		w := e.login("op").postDuringChange("/clients/bulk", form, func() {
+			moved := e.reload(cs[1])
+			version := store.ClientVersion(moved, nil)
+			moved.GroupID = other.ID
+			if err := e.svc.Store.UpdateClient(ctx, moved, version); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.svc.Store.DeleteClient(ctx, e.reload(cs[2])); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("%s: %d", action, w.Code)
+		}
+		entries, _, err := e.svc.Store.ListAudit(ctx, "client.bulk_"+action, 10, 0)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("%s: %d entries, %v", action, len(entries), err)
+		}
+		if en := entries[0]; en.Target != "2 clients" || !strings.HasPrefix(en.Details, "c0, c3") || strings.Contains(en.Details, "c1") {
+			t.Errorf("%s recorded as %q, %q", action, en.Target, en.Details)
+		}
+	}
+}
+
+// Deleting a client is recorded when the request deleted it, and one the
+// database kept is reported as an error.
+func TestClientDeleteRecorded(t *testing.T) {
+	e := newEnv(t)
+	admin := e.login("admin")
+	c := e.client("x", "", "")
+	undo := storetest.RefuseDeletes(t, e.svc.Store, "clients")
+	r := admin.post("/clients/"+c.ID+"/delete", nil)
+	undo()
+	if n := e.auditCount("client.deleted", "x"); r.StatusCode != http.StatusInternalServerError || n != 0 {
+		t.Errorf("not deleted: %d, %d entries", r.StatusCode, n)
+	}
+	r = admin.post("/clients/"+c.ID+"/delete", nil)
+	if n := e.auditCount("client.deleted", "x"); r.StatusCode != http.StatusSeeOther || n != 1 {
+		t.Errorf("deleted: %d, %d entries", r.StatusCode, n)
 	}
 }

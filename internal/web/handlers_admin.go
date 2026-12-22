@@ -850,6 +850,7 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
+	had := st
 	_ = r.ParseForm()
 	var errs []string
 	atoi := func(name string, dst *int) {
@@ -897,6 +898,12 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 			if rbac.ValidRole(role) {
 				st.RequirePasskeyRoles = append(st.RequirePasskeyRoles, role)
 			}
+		}
+		// Whoever makes the rule for their own role shows first that
+		// passkeys work here: otherwise it could shut every administrator
+		// out of this page.
+		if u := getRC(r).user; st.RequiresPasskey(u.Role) && !had.RequiresPasskey(u.Role) && !s.usesPasskey(u) {
+			errs = append(errs, "settings.err_own_passkey")
 		}
 	}
 	if s.cfg.WireGuard.Implementation == "amneziawg" {

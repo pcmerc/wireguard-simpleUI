@@ -92,7 +92,7 @@ type reauthPage struct {
 
 func (s *Server) reauthData(r *http.Request) *reauthPage {
 	rc := getRC(r)
-	d := &reauthPage{Next: safeNext(r.FormValue("next")), Password: rc.user.PasswordHash != "", TOTP: rc.user.TOTPEnabled,
+	d := &reauthPage{Next: safeNext(r.FormValue("next")), Password: rc.user.PasswordHash != "", TOTP: s.totpAccepted(r, rc.user),
 		Passkey: s.usesPasskey(rc.user)}
 	if ids, err := s.svc.Store.ListSSOIdentities(r.Context(), rc.user.ID); err == nil {
 		for _, id := range ids {

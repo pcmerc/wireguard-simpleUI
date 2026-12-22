@@ -137,6 +137,24 @@ func (s *Store) endSessions(ctx context.Context, q querier, userID, keep string)
 	return err
 }
 
+// ownSession returns ErrUserChanged unless session (a token hash) is still
+// a session of the account userID, past its second sign-in step: a user's
+// own change of a password, a second factor or an address goes through only
+// from a session that still exists when it is written, so one that a
+// sign-out, an administrator or another change just ended leaves nothing
+// behind. With session "" nothing is asked.
+func (s *Store) ownSession(ctx context.Context, tx *sql.Tx, userID, session string) error {
+	if session == "" {
+		return nil
+	}
+	var pending bool
+	err := s.queryRow(ctx, tx, `SELECT mfa_pending FROM sessions WHERE id_hash = ? AND user_id = ?`, session, userID).Scan(&pending)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && pending) {
+		return ErrUserChanged
+	}
+	return err
+}
+
 // PurgeSessions deletes expired and idle sessions.
 func (s *Store) PurgeSessions(ctx context.Context, at int64, idleBefore int64) error {
 	_, err := s.exec(ctx, s.db, `DELETE FROM sessions WHERE expires_at <= ? OR last_seen < ?`, at, idleBefore)

@@ -107,6 +107,10 @@ type workerState struct {
 	// LastContact is when the worker last got its configuration from the
 	// main server (Unix seconds); the offline limit counts from it.
 	LastContact int64 `json:"last_contact"`
+	// MainTime is the same moment by the main server's clock, at the
+	// earliest; 0 when its answer had no date. Clients expire by it when
+	// the worker's own clock was behind when the configuration came.
+	MainTime int64 `json:"main_time,omitempty"`
 	// OfflineFor is how long the worker had run without its configuration
 	// when it last saved the state (seconds, by the monotonic and the boot
 	// clock), so a clock set back before a restart does not extend the
@@ -280,7 +284,8 @@ type answer struct {
 	code   int
 	status string
 	body   []byte
-	err    error // reading the body failed
+	err    error     // reading the body failed
+	date   time.Time // when the main server sent it, by its clock; zero if not given
 }
 
 // maxErrorBody bounds a response other than a snapshot.
@@ -297,7 +302,8 @@ func readAnswer(resp *http.Response) answer {
 	if err == nil && int64(len(b)) > limit {
 		err = fmt.Errorf("the response is larger than %d bytes", limit)
 	}
-	return answer{code: resp.StatusCode, status: resp.Status, body: b, err: err}
+	date, _ := http.ParseTime(resp.Header.Get("Date"))
+	return answer{code: resp.StatusCode, status: resp.Status, body: b, err: err, date: date}
 }
 
 func (a answer) decode(v any) error {
@@ -372,7 +378,7 @@ func (w *Worker) join(ctx context.Context, old *workerState) (*workerState, erro
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxJoinBody)).Decode(&jr); err != nil {
 		return nil, err
 	}
-	st.Location, st.Name, st.LastContact = jr.Location, jr.Name, w.clock().Unix()
+	st.Location, st.Name, st.LastContact, st.MainTime = jr.Location, jr.Name, w.clock().Unix(), 0
 	return st, nil
 }
 
@@ -585,19 +591,32 @@ func (w *Worker) desired() (*core.Snapshot, bool) {
 }
 
 // planTime returns the time clients expire by (mu held): the wall clock,
-// or the time of the last contact plus the time the worker has run without
-// its configuration since, by the monotonic and boot clocks, when that is
-// later. A wall clock set back or stopped while the main server cannot be
-// reached does not keep serving a client whose access has expired, as it
-// does not extend the offline limit.
+// or the time of the last contact, by the worker's clock or the main
+// server's, plus the time the worker has run without its configuration
+// since, by the monotonic and boot clocks, whichever is the latest. A wall
+// clock set back or stopped, also before the main server was cut off, does
+// not keep serving a client whose access has expired, as it does not extend
+// the offline limit.
 func (w *Worker) planTime() time.Time {
 	now := w.clock()
 	if w.haveContact && w.st.LastContact > 0 {
-		if t := time.Unix(w.st.LastContact, 0).Add(w.offlineTime()); t.After(now) {
+		contact := max(w.st.LastContact, w.st.MainTime)
+		if t := time.Unix(contact, 0).Add(w.offlineTime()); t.After(now) {
 			return t
 		}
 	}
 	return now
+}
+
+// noteDate records when the request sent at was sent by the main server's
+// clock (mu held), from the date of its answer: the answer was dated after
+// the request was sent and before now, so that is no later than the date
+// less the time since, and clients never expire early by it.
+func (w *Worker) noteDate(date time.Time, at stamp) {
+	w.st.MainTime = 0
+	if !date.IsZero() {
+		w.st.MainTime = max(date.Add(-w.since(at)).Unix(), 0)
+	}
 }
 
 // How reconcile applies the desired snapshot.
@@ -989,6 +1008,7 @@ func (w *Worker) handleConfig(ctx context.Context, a answer, at stamp) bool {
 			return false
 		}
 		w.st.Snapshot, w.st.Hash, w.st.Pending = cr.Snapshot, cr.Hash, false
+		w.noteDate(a.date, at)
 		// Saved now, with the contact, or again by the watchdog: after a
 		// restart without the main server, the worker must not serve the
 		// configuration before, nor count the time before the contact.
@@ -997,6 +1017,7 @@ func (w *Worker) handleConfig(ctx context.Context, a answer, at stamp) bool {
 		w.contact(ctx, true, at)
 		return true
 	case http.StatusNoContent:
+		w.noteDate(a.date, at)
 		w.contact(ctx, true, at)
 		return true
 	case http.StatusUnauthorized:

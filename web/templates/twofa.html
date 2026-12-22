@@ -8,10 +8,54 @@
 {{end}}</pre>
   <div class="btn-row"><button type="button" class="btn btn-sm" data-copy-target="#codes">{{.T "action.copy"}}</button><a class="btn btn-primary" href="/">{{.T "mfa.done"}}</a></div>
 </section>
-{{else if not $d.Enabled}}
+{{else}}
+{{if $d.NeedPasskey}}<div class="alert alert-info">{{.T "passkey.required"}}</div>
+{{else if and $d.Required (not $d.Has2FA)}}<div class="alert alert-info">{{.T "mfa.required"}}</div>{{end}}
+
+{{if $d.PasskeysOn}}
 <section class="card form-narrow">
-  {{if $d.Required}}<div class="alert alert-info">{{.T "mfa.required"}}</div>{{end}}
-  <h2>{{.T "mfa.setup_title"}}</h2>
+  <h2>{{.T "passkey.title"}}</h2>
+  <p class="hint">{{.T "passkey.intro"}}</p>
+  {{range $d.Passkeys}}
+  <div class="passkey">
+    <div class="passkey-head">
+      <strong>{{if .Name}}{{.Name}}{{else}}{{$.T "passkey.unnamed"}}{{end}}</strong>
+      {{if .BackupEligible}}<span class="tag tag-info">{{$.T "passkey.synced"}}</span>{{end}}
+    </div>
+    <small class="muted">{{$.T "passkey.added_at" ($.When .CreatedAt)}} · {{if .LastUsedAt}}{{$.T "passkey.used_at" ($.AgoUnix .LastUsedAt)}}{{else}}{{$.T "passkey.never_used"}}{{end}}</small>
+    <div class="btn-row">
+      <form method="post" action="/profile/passkeys/{{.ID}}/rename" class="inline-form">
+        {{template "csrf" $}}
+        <input type="text" name="name" value="{{.Name}}" maxlength="64" aria-label="{{$.T "passkey.name"}}">
+        <button type="submit" class="btn btn-sm">{{$.T "passkey.rename"}}</button>
+      </form>
+      <form method="post" action="/profile/passkeys/{{.ID}}/delete" data-confirm="{{$.T "passkey.remove_confirm"}}">
+        {{template "csrf" $}}
+        <button type="submit" class="btn btn-sm btn-danger">{{$.T "passkey.remove"}}</button>
+      </form>
+    </div>
+  </div>
+  {{else}}
+  <p class="muted">{{.T "passkey.none"}}</p>
+  {{end}}
+  {{if $d.MaxReached}}
+  <p class="hint">{{.T "flash.err_passkey_limit"}}</p>
+  {{else}}
+  <form method="post" action="/profile/passkeys" class="form" data-passkey="create" data-begin="/profile/passkeys/begin" data-cancelled="{{.T "passkey.cancelled"}}" data-failed="{{.T "passkey.failed"}}" hidden>
+    {{template "csrf" .}}
+    <input type="hidden" name="credential">
+    <label class="field"><span>{{.T "passkey.name"}}</span><input type="text" name="name" maxlength="64" placeholder="{{.T "passkey.name_hint"}}"></label>
+    <div class="alert alert-error" data-passkey-error hidden></div>
+    <button type="submit" class="btn btn-primary">{{.T "passkey.add"}}</button>
+  </form>
+  <p class="hint" data-passkey-unsupported>{{.T "passkey.unsupported"}}</p>
+  {{end}}
+</section>
+{{end}}
+
+{{if $d.SetupApp}}
+<section class="card form-narrow">
+  <h2>{{.T "mfa.app"}}</h2>
   <ol class="steps">
     <li>{{.T "mfa.step_scan"}}</li>
     <li>{{.T "mfa.step_code"}}</li>
@@ -24,20 +68,30 @@
     <button type="submit" class="btn btn-primary btn-block">{{.T "mfa.enable"}}</button>
   </form>
 </section>
-{{else}}
+{{else if $d.OfferApp}}
 <section class="card form-narrow">
-  <h2>{{.T "mfa.two_factor"}} <span class="badge badge-ok">{{.T "status.enabled"}}</span></h2>
-  <p class="hint">{{.T "mfa.reauth_hint"}}</p>
+  <h2>{{.T "mfa.app"}} <span class="badge badge-idle">{{.T "mfa.app_off"}}</span></h2>
+  <p class="hint">{{.T "mfa.app_intro"}}</p>
+  <a class="btn" href="/profile/2fa?setup=app">{{.T "mfa.app_setup"}}</a>
+</section>
+{{end}}
+
+{{if $d.Has2FA}}
+<section class="card form-narrow">
+  <h2>{{if $d.Enabled}}{{.T "mfa.app"}} <span class="badge badge-ok">{{.T "status.enabled"}}</span>{{else}}{{.T "mfa.recovery_codes"}}{{end}}</h2>
+  <p class="muted">{{.T "user.recovery_left" $d.Recovery}}</p>
+  {{if $d.Inline}}<p class="hint">{{if .User.TOTPEnabled}}{{.T "mfa.reauth_hint"}}{{else}}{{.T "mfa.reauth_hint_password"}}{{end}}</p>{{end}}
   <form method="post" action="/profile/2fa/recovery" class="form" autocomplete="off">
     {{template "csrf" .}}
-    <label class="field"><span>{{.T "mfa.code"}}</span><input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" class="code-input"></label>
-    {{if .User.PasswordHash}}<label class="field"><span>{{.T "mfa.or_password"}}</span><input type="password" name="password" autocomplete="current-password" maxlength="256"></label>{{end}}
+    {{if .User.TOTPEnabled}}<label class="field"><span>{{.T "mfa.code"}}</span><input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" class="code-input"></label>{{end}}
+    {{if .User.PasswordHash}}<label class="field"><span>{{if .User.TOTPEnabled}}{{.T "mfa.or_password"}}{{else}}{{.T "login.password"}}{{end}}</span><input type="password" name="password" autocomplete="current-password" maxlength="256"></label>{{end}}
     <div class="btn-row">
       <button type="submit" class="btn">{{.T "mfa.regenerate"}}</button>
-      {{if not $d.Required}}<button type="submit" class="btn btn-danger" formaction="/profile/2fa/disable" data-confirm="{{.T "mfa.disable_confirm"}}">{{.T "mfa.disable"}}</button>{{end}}
+      {{if and $d.Enabled $d.CanDisableApp}}<button type="submit" class="btn btn-danger" formaction="/profile/2fa/disable" data-confirm="{{.T "mfa.disable_app_confirm"}}">{{.T "mfa.disable_app"}}</button>{{end}}
     </div>
   </form>
-  {{if $d.Required}}<p class="hint">{{.T "mfa.required_cannot_disable"}}</p>{{end}}
+  {{if and $d.Enabled (not $d.CanDisableApp)}}<p class="hint">{{.T "mfa.required_cannot_disable"}}</p>{{end}}
 </section>
+{{end}}
 {{end}}
 {{end}}

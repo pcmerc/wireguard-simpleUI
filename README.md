@@ -8,24 +8,21 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.7.16](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.7.16)**,
-with security fixes for accounts, imports and
-[distributed mode](#distributed-mode): a self-service user's client quota
-holds for creations sent at the same moment, an import or bulk action stops
-when its sender is signed out or their account changes, new recovery codes
-and **Unlink SSO** end the account's other sessions, and a worker that
-cannot reach the main server disconnects clients whose access has expired
-also when its clock was set back (see [Upgrading](#upgrading)). 0.7.15
-ended the account's other sessions with every password, 2FA, role and
-disable change, and 0.7.13 changed the license to the GNU General Public
-License v3.0 or later (see [License](#license)).
+**Latest release: [v0.8.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.8.0)**,
+with [passkeys](#two-factor-authentication-and-passkeys): sign in without a
+password, or use a passkey as the second factor, and require passkeys per
+role. Passkeys need `WGSUI_BASE_URL` set to an `https://` address with a
+host name (see [Upgrading](#upgrading)). 0.7.16 fixed security issues in
+accounts, imports and [distributed mode](#distributed-mode), and 0.7.13
+changed the license to the GNU General Public License v3.0 or later (see
+[License](#license)).
 0.7.0 added distributed mode: one
 main server manages WireGuard servers in other locations, and clients get a
 configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.7.16`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.8.0`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -57,8 +54,9 @@ may still change.
 - Users and groups with RBAC: admin, operator, viewer and self-service user roles; access scoped by group.
 - CSV import of users, with email invitations or single sign-on, and an optional first client per user.
 - CSV import of clients, with or without an owner, and optional emailed one-time links.
-- Local accounts (Argon2id), TOTP two-factor authentication with recovery codes, mandatory 2FA per role.
-- Password and 2FA changes, new recovery codes, and an administrator's role change, disable or *Unlink SSO*, sign the account out of its other sessions.
+- Local accounts (Argon2id), two-factor authentication with passkeys (WebAuthn) or an authenticator app (TOTP), recovery codes, and mandatory 2FA or passkeys per role.
+- Passwordless sign-in with a passkey, which proves both factors at once.
+- Password and 2FA changes (passkeys included), new recovery codes, and an administrator's role change, disable or *Unlink SSO*, sign the account out of its other sessions.
 - Sign-in with Google, GitHub or any OpenID Connect provider (Authelia, Authentik, Keycloak, …), with allowlists and claim-to-role/group mapping.
 - Audit log of every change, failed sign-in and password reset request; those
   from the public pages are recorded within limits, so nobody can fill the
@@ -73,7 +71,7 @@ may still change.
 - Invite users by email: they choose their own password through a single-use link.
 - Self-service password reset ("Forgot password?") with rate limits and no account enumeration.
 - Email a client its one-time configuration link (the configuration itself is never attached).
-- Security notices for password, 2FA and email address changes and account lockouts.
+- Security notices for password, 2FA, passkey and email address changes and account lockouts.
 - Warnings before a client expires.
 
 **Platform**
@@ -122,7 +120,8 @@ docker compose logs wireguard-simpleui | grep -A3 "initial administrator"
 The first start creates the `admin` account and prints a random password
 **once** to the log. Set `WGSUI_ADMIN_PASSWORD` (or `_FILE`) to choose it
 yourself. You must change it at first sign-in, and administrators must enrol in
-2FA before doing anything else (configurable in Settings).
+2FA (a passkey or an authenticator app) before doing anything else
+(configurable in Settings).
 
 The UI listens on `127.0.0.1:5000`. Publish it through a TLS reverse proxy
 (see [TLS](#tls)), or use the built-in ACME mode.
@@ -139,7 +138,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.7.16` in production so upgrades happen only when
+Pin a release tag such as `0.8.0` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -179,6 +178,22 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.8.0.** Adds passkeys. No configuration changes are
+needed; the database gains a `passkeys` table, created automatically at
+start.
+
+- Passkeys are on only when `WGSUI_BASE_URL` is an `https://` address with
+  a host name, such as `https://vpn.example.com` (or `http://localhost`
+  for testing). Without it the passkey buttons are hidden and everything
+  works as before. Set it to the name users open the UI with: passkeys are
+  bound to it and stop working when it changes (see
+  [Two-factor authentication and passkeys](#two-factor-authentication-and-passkeys)).
+- A backup made by 0.8.0 can be restored only by 0.8.0 or later; backups
+  from earlier versions restore as before.
+- An administrator's **Reset 2FA** also removes the user's passkeys. The
+  authenticator app can now be turned off while a passkey remains; the 2FA
+  page's *Disable 2FA* button became *Disable the authenticator app*.
 
 **Upgrading to 0.7.16.** No configuration or database schema changes.
 
@@ -355,7 +370,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.7.16
+VERSION=0.8.0
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -592,6 +607,43 @@ lobby-kiosk,,,,Front desk,
   stops, keeping what it created, once they are signed out or disabled or
   given another role or groups; the audit log says so.
 
+## Two-factor authentication and passkeys
+
+Each user sets up two-factor authentication on **Profile → Two-factor
+authentication**, with one or more passkeys, an authenticator app, or both.
+The first one set up shows ten single-use recovery codes, which work when
+the others are lost.
+
+- **Passkeys** (WebAuthn) are kept by the device: a phone or computer
+  unlocked with a fingerprint, face or PIN, a password manager, or a
+  security key. The device always checks the user (user verification is
+  required), so a passkey proves both factors. *Sign in with a passkey* on
+  the sign-in page needs no username or password; a passkey also works as the
+  second step after a password or a single sign-on, and to confirm your
+  identity before a sensitive change. Each user can have up to 20, and can
+  rename or remove them.
+- **Authenticator app** codes (TOTP) work as the second step after a
+  password or a single sign-on.
+- **Settings → Security** has two rules, each a list of roles: *Require
+  two-factor authentication for* (either factor meets it; admins by
+  default) and *Require a passkey for*. Users in a
+  role that requires a passkey must add one before doing anything else, and
+  once they have one, an authenticator app code no longer signs them in;
+  their recovery codes still do. Neither rule lets a user remove the last
+  factor it requires.
+- An administrator's **Reset 2FA** on the Users page removes the user's
+  passkeys, authenticator app and recovery codes.
+
+Passkeys need `WGSUI_BASE_URL` to be an `https://` address with a host name
+(not an IP address), such as `https://vpn.example.com`, or
+`http://localhost:<port>` for local testing. Without it, passkeys are off:
+the passkey buttons are hidden, and a role that requires a passkey requires
+2FA with an authenticator app instead. A passkey is bound to the host name
+of `WGSUI_BASE_URL`: when that name changes, also after restoring a backup on
+a server with another name, existing passkeys no longer work. Their users
+then sign in with a recovery code or an authenticator app, or an
+administrator resets their 2FA, and they add new passkeys.
+
 ## Configuration
 
 Configuration is read from an optional YAML file (`-config` or `WGSUI_CONFIG`;
@@ -605,7 +657,7 @@ edited on the **Settings** page.
 |---|---|---|
 | `WGSUI_CONFIG` | – | Path to the YAML file |
 | `WGSUI_LISTEN` | `:5000` | HTTP(S) listen address |
-| `WGSUI_BASE_URL` | – | Public URL of the UI (SSO callbacks, one-time links, secure cookies) |
+| `WGSUI_BASE_URL` | – | Public URL of the UI (SSO callbacks, one-time links, secure cookies, passkeys) |
 | `WGSUI_DATA_DIR` | `/data` | Database, master key, runtime files |
 | `WGSUI_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `WGSUI_TRUSTED_PROXIES` | – | CIDRs allowed to set `X-Forwarded-For`; a link-local proxy with its interface, such as `fe80::1%eth0` (no other entry may have one) |
@@ -655,7 +707,7 @@ address over 254 characters that SQLite kept before 0.7.9, makes the
 restore fail and leaves that database as it was. Sessions, one-time links, invitation links and join
 tokens are left out. The file is encrypted with AES-256-GCM under a key derived from a
 passphrase with Argon2id. It holds every secret of the server (client keys,
-password hashes, 2FA secrets), so choose a long passphrase and keep it as
+password hashes, 2FA secrets, passkeys), so choose a long passphrase and keep it as
 safe as the file, but not next to it: without the passphrase a backup cannot
 be restored.
 
@@ -1016,7 +1068,7 @@ wireguard-simpleUI can send email over SMTP for:
   send links only to their own confirmed address. At most 50 link emails per
   user and 500 in total are sent per day.
 - **Security notices**: password changed or reset, 2FA enabled, disabled or
-  reset, email address changed (sent to the previous address), and account
+  reset, a passkey added or removed, email address changed (sent to the previous address), and account
   lockouts.
 - **Expiry warnings**: the owner of a client (or the client's own address) is
   warned a configurable number of days before it expires.

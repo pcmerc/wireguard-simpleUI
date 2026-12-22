@@ -19,13 +19,16 @@ type loginData struct {
 	Username   string
 	Next       string
 	LocalLogin bool
-	Providers  []*auth.Provider
-	CanReset   bool
+	// Passkeys offers the sign-in with a passkey alone.
+	Passkeys  bool
+	Providers []*auth.Provider
+	CanReset  bool
 }
 
 func (s *Server) loginPage(w http.ResponseWriter, r *http.Request, status int, username, errKey string) {
 	p := &Page{Title: "login.title", AuthCentered: true, Data: loginData{
-		Username: username, Next: safeNext(r.FormValue("next")), LocalLogin: s.cfg.Auth.LocalLogin, Providers: s.provList,
+		Username: username, Next: safeNext(r.FormValue("next")), LocalLogin: s.cfg.Auth.LocalLogin,
+		Passkeys: s.cfg.Auth.LocalLogin && s.passkeys != nil, Providers: s.provList,
 		CanReset: s.resetAvailable(r),
 	}}
 	if errKey != "" {
@@ -111,7 +114,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// Only if the password is still the one checked, and the account
 	// still enabled: a sign-in that checked the password an administrator
 	// reset meanwhile, or that ran into a disable, gets no session.
-	switch err := s.startSession(w, r, u, u.TOTPEnabled, store.SessionFor{PasswordHash: u.PasswordHash}); {
+	switch err := s.startSession(w, r, u, u.Has2FA(), store.SessionFor{PasswordHash: u.PasswordHash}); {
 	case errors.Is(err, store.ErrUserChanged), errors.Is(err, store.ErrNotFound):
 		s.auditAccountFailure(r, u, "login.failed", "account changed during sign-in")
 		s.loginPage(w, r, http.StatusUnauthorized, username, "login.err_invalid")
@@ -122,7 +125,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.svc.Store.RecordLoginSuccess(ctx, u.ID)
 	next := safeNext(r.PostFormValue("next"))
-	if u.TOTPEnabled {
+	if u.Has2FA() {
 		s.audit(r, "login.password_ok", username, "awaiting second factor")
 		http.Redirect(w, r, "/login/2fa?next="+urlQueryEscape(next), http.StatusSeeOther)
 		return
@@ -132,13 +135,30 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 
+// mfaData is the second sign-in step's page.
+type mfaData struct {
+	Next string
+	// Passkey offers the account's passkeys; Code takes an authenticator
+	// app code (otherwise only a recovery code).
+	Passkey, Code bool
+}
+
+func (s *Server) mfaPage(w http.ResponseWriter, r *http.Request, status int, errKey string) {
+	u := getRC(r).user
+	p := &Page{Title: "mfa.title", Data: mfaData{Next: safeNext(r.FormValue("next")), Passkey: s.usesPasskey(u), Code: s.totpAccepted(r, u)}}
+	if errKey != "" {
+		p.Errors = []string{errKey}
+	}
+	s.render(w, r, status, "login_2fa", p)
+}
+
 func (s *Server) handleMFAPage(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
 	if rc.session == nil || !rc.session.MFAPending {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
-	s.render(w, r, http.StatusOK, "login_2fa", &Page{Title: "mfa.title", Data: map[string]any{"Next": safeNext(r.FormValue("next"))}})
+	s.mfaPage(w, r, http.StatusOK, "")
 }
 
 func (s *Server) handleMFA(w http.ResponseWriter, r *http.Request) {
@@ -149,10 +169,7 @@ func (s *Server) handleMFA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := rc.user
-	fail := func(status int, key string) {
-		s.render(w, r, status, "login_2fa", &Page{Title: "mfa.title", Errors: []string{key},
-			Data: map[string]any{"Next": safeNext(r.PostFormValue("next"))}})
-	}
+	fail := func(status int, key string) { s.mfaPage(w, r, status, key) }
 	// Per session, per network and per account: an attacker who knows the
 	// password cannot spread code guesses over many sessions or addresses.
 	if !s.mfa.Allow(rc.session.IDHash) || !s.mfa.Allow("ip:"+ipKey(rc.ip)) || !s.mfaUser.Allow(u.ID) {
@@ -164,8 +181,15 @@ func (s *Server) handleMFA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code := strings.TrimSpace(r.PostFormValue("code"))
-	verified, method := false, ""
-	if len(strings.ReplaceAll(code, " ", "")) == 6 {
+	verified, method, details := false, "", ""
+	switch digits := len(strings.ReplaceAll(code, " ", "")) == 6; {
+	case digits && !s.totpAccepted(r, u):
+		// Once a role that must use passkeys has one, an app code (which
+		// a fake sign-in page can ask for) no longer signs it in.
+		if u.TOTPEnabled {
+			details = "authenticator app code refused: passkey required"
+		}
+	case digits:
 		secret, err := s.svc.Box.OpenString(u.TOTPSecret, "user:"+u.ID+":totp")
 		if err == nil {
 			if step, ok := auth.ValidateTOTP(secret, code, time.Now()); ok {
@@ -174,12 +198,12 @@ func (s *Server) handleMFA(w http.ResponseWriter, r *http.Request) {
 				method = "totp"
 			}
 		}
-	} else if code != "" {
+	case code != "":
 		verified, _ = s.svc.Store.UseRecoveryCode(ctx, u.ID, auth.HashRecoveryCode(s.svc.Box, u.ID, code))
 		method = "recovery code"
 	}
 	if !verified {
-		s.audit(r, "login.mfa_failed", u.Username, "")
+		s.audit(r, "login.mfa_failed", u.Username, details)
 		fail(http.StatusUnauthorized, "mfa.err_invalid")
 		return
 	}
@@ -342,7 +366,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	// And once more with the session: only for an enabled account, and
 	// while the identity is still linked to it.
-	switch err := s.startSession(w, r, u, u.TOTPEnabled, store.SessionFor{SSOProvider: p.Cfg.ID, SSOSubject: id.Subject}); {
+	switch err := s.startSession(w, r, u, u.Has2FA(), store.SessionFor{SSOProvider: p.Cfg.ID, SSOSubject: id.Subject}); {
 	case errors.Is(err, store.ErrUserChanged), errors.Is(err, store.ErrNotFound):
 		failFor(u, "account changed during sign-in: "+u.Username, nil)
 		return
@@ -351,7 +375,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.svc.Store.RecordLoginSuccess(ctx, u.ID)
-	if u.TOTPEnabled {
+	if u.Has2FA() {
 		http.Redirect(w, r, "/login/2fa?next="+urlQueryEscape(st.Next), http.StatusSeeOther)
 		return
 	}

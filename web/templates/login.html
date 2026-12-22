@@ -16,6 +16,16 @@
   {{if .Data.CanReset}}<p class="auth-link"><a href="/login/forgot">{{.T "login.forgot"}}</a></p>{{end}}
 </form>
 {{end}}
+{{if .Data.Passkeys}}
+<div class="divider" data-passkey-only hidden><span>{{.T "login.or"}}</span></div>
+<form method="post" action="/login/passkey" class="form" data-passkey="get" data-begin="/login/passkey/begin" data-cancelled="{{.T "passkey.cancelled"}}" data-failed="{{.T "passkey.failed"}}" hidden>
+  {{template "csrf" .}}
+  <input type="hidden" name="next" value="{{.Data.Next}}">
+  <input type="hidden" name="credential">
+  <div class="alert alert-error" data-passkey-error hidden></div>
+  <button type="submit" class="btn btn-block"><span class="ico ico-passkey"></span>{{.T "passkey.sign_in"}}</button>
+</form>
+{{end}}
 {{if .Data.Providers}}
   {{if .Data.LocalLogin}}<div class="divider"><span>{{.T "login.or"}}</span></div>{{end}}
   <div class="sso-list">

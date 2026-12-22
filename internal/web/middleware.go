@@ -360,6 +360,23 @@ func (s *Server) requires2FA(r *http.Request, role string) bool {
 	return st == nil || st.Requires2FA(role)
 }
 
+// requiresPasskey reports whether users with role must sign in with a
+// passkey. Like requires2FA, settings that cannot be read require it of
+// everyone; without passkeys (see auth.NewPasskeys) nobody can be
+// required to use them, and requires2FA still applies.
+func (s *Server) requiresPasskey(r *http.Request, role string) bool {
+	if s.passkeys == nil {
+		return false
+	}
+	st := s.settings(r)
+	return st == nil || st.RequiresPasskey(role)
+}
+
+// needsPasskey reports whether u must still enrol a passkey.
+func (s *Server) needsPasskey(r *http.Request, u *store.User) bool {
+	return u.Passkeys == 0 && s.requiresPasskey(r, u.Role)
+}
+
 // settings returns cached runtime settings for the request.
 func (s *Server) settings(r *http.Request) *core.Settings {
 	rc := getRC(r)
@@ -420,7 +437,8 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 
 // gatePaths are reachable while a user must change their password or
 // enrol in 2FA (enrolment may first ask them to confirm their identity).
-var gatePaths = []string{"/profile/password", "/profile/2fa", "/profile/2fa/enable", "/reauth", "/logout"}
+var gatePaths = []string{"/profile/password", "/profile/2fa", "/profile/2fa/enable",
+	"/profile/passkeys/begin", "/profile/passkeys", "/reauth", "/reauth/passkey/begin", "/reauth/passkey", "/logout"}
 
 // authed requires a fully authenticated session and enforces the password
 // change and mandatory 2FA gates.
@@ -449,7 +467,7 @@ func (s *Server) authed(h http.HandlerFunc) http.Handler {
 				http.Redirect(w, r, "/profile/password", http.StatusSeeOther)
 				return
 			}
-			if !rc.user.TOTPEnabled && s.requires2FA(r, rc.user.Role) {
+			if (!rc.user.Has2FA() && s.requires2FA(r, rc.user.Role)) || s.needsPasskey(r, rc.user) {
 				http.Redirect(w, r, "/profile/2fa", http.StatusSeeOther)
 				return
 			}

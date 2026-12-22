@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-22
+
+Passkeys. The database schema gains a `passkeys` table, created automatically at start; a backup made by 0.8.0 can be restored only by 0.8.0 or later.
+
+### Added
+- **Passkeys** (WebAuthn): users add passkeys on **Profile → Two-factor authentication**, from a phone or computer unlocked with a fingerprint, face or PIN, a password manager, or a security key. *Sign in with a passkey* signs in without a username or password; a passkey also works as the second step after a password or a single sign-on, and to confirm your identity before a sensitive change. User verification is always required, so a passkey proves both factors. Each user can name, rename and remove up to 20 passkeys.
+- **Require a passkey** per role on **Settings → Security**. Users in those roles must add a passkey before doing anything else, and once they have one an authenticator app code no longer signs them in; recovery codes still do.
+- Security notices by email when a passkey is added or removed, and audit entries for passkeys added, renamed, removed and refused.
+
+### Changed
+- Either a passkey or an authenticator app meets the *Require two-factor authentication* rule. The first one set up shows the recovery codes; the authenticator app can be turned off while a passkey remains, and a user cannot remove the last factor a rule requires.
+- An administrator's **Reset 2FA** also removes the user's passkeys, and backups include them.
+- Passkeys need `WGSUI_BASE_URL` to be an `https://` address with a host name (or `http://localhost` for testing); without one they are off. A passkey works only on the host name it was added on.
+
 ## [0.7.16] - 2026-12-21
 
 ### Changed

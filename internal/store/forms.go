@@ -173,7 +173,7 @@ type address struct {
 func (s *Store) UpdateUserForm(ctx context.Context, id string, shown, want UserFields) (before, after *User, groups []string, err error) {
 	t := now()
 	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
-		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userColumns+` FROM app_users WHERE id = ?`+s.forUpdate(), id))
+		cur, err := scanUser(s.queryRow(ctx, tx, `SELECT `+userSelect+` FROM app_users WHERE id = ?`+s.forUpdate(), id))
 		if err != nil {
 			return err
 		}

@@ -30,6 +30,7 @@ var backupTables = []string{
 	"group_members",
 	"sso_identities",
 	"recovery_codes",
+	"passkeys",
 	"clients",
 	"notifications_sent",
 	"audit_log",
@@ -59,7 +60,7 @@ func voidRow(table string, row map[string]any) {
 var wipeTables = []string{
 	"client_locations", "group_locations", "locations",
 	"sessions", "one_time_links", "account_tokens",
-	"audit_log", "notifications_sent", "clients", "recovery_codes",
+	"audit_log", "notifications_sent", "clients", "passkeys", "recovery_codes",
 	"sso_identities", "group_members", "app_groups", "app_users", "app_settings",
 }
 
@@ -143,6 +144,11 @@ var dumpUpgrades = map[int64]func(*Dump) error{
 		d.Tables["group_locations"] = rows
 		d.Tables["locations"] = []map[string]any{}
 		d.Tables["client_locations"] = []map[string]any{}
+		return nil
+	},
+	// 5: passkeys. A backup from before has none.
+	5: func(d *Dump) error {
+		d.Tables["passkeys"] = []map[string]any{}
 		return nil
 	},
 }

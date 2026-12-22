@@ -35,11 +35,15 @@ type Settings struct {
 
 	Amnezia wg.Amnezia `json:"amnezia"`
 
-	OneTimeLinkHours   int      `json:"one_time_link_hours"`
-	DefaultUserQuota   int64    `json:"default_user_quota"`
-	Gravatar           bool     `json:"gravatar"`
-	Require2FARoles    []string `json:"require_2fa_roles"`
-	AuditRetentionDays int      `json:"audit_retention_days"`
+	OneTimeLinkHours int      `json:"one_time_link_hours"`
+	DefaultUserQuota int64    `json:"default_user_quota"`
+	Gravatar         bool     `json:"gravatar"`
+	Require2FARoles  []string `json:"require_2fa_roles"`
+	// RequirePasskeyRoles must sign in with a passkey: they must enrol
+	// one, and once they have one an authenticator app code no longer
+	// signs them in. It implies Require2FARoles.
+	RequirePasskeyRoles []string `json:"require_passkey_roles"`
+	AuditRetentionDays  int      `json:"audit_retention_days"`
 
 	// Email. SMTP fields set in the configuration file override these.
 	SMTP                  SMTPSettings `json:"smtp"`
@@ -247,6 +251,13 @@ func (s *Settings) Validate() error {
 	}
 	slices.Sort(s.Require2FARoles)
 	s.Require2FARoles = slices.Compact(s.Require2FARoles)
+	for _, r := range s.RequirePasskeyRoles {
+		if !rbac.ValidRole(r) {
+			add("unknown role %q", r)
+		}
+	}
+	slices.Sort(s.RequirePasskeyRoles)
+	s.RequirePasskeyRoles = slices.Compact(s.RequirePasskeyRoles)
 	if s.AuditRetentionDays < 1 {
 		s.AuditRetentionDays = 365
 	}
@@ -267,8 +278,17 @@ func (s *Settings) Validate() error {
 	return errors.Join(errs...)
 }
 
-// Requires2FA reports whether users with role must enrol in 2FA.
-func (s *Settings) Requires2FA(role string) bool { return slices.Contains(s.Require2FARoles, role) }
+// Requires2FA reports whether users with role must enrol in 2FA: a role
+// that must use passkeys must too.
+func (s *Settings) Requires2FA(role string) bool {
+	return slices.Contains(s.Require2FARoles, role) || s.RequiresPasskey(role)
+}
+
+// RequiresPasskey reports whether users with role must sign in with a
+// passkey.
+func (s *Settings) RequiresPasskey(role string) bool {
+	return slices.Contains(s.RequirePasskeyRoles, role)
+}
 
 // Settings returns the current settings.
 func (svc *Service) Settings(ctx context.Context) (Settings, error) {

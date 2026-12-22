@@ -19,7 +19,7 @@
     <td>
       {{if .Disabled}}<span class="badge badge-muted">{{$.T "status.disabled"}}</span>{{end}}
       {{if .Locked}}<span class="badge badge-warn">{{$.T "user.locked"}}</span>{{end}}
-      {{if .TOTPEnabled}}<span class="badge badge-ok">2FA</span>{{else}}<span class="badge badge-idle">{{$.T "user.no_2fa"}}</span>{{end}}
+      {{if .Has2FA}}<span class="badge badge-ok">2FA</span>{{if .Passkeys}} <span class="tag" title="{{$.T "passkey.count" .Passkeys}}">{{$.T "passkey.short"}}</span>{{end}}{{else}}<span class="badge badge-idle">{{$.T "user.no_2fa"}}</span>{{end}}
       {{range .SSO}}<span class="tag">{{.}}</span>{{end}}
     </td>
     <td class="hide-md">{{$.AgoUnix .LastLoginAt}}</td>

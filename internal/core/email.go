@@ -362,6 +362,8 @@ const (
 	Notice2FAEnabled         = "2fa_enabled"
 	Notice2FADisabled        = "2fa_disabled"
 	Notice2FAReset           = "2fa_reset"
+	NoticePasskeyAdded       = "passkey_added"
+	NoticePasskeyRemoved     = "passkey_removed"
 	NoticeEmailChanged       = "email_changed"
 	NoticeLocked             = "locked"
 	NoticeSSOLinked          = "sso_linked"

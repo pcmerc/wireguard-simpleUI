@@ -123,7 +123,7 @@ func TestFullSessionNeeds2FAOff(t *testing.T) {
 	if err := s.SetPendingTOTP(ctx, u.ID, "s1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.EnableTOTP(ctx, u.ID, "s1", 5, nil, ""); err != nil {
+	if _, err := s.EnableTOTP(ctx, u.ID, "s1", 5, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	if sessionLeft(s, "before") {
@@ -164,7 +164,8 @@ func TestAccountChangesEndSessions(t *testing.T) {
 		if err := s.SetPendingTOTP(ctx, u.ID, "s-"+u.ID); err != nil {
 			return err
 		}
-		return s.EnableTOTP(ctx, u.ID, "s-"+u.ID, 5, nil, keep)
+		_, err := s.EnableTOTP(ctx, u.ID, "s-"+u.ID, 5, nil, keep)
+		return err
 	}
 	for i, c := range []struct {
 		what string
@@ -193,9 +194,9 @@ func TestAccountChangesEndSessions(t *testing.T) {
 			if err := s.CreateSession(ctx, newSession("other-"+u.ID, u.ID), SessionFor{}); err == nil {
 				return errors.New("a full session without the second step")
 			}
-			return s.ResetTOTP(ctx, u.ID, "")
+			return s.Reset2FA(ctx, u.ID, "")
 		}},
-		{"2FA turned off", true, true, func(u *User, keep string) error { return s.ResetTOTP(ctx, u.ID, keep) }},
+		{"2FA turned off", true, true, func(u *User, keep string) error { return s.Reset2FA(ctx, u.ID, keep) }},
 		{"new recovery codes", true, true, func(u *User, keep string) error {
 			if err := enrol(u, keep); err != nil {
 				return err
@@ -258,7 +259,7 @@ func TestReplaceRecoveryCodesNeeds2FA(t *testing.T) {
 	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "s1", []string{"c1"}, ""); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("during enrolment: %v", err)
 	}
-	if err := s.EnableTOTP(ctx, u.ID, "s1", 5, []string{"c1", "c2"}, ""); err != nil {
+	if _, err := s.EnableTOTP(ctx, u.ID, "s1", 5, []string{"c1", "c2"}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "other", []string{"c3"}, ""); !errors.Is(err, ErrUserChanged) {
@@ -274,7 +275,7 @@ func TestReplaceRecoveryCodesNeeds2FA(t *testing.T) {
 		t.Fatalf("%d codes", n)
 	}
 	// An administrator resets 2FA while new codes are made.
-	if err := s.ResetTOTP(ctx, u.ID, ""); err != nil {
+	if err := s.Reset2FA(ctx, u.ID, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.ReplaceRecoveryCodes(ctx, u.ID, "s1", []string{"c6"}, ""); !errors.Is(err, ErrUserChanged) {

@@ -187,6 +187,29 @@ var migrations = [][]string{
 		`INSERT INTO group_locations (group_id, location_id) SELECT id, 'main' FROM app_groups`,
 		`INSERT INTO group_locations (group_id, location_id) VALUES ('', 'main')`,
 	},
+	// 5: passkeys (WebAuthn credentials). credential_hash is the hex
+	// SHA-256 of the raw credential ID, which can be longer than a unique
+	// index allows on every database; credential_id and public_key hold
+	// the raw bytes in unpadded base64url.
+	{
+		`CREATE TABLE passkeys (
+			id VARCHAR(64) NOT NULL PRIMARY KEY,
+			user_id VARCHAR(64) NOT NULL,
+			credential_hash VARCHAR(64) NOT NULL UNIQUE,
+			credential_id TEXT NOT NULL,
+			public_key TEXT NOT NULL,
+			name VARCHAR(128) NOT NULL,
+			sign_count BIGINT NOT NULL,
+			aaguid VARCHAR(64) NOT NULL,
+			transports VARCHAR(255) NOT NULL,
+			attestation_format VARCHAR(64) NOT NULL,
+			backup_eligible BOOLEAN NOT NULL,
+			backup_state BOOLEAN NOT NULL,
+			created_at BIGINT NOT NULL,
+			last_used_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX idx_passkeys_user ON passkeys (user_id)`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

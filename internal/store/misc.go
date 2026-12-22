@@ -27,19 +27,25 @@ type SessionFor struct {
 	// the sign-in went through: it must still be linked to the account
 	// (an administrator may have unlinked it meanwhile).
 	SSOProvider, SSOSubject string
+	// Passkey, when set, is the passkey the sign-in was verified with: it
+	// must still belong to the account, and its use is recorded in the
+	// same transaction (usePasskey). A full session with it needs no
+	// second step: a passkey is a second factor of its own.
+	Passkey *PasskeyUse
 }
 
 // CreateSession inserts a session for the enabled account ss.UserID, if
-// what want requires still holds; otherwise it returns ErrUserChanged, or
-// ErrNotFound for a deleted account. A full session that replaces no
-// pending one (a sign-in without the second factor) is created only while
-// the account's 2FA is off. It runs in a lockedTx, with the password,
-// 2FA, role, disable and SSO unlink writes, which end the account's
-// sessions in their own transaction: a sign-in checked against the
-// password an administrator just reset, for an account just disabled,
-// that read the account before its 2FA was enabled, or through an
-// identity just unlinked, gets no session, and a session created a moment
-// before such a change is ended by it.
+// what want requires still holds; otherwise it returns ErrUserChanged
+// (ErrPasskeyCounter, see usePasskey), or ErrNotFound for a deleted
+// account. A full session that replaces no pending one and was not signed
+// in with a passkey (a sign-in without the second factor) is created only
+// while the account has no second factor. It runs in a lockedTx, with the
+// password, 2FA, role, disable and SSO unlink writes, which end the
+// account's sessions in their own transaction: a sign-in checked against
+// the password an administrator just reset, for an account just disabled,
+// that read the account before its 2FA was enabled, through an identity
+// just unlinked or with a passkey just removed, gets no session, and a
+// session created a moment before such a change is ended by it.
 func (s *Store) CreateSession(ctx context.Context, ss *Session, want SessionFor) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		var hash string
@@ -48,9 +54,21 @@ func (s *Store) CreateSession(ctx context.Context, ss *Session, want SessionFor)
 			Scan(&hash, &disabled, &totp); err != nil {
 			return wrapErr(err)
 		}
+		passkeys, err := s.countPasskeys(ctx, tx, ss.UserID)
+		if err != nil {
+			return err
+		}
 		if disabled || (want.PasswordHash != "" && hash != want.PasswordHash) ||
-			(totp && !ss.MFAPending && want.Replaces == "") {
+			((totp || passkeys > 0) && !ss.MFAPending && want.Replaces == "" && want.Passkey == nil) {
 			return ErrUserChanged
+		}
+		if want.Passkey != nil {
+			if want.Passkey.UserID != ss.UserID {
+				return ErrUserChanged
+			}
+			if err := s.usePasskey(ctx, tx, *want.Passkey); err != nil {
+				return err
+			}
 		}
 		if want.SSOProvider != "" {
 			var n int
@@ -74,7 +92,7 @@ func (s *Store) CreateSession(ctx context.Context, ss *Session, want SessionFor)
 				return err
 			}
 		}
-		_, err := s.exec(ctx, tx, `INSERT INTO sessions (id_hash, user_id, mfa_pending, created_at, last_seen, expires_at, ip, user_agent)
+		_, err = s.exec(ctx, tx, `INSERT INTO sessions (id_hash, user_id, mfa_pending, created_at, last_seen, expires_at, ip, user_agent)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			ss.IDHash, ss.UserID, ss.MFAPending, ss.CreatedAt, ss.LastSeen, ss.ExpiresAt, clean(ss.IP, 64), clean(ss.UserAgent, 500))
 		return wrapErr(err)

@@ -43,6 +43,9 @@ type Server struct {
 	assetVer  string
 	providers map[string]*auth.Provider
 	provList  []*auth.Provider
+	// passkeys runs the WebAuthn ceremonies; nil when base_url does not
+	// allow passkeys (see auth.NewPasskeys).
+	passkeys *auth.Passkeys
 
 	loginIP   *auth.RateLimiter
 	loginUser *auth.RateLimiter
@@ -115,6 +118,11 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 	s.assetVer, err = hashFS(static)
 	if err != nil {
 		return nil, err
+	}
+	if pk, err := auth.NewPasskeys(svc.Cfg.BaseURL, "wireguard-simpleUI"); err != nil {
+		log.Info("passkeys are off", "reason", err.Error())
+	} else {
+		s.passkeys = pk
 	}
 	for _, p := range auth.NewProviders(svc.Cfg.Auth.Providers, svc.Cfg.BaseURL) {
 		s.providers[p.Cfg.ID] = p
@@ -228,6 +236,10 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /login", s.handleLogin)
 	mux.HandleFunc("GET /login/2fa", s.handleMFAPage)
 	mux.HandleFunc("POST /login/2fa", s.handleMFA)
+	mux.HandleFunc("POST /login/passkey/begin", s.handlePasskeySignInBegin)
+	mux.HandleFunc("POST /login/passkey", s.handlePasskeySignIn)
+	mux.HandleFunc("POST /login/2fa/passkey/begin", s.handlePasskeySecondBegin)
+	mux.HandleFunc("POST /login/2fa/passkey", s.handlePasskeySecond)
 	mux.HandleFunc("POST /logout", s.handleLogout)
 	mux.HandleFunc("GET /auth/{provider}/start", s.handleSSOStart)
 	mux.HandleFunc("GET /auth/{provider}/callback", s.handleSSOCallback)
@@ -308,8 +320,14 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("POST /profile/2fa/enable", s.authed(s.handle2FAEnable))
 	mux.Handle("POST /profile/2fa/disable", s.authed(s.handle2FADisable))
 	mux.Handle("POST /profile/2fa/recovery", s.authed(s.handle2FARecovery))
+	mux.Handle("POST /profile/passkeys/begin", s.authed(s.handlePasskeyAddBegin))
+	mux.Handle("POST /profile/passkeys", s.authed(s.handlePasskeyAdd))
+	mux.Handle("POST /profile/passkeys/{id}/rename", s.authed(s.handlePasskeyRename))
+	mux.Handle("POST /profile/passkeys/{id}/delete", s.authed(s.handlePasskeyDelete))
 	mux.Handle("GET /reauth", s.authed(s.handleReauthPage))
 	mux.Handle("POST /reauth", s.authed(s.handleReauth))
+	mux.Handle("POST /reauth/passkey/begin", s.authed(s.handlePasskeyConfirmBegin))
+	mux.Handle("POST /reauth/passkey", s.authed(s.handlePasskeyConfirm))
 }
 
 func (s *Server) staticHandler() http.Handler {

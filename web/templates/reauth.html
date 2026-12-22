@@ -3,6 +3,17 @@
 <div class="page-head"><h1>{{.T "reauth.title"}}</h1></div>
 <section class="card form-narrow">
   <p class="muted">{{.T "reauth.prompt"}}</p>
+  {{if $d.Passkey}}
+  <form method="post" action="/reauth/passkey" class="form" data-passkey="get" data-begin="/reauth/passkey/begin" data-cancelled="{{.T "passkey.cancelled"}}" data-failed="{{.T "passkey.failed"}}" hidden>
+    {{template "csrf" .}}
+    <input type="hidden" name="next" value="{{$d.Next}}">
+    <input type="hidden" name="credential">
+    <div class="alert alert-error" data-passkey-error hidden></div>
+    <button type="submit" class="btn btn-primary">{{.T "passkey.confirm"}}</button>
+  </form>
+  <p class="hint" data-passkey-unsupported>{{.T "passkey.unsupported"}}</p>
+  {{if or $d.Password $d.TOTP $d.Providers}}<div class="divider"><span>{{.T "login.or"}}</span></div>{{end}}
+  {{end}}
   {{if or $d.Password $d.TOTP}}
   <form method="post" action="/reauth" class="form" autocomplete="off">
     {{template "csrf" .}}
@@ -26,6 +37,6 @@
   {{end}}
   </div>
   {{end}}
-  {{if not (or $d.Password $d.TOTP $d.Providers)}}<p>{{.T "reauth.sign_in_again"}}</p>{{end}}
+  {{if not (or $d.Password $d.TOTP $d.Passkey $d.Providers)}}<p>{{.T "reauth.sign_in_again"}}</p>{{end}}
 </section>
 {{end}}

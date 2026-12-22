@@ -26,7 +26,14 @@ type User struct {
 	LastLoginAt        int64
 	CreatedAt          int64
 	UpdatedAt          int64
+	// Passkeys is how many passkeys the account has. It is read with the
+	// account and never written through it (see AddPasskey).
+	Passkeys int
 }
+
+// Has2FA reports whether the account has a second factor: an authenticator
+// app or a passkey.
+func (u *User) Has2FA() bool { return u.TOTPEnabled || u.Passkeys > 0 }
 
 // Name returns the best human readable name.
 func (u *User) Name() string {

@@ -1268,7 +1268,8 @@ func (s *Server) handleClientKeys(w http.ResponseWriter, r *http.Request) {
 		s.errorPage(w, r, http.StatusBadRequest, "error.bad_request")
 		return
 	}
-	if err := s.svc.RotateKeys(r.Context(), c, newPub); err != nil {
+	err := s.svc.RotateKeys(r.Context(), c, newPub)
+	if err != nil && !notApplied(err) {
 		var ve *core.ValidationError
 		switch {
 		case errors.As(err, &ve):
@@ -1288,6 +1289,10 @@ func (s *Server) handleClientKeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "client.keys_rotated", c.Name, "managed="+strconv.FormatBool(c.Managed()))
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
 	redirect(w, r, "/clients/"+c.ID+"?flash=flash.keys_rotated")
 }
 
@@ -1302,7 +1307,8 @@ func (s *Server) handleClientPSK(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	had := c.HasPSK()
-	if err := s.svc.SetPresharedKey(r.Context(), c, action == "set"); err != nil {
+	err := s.svc.SetPresharedKey(r.Context(), c, action == "set")
+	if err != nil && !notApplied(err) {
 		if errors.Is(err, store.ErrNotFound) { // deleted meanwhile
 			s.notFound(w, r)
 			return
@@ -1321,6 +1327,10 @@ func (s *Server) handleClientPSK(w http.ResponseWriter, r *http.Request) {
 		s.audit(r, "client.psk_rotated", c.Name, "")
 	default:
 		s.audit(r, "client.psk_added", c.Name, "")
+	}
+	if err != nil {
+		s.serverError(w, r, err)
+		return
 	}
 	redirect(w, r, "/clients/"+c.ID+"?flash=flash.psk_updated")
 }

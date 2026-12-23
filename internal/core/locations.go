@@ -621,7 +621,7 @@ func (svc *Service) CreateLocation(ctx context.Context, name string, enabled boo
 	if err := svc.Store.SetLocationGroups(ctx, l.ID, groups); err != nil {
 		return nil, saveErr(err)
 	}
-	return l, svc.Sync(ctx)
+	return l, svc.apply(ctx)
 }
 
 // UpdateLocation changes a worker location.
@@ -650,7 +650,7 @@ func (svc *Service) UpdateLocation(ctx context.Context, l *store.Location, name 
 	if err := svc.Store.SetLocationGroups(ctx, l.ID, groups); err != nil {
 		return saveErr(err)
 	}
-	return svc.Sync(ctx)
+	return svc.apply(ctx)
 }
 
 // SaveMainLocation changes the main server's location: its name, whether
@@ -667,21 +667,16 @@ func (svc *Service) SaveMainLocation(ctx context.Context, name string, enabled b
 	if err != nil {
 		return err
 	}
-	s, err := svc.Settings(ctx)
-	if err != nil {
-		return err
-	}
-	s.LocationName, s.MainLocationOff, s.WorkerOfflineHours = name, !enabled, offlineHours
-	if err := s.Validate(); err != nil {
-		return &ValidationError{Errs: []string{err.Error()}}
-	}
-	if err := svc.SaveSettingsRaw(ctx, s); err != nil {
+	if _, _, err := svc.UpdateSettings(ctx, func(s *Settings) error {
+		s.LocationName, s.MainLocationOff, s.WorkerOfflineHours = name, !enabled, offlineHours
+		return nil
+	}); err != nil {
 		return err
 	}
 	if err := svc.Store.SetLocationGroups(ctx, store.MainLocation, groups); err != nil {
 		return saveErr(err)
 	}
-	return svc.Sync(ctx)
+	return svc.apply(ctx)
 }
 
 // WidenError is returned for a change that would let clients use
@@ -733,7 +728,7 @@ func (svc *Service) DeleteLocation(ctx context.Context, l *store.Location) error
 		return svc.widenErr(ctx, err)
 	}
 	svc.resetLocationStats(l.ID)
-	return svc.Sync(ctx)
+	return svc.apply(ctx)
 }
 
 // DeleteGroup removes a group. Its clients become clients without a group,

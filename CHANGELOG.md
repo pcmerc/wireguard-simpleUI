@@ -18,8 +18,9 @@ Keys made on the device, alerts, and a history of connections. The database sche
 
 ### Changed
 - The buttons for one-time links on a client's page are one form, with a choice to let the device make its own key.
-- A one-time link ends when its client gets another owner or group, and when the account that made it is disabled, deleted or may no longer make links for that client.
-- The audit log names every setting that a save changed, with its old and new value; of the mail server's credentials only that they changed.
+- A one-time link ends when its client gets another owner or group or the account that made it is deleted, and does not work while that account is disabled or may not make links for that client.
+- The audit log names every setting that a save changed, with its old and new value; of the mail server's credentials only that they changed. A change that was saved but could not be applied is recorded too.
+- Settings that are saved on two pages at the same time no longer undo each other, and the **Email** form is saved as a whole or not at all.
 - The service's log no longer contains the tokens of one-time, invitation and reset links.
 
 ## [0.10.0] - 2026-12-24

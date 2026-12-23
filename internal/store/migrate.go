@@ -285,6 +285,7 @@ var migrations = [][]string{
 			rx_bytes BIGINT NOT NULL,
 			tx_bytes BIGINT NOT NULL,
 			last_seen BIGINT NOT NULL,
+			owner_id VARCHAR(64) NOT NULL,
 			PRIMARY KEY (client_id, location_id)
 		)`,
 	},

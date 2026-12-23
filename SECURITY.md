@@ -287,12 +287,12 @@ private keys, so the web UI is treated as a high-value target.
   keys or a new preshared key revoke the client's links in the same
   transaction, and so does another owner or group, also when the old one is
   deleted. A revocation that fails is reported as an error, never as done.
-  A link works only while the account that made it is enabled and may make
-  links for that client.
+  A link does not work while the account that made it is disabled or may not
+  make links for that client, and works again once it may.
 - A link through which a device registers its own key is used up by the first
   key. For 15 minutes that same key, and no other, gets the configuration
-  again, in case the answer was lost, unless the client changed its keys,
-  was disabled or moved since. Each time is audited.
+  again, in case the answer was lost, unless the client changed its keys or
+  moved since or is disabled. Each time is audited.
 - Devices can keep their own private key; the server then never sees it.
   Either its public key is registered by hand, or a setup link lets the
   browser on the device make the pair (X25519 from the Web Crypto API) and
@@ -671,12 +671,12 @@ off rather than ended as if it were complete.
 - Webhooks are requests from inside the server's network to an address that
   someone typed in. They go only to public addresses, checked when the
   connection is made, so a name that resolves elsewhere later does not help;
-  loopback, link-local (cloud metadata), multicast and reserved addresses
-  are refused always, private networks unless
-  `alerts.allow_private_webhooks` is set in the configuration, not in the
-  UI. They need HTTPS with a valid certificate, follow no redirects, use no
-  proxy, and nothing of the answer but its status is shown; when there is
-  none, only the kind of failure.
+  loopback, link-local (cloud metadata, also the other addresses that clouds
+  have for it), multicast and reserved addresses are refused always, private
+  networks unless `alerts.allow_private_webhooks` is set in the
+  configuration, not in the UI. They need HTTPS with a valid certificate,
+  follow no redirects, use no proxy, and nothing of the answer but its
+  status is shown; when there is none, only the kind of failure.
 - Messages contain the kind of problem, the location or account names and
   the time, never error texts, addresses or keys. Names are escaped for
   Slack and sent as plain text to Teams, so they cannot mention anybody or

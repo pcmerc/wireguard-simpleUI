@@ -1,9 +1,13 @@
 package core
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
@@ -79,10 +83,66 @@ func TestSettingsSizeBounded(t *testing.T) {
 	if err := svc.SaveSettingsRaw(ctx, s); err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("raw save: %v", err)
 	}
-	if err := svc.SaveSettings(ctx, s); err == nil {
+	if _, _, err := svc.UpdateSettings(ctx, func(st *Settings) error { *st = s; return nil }); err == nil {
 		t.Fatal("save accepted")
 	}
 	if after, _, _ := svc.Store.GetSetting(ctx, settingsKey); after != before {
 		t.Fatal("stored settings changed")
+	}
+}
+
+// changeSettings saves and applies settings as an administrator does.
+func changeSettings(t *testing.T, svc *Service, change func(*Settings)) {
+	t.Helper()
+	if _, _, err := svc.UpdateSettings(context.Background(), func(s *Settings) error { change(s); return nil }); err != nil {
+		t.Error(err)
+		return
+	}
+	if err := svc.Sync(context.Background()); err != nil {
+		t.Error(err)
+	}
+}
+
+// Settings that are saved at the same time, on different pages, do not undo
+// each other, and what is refused changes nothing.
+func TestUpdateSettingsTogether(t *testing.T) {
+	ctx := t.Context()
+	svc := mainService(t)
+	c := mkClient(t, svc, "laptop", "")
+	var wait sync.WaitGroup
+	for range 5 {
+		wait.Go(func() { changeSettings(t, svc, func(s *Settings) { s.HistoryDays++ }) })
+		wait.Go(func() { changeSettings(t, svc, func(s *Settings) { s.InviteLinkHours++ }) })
+		wait.Go(func() {
+			s, err := svc.Settings(ctx)
+			if err == nil {
+				err = svc.SaveMainLocation(ctx, "Zurich", true, nil, s.WorkerOfflineHours)
+			}
+			if err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	before, err := svc.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait.Wait()
+	s, err := svc.Settings(ctx)
+	if err != nil || s.HistoryDays != 95 || s.LocationName != "Zurich" || s.InviteLinkHours != DefaultSettings(svc.Cfg).InviteLinkHours+5 {
+		t.Fatalf("%d %d %q %v (began %d)", s.HistoryDays, s.InviteLinkHours, s.LocationName, err, before.HistoryDays)
+	}
+	var ve *ValidationError
+	for name, change := range map[string]func(*Settings) error{
+		"not valid":     func(s *Settings) error { s.HistoryDays = -1; return nil },
+		"other network": func(s *Settings) error { s.Addresses = []string{"10.99.0.1/24"}; return nil },
+		"form":          func(s *Settings) error { s.HistoryDays = 7; return &ValidationError{Errs: []string{"no"}} },
+	} {
+		if _, _, err := svc.UpdateSettings(ctx, change); !errors.As(err, &ve) {
+			t.Errorf("%s (%s): %v", name, c.Name, err)
+		}
+	}
+	if after, err := svc.Settings(ctx); err != nil || !reflect.DeepEqual(after, s) {
+		t.Errorf("%+v %v", after, err)
 	}
 }

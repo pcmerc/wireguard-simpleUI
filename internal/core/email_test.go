@@ -34,7 +34,9 @@ func mailService(t *testing.T) (*Service, *mail.Recorder) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go svc.Mailer.Run(ctx)
-	if err := svc.SaveSMTP(ctx, SMTPSettings{Host: "localhost", Security: mail.SecurityNone, From: "vpn@example.test"}, "", false); err != nil {
+	if _, _, err := svc.UpdateSettings(ctx, func(st *Settings) error {
+		return svc.SetSMTP(st, SMTPSettings{Host: "localhost", Security: mail.SecurityNone, From: "vpn@example.test"}, "", false)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	return svc, rec

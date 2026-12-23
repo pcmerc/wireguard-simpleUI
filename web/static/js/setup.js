@@ -147,10 +147,11 @@
       body: new URLSearchParams({ public_key: pub })
     }).then(function (res) {
       if (res.ok) return res.json();
+      if (res.status >= 500) throw new Error("no answer"); // it may be done all the same
       var gone = res.status === 404 || res.status === 410;
-      if (gone) maybe = false; // not with this key
-      else if (res.status < 500) maybe = before;
-      throw { shown: form.getAttribute(gone ? "data-invalid" : res.status === 429 ? "data-limited" : "data-failed") };
+      maybe = before && !gone;
+      // With maybe the page must stay open, so do not say to load it again.
+      throw { shown: form.getAttribute(gone ? "data-invalid" : res.status === 429 ? "data-limited" : maybe ? "data-lost" : "data-failed") };
     }).catch(function (err) {
       throw err && err.shown ? err : { lost: true, shown: form.getAttribute("data-lost") };
     }).finally(function () { clearTimeout(timer); });

@@ -61,6 +61,7 @@ type Activity struct {
 	RxBytes    int64
 	TxBytes    int64
 	LastSeen   int64
+	OwnerID    string // the client's owner at LastSeen
 }
 
 // HistoryBatch is what happened since the last SaveHistory.
@@ -102,7 +103,7 @@ func (s *Store) BeginHistory(ctx context.Context, at int64) error {
 	return s.retryTx(ctx, func(tx *sql.Tx) error {
 		return s.putRow(ctx, tx, `client_activity WHERE client_id = ? AND location_id = ?`, []any{historyBegan, historyBegan},
 			``, nil, // keep it as it is
-			`INSERT INTO client_activity (client_id, location_id, rx_bytes, tx_bytes, last_seen) VALUES (?, ?, 0, 0, ?)`, []any{historyBegan, historyBegan, at})
+			`INSERT INTO client_activity (client_id, location_id, rx_bytes, tx_bytes, last_seen, owner_id) VALUES (?, ?, 0, 0, ?, '')`, []any{historyBegan, historyBegan, at})
 	})
 }
 
@@ -168,9 +169,11 @@ func (s *Store) SaveHistory(ctx context.Context, b *HistoryBatch) error {
 				continue
 			}
 			key := []any{a.ClientID, a.LocationID}
+			// The owner first: MySQL compares with what it has set so far.
 			if err := s.putRow(ctx, tx, `client_activity WHERE client_id = ? AND location_id = ?`, key,
-				`UPDATE client_activity SET rx_bytes = ?, tx_bytes = ?, last_seen = CASE WHEN last_seen < ? THEN ? ELSE last_seen END WHERE client_id = ? AND location_id = ?`, []any{a.RxBytes, a.TxBytes, a.LastSeen, a.LastSeen},
-				`INSERT INTO client_activity (client_id, location_id, rx_bytes, tx_bytes, last_seen) VALUES (?, ?, ?, ?, ?)`, append(key[:2:2], a.RxBytes, a.TxBytes, a.LastSeen)); err != nil {
+				`UPDATE client_activity SET rx_bytes = ?, tx_bytes = ?, owner_id = CASE WHEN last_seen < ? THEN ? ELSE owner_id END, last_seen = CASE WHEN last_seen < ? THEN ? ELSE last_seen END WHERE client_id = ? AND location_id = ?`,
+				[]any{a.RxBytes, a.TxBytes, a.LastSeen, a.OwnerID, a.LastSeen, a.LastSeen},
+				`INSERT INTO client_activity (client_id, location_id, rx_bytes, tx_bytes, last_seen, owner_id) VALUES (?, ?, ?, ?, ?, ?)`, append(key[:2:2], a.RxBytes, a.TxBytes, a.LastSeen, a.OwnerID)); err != nil {
 				return err
 			}
 		}
@@ -224,7 +227,7 @@ func (s *Store) clearClientHistory(ctx context.Context, tx *sql.Tx, id string) e
 
 // ClientActivity returns what was last known of every client.
 func (s *Store) ClientActivity(ctx context.Context) ([]Activity, error) {
-	rows, err := s.query(ctx, s.db, `SELECT client_id, location_id, rx_bytes, tx_bytes, last_seen FROM client_activity WHERE client_id <> ?`, historyBegan)
+	rows, err := s.query(ctx, s.db, `SELECT client_id, location_id, rx_bytes, tx_bytes, last_seen, owner_id FROM client_activity WHERE client_id <> ?`, historyBegan)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +235,7 @@ func (s *Store) ClientActivity(ctx context.Context) ([]Activity, error) {
 	var out []Activity
 	for rows.Next() {
 		var a Activity
-		if err := rows.Scan(&a.ClientID, &a.LocationID, &a.RxBytes, &a.TxBytes, &a.LastSeen); err != nil {
+		if err := rows.Scan(&a.ClientID, &a.LocationID, &a.RxBytes, &a.TxBytes, &a.LastSeen, &a.OwnerID); err != nil {
 			return nil, err
 		}
 		out = append(out, a)
@@ -264,7 +267,8 @@ func (s *Store) StartedConnections(ctx context.Context, since int64) (map[[2]str
 
 // LastSeen returns when each client in scope was last connected, as far as
 // the history knows. Of a client that is in it only as its owner's, that is
-// since the owner had it.
+// since the owner had it: from the activity, which is kept, and from the
+// connections, which also know it when someone else had it in between.
 func (s *Store) LastSeen(ctx context.Context, scope ClientScope) (map[string]int64, error) {
 	out := map[string]int64{}
 	add := func(q string, args ...any) error {
@@ -298,8 +302,10 @@ func (s *Store) LastSeen(ctx context.Context, scope ClientScope) (map[string]int
 		}
 	}
 	if scope.OwnerID != "" {
-		if err := add(`SELECT h.client_id, MAX(h.last_seen) FROM client_connections h JOIN clients c ON c.id = h.client_id WHERE c.owner_id = ? AND h.owner_id = ? GROUP BY h.client_id`, scope.OwnerID, scope.OwnerID); err != nil {
-			return nil, err
+		for _, table := range []string{"client_activity", "client_connections"} {
+			if err := add(`SELECT h.client_id, MAX(h.last_seen) FROM `+table+` h JOIN clients c ON c.id = h.client_id WHERE c.owner_id = ? AND h.owner_id = ? GROUP BY h.client_id`, scope.OwnerID, scope.OwnerID); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return out, nil

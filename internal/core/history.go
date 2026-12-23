@@ -290,7 +290,7 @@ func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, now tim
 		seen = now.Unix()
 	}
 	if seen > last.LastSeen {
-		last.LastSeen = seen
+		last.LastSeen, last.OwnerID = seen, c.OwnerID
 		h.changed[at] = true
 	}
 

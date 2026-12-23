@@ -115,15 +115,11 @@ func (svc *Service) smtpRootCAs() (*x509.CertPool, error) {
 	return svc.caPool, svc.caErr
 }
 
-// SaveSMTP stores the UI-editable SMTP settings. Locked fields keep their
-// stored value. The password is replaced only when newPassword is not empty,
-// and removed when clearPassword is set. The resulting effective
-// configuration must be valid.
-func (svc *Service) SaveSMTP(ctx context.Context, in SMTPSettings, newPassword string, clearPassword bool) error {
-	st, err := svc.Settings(ctx)
-	if err != nil {
-		return err
-	}
+// SetSMTP puts the UI-editable SMTP settings into st, for UpdateSettings.
+// Locked fields keep their stored value. The password is replaced only when
+// newPassword is not empty, and removed when clearPassword is set. The
+// resulting effective configuration must be valid.
+func (svc *Service) SetSMTP(st *Settings, in SMTPSettings, newPassword string, clearPassword bool) error {
 	l := svc.SMTPLocks()
 	cur := st.SMTP
 	keep := func(locked bool, dst *string, v string) {
@@ -143,7 +139,7 @@ func (svc *Service) SaveSMTP(ctx context.Context, in SMTPSettings, newPassword s
 		switch {
 		case newPassword != "":
 			if strings.ContainsAny(newPassword, "\r\n") || len(newPassword) > 512 {
-				return errors.New("SMTP password is invalid")
+				return &ValidationError{Errs: []string{"SMTP password is invalid"}}
 			}
 			sealed, err := svc.Box.SealString(newPassword, aadSMTPPassword)
 			if err != nil {
@@ -156,14 +152,14 @@ func (svc *Service) SaveSMTP(ctx context.Context, in SMTPSettings, newPassword s
 	}
 	name, ok := CleanText(cur.FromName, 128)
 	if !ok {
-		return errors.New("SMTP sender name is invalid")
+		return &ValidationError{Errs: []string{"SMTP sender name is invalid"}}
 	}
 	cur.FromName = name
 	st.SMTP = cur
-	if _, err := svc.mailConfigFrom(st); err != nil {
-		return err
+	if _, err := svc.mailConfigFrom(*st); err != nil {
+		return &ValidationError{Errs: []string{err.Error()}}
 	}
-	return svc.SaveSettingsRaw(ctx, st)
+	return nil
 }
 
 // MailConfigured reports whether SMTP is configured.

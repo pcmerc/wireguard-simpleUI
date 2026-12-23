@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
@@ -215,6 +216,61 @@ func TestHistoryOwnersAndFloods(t *testing.T) {
 	}
 }
 
+// When an owner's client was last connected is known longer than its
+// connections, and is not known of the time when it was someone else's.
+func TestLastConnectedPerOwner(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	alice, bob := &store.User{Username: "alice", Role: "user", PasswordHash: "x"}, &store.User{Username: "bob", Role: "user", PasswordHash: "x"}
+	for _, u := range []*store.User{alice, bob} {
+		if err := svc.Store.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := svc.CreateClient(ctx, ClientInput{Name: "laptop", Enabled: true, Keepalive: -1, OwnerID: alice.ID}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := newTracker(t, svc)
+	last := func(u *store.User) int64 {
+		t.Helper()
+		if err := svc.recordHistory(ctx, tr.now, true); err != nil {
+			t.Fatal(err)
+		}
+		storetest.Exec(t, svc.Store, "DELETE FROM client_connections")
+		at, err := svc.Store.LastSeen(ctx, store.ClientScope{OwnerID: u.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return at[c.ID]
+	}
+	tr.at(c, "192.0.2.10:1", 0, 0)
+	seen := tr.now.Unix()
+	tr.step(time.Minute)
+	if got := last(alice); got != seen {
+		t.Errorf("alice: %d, want %d", got, seen)
+	}
+	in := InputFromClient(c)
+	in.Version, in.OwnerID = store.ClientVersion(c, nil), bob.ID
+	if err := svc.UpdateClient(ctx, c, in); err != nil {
+		t.Fatal(err)
+	}
+	delete(tr.peers, c.PublicKey)
+	tr.step(time.Minute)
+	if a, b := last(alice), last(bob); a != 0 || b != 0 {
+		t.Errorf("after the move: %d %d", a, b)
+	}
+	if all, err := svc.Store.LastSeen(ctx, storeAll); err != nil || all[c.ID] != seen {
+		t.Error(all, err)
+	}
+	tr.at(c, "192.0.2.10:1", 10, 0)
+	seen = tr.now.Unix()
+	tr.step(time.Minute)
+	if a, b := last(alice), last(bob); a != 0 || b != seen {
+		t.Errorf("used by bob: %d %d, want %d", a, b, seen)
+	}
+}
+
 // The history can be turned off, which deletes it, and is kept no longer
 // than the settings say.
 func TestHistorySettings(t *testing.T) {
@@ -223,14 +279,7 @@ func TestHistorySettings(t *testing.T) {
 	c := mkClient(t, svc, "laptop", "")
 	set := func(days int) {
 		t.Helper()
-		s, err := svc.Settings(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.HistoryDays = days
-		if err := svc.SaveSettings(ctx, s); err != nil {
-			t.Fatal(err)
-		}
+		changeSettings(t, svc, func(s *Settings) { s.HistoryDays = days })
 	}
 	if s, err := svc.Settings(ctx); err != nil || s.HistoryDays != 90 {
 		t.Fatal(s.HistoryDays, err)

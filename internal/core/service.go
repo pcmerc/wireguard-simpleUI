@@ -213,6 +213,24 @@ func (svc *Service) Sync(ctx context.Context) error {
 	return err
 }
 
+// NotAppliedError is returned for a change that was stored, but could not
+// be applied. It is tried again (see retrySync).
+type NotAppliedError struct{ Err error }
+
+func (e *NotAppliedError) Error() string {
+	return "core: the change was saved, but not applied: " + e.Err.Error()
+}
+
+func (e *NotAppliedError) Unwrap() error { return e.Err }
+
+// apply applies a change that was stored.
+func (svc *Service) apply(ctx context.Context) error {
+	if err := svc.Sync(ctx); err != nil {
+		return &NotAppliedError{err}
+	}
+	return nil
+}
+
 // Status returns the result of the last synchronisation.
 func (svc *Service) Status() (time.Time, error) {
 	svc.statusMu.RLock()
@@ -442,6 +460,8 @@ func (svc *Service) Shutdown(ctx context.Context) {
 		svc.Log.Warn("saving the history of connections failed", "err", err)
 	}
 	cancel()
+	// The rules stay in place: a key that was replaced must not stay too.
+	svc.syncSetups(ctx)
 	svc.markStopped(ctx)
 	svc.Log.Info("shutting down; WireGuard interface and firewall rules are left in place")
 }

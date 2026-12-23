@@ -490,12 +490,20 @@ func (s *Server) loadOTL(w http.ResponseWriter, r *http.Request, get func(tokenH
 		return nil, nil, false
 	}
 	l, err := get(secure.HashToken(token), time.Now())
-	if err != nil {
-		s.errorPage(w, r, http.StatusNotFound, "otl.invalid")
+	var c *store.Client
+	if err == nil {
+		c, err = s.svc.Store.GetClient(r.Context(), l.ClientID)
+	}
+	if err == nil {
+		err = s.mayStillLink(r.Context(), l.CreatedBy, c)
+	}
+	// A failure is not a link that does not work: whoever has it would
+	// give it up.
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.serverError(w, r, err)
 		return nil, nil, false
 	}
-	c, err := s.svc.Store.GetClient(r.Context(), l.ClientID)
-	if err != nil || !c.Enabled || c.Expired(time.Now()) || !s.mayStillLink(r.Context(), l.CreatedBy, c) {
+	if err != nil || !c.Enabled || c.Expired(time.Now()) {
 		s.errorPage(w, r, http.StatusNotFound, "otl.invalid")
 		return nil, nil, false
 	}
@@ -509,18 +517,22 @@ func (s *Server) unusedLink(r *http.Request) func(string, time.Time) (*store.One
 	}
 }
 
-// mayStillLink reports whether the account id, which made a link to c, could
-// still make one: a link does not outlast the access of who made it.
-func (s *Server) mayStillLink(ctx context.Context, id string, c *store.Client) bool {
+// mayStillLink returns nil if the account id, which made a link to c, could
+// make one now, and store.ErrNotFound if not: a link works only as long as
+// whoever made it has access to the client.
+func (s *Server) mayStillLink(ctx context.Context, id string, c *store.Client) error {
 	u, err := s.svc.Store.GetUser(ctx, id)
-	if err != nil || u.Disabled {
-		return false
+	if err != nil {
+		return err
 	}
 	groups, err := s.svc.Store.UserGroupIDs(ctx, u.ID)
 	if err != nil {
-		return false
+		return err
 	}
-	return rbac.Subject{UserID: u.ID, Role: u.Role, GroupIDs: groups}.CanOnClient(rbac.ClientsSecrets, c)
+	if u.Disabled || !(rbac.Subject{UserID: u.ID, Role: u.Role, GroupIDs: groups}).CanOnClient(rbac.ClientsSecrets, c) {
+		return store.ErrNotFound
+	}
+	return nil
 }
 
 func (s *Server) handleOTLPage(w http.ResponseWriter, r *http.Request) {

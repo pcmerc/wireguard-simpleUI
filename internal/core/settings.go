@@ -317,34 +317,42 @@ func (svc *Service) Settings(ctx context.Context) (Settings, error) {
 	return s, nil
 }
 
-// SaveSettings validates, stores and applies settings.
-func (svc *Service) SaveSettings(ctx context.Context, s Settings) error {
-	if err := s.Validate(); err != nil {
-		return err
+// UpdateSettings stores the settings as change makes them and returns them
+// as they were and are. They are read and written in one step: nothing that
+// is saved at the same time is lost, and whoever stores a key decides by the
+// settings as they are then (see storeKeys). When it returns an error,
+// nothing was stored; a *ValidationError says that they are not valid. They
+// are not applied until Sync.
+func (svc *Service) UpdateSettings(ctx context.Context, change func(*Settings) error) (before, after Settings, err error) {
+	svc.syncMu.Lock()
+	defer svc.syncMu.Unlock()
+	if before, err = svc.Settings(ctx); err != nil {
+		return before, before, err
+	}
+	after = before
+	if err := change(&after); err != nil {
+		return before, after, err
+	}
+	if err := after.Validate(); err != nil {
+		return before, after, &ValidationError{Errs: []string{err.Error()}}
 	}
 	// Changing server networks must not orphan existing client addresses.
 	clients, err := svc.Store.ListClients(ctx, storeAll)
 	if err != nil {
-		return err
+		return before, after, err
 	}
-	nets := s.ServerNetworks()
+	nets := after.ServerNetworks()
 	for _, c := range clients {
 		addrs, _ := wg.ParsePrefixes(c.Addresses)
 		for _, a := range addrs {
 			if !wg.ContainedIn(a, nets) {
-				return fmt.Errorf("client %q address %s is outside the new server networks; change it first", c.Name, a)
+				return before, after, &ValidationError{Errs: []string{fmt.Sprintf("client %q address %s is outside the new server networks; change it first", c.Name, a)}}
 			}
 		}
 	}
-	b, err := encodeSettings(s)
+	b, err := encodeSettings(after)
 	if err != nil {
-		return err
+		return before, after, &ValidationError{Errs: []string{err.Error()}}
 	}
-	svc.syncMu.Lock() // whoever stores a key decides by them; see storeKeys
-	err = svc.Store.SetSetting(ctx, settingsKey, b)
-	svc.syncMu.Unlock()
-	if err != nil {
-		return err
-	}
-	return svc.Sync(ctx)
+	return before, after, svc.Store.SetSetting(ctx, settingsKey, b)
 }

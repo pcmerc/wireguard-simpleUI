@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -563,19 +564,18 @@ func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic s
 		return saveErr(err)
 	}
 	c.KeyPending = false
-	return svc.Sync(ctx)
+	return svc.apply(ctx)
 }
 
-const (
-	// SetupAgain is for how long after a setup link was used the device
-	// that used it gets its configuration again: the answer can be lost,
-	// and only that device has the key.
-	SetupAgain = 15 * time.Minute
-	// setupGrace is how long the old key of a client keeps working once
-	// its device was set up. A device that is connected with it receives
-	// the answer through that connection.
-	setupGrace = 5 * time.Second
-)
+// SetupAgain is for how long after a setup link was used the device that
+// used it gets its configuration again: the answer can be lost, and only
+// that device has the key.
+const SetupAgain = 15 * time.Minute
+
+// setupGrace is how long the old key of a client keeps working once its
+// device was set up. A device that is connected with it receives the answer
+// through that connection. Tests change it.
+var setupGrace = 5 * time.Second
 
 // SetupClient uses up the setup link l to c and registers public, whose
 // private half stays on the device, as its key. It returns the client's
@@ -601,12 +601,15 @@ func (svc *Service) SetupClient(ctx context.Context, l *store.OneTimeLink, c *st
 			details += "; the private key stored here was deleted"
 		}
 		e := auditEntry(nil, ip, "otl.setup", c.Name, details)
-		if done, err = svc.Store.SetupClient(ctx, l.TokenHash, time.Now().Unix(), c, public, e); err != nil {
+		done, err = svc.Store.SetupClient(ctx, l.TokenHash, time.Now().Unix(), c, public, e)
+		if done || err != nil {
+			svc.setups.set() // also after an error: it may have been done all the same
+		}
+		if err != nil {
 			return nil, false, saveErr(err)
 		}
 		if done {
 			svc.logAudit(e)
-			svc.setups.set()
 		}
 	}
 	if !done {
@@ -616,6 +619,7 @@ func (svc *Service) SetupClient(ctx context.Context, l *store.OneTimeLink, c *st
 		if err != nil || !same {
 			return nil, false, err
 		}
+		svc.setups.set() // the first request may have ended before it did
 		svc.logAudit(e)
 	}
 	// As the client is now: it can have been changed since it was read.
@@ -629,10 +633,21 @@ func (svc *Service) SetupClient(ctx context.Context, l *store.OneTimeLink, c *st
 	return configs, true, err
 }
 
+// syncSetups applies the keys that were registered so far, unless they are
+// already.
+func (svc *Service) syncSetups(ctx context.Context) {
+	n := svc.setups.n.Load()
+	if n != svc.setups.done.Load() && svc.Sync(ctx) == nil {
+		svc.setups.done.Store(n)
+	}
+}
+
 // signal tells one receiver that something is to be done.
 type signal struct {
 	once sync.Once
 	c    chan struct{}
+	n    atomic.Int64 // how often it was set
+	done atomic.Int64 // n when what was to be done then was done
 }
 
 func (s *signal) wait() chan struct{} {
@@ -641,6 +656,7 @@ func (s *signal) wait() chan struct{} {
 }
 
 func (s *signal) set() {
+	s.n.Add(1)
 	select {
 	case s.wait() <- struct{}{}:
 	default: // the receiver has not seen the last one yet
@@ -657,10 +673,10 @@ func (svc *Service) applySetups(ctx context.Context, grace time.Duration) {
 		}
 		select {
 		case <-ctx.Done():
-			return // the next start applies it
+			return // Shutdown applies it
 		case <-time.After(grace):
 		}
-		_ = svc.Sync(ctx)
+		svc.syncSetups(ctx)
 	}
 }
 
@@ -697,7 +713,7 @@ func (svc *Service) SetPresharedKey(ctx context.Context, c *store.Client, enable
 		}
 		return saveErr(err)
 	}
-	return svc.Sync(ctx)
+	return svc.apply(ctx)
 }
 
 // ClientConfig renders the wg-quick configuration of c. When the private key

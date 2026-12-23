@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
@@ -27,7 +28,7 @@ func (e *env) connection(c *store.Client, address string, ago time.Duration, rx 
 		New: []*store.Connection{{ClientID: c.ID, OwnerID: c.OwnerID, LocationID: store.MainLocation, Address: address, Network: address,
 			StartedAt: at - 60, LastSeen: at, RxBytes: rx}},
 		Usage:    []store.Usage{{ClientID: c.ID, OwnerID: c.OwnerID, LocationID: store.MainLocation, Day: at / 86400, RxBytes: rx}},
-		Activity: []store.Activity{{ClientID: c.ID, LocationID: store.MainLocation, LastSeen: at}},
+		Activity: []store.Activity{{ClientID: c.ID, OwnerID: c.OwnerID, LocationID: store.MainLocation, LastSeen: at}},
 	}
 	if err := e.svc.Store.SaveHistory(context.Background(), b); err != nil {
 		e.t.Fatal(err)
@@ -184,12 +185,7 @@ func TestActivityFilters(t *testing.T) {
 	}
 
 	// Turned off, no page shows any.
-	s, err := e.svc.Settings(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.HistoryDays = 0
-	if err := e.svc.SaveSettings(context.Background(), s); err != nil {
+	if _, _, err := e.svc.UpdateSettings(context.Background(), func(s *core.Settings) error { s.HistoryDays = 0; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"/activity", "/activity?tab=usage", "/activity?client=" + a.ID, "/clients/" + a.ID} {

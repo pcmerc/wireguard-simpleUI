@@ -33,6 +33,7 @@ func TestAllowed(t *testing.T) {
 		{"198.18.0.1", false, false}, {"192.0.0.192", false, false}, {"fec0::1", false, false},
 		{"::127.0.0.1", false, false}, {"4000::1", false, false}, {"100::1", false, false}, {"64:ff9b:1::1", false, false}, {"5f00::1", false, false},
 		{"100.100.100.200", false, false}, {"168.63.129.16", false, false},
+		{"fd20:ce::254", false, false}, {"fd00:c1::a9fe:a9fe", false, false}, {"fd00:42::42", false, false}, {"fd20:ce::1", false, true},
 	} {
 		a, err := netip.ParseAddr(x.addr)
 		if err != nil {

@@ -139,7 +139,9 @@ func Body(format string, m Message) ([]byte, error) {
 // special are addresses that are neither public nor private networks.
 var special = prefixes("0.0.0.0/8", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4",
 	"2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20",
-	"fd00:ec2::/32", "100.100.100.200/32", "168.63.129.16/32") // services for the machines of AWS, Alibaba Cloud and Azure
+	// The services of clouds for their machines, where not link-local: AWS,
+	// Alibaba Cloud, Azure, Google Cloud, Oracle Cloud and Scaleway.
+	"fd00:ec2::/32", "100.100.100.200/32", "168.63.129.16/32", "fd20:ce::254/128", "fd00:c1::a9fe:a9fe/128", "fd00:42::42/128")
 
 var (
 	shared = prefixes("100.64.0.0/10")

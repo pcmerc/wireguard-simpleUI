@@ -76,14 +76,50 @@ func TestSetupClient(t *testing.T) {
 	if connected(t, svc, got) || !connected(t, svc, &store.Client{PublicKey: before}) {
 		t.Error("applied before the device has its answer")
 	}
+	defer func(d time.Duration) { setupGrace = d }(setupGrace)
+	setupGrace = 100 * time.Millisecond
 	run, stop := context.WithCancel(ctx)
 	defer stop()
-	go svc.applySetups(run, 0)
+	go svc.RunBackground(run)
 	for end := time.Now().Add(10 * time.Second); !connected(t, svc, got) || connected(t, svc, &store.Client{PublicKey: before}); {
 		if time.Now().After(end) {
 			t.Fatal("the new key is not the one that is served")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A server that stops right after a setup, or a request that ends before it
+// is known to be done, does not leave the old key in place.
+func TestSetupAppliedLate(t *testing.T) {
+	ctx := context.Background()
+	kp, _ := wg.GenerateKeyPair()
+	for _, how := range []string{"stopped", "asked again"} {
+		svc := mainService(t)
+		c := mkClient(t, svc, "laptop", "")
+		old := *c
+		l := setupLink(t, svc, c)
+		if how == "stopped" {
+			if _, ok, err := svc.SetupClient(ctx, l, c, kp.Public, ""); err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+		} else {
+			// The first request stored it, but does not know.
+			if done, err := svc.Store.SetupClient(ctx, l.TokenHash, time.Now().Unix(), c, kp.Public, auditEntry(nil, "", "otl.setup", c.Name, "")); err != nil || !done {
+				t.Fatal(done, err)
+			}
+			l.UsedAt = time.Now().Unix()
+			if _, ok, err := svc.SetupClient(ctx, l, c, kp.Public, ""); err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+		}
+		if !connected(t, svc, &old) {
+			t.Error(how, "the old key ended at once")
+		}
+		svc.Shutdown(ctx)
+		if connected(t, svc, &old) || !connected(t, svc, &store.Client{PublicKey: kp.Public}) {
+			t.Error(how, "the old key still works")
+		}
 	}
 }
 
@@ -171,6 +207,16 @@ func TestDeviceKeysOnlyMeanwhile(t *testing.T) {
 	c := mkClient(t, svc, "old", "")
 	svc.syncMu.Lock()
 	var wait sync.WaitGroup
+	wait.Go(func() { changeSettings(t, svc, func(s *Settings) { s.DeviceKeysOnly = true }) })
+	time.Sleep(200 * time.Millisecond)
+	if s, err := svc.Settings(ctx); err != nil || s.DeviceKeysOnly {
+		t.Fatal("the settings were stored while a key may be: ", s.DeviceKeysOnly, err)
+	}
+	svc.syncMu.Unlock()
+	wait.Wait()
+
+	changeSettings(t, svc, func(s *Settings) { s.DeviceKeysOnly = false })
+	svc.syncMu.Lock()
 	var made *store.Client
 	var createErr, rotateErr error
 	wait.Go(func() {
@@ -183,11 +229,7 @@ func TestDeviceKeysOnlyMeanwhile(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.DeviceKeysOnly = true
-	b, err := encodeSettings(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Store.SetSetting(ctx, settingsKey, b); err != nil {
+	if err := svc.SaveSettingsRaw(ctx, s); err != nil {
 		t.Fatal(err)
 	}
 	svc.syncMu.Unlock()
@@ -237,14 +279,7 @@ func TestDeviceKeysOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := svc.Settings(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.DeviceKeysOnly = true
-	if err := svc.SaveSettings(ctx, s); err != nil {
-		t.Fatal(err)
-	}
+	changeSettings(t, svc, func(s *Settings) { s.DeviceKeysOnly = true })
 	c := mkClient(t, svc, "new", "")
 	if !c.KeyPending || c.Managed() {
 		t.Errorf("%+v", c)

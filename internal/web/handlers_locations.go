@@ -222,17 +222,27 @@ func validationErrs(err error) []string {
 	return out
 }
 
+// notApplied reports whether err says that a change was stored, and has to
+// be recorded, although it could not be applied yet.
+func notApplied(err error) bool {
+	var na *core.NotAppliedError
+	return errors.As(err, &na)
+}
+
 func (s *Server) handleLocationCreate(w http.ResponseWriter, r *http.Request) {
 	f := &locationForm{IsNew: true}
 	errs := parseLocationForm(r, f)
 	if len(errs) == 0 {
 		l, err := s.svc.CreateLocation(r.Context(), f.Name, f.Enabled, f.S, f.Groups)
+		saved := err == nil || notApplied(err)
+		if saved {
+			s.audit(r, "location.created", l.Name, fmt.Sprintf("endpoint=%s groups=%d enabled=%t", f.S.Endpoint, len(f.Groups), f.Enabled))
+		}
 		if errs = validationErrs(err); err != nil && errs == nil {
 			s.serverError(w, r, err)
 			return
 		}
-		if err == nil {
-			s.audit(r, "location.created", l.Name, fmt.Sprintf("endpoint=%s groups=%d enabled=%t", f.S.Endpoint, len(f.Groups), f.Enabled))
+		if saved {
 			redirect(w, r, "/locations/"+l.ID+"?flash=flash.location_saved")
 			return
 		}
@@ -283,11 +293,8 @@ func (s *Server) handleLocationUpdate(w http.ResponseWriter, r *http.Request) {
 		} else {
 			err = s.svc.UpdateLocation(r.Context(), f.Location, f.Name, f.Enabled, f.S, f.Groups)
 		}
-		if errs = validationErrs(err); err != nil && errs == nil {
-			s.serverError(w, r, err)
-			return
-		}
-		if err == nil {
+		saved := err == nil || notApplied(err)
+		if saved {
 			details := fmt.Sprintf("groups=%d enabled=%t", len(f.Groups), f.Enabled)
 			if f.Main {
 				details += fmt.Sprintf(" offline_hours=%d", f.OfflineHours)
@@ -295,6 +302,12 @@ func (s *Server) handleLocationUpdate(w http.ResponseWriter, r *http.Request) {
 				details += " endpoint=" + f.S.Endpoint
 			}
 			s.audit(r, "location.updated", s.locationLabel(r, f), details)
+		}
+		if errs = validationErrs(err); err != nil && errs == nil {
+			s.serverError(w, r, err)
+			return
+		}
+		if saved {
 			redirect(w, r, "/locations/"+f.ID+"?flash=flash.location_saved")
 			return
 		}
@@ -355,14 +368,19 @@ func (s *Server) handleLocationDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var we *core.WidenError
-	if err := s.svc.DeleteLocation(r.Context(), f.Location); errors.As(err, &we) {
+	err := s.svc.DeleteLocation(r.Context(), f.Location)
+	if errors.As(err, &we) {
 		msg := s.i18n.T(getRC(r).lang, "location.err_widen", strings.Join(we.Clients, ", "))
 		s.locationFormPage(w, r, http.StatusConflict, f, []string{msg})
 		return
-	} else if err != nil {
+	} else if err != nil && !notApplied(err) {
 		s.serverError(w, r, err)
 		return
 	}
 	s.audit(r, "location.deleted", f.Name, "")
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
 	redirect(w, r, "/locations?flash=flash.location_deleted")
 }

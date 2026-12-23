@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -237,6 +238,90 @@ func TestSettingsAudit(t *testing.T) {
 	}
 	if d := lastAudit(t, e, "settings.updated").Details; !strings.Contains(d, "device_keys_only: false -> true") || !strings.Contains(d, "history_days: 90 -> 30") {
 		t.Error(d)
+	}
+
+	// Also of the mail server's, which have a form of their own.
+	form := url.Values{"smtp_host": {"mail.example.com"}, "smtp_port": {"587"}, "smtp_security": {"starttls"}, "smtp_from": {"vpn@example.com"},
+		"smtp_username": {"t0ken"}, "smtp_password": {"Secret-9"}, "invite_link_hours": {"48"}, "expiry_warning_days": {"7"}, "self_service_reset": {"on"},
+		"password": {testPassword}}
+	if r := admin.post("/settings/mail", form); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("%d %s", r.StatusCode, r.Body)
+	}
+	d := lastAudit(t, e, "settings.smtp_updated").Details
+	for _, want := range []string{"invite_link_hours: 72 -> 48", "smtp.username changed", "smtp.password changed", "security_notifications: true -> false"} {
+		if !strings.Contains(d, want) {
+			t.Errorf("%q is not in %q", want, d)
+		}
+	}
+	if strings.Contains(d, "t0ken") || strings.Contains(d, "Secret-9") {
+		t.Errorf("a credential is in %q", d)
+	}
+	// The form is saved as a whole or not at all.
+	form.Set("smtp_host", "other.example.com")
+	form.Set("invite_link_hours", "-1")
+	if r := admin.post("/settings/mail", form); r.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("%d", r.StatusCode)
+	}
+	if st, err := e.svc.Settings(context.Background()); err != nil || st.SMTP.Host != "mail.example.com" || st.InviteLinkHours != 48 {
+		t.Errorf("%+v %v", st, err)
+	}
+}
+
+// failingDevice cannot be configured.
+type failingDevice struct{ wg.Device }
+
+func (failingDevice) Sync(context.Context, wg.DeviceConfig) error { return errors.New("no device") }
+
+// What is stored is recorded, also when it could not be applied: it will be.
+func TestAuditNotApplied(t *testing.T) {
+	e := mainEnv(t)
+	admin := e.login("admin")
+	c := e.client("laptop", "", "")
+	e.svc.Device = failingDevice{e.svc.Device}
+	if r := admin.post("/settings", url.Values{"endpoint": {"vpn.example.com"}, "listen_port": {"51820"}, "addresses": {"10.8.0.1/24, fd42:42:42::1/64"}, "mtu": {"1420"},
+		"one_time_link_hours": {"24"}, "audit_retention_days": {"365"}, "firewall_backend": {"none"}, "history_days": {"30"}}); r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "no device") {
+		t.Fatalf("%d %s", r.StatusCode, regexp.MustCompile(`(?s)class="alert.*?</div>`).FindString(r.Body))
+	}
+	if a := lastAudit(t, e, "settings.updated"); a == nil || !strings.Contains(a.Details, "history_days: 90 -> 30") {
+		t.Errorf("%+v", a)
+	}
+	for path, form := range map[string]url.Values{
+		"/clients/" + c.ID + "/keys": {"action": {"generate"}},
+		"/clients/" + c.ID + "/psk":  {"action": {"set"}},
+		"/locations":                 {"name": {"Paris"}, "enabled": {"on"}, "endpoint": {"paris.example.com"}, "listen_port": {"51820"}, "firewall_backend": {"nftables"}, "mtu": {"1420"}},
+	} {
+		if r := admin.post(path, form); r.StatusCode != http.StatusInternalServerError {
+			t.Errorf("%s: %d", path, r.StatusCode)
+		}
+	}
+	for _, action := range []string{"client.keys_rotated", "client.psk_added", "location.created"} {
+		if lastAudit(t, e, action) == nil {
+			t.Errorf("no entry of %s", action)
+		}
+	}
+	if got := e.reload(c); got.PublicKey == c.PublicKey || !got.HasPSK() {
+		t.Errorf("%+v", got)
+	}
+}
+
+// A link is not said to be used up or ended when that could not be checked.
+func TestLinkNotChecked(t *testing.T) {
+	e := newEnv(t)
+	admin := e.login("admin")
+	c := e.client("laptop", "", "")
+	path := admin.newLink(c, url.Values{"setup": {"on"}})
+	kp, _ := wg.GenerateKeyPair()
+	a := e.anon()
+	a.get(path)
+	for _, table := range []string{"one_time_links", "group_members"} {
+		storetest.Exec(t, e.svc.Store, "ALTER TABLE "+table+" RENAME TO moved_away")
+		if r := a.post(path+"/setup", url.Values{"public_key": {kp.Public}}); r.StatusCode != http.StatusInternalServerError {
+			t.Errorf("%s: %d", table, r.StatusCode)
+		}
+		storetest.Exec(t, e.svc.Store, "ALTER TABLE moved_away RENAME TO "+table)
+	}
+	if r := a.post(path+"/setup", url.Values{"public_key": {kp.Public}}); r.StatusCode != http.StatusOK {
+		t.Errorf("%d", r.StatusCode)
 	}
 }
 

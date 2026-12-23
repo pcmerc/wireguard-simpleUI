@@ -208,9 +208,10 @@ tables and two columns, created automatically at start.
   before the upgrade is in it.
 - Nobody gets an alert until an administrator adds a channel, and keys are
   made as before unless you choose otherwise.
-- A one-time link now ends when its client gets another owner or group, and
-  when the account that made it is disabled, deleted or may no longer make
-  links for that client. Create a new one where that applies.
+- A one-time link now ends when its client gets another owner or group or
+  the account that made it is deleted, and does not work while that account
+  is disabled or may not make links for that client. Create a new one where
+  that applies.
 - If several servers share a MySQL or PostgreSQL database, stop all of them
   before you start the first one on the new version.
 - To go back to 0.10.0, restore a backup made before the upgrade: 0.10.0 does

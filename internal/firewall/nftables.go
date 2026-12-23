@@ -32,7 +32,17 @@ func (b *NFTables) Apply(ctx context.Context, s *Spec) error {
 	return nil
 }
 
-func (b *NFTables) Cleanup(ctx context.Context, _ string) error {
+// InPlace reports whether the table is there.
+func (b *NFTables) InPlace(ctx context.Context, _ *Spec) bool { return b.Present(ctx) }
+
+// Present reports whether the host has the table. Listing one chain is
+// fast; for a list of the tables nft reads all their rules.
+func (b *NFTables) Present(ctx context.Context) bool {
+	_, err := b.run(ctx, "", "nft", "list", "chain", "inet", nftTable, "forward")
+	return err == nil
+}
+
+func (b *NFTables) Cleanup(ctx context.Context) error {
 	// "table ...; delete table ..." succeeds whether or not the table exists.
 	_, err := b.run(ctx, "table inet "+nftTable+"\ndelete table inet "+nftTable+"\n", "nft", "-f", "-")
 	return err
@@ -146,6 +156,12 @@ func nftRule(r gRule, iface string, v6 bool) string {
 		add("ct state established ct direction reply")
 	case errorOf:
 		add("ct state related meta l4proto %s", icmp)
+	}
+	if r.opener.IsValid() {
+		add("ct original %s saddr %s", fam, r.opener)
+	}
+	if r.answerer.IsValid() {
+		add("ct reply %s saddr %s", fam, r.answerer)
 	}
 	if r.src.IsValid() {
 		add("%s saddr %s", fam, r.src)

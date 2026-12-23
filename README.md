@@ -207,14 +207,21 @@ gains three tables, created automatically at start.
   `mangle` table, before the rules of Docker and others in the `filter`
   table. If you remove the rules by hand, use the commands under
   [Firewall](#firewall), also after going back to 0.8.1, which does not know
-  the new chains.
+  the new chains. A host whose kernel has no `mangle` table for iptables can
+  still serve clients, but not restrict or isolate them: use nftables there.
 - If you use a connection tracking helper with restricted clients, such as
   the one for FTP, the extra connections it expects now need a rule too.
-- Update the main server and the [workers](#distributed-mode) in any order:
-  a main server on 0.9.0 sends the access of groups to workers on 0.8.1 as
-  client rules, which they enforce, but there a change does not cut
-  connections that are already open, and a client whose own rules and group
-  together make more than 1024 rules reaches less than they allow.
+- Update the main server and the [workers](#distributed-mode) in any order,
+  but update the workers before you restrict large groups: a main server on
+  0.9.0 sends the access of groups to workers on 0.8.1 as rules of each
+  client, which they enforce, but slowly when there are thousands. A client
+  whose own rules and group together make more than 1024 rules reaches less
+  than they allow there, and a change does not cut connections that are
+  already open.
+- If you change the name of the WireGuard interface (`WGSUI_WG_INTERFACE`),
+  the interface with the old name is now removed at the next start, as the
+  rules that restrict its clients go. One that you manage yourself stays, and
+  its clients are disconnected.
 
 **Upgrading to 0.8.1.** Security and reliability fixes. No configuration
 changes are needed; the `passkeys` table gains a column, added
@@ -714,8 +721,9 @@ per-client filtering. A few things to know:
 - If the clients use a DNS server other than the VPN server, make it a
   resource too (`udp 53` and `tcp 53`), or names stop resolving.
 - A destination that includes the VPN's own network also opens the VPN
-  server and, with client isolation on, the other clients. List only what is
-  meant.
+  server and, with client isolation on, the other clients, and one that
+  includes an address the server has in your LAN opens the server there. List
+  only what is meant.
 - Changes apply at once on the main server and on
   [workers](#distributed-mode), also to connections that are already open.
 - A resource alone restricts nobody, and neither do groups that a single
@@ -838,7 +846,7 @@ edited on the **Settings** page.
 | `WGSUI_DB_DSN` / `_FILE` | – | DSN for MySQL/PostgreSQL. MySQL and MariaDB sessions use a strict `sql_mode`: leave `sql_mode` out of the DSN, or include `STRICT_ALL_TABLES` or `STRICT_TRANS_TABLES` |
 | `WGSUI_SESSION_IDLE_TIMEOUT` | `30m` | Idle session timeout |
 | `WGSUI_SESSION_ABSOLUTE_TIMEOUT` | `12h` | Maximum session lifetime |
-| `WGSUI_WG_INTERFACE` | `wg0` | Interface name |
+| `WGSUI_WG_INTERFACE` | `wg0` | Interface name. After a change, the interface with the old name is removed at the next start |
 | `WGSUI_WG_IMPLEMENTATION` | `wireguard` | `wireguard`, `amneziawg`, `mock` |
 | `WGSUI_WG_MANAGE_INTERFACE` | `true` | Create and address the interface |
 | `WGSUI_WG_ENABLE_IP_FORWARDING` | `true` | Enable forwarding sysctls at start |
@@ -1292,6 +1300,10 @@ stay intact:
   removes the old rules only after the new ones are in place. Per-client filtering and client
   isolation need a backend: with `none`, the affected clients are not
   connected.
+- **Put back when removed**: when something else on the host removes the
+  rules, such as a firewall that is loaded again (`nft flush ruleset`,
+  `iptables -F`), they are applied again within about 10 seconds. Until then
+  clients can reach what the rest of the host's firewall allows.
 - Rules stay in place when the service stops, so filtering is still enforced
   while it restarts (the interface also stays up). To remove everything:
   `ip link del wg0`, then `nft delete table inet wgsimpleui`, or with
@@ -1315,7 +1327,9 @@ To give many clients the same access, use
 [resources and groups](#access-by-group) instead. Everything else from that client is dropped, including traffic to the VPN
 server itself (web UI, SSH and other services on the host). DNS to a server
 tunnel address that the client uses as its resolver stays allowed; other
-services on the server need a rule (for example `10.8.0.1 tcp 443`). Rules are
+services on the server need a rule (for example `10.8.0.1 tcp 443`). A client
+that is not restricted stays so when its address is inside a network routed to
+one that is. Rules are
 validated and rendered from typed values, so user input never reaches the
 shell or rule files verbatim. An IPv4 network written in its IPv4-mapped IPv6
 form (`::ffff:10.0.0.0/104`) counts as that IPv4 network (`10.0.0.0/8`), here
@@ -1335,8 +1349,20 @@ refused.
   client's address.
 - Rules are checked for every packet a restricted client sends on a
   connection it opened, so taking access away, or turning isolation on, also
-  cuts connections that are already open, and a server that goes on sending
-  cannot bring one back. Answers to connections opened towards a client pass.
+  cuts connections that are already open. Answers to connections opened
+  towards a client pass. A TCP server that goes on sending cannot bring a cut
+  connection back. With UDP and other protocols without connections that
+  cannot be told apart: when a server sends something on its own after a
+  pause (30 seconds to 2 minutes, for UDP), that counts as a connection it
+  opened, and the client can answer it.
+- An SCTP association can be opened only by a restricted client, not towards
+  it.
+- An ICMP error, such as *port unreachable*, passes whatever the rules are
+  when it is about a connection of the client that sends it.
+- A port that Docker publishes is translated before the rules are checked, so
+  a client needs a rule for the container's address and port. That includes
+  DNS, when the resolver on the VPN server is a container (Pi-hole, AdGuard
+  Home) with port 53 published.
 - Rules hold for the address and port a packet goes to. Extra connections
   that a protocol opens, such as those of FTP, need a rule of their own.
 

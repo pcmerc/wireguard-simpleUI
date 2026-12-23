@@ -309,7 +309,7 @@ func runWorker(ctx context.Context, cfg *config.Config, log *slog.Logger, box *s
 		DataDir:        cfg.DataDir,
 		Box:            box,
 		Device:         dev,
-		Applier:        &core.Applier{Device: dev, Firewall: firewall.NewManager(newRunner(cfg, log), log)},
+		Applier:        &core.Applier{Device: dev, Firewall: firewall.NewManager(newRunner(cfg, log), log), Log: log},
 		Implementation: cfg.WireGuard.Implementation,
 		Version:        version,
 		JoinToken:      cfg.Cluster.JoinToken,

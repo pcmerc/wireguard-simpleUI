@@ -85,7 +85,11 @@ func TestRenderIPTables(t *testing.T) {
 		":WGSUI-FORWARD - [0:0]\n",
 		"-A WGSUI-FORWARD -o wg0 -p tcp ! --tcp-flags SYN,ACK SYN -m conntrack --ctstate NEW -j WGSUI-LOST-0\n",
 		"-A WGSUI-FORWARD ! -i wg0 -j RETURN\n",
-		"-A WGSUI-FORWARD -p icmp -m conntrack --ctstate RELATED -j RETURN\n",
+		"-A WGSUI-FORWARD -o wg0 -m conntrack --ctstate NEW -p sctp -j WGSUI-LOST-0\n",
+		"-A WGSUI-FORWARD -p icmp -m conntrack --ctstate RELATED -g WGSUI-ERROR-0\n",
+		"-A WGSUI-ERROR-0 -s 10.8.0.2/32 -m conntrack --ctorigsrc 10.8.0.2/32 -m comment --comment wgsui-abc123 -j RETURN\n"+
+			"-A WGSUI-ERROR-0 -s 10.8.0.2/32 -m conntrack --ctreplsrc 10.8.0.2/32 -m comment --comment wgsui-abc123 -j RETURN\n"+
+			"-A WGSUI-ERROR-0 -s 10.8.0.2/32 -m comment --comment wgsui-abc123 -j DROP\n",
 		"-A WGSUI-FORWARD -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j RETURN\n",
 		"-A WGSUI-FORWARD -g WGSUI-FROM-0\n",
 		"-A WGSUI-FROM-0 -s 10.8.0.2/32 -m comment --comment wgsui-abc123 -g WGSUI-ALLOW-0\n",
@@ -94,7 +98,7 @@ func TestRenderIPTables(t *testing.T) {
 		"-A WGSUI-FORWARD -o wg0 -m conntrack --ctstate ESTABLISHED --ctdir REPLY -g WGSUI-TO-0\n",
 		"-A WGSUI-BACK-0 -s 192.168.1.0/24 -p tcp --sport 80:443 -j RETURN\n-A WGSUI-BACK-0 -j DROP\n",
 		"-I FORWARD 1 -j WGSUI-FORWARD\n")
-	mustNotContain(t, guard, "ACCEPT", "fd42", "fd00", "def456", "-I INPUT")
+	mustNotContain(t, guard, "ACCEPT", "fd42", "fd00", "FROM-0 -s 10.8.0.3", "-I INPUT")
 	mustContain(t, filter,
 		"-A WGSUI-INPUT -p udp --dport 51820 -m comment --comment wgsui-listen -j ACCEPT\n",
 		"-A WGSUI-INPUT -i wg0 -j WGSUI-FROM-0\n",
@@ -114,7 +118,7 @@ func TestRenderIPTables(t *testing.T) {
 	// Without a filtered client the host's own rules decide what reaches it.
 	s.NAT, s.Clients[0].Filter = false, false
 	all := strings.Join(RenderIPTables(s, false, nil), "")
-	mustNotContain(t, all, "MASQUERADE", "WGSUI-INPUT -i wg0", "10.8.0.2", "WGSUI-FROM")
+	mustNotContain(t, all, "MASQUERADE", "WGSUI-INPUT -i wg0", "-d 10.8.0.2", "WGSUI-FROM")
 	mustContain(t, all, "-A WGSUI-FORWARD -o wg0 -j DROP\n") // isolation
 	s.ClientIsolation = false
 	mustNotContain(t, strings.Join(RenderIPTables(s, false, nil), ""), "DROP")
@@ -134,19 +138,21 @@ func TestRenderNFTables(t *testing.T) {
 		"\t\toifname \"wg0\" ct state established ct direction reply goto v4_to_0\n",
 		"\tchain v4_back_0 {\n\t\tip saddr 192.168.1.0/24 tcp sport 80-443 return\n\t\tdrop\n\t}\n",
 		"\t\tct state established ct direction reply return\n",
-		"\t\tct state related meta l4proto ipv6-icmp return\n",
+		"\t\toifname \"wg0\" ct state new meta l4proto sctp jump v4_lost_0\n",
+		"\t\tct state related meta l4proto ipv6-icmp goto v6_error_0\n",
+		"\t\tct original ip saddr 10.8.0.2/32 ip saddr 10.8.0.2/32 return comment \"wgsui-abc123\"\n",
+		"\t\tct reply ip6 saddr fd42::2/128 ip6 saddr fd42::2/128 return comment \"wgsui-abc123\"\n",
 		"\t\ttype filter hook input priority filter; policy accept;\n\t\tmeta nfproto ipv4 jump v4_input\n\t\tmeta nfproto ipv6 jump v6_input\n",
 		"\t\ttype filter hook output priority filter; policy accept;\n\t\tmeta nfproto ipv4 jump v4_output\n",
 		"\t\ttype filter hook forward priority filter - 5; policy accept;\n\t\tmeta nfproto ipv4 jump v4_forward\n",
 		`ip saddr 10.8.0.0/24 oifname != "wg0" masquerade`,
 		`udp dport 51820 accept`)
-	mustNotContain(t, out, "10.8.0.3", "def456")
 	if strings.Count(out, "{") != strings.Count(out, "}") {
 		t.Fatal("unbalanced braces")
 	}
 	s.ClientIsolation, s.OpenListenPort, s.NAT = false, false, false
 	out = RenderNFTables(s)
-	mustNotContain(t, out, "masquerade", "dport 51820", "others")
+	mustNotContain(t, out, "masquerade", "dport 51820", "others", "10.8.0.3", "def456")
 	s.Clients[0].Filter = false
 	mustNotContain(t, RenderNFTables(s), "drop", "jump", "goto")
 }
@@ -195,19 +201,20 @@ func mustNotContain(t *testing.T, s string, subs ...string) {
 	}
 }
 
-// failing runs commands like recorder but fails every command whose name is
-// in fail.
+// failing runs commands like recorder but fails every command whose name,
+// alone or with its arguments, is in fail.
 type failing struct {
 	recorder
 	fail map[string]bool
+	have map[string]string // what a command prints
 }
 
 func (f *failing) run(ctx context.Context, stdin, name string, args ...string) (string, error) {
 	f.recorder.run(ctx, stdin, name, args...)
-	if f.fail[name] {
+	if f.fail[name] || f.fail[name+" "+strings.Join(args, " ")] {
 		return "", errors.New(name + " failed")
 	}
-	return "", nil
+	return f.have[name], nil
 }
 
 func TestManagerSwitchKeepsOldRulesOnFailure(t *testing.T) {
@@ -217,6 +224,7 @@ func TestManagerSwitchKeepsOldRulesOnFailure(t *testing.T) {
 	if err := m.Apply(ctx, BackendIPTables, spec(t)); err != nil {
 		t.Fatal(err)
 	}
+	f.have = map[string]string{"iptables-save": "*mangle\n:FORWARD ACCEPT [0:0]\n:WGSUI-FORWARD - [0:0]\nCOMMIT\n"}
 	f.calls, f.fail["nft"] = nil, true
 	if err := m.Apply(ctx, BackendNFTables, spec(t)); err == nil {
 		t.Fatal("failed apply reported success")
@@ -239,6 +247,94 @@ func TestManagerSwitchKeepsOldRulesOnFailure(t *testing.T) {
 	}
 	if name, _ := m.Status(); name != BackendNFTables {
 		t.Fatalf("status %q", name)
+	}
+}
+
+// Rules of another backend that an earlier run, or a switch that failed,
+// left are removed once the new ones are in place.
+func TestManagerRemovesOtherRules(t *testing.T) {
+	ctx := context.Background()
+	const table = "nft list chain inet wgsimpleui forward"
+	f := &failing{fail: map[string]bool{}, have: map[string]string{}}
+	removed := func() bool {
+		return slices.ContainsFunc(f.calls, func(c string) bool { return strings.Contains(c, "delete table inet wgsimpleui") })
+	}
+	m := NewManager(f.run, nil)
+	f.fail["iptables-restore"] = true
+	if err := m.Apply(ctx, BackendIPTables, spec(t)); err == nil || removed() {
+		t.Fatalf("removed before the new rules are in place (%v)", err)
+	}
+	f.fail["iptables-restore"] = false
+	if err := m.Apply(ctx, BackendIPTables, spec(t)); err != nil || !removed() {
+		t.Fatalf("left in place (%v)", err)
+	}
+	// They are still there, so the next change tries again.
+	f.calls = nil
+	if err := m.Apply(ctx, BackendIPTables, spec(t)); err != nil || !removed() {
+		t.Fatalf("not tried again (%v)", err)
+	}
+	f.calls, f.fail[table] = nil, true
+	if err := m.Apply(ctx, BackendIPTables, spec(t)); err != nil || removed() {
+		t.Fatalf("removed what is not there (%v)", err)
+	}
+	f.calls = nil
+	if err := m.Apply(ctx, BackendIPTables, spec(t)); err != nil {
+		t.Fatal(err)
+	}
+	if slices.ContainsFunc(f.calls, func(c string) bool { return strings.HasPrefix(c, "nft") }) {
+		t.Error("looks for them again on every change")
+	}
+	// What a failed switch may have left goes as well.
+	f.fail["ip6tables-restore"] = true
+	n := NewManager(f.run, nil)
+	if err := n.Apply(ctx, BackendNFTables, spec(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Apply(ctx, BackendIPTables, spec(t)); err == nil {
+		t.Fatal("failure ignored")
+	}
+	f.calls, f.have["iptables-save"] = nil, "*filter\n:WGSUI-FORWARD - [0:0]\nCOMMIT\n"
+	if err := n.Apply(ctx, BackendNFTables, spec(t)); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(f.calls, func(c string) bool { return strings.Contains(c, "-D FORWARD -j WGSUI-FORWARD") }) {
+		t.Error("the rules of the failed switch stay")
+	}
+}
+
+// The manager notices when something else has removed its rules.
+func TestManagerGone(t *testing.T) {
+	ctx := context.Background()
+	f := &failing{fail: map[string]bool{}}
+	m := NewManager(f.run, nil)
+	if m.Gone(ctx) {
+		t.Error("gone before any were applied")
+	}
+	if err := m.Apply(ctx, BackendNFTables, spec(t)); err != nil {
+		t.Fatal(err)
+	}
+	if m.Gone(ctx) {
+		t.Error("gone although they are there")
+	}
+	f.fail["nft list chain inet wgsimpleui forward"] = true
+	if !m.Gone(ctx) {
+		t.Error("nftables: not noticed")
+	}
+
+	if err := m.Apply(ctx, BackendIPTables, spec(t)); err != nil {
+		t.Fatal(err)
+	}
+	if m.Gone(ctx) {
+		t.Error("gone although the jumps are there")
+	}
+	f.fail["ip6tables"] = true
+	if !m.Gone(ctx) {
+		t.Error("iptables: not noticed")
+	}
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+	if m.Gone(stopped) {
+		t.Error("gone when it could not look")
 	}
 }
 
@@ -275,11 +371,15 @@ type kernel struct {
 	have   map[string]string // table -> output of iptables -S
 	loaded []string
 	order  []string
+	lacks  string // a table that it does not support
 }
 
 func (k *kernel) run(_ context.Context, stdin, name string, args ...string) (string, error) {
 	if strings.HasPrefix(name, "ip6") {
 		return "", errors.New("no IPv6")
+	}
+	if k.lacks != "" && (strings.Contains(stdin, "*"+k.lacks+"\n") || slices.Contains(args, k.lacks)) {
+		return "", errors.New("table does not exist")
 	}
 	if name == "iptables-restore" {
 		k.loaded = append(k.loaded, stdin)
@@ -288,7 +388,7 @@ func (k *kernel) run(_ context.Context, stdin, name string, args ...string) (str
 	}
 	table, rest := args[2], strings.Join(args[3:], " ")
 	switch {
-	case rest == "-S":
+	case rest == "-S", rest == "-S FORWARD":
 		return k.have[table], nil
 	case strings.HasPrefix(rest, "-C "):
 		if !strings.Contains(k.have[table], "-A "+rest[3:]+"\n") {
@@ -338,7 +438,7 @@ func TestIPTablesApply(t *testing.T) {
 
 	// The guard goes last, when nothing lets clients through any more.
 	k.loaded, k.order = nil, nil
-	if err := b.Cleanup(context.Background(), "wg0"); err != nil {
+	if err := b.Cleanup(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(k.order, "; "); got != "filter -D FORWARD -j WGSUI-FORWARD; mangle -D FORWARD -j WGSUI-FORWARD; load; load" {
@@ -348,4 +448,37 @@ func TestIPTablesApply(t *testing.T) {
 		"*filter\n-F WGSUI-FORWARD\n-F WGSUI-FROM-9\n-X WGSUI-FORWARD\n-X WGSUI-FROM-9\nCOMMIT\n" {
 		t.Errorf("cleanup loads %s", got)
 	}
+}
+
+// A host without the mangle table can have clients, but not restrict them.
+func TestIPTablesWithoutMangle(t *testing.T) {
+	s := spec(t)
+	s.Networks, s.Clients[0].Sources = s.Networks[:1], s.Clients[0].Sources[:1]
+	k := &kernel{have: map[string]string{}, lacks: "mangle"}
+	b := &IPTables{run: k.run}
+	if err := b.Apply(context.Background(), s); err == nil {
+		t.Fatal("clients are not restricted, and nobody is told")
+	}
+	s.ClientIsolation, s.Clients[0].Filter = false, false
+	if err := b.Apply(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	mustContain(t, strings.Join(k.loaded, ""), "*filter\n", "*nat\n", "MASQUERADE")
+	// With the table, an empty guard replaces the one that was there.
+	k.lacks, k.loaded = "", nil
+	if err := b.Apply(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	mustContain(t, k.loaded[0], "*mangle\n:WGSUI-FORWARD - [0:0]\n")
+}
+
+// A client that is not restricted stays so inside the network of one that
+// is, and gets no more than others that are not.
+func TestIPTablesUnrestrictedInside(t *testing.T) {
+	s := spec(t)
+	s.Clients[0].Sources = append(s.Clients[0].Sources, netip.MustParsePrefix("10.8.0.0/28"))
+	tables := RenderIPTables(s, false, nil)
+	mustContain(t, tables[0], "-A WGSUI-FROM-0 -s 10.8.0.3/32 -m comment --comment wgsui-def456 -g WGSUI-OTHERS\n")
+	mustContain(t, tables[1], ":WGSUI-OPEN - [0:0]\n", "-A WGSUI-FROM-0 -s 10.8.0.3/32 -m comment --comment wgsui-def456 -g WGSUI-OPEN\n")
+	mustNotContain(t, tables[1], "-A WGSUI-OPEN")
 }

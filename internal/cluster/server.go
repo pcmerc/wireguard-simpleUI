@@ -483,13 +483,14 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request, l *store.L
 			writeJSON(w, http.StatusInternalServerError, errorResponse{"internal error"})
 			return
 		}
+		var cut []string
 		if !r.URL.Query().Has(paramLists) {
-			var cut []string
-			if snap, cut = snap.Flat(); len(cut) > 0 {
-				s.Log.Warn("an earlier version runs on a worker and does not take all firewall rules of some clients: they reach less than they may there; update the worker", "location", l.ID, "clients", cut)
-			}
+			snap, cut = snap.Flat()
 		}
 		if h := snap.Hash(); h != have {
+			if len(cut) > 0 {
+				s.Log.Warn("an earlier version runs on a worker and does not take all firewall rules of some clients: they reach less than they may there; update the worker", "location", l.ID, "clients", len(cut), "such_as", cut[:min(len(cut), 5)])
+			}
 			writeJSON(w, http.StatusOK, configResponse{Hash: h, Snapshot: snap})
 			return
 		}

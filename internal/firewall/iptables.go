@@ -15,7 +15,8 @@ const iptPrefix = "WGSUI-"
 // The guard is in the mangle table, which a packet passes before the filter
 // table: Docker and others put their rules on top of that one, and what
 // they accept there would never reach a guard below them. The filter table
-// has what lets clients through where the host's own rules may not.
+// has what lets clients through where the host's own rules may not. A host
+// whose kernel has no mangle table can have clients, but not restrict them.
 //
 // Each apply replaces the contents of the WGSUI-* chains and adds the jumps
 // to them that are missing (--noflush keeps every other chain untouched),
@@ -73,7 +74,13 @@ func (b *IPTables) applyFamily(ctx context.Context, s *Spec, f family) error {
 		}
 	}
 	tables := RenderIPTables(s, f.v6, missing)
-	if _, err := b.run(ctx, strings.Join(tables, ""), f.restore, "-w", "--noflush"); err != nil {
+	script := strings.Join(tables, "")
+	if !s.restricts(f.v6) {
+		if _, err := b.run(ctx, "", f.bin, "-w", "-t", iptTables[0], "-S", guardForward); err != nil {
+			script = strings.Join(tables[1:], "") // nothing to restrict, and no table for it
+		}
+	}
+	if _, err := b.run(ctx, script, f.restore, "-w", "--noflush"); err != nil {
 		return fmt.Errorf("firewall: %s: %w", f.restore, err)
 	}
 	for i, table := range iptTables {
@@ -86,6 +93,13 @@ func (b *IPTables) applyFamily(ctx context.Context, s *Spec, f family) error {
 // applied, does not have; nothing refers to them any more. One that stays
 // is not used.
 func (b *IPTables) removeChains(ctx context.Context, f family, table, script string) {
+	used := map[string]bool{}
+	for line := range strings.Lines(script) {
+		if name, ok := strings.CutPrefix(line, ":"); ok {
+			name, _, _ = strings.Cut(name, " ")
+			used[name] = true
+		}
+	}
 	out, err := b.run(ctx, "", f.bin, "-w", "-t", table, "-S")
 	if err != nil {
 		return
@@ -93,7 +107,7 @@ func (b *IPTables) removeChains(ctx context.Context, f family, table, script str
 	var flush, remove strings.Builder
 	for line := range strings.Lines(out) {
 		name, ok := strings.CutPrefix(strings.TrimSpace(line), "-N ")
-		if !ok || !strings.HasPrefix(name, iptPrefix) || strings.Contains(script, ":"+name+" ") {
+		if !ok || !strings.HasPrefix(name, iptPrefix) || used[name] {
 			continue
 		}
 		fmt.Fprintf(&flush, "-F %s\n", name)
@@ -104,7 +118,37 @@ func (b *IPTables) removeChains(ctx context.Context, f family, table, script str
 	}
 }
 
-func (b *IPTables) Cleanup(ctx context.Context, _ string) error {
+// InPlace reports whether the jumps to the chains that restrict clients and
+// let them through are there.
+func (b *IPTables) InPlace(ctx context.Context, s *Spec) bool {
+	for _, f := range []family{fam4, fam6} {
+		if f.v6 && !s.usesIPv6() {
+			continue
+		}
+		for _, h := range iptHooks {
+			if h.table == iptTables[0] && !s.restricts(f.v6) {
+				continue
+			}
+			if _, err := b.run(ctx, "", f.bin, "-w", "-t", h.table, "-C", h.chain, "-j", iptPrefix+h.chain); err != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Present reports whether the host has chains of an earlier run. It looks
+// only at the tables that are in use, and does not make the kernel load any.
+func (b *IPTables) Present(ctx context.Context) bool {
+	for _, f := range []family{fam4, fam6} {
+		if out, err := b.run(ctx, "", f.bin+"-save"); err == nil && strings.Contains(out, "\n:"+iptPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *IPTables) Cleanup(ctx context.Context) error {
 	for _, f := range []family{fam4, fam6} {
 		for _, h := range slices.Backward(iptHooks) { // the guard last
 			for i := 0; i < 10; i++ { // remove duplicate jumps too
@@ -162,10 +206,11 @@ func renderFilter(w func(string, ...any), s *Spec, v6 bool) {
 	for _, c := range s.Clients {
 		for _, src := range c.Sources {
 			if c.Filter && src.Addr().Is6() == v6 {
-				filtered = append(filtered, leaf{src.Masked(), passed, c.ID})
+				filtered = append(filtered, leaf{prefix: src.Masked(), chain: passed, client: c.ID})
 			}
 		}
 	}
+	inside := s.inside(v6)
 
 	w(":%s - [0:0]", forward)
 	w(":%s - [0:0]", input)
@@ -177,7 +222,10 @@ func renderFilter(w func(string, ...any), s *Spec, v6 bool) {
 		// rules allow: the host's own rules need not.
 		w(":%s%s - [0:0]", iptPrefix, passed)
 		w("-A %s%s -j ACCEPT", iptPrefix, passed)
-		from := lookup(guardFrom, false, filtered, "")
+		if len(inside) > 0 { // not filtered: the host's own rules decide
+			w(":%s%s - [0:0]", iptPrefix, guardOpen)
+		}
+		from := lookup(guardFrom, false, append(filtered, inside...), "")
 		renderChains(w, from, iface, v6)
 		w("-A %s -i %s -j %s%s", input, iface, iptPrefix, from[0].name)
 	}
@@ -233,6 +281,12 @@ func iptRule(r gRule, iface string, v6 bool) string {
 		add("-m conntrack --ctstate ESTABLISHED --ctdir REPLY")
 	case errorOf:
 		add("-p %s -m conntrack --ctstate RELATED", icmp)
+	}
+	if r.opener.IsValid() {
+		add("-m conntrack --ctorigsrc %s", r.opener)
+	}
+	if r.answerer.IsValid() {
+		add("-m conntrack --ctreplsrc %s", r.answerer)
 	}
 	port := "--dport"
 	if r.back {

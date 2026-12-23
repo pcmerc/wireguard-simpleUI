@@ -227,7 +227,7 @@ func (svc *Service) sync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	svc.applier.Device, svc.applier.Firewall = svc.Device, svc.Firewall
+	svc.applier.Device, svc.applier.Firewall, svc.applier.Log = svc.Device, svc.Firewall, svc.Log
 	return svc.applier.Apply(ctx, plan, priv)
 }
 
@@ -283,6 +283,11 @@ func maskAll(ps []netip.Prefix) []netip.Prefix {
 	return out
 }
 
+// RulesInterval is how often a server checks that its firewall rules are
+// still there: when the host's own firewall is loaded again, they may go
+// with it, and nothing restricts the clients that are connected.
+const RulesInterval = 10 * time.Second
+
 // RunBackground starts periodic jobs until ctx is cancelled.
 func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.Collector.Run(ctx)
@@ -293,6 +298,8 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	purge := time.NewTicker(time.Hour)
 	resync := time.NewTicker(5 * time.Minute)
 	backups := time.NewTicker(5 * time.Minute)
+	rules := time.NewTicker(RulesInterval)
+	defer rules.Stop()
 	defer expiry.Stop()
 	defer purge.Stop()
 	defer resync.Stop()
@@ -309,11 +316,21 @@ func (svc *Service) RunBackground(ctx context.Context) {
 			svc.purge(ctx)
 		case <-backups.C:
 			svc.scheduledBackup(ctx, time.Now())
+		case <-rules.C:
+			svc.restoreRules(ctx)
 		case <-resync.C:
 			// Periodically re-assert state in case something else changed
 			// the interface or firewall.
 			_ = svc.Sync(ctx)
 		}
+	}
+}
+
+// restoreRules applies the firewall rules again if they are gone.
+func (svc *Service) restoreRules(ctx context.Context) {
+	if svc.Firewall.Gone(ctx) {
+		svc.Log.Warn("something else on this host removed the firewall rules; applying them again")
+		_ = svc.Sync(ctx)
 	}
 }
 

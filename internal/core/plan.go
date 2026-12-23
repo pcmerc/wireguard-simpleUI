@@ -232,9 +232,12 @@ func PlanFromSnapshot(s *Snapshot, implementation string, now time.Time, log *sl
 type Applier struct {
 	Device   wg.Device
 	Firewall *firewall.Manager
+	Log      *slog.Logger // may be nil
 
 	mu     sync.Mutex
 	lastUp string
+	// alone is whether no other interface has the private key.
+	alone bool
 	// applied holds the firewall rules known to be in force: the last spec
 	// applied successfully, less what a failed apply may have changed.
 	applied *firewall.Spec
@@ -243,6 +246,8 @@ type Applier struct {
 // Apply brings the interface up, then the firewall, then the peers, and
 // fails closed at every step:
 //
+//   - An interface that has the same private key under another name, which
+//     it had in an earlier run, is removed: the new rules are not for it.
 //   - Clients that leave, or whose addresses change, are removed before
 //     the rules change, since the new rules no longer restrict them.
 //   - A peer only goes live once the rules that restrict it are in place:
@@ -273,6 +278,12 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 	}
 	dev := p.Device
 	dev.PrivateKey = privateKey
+	if !a.alone {
+		if err := a.removeOthers(ctx, privateKey); err != nil {
+			return fmt.Errorf("remove the interface of an earlier run: %w", err)
+		}
+		a.alone = true
+	}
 	if err := a.prune(ctx, dev.Peers); err != nil {
 		// The rules stay as they are: the clients still connected keep
 		// the rules that restrict them.
@@ -304,6 +315,20 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 		return fmt.Errorf("apply firewall (clients whose rules are not active were disconnected): %w", fwErr)
 	}
 	return nil
+}
+
+// removeOthers disconnects the clients of the interfaces that were this one
+// before it got another name (a.mu held).
+func (a *Applier) removeOthers(ctx context.Context, privateKey string) error {
+	public, err := wg.PublicKey(privateKey)
+	if err != nil {
+		return err
+	}
+	names, err := a.Device.RemoveOthers(ctx, public)
+	if len(names) > 0 && a.Log != nil {
+		a.Log.Warn("removed the interface that an earlier run used", "interface", names, "now", a.Device.Name())
+	}
+	return err
 }
 
 // commonRules returns the rules that hold whether old or new is in force,

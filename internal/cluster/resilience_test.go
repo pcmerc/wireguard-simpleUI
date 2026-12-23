@@ -481,7 +481,7 @@ func TestWorkerSyncFailureDisconnects(t *testing.T) {
 	var mu sync.Mutex
 	var lastRules string
 	runner := func(_ context.Context, stdin, name string, args ...string) (string, error) {
-		if name == "nft" {
+		if name == "nft" && stdin != "" {
 			mu.Lock()
 			lastRules = stdin
 			mu.Unlock()
@@ -599,5 +599,42 @@ func TestWorkerRevokedSavedLater(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	if got := peersOf(t, dev); len(got) != 0 {
 		t.Errorf("a worker the main server removed serves %d clients again after a restart ", len(got))
+	}
+}
+
+// When something else on its host removes the firewall rules, a worker
+// applies them again, with or without the main server.
+func TestWorkerRestoresRules(t *testing.T) {
+	f := newFakeMain(t)
+	f.backend = firewall.BackendNFTables
+	w := newWorker(t, t.TempDir(), newBox(t), f.token(t))
+	var mu sync.Mutex
+	there, loads := false, 0
+	w.Applier = &core.Applier{Device: w.Device, Firewall: firewall.NewManager(func(_ context.Context, stdin, name string, _ ...string) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if name == "nft" && stdin != "" {
+			there, loads = true, loads+1
+		}
+		if !there {
+			return "", errors.New("no such table")
+		}
+		return "", nil
+	}, quiet)}
+	w.tick, w.resumeCheck, w.rulesCheck = time.Hour, 20*time.Millisecond, 20*time.Millisecond
+	start(t, w)
+	eventually(t, "serves", func() bool { return slices.Equal(peersOf(t, w.Device), []string{f.peer}) })
+	f.phase.Store(phaseDown)
+	time.Sleep(500 * time.Millisecond)
+	mu.Lock()
+	before := loads
+	there = false
+	mu.Unlock()
+	eventually(t, "the rules are back", func() bool { mu.Lock(); defer mu.Unlock(); return there })
+	time.Sleep(200 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if loads != before+1 {
+		t.Errorf("loaded %d times", loads-before)
 	}
 }

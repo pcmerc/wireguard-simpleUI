@@ -18,6 +18,8 @@ type flow struct {
 	sport    int
 	conn     connState
 	midStart bool // newConn that does not begin with a SYN
+	// The connection an errorOf is about: who opened and who answers it.
+	opener, answerer netip.Addr
 }
 
 func (r gRule) matches(f flow) bool {
@@ -28,6 +30,8 @@ func (r gRule) matches(f flow) bool {
 		r.conn == midStream && !(f.conn == newConn && f.midStart && f.proto == "tcp"):
 		return false
 	case r.src.IsValid() && !r.src.Contains(f.src), r.dst.IsValid() && !r.dst.Contains(f.dst):
+		return false
+	case r.opener.IsValid() && !r.opener.Contains(f.opener), r.answerer.IsValid() && !r.answerer.Contains(f.answerer):
 		return false
 	case r.proto != "" && r.proto != f.proto:
 		return false
@@ -90,13 +94,13 @@ func evaluate(t *testing.T, chains []gChain, f flow) (ok bool, compared, depth i
 	}
 }
 
-// clientAt returns the filtered client that has an address.
-func (s *Spec) clientAt(a netip.Addr) *Client {
+// peerAt returns the client that WireGuard has at an address.
+func (s *Spec) peerAt(a netip.Addr) *Client {
 	var found *Client
 	bits := -1
 	for i := range s.Clients {
 		for _, p := range s.Clients[i].Sources {
-			if s.Clients[i].Filter && p.Contains(a) && p.Bits() > bits {
+			if p.Contains(a) && p.Bits() > bits {
 				found, bits = &s.Clients[i], p.Bits()
 			}
 		}
@@ -104,13 +108,35 @@ func (s *Spec) clientAt(a netip.Addr) *Client {
 	return found
 }
 
+// clientAt returns the client at an address if it is filtered.
+func (s *Spec) clientAt(a netip.Addr) *Client {
+	if c := s.peerAt(a); c != nil && c.Filter {
+		return c
+	}
+	return nil
+}
+
+func (c *Client) has(a netip.Addr) bool {
+	return slices.ContainsFunc(c.Sources, func(p netip.Prefix) bool { return p.Contains(a) })
+}
+
 // want says what the guard should do with a packet.
 func (s *Spec) want(f flow) bool {
-	if f.hook != guardInput && f.out && f.conn == newConn && f.midStart && f.proto == "tcp" && s.clientAt(f.dst) != nil {
+	if f.hook != guardInput && f.out && f.conn == newConn && (f.midStart && f.proto == "tcp" || f.proto == "sctp") && s.clientAt(f.dst) != nil {
 		return false // not part of a connection that is known
 	}
-	if f.hook == guardOutput || !f.in || f.conn == errorOf {
+	if f.hook == guardOutput || !f.in {
 		return true
+	}
+	if f.conn == errorOf {
+		// Input has no rules when nobody is filtered.
+		if f.hook == guardInput && !slices.ContainsFunc(s.Clients, func(c Client) bool {
+			return c.Filter && slices.ContainsFunc(c.Sources, func(p netip.Prefix) bool { return p.Addr().Is6() == f.src.Is6() })
+		}) {
+			return true
+		}
+		c := s.peerAt(f.src)
+		return c == nil || !c.Filter && !s.ClientIsolation || c.has(f.opener) || c.has(f.answerer)
 	}
 	isolated := s.ClientIsolation && f.hook == guardForward && f.out
 	if f.conn == answer {
@@ -191,11 +217,18 @@ func TestGuardMeaning(t *testing.T) {
 			}
 		}
 		chains := map[bool][]gChain{false: s.guard(false), true: s.guard(true)}
+		for _, cs := range chains {
+			for _, c := range cs[3:] {
+				if len(c.rules) == 0 {
+					t.Fatalf("chain %s is empty", c.name)
+				}
+			}
+		}
 		for range 300 {
 			v6 := rng.IntN(2) == 0
 			f := flow{hook: pick([]string{guardForward, guardForward, guardInput, guardOutput}), src: addr(v6),
 				conn: connState(rng.IntN(5)), midStart: rng.IntN(2) == 0}
-			f.packet = packet{dst: addr(v6), proto: pick([]string{"tcp", "udp", "icmp", "gre"})}
+			f.packet = packet{dst: addr(v6), proto: pick([]string{"tcp", "udp", "icmp", "gre", "sctp"})}
 			if f.proto == "tcp" || f.proto == "udp" {
 				f.port, f.sport = 50+rng.IntN(8), 50+rng.IntN(8)
 			}
@@ -217,6 +250,14 @@ func TestGuardMeaning(t *testing.T) {
 			}
 			if f.conn == errorOf {
 				f.proto, f.port, f.sport = "icmp", 0, 0
+				f.opener, f.answerer = addr(v6), addr(v6)
+				if c := s.peerAt(f.src); c != nil && rng.IntN(2) == 0 {
+					if a := c.Sources[rng.IntN(len(c.Sources))].Addr(); a.Is6() == v6 && rng.IntN(2) == 0 {
+						f.opener = a
+					} else if a.Is6() == v6 {
+						f.answerer = a
+					}
+				}
 			}
 			got, _, depth := evaluate(t, chains[v6], f)
 			if want := s.want(f); got != want {
@@ -265,7 +306,7 @@ func TestGuardIsShort(t *testing.T) {
 		}
 		most = max(most, n)
 	}
-	if most > 70 {
+	if most > 90 {
 		t.Errorf("a packet is compared with up to %d rules", most)
 	}
 }
@@ -297,40 +338,113 @@ func TestGuardSharesLists(t *testing.T) {
 	}
 }
 
-// Whatever networks clients have, chains do not nest deeper than the
-// kernel takes.
-func TestLookupDepth(t *testing.T) {
+// A client with a short list of its own has one chain, with the DNS.
+func TestGuardChains(t *testing.T) {
+	s := &Spec{Interface: "wg0"}
+	a := netip.MustParseAddr("10.8.0.2")
+	for i := range 2000 {
+		s.Clients = append(s.Clients, Client{ID: fmt.Sprintf("%x", i+1), Sources: []netip.Prefix{netip.PrefixFrom(a, 32)}, Filter: true,
+			HostDNS: []netip.Addr{netip.MustParseAddr("10.8.0.1")}, Within: [][]Rule{parseRules(t, fmt.Sprintf("10.1.%d.%d", i/256, i%256))}})
+		a = a.Next()
+	}
+	if n := len(s.guard(false)); n > 2000+3*100 {
+		t.Errorf("%d chains for 2000 clients with a list of their own", n)
+	}
+}
+
+// crafted returns networks that are as hard to find as can be: for each bit
+// one that holds all that follow, and one next to them.
+func crafted(from int) (leaves []leaf) {
 	base := netip.MustParseAddr("2001:db8::")
-	var leaves []leaf
-	for bits := 33; bits <= 128; bits++ { // each next to the one before
+	add := func(p netip.Prefix) {
+		leaves = append(leaves, leaf{prefix: p.Masked(), chain: fmt.Sprintf("C%d", len(leaves)), client: "a"})
+	}
+	for bits := from; bits <= 128; bits++ {
+		add(netip.PrefixFrom(base, bits))
 		a := base.As16()
 		a[(bits-1)/8] |= 0x80 >> ((bits - 1) % 8)
-		leaves = append(leaves, leaf{netip.PrefixFrom(netip.AddrFrom16(a), bits), fmt.Sprintf("C%d", bits), "a"})
+		add(netip.PrefixFrom(netip.AddrFrom16(a), bits))
 	}
-	chains := lookup("X-", false, leaves, "")
-	level := map[string]int{"X-0": 1}
-	deepest := 0
-	for _, c := range chains { // each comes after the one that leads to it
-		deepest = max(deepest, level[c.name])
-		for _, r := range c.rules {
-			level[r.chain] = level[c.name] + 1
+	return leaves
+}
+
+// Whatever networks clients have, chains do not nest deeper than the
+// kernel takes, none is long, and each network is found.
+func TestLookupDepth(t *testing.T) {
+	many := func(prefix string, n int) (out []leaf) {
+		a := netip.MustParseAddr(prefix)
+		for range n {
+			a = a.Next()
+			out = append(out, leaf{prefix: netip.PrefixFrom(a, a.BitLen()), chain: "M" + a.String(), client: "m"})
 		}
+		return out
 	}
-	if deepest != maxDepth {
-		t.Errorf("%d chains deep", deepest)
+	var spread []leaf
+	for _, p := range []string{"fdc2:42:42::", "fd46:42:42::", "fd42:2042:42::", "fd42:142:42::", "fd42:4a:42::", "fd42:42:4042::", "fd42:42:242::"} {
+		spread = append(spread, leaf{prefix: netip.PrefixFrom(netip.MustParseAddr(p), 64), chain: "S" + p, client: "s"})
 	}
-	for _, l := range leaves {
-		if level[l.chain] == 0 {
-			t.Errorf("%s is not found", l.prefix)
+	for name, leaves := range map[string][]leaf{
+		"crafted":            crafted(1),
+		"crafted, and many":  append(crafted(33), many("2001:db8::", 5000)...),
+		"spread, and many":   append(spread, many("fd42:42:42::", 3000)...),
+		"many":               many("10.8.0.0", 20000),
+		"one":                many("10.8.0.0", 1),
+		"none":               nil,
+		"as many as fit":     many("10.8.0.0", nodeSize),
+		"one more than that": many("10.8.0.0", nodeSize+1),
+	} {
+		chains := lookup("X-", false, leaves, "ELSE")
+		level := map[string]int{"X-0": 1}
+		byName := map[string]gChain{}
+		deepest, longest := 0, 0
+		for _, c := range chains {
+			byName[c.name] = c
+			longest = max(longest, len(c.rules))
 		}
-		out := append(slices.Clone(chains), gChain{l.chain, []gRule{{verdict: drop}}})
-		for _, o := range leaves {
-			if o.chain != l.chain {
-				out = append(out, gChain{o.chain, nil})
+		var walk func(string)
+		walk = func(n string) {
+			deepest = max(deepest, level[n])
+			for _, r := range byName[n].rules {
+				if _, known := byName[r.chain]; known {
+					level[r.chain] = level[n] + 1
+					walk(r.chain)
+				}
 			}
 		}
-		if ok, _, _ := evaluate(t, append(out, gChain{guardForward, []gRule{{verdict: goTo, chain: "X-0"}}}), flow{hook: guardForward, src: l.prefix.Addr()}); ok {
-			t.Errorf("%s leads elsewhere", l.prefix)
+		walk("X-0")
+		if deepest > maxDepth || longest > nodeSize+1 {
+			t.Errorf("%s: %d chains deep, up to %d rules in one", name, deepest, longest)
+		}
+		// The longest prefix is the one found.
+		find := func(a netip.Addr) string {
+			at := "X-0"
+			for {
+				c, known := byName[at]
+				if !known {
+					return at
+				}
+				i := slices.IndexFunc(c.rules, func(r gRule) bool { return !r.src.IsValid() || r.src.Contains(a) })
+				if i < 0 {
+					return ""
+				}
+				at = c.rules[i].chain
+			}
+		}
+		for i, l := range leaves {
+			if len(leaves) > 1000 && i%37 != 0 {
+				continue
+			}
+			for _, a := range []netip.Addr{l.prefix.Addr(), l.prefix.Addr().Next(), l.prefix.Addr().Prev()} {
+				want, bits := "ELSE", -1
+				for _, o := range leaves {
+					if o.prefix.Contains(a) && o.prefix.Bits() > bits {
+						want, bits = o.chain, o.prefix.Bits()
+					}
+				}
+				if got := find(a); got != want {
+					t.Errorf("%s: %s leads to %q, want %q", name, a, got, want)
+				}
+			}
 		}
 	}
 }

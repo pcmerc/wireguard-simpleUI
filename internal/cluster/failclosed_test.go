@@ -52,6 +52,8 @@ type fakeMain struct {
 	expires atomic.Int64
 	// ahead is how far its clock is ahead of the test's (nanoseconds).
 	ahead atomic.Int64
+	// backend is the firewall backend of its snapshots.
+	backend string
 }
 
 // heldConfig is a configuration request held on the way: taken is closed
@@ -66,7 +68,7 @@ func newHeldConfig() *heldConfig {
 
 func (f *fakeMain) snapshot(valid bool) *core.Snapshot {
 	s := &core.Snapshot{Location: "loc", Enabled: true, ListenPort: 51820, Addresses: []string{"10.8.0.1/24"},
-		FirewallBackend: firewall.BackendNone, OfflineLimit: 3600,
+		FirewallBackend: f.backend, OfflineLimit: 3600,
 		Peers: []core.SnapshotPeer{{ID: "aa", PublicKey: f.peer, AllowedIPs: []string{"10.8.0.2/32"}, ExpiresAt: f.expires.Load()}}}
 	if !valid {
 		s.MTU = 100
@@ -81,7 +83,7 @@ func newFakeMain(t *testing.T) *fakeMain {
 		t.Fatal(err)
 	}
 	kp, _ := wg.GenerateKeyPair()
-	f := &fakeMain{peer: kp.Public, id: id}
+	f := &fakeMain{peer: kp.Public, id: id, backend: firewall.BackendNone}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/join", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, joinResponse{Location: "loc", Name: "loc"})

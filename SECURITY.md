@@ -532,11 +532,30 @@ private keys, so the web UI is treated as a high-value target.
   client sends on a connection it opened, so access that is taken away also
   ends on open connections. Packets towards a restricted client that belong
   to no known TCP connection are dropped, so a connection that was cut
-  cannot come back as one opened by the other side.
+  cannot come back as one opened by the other side; for the same reason SCTP
+  associations cannot be opened towards one. UDP does not tell the two apart:
+  a server that sends something on its own after the connection was forgotten
+  (30 seconds to 2 minutes without a packet) opens a new one, which the client
+  can answer. Stop or restrict such a service itself when access to it is
+  taken away for good.
+- ICMP errors pass only when they are about a connection of the client that
+  sends them, and only to the other side of it. A client whose access was
+  taken away can still send errors about a connection until that is forgotten.
 - The rules that restrict clients only drop packets or leave them to the
   host's own rules. With iptables they are in the `mangle` table, which comes
   before the `filter` table, so rules that others put on top there, such as
   Docker's, cannot let through what they drop.
+- Something on the host with the right to do so can remove the rules, for
+  example a firewall that is loaded again. The service looks every 10 seconds
+  whether they are there and applies them again. Load other firewalls before
+  this service, and do not flush the whole ruleset while it runs.
+- When the interface gets another name, the one with the old name, which has
+  the same private key, is removed before the rules are replaced (its clients
+  are disconnected when the interface is not managed here), so none stays
+  connected without rules.
+- An address belongs to the client with the longest matching network, as in
+  WireGuard itself: a client inside a network routed to another one has its
+  own rules, not those of the other.
 - The lists of a client (its own and its group's) are checked one after the
   other, so their number of rules adds up and never multiplies. A worker of
   an earlier version gets them combined, and at most 1024 rules per client:

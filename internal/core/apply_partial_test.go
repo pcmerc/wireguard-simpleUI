@@ -120,3 +120,89 @@ func TestPartialFirewallFailureForgetsActiveRules(t *testing.T) {
 		t.Fatalf("rules:\n%s\n%s", v4, v6)
 	}
 }
+
+// renamedDev is a device whose interface had another name in an earlier run.
+type renamedDev struct {
+	wg.Device
+	others []string // interfaces with the private key; what was done, in order
+	fail   bool
+	log    *[]string
+}
+
+func (d *renamedDev) RemoveOthers(context.Context, string) ([]string, error) {
+	*d.log = append(*d.log, "remove others")
+	if d.fail {
+		return nil, errors.New("wg show: failed")
+	}
+	others := d.others
+	d.others = nil
+	return others, nil
+}
+
+// After the interface got another name, the one that the last run left up
+// goes before the rules that restrict its clients do.
+func TestRenamedInterface(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	mock, err := wg.NewDevice("mock", "wg1", filepath.Join(t.TempDir(), "run"), false, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var did []string
+	dev := &renamedDev{Device: mock, others: []string{"wg0"}, fail: true, log: &did}
+	a := &Applier{Device: dev, Log: log, Firewall: firewall.NewManager(func(_ context.Context, stdin, name string, _ ...string) (string, error) {
+		if name == "nft" && stdin != "" {
+			did = append(did, "rules")
+		}
+		return "", nil
+	}, log)}
+	kp, _ := wg.GenerateKeyPair()
+	apply := func() error {
+		p, err := PlanFromSnapshot(&Snapshot{Location: "main", Enabled: true, ListenPort: 51820, Addresses: []string{"10.8.0.1/24"},
+			FirewallBackend: firewall.BackendNFTables, Peers: []SnapshotPeer{{ID: "bb", PublicKey: kp.Public, AllowedIPs: []string{"10.8.0.3/32"}}}}, "mock", time.Now(), log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.Apply(context.Background(), p, kp.Private)
+	}
+	peers := func() int { ps, _ := dev.Peers(context.Background()); return len(ps) }
+	if err := apply(); err == nil || peers() != 0 {
+		t.Fatalf("clients are served (%d) although the old interface may still be up (%v)", peers(), err)
+	}
+	dev.fail = false
+	for range 2 {
+		if err := apply(); err != nil || peers() != 1 {
+			t.Fatalf("%d peers, %v", peers(), err)
+		}
+	}
+	if want := []string{"remove others", "remove others", "rules", "rules"}; !slices.Equal(did, want) {
+		t.Errorf("did %v, want %v", did, want)
+	}
+}
+
+// When something else removes the rules, they come back.
+func TestRestoreRules(t *testing.T) {
+	ctx := context.Background()
+	svc := syncService(t, &atomic.Bool{})
+	there, loads := false, 0
+	svc.Firewall = firewall.NewManager(func(_ context.Context, stdin, name string, _ ...string) (string, error) {
+		if name == "nft" && stdin != "" {
+			there, loads = true, loads+1
+		}
+		if !there {
+			return "", errors.New("no such table")
+		}
+		return "", nil
+	}, svc.Log)
+	if err := svc.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	svc.restoreRules(ctx)
+	if loads != 1 {
+		t.Fatalf("loaded %d times although they are there", loads)
+	}
+	there = false // nft flush ruleset
+	svc.restoreRules(ctx)
+	if loads != 2 || !there {
+		t.Fatalf("loaded %d times after they were removed", loads)
+	}
+}

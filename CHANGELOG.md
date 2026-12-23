@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.10.0] - 2026-12-23
+## [0.10.0] - 2026-12-24
 
 VPN access that needs a regular sign-in. The database schema gains the table `client_unlocks` and the columns `group_policies.sign_in_hours` and `clients.sign_in_exempt`, added automatically at start; a backup made by 0.10.0 can be restored only by 0.10.0 or later. Nothing changes until an administrator turns it on for a group.
 

@@ -360,6 +360,9 @@ func (s *Store) DeleteClient(ctx context.Context, c *Client) error {
 		if _, err := s.exec(ctx, tx, `DELETE FROM client_locations WHERE client_id = ?`, id); err != nil {
 			return err
 		}
+		if err := s.clearClientHistory(ctx, tx, id); err != nil {
+			return err
+		}
 		if err := s.lockClient(ctx, tx, id); err != nil {
 			return err
 		}

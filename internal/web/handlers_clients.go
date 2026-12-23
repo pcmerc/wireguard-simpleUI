@@ -343,7 +343,11 @@ func (s *Server) handleClients(w http.ResponseWriter, r *http.Request) {
 // loadClient fetches a client and enforces object scope. On failure it
 // writes a 404 (never revealing that an out-of-scope client exists).
 func (s *Server) loadClient(w http.ResponseWriter, r *http.Request, perm rbac.Permission) (*store.Client, bool) {
-	c, err := s.svc.Store.GetClient(r.Context(), r.PathValue("id"))
+	return s.clientByID(w, r, perm, r.PathValue("id"))
+}
+
+func (s *Server) clientByID(w http.ResponseWriter, r *http.Request, perm rbac.Permission, id string) (*store.Client, bool) {
+	c, err := s.svc.Store.GetClient(r.Context(), id)
 	if err != nil || !getRC(r).subject.CanOnClient(perm, c) {
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			s.serverError(w, r, err)
@@ -383,6 +387,8 @@ type clientDetail struct {
 	// Distributed lists the client's locations with its state at each.
 	Distributed bool
 	Locations   []clientLocationRow
+	// History is nil when none is kept.
+	History *clientHistory
 }
 
 // clientLocationRow is one location of a client on its detail page.
@@ -435,6 +441,10 @@ func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *sto
 	d.Mine, d.UnlockURL = c.OwnerID != "" && c.OwnerID == rc.user.ID, s.unlockURL()
 	d.Settings = st
 	if d.Reach, err = s.svc.ClientReach(r.Context(), c); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	if d.History, err = s.historyOf(r, c, st.HistoryDays); err != nil {
 		s.serverError(w, r, err)
 		return
 	}
@@ -1374,6 +1384,10 @@ func (s *Server) handleClientStats(w http.ResponseWriter, r *http.Request) {
 	if !st.LatestHandshake.IsZero() {
 		resp["handshake"] = st.LatestHandshake.Unix()
 	}
+	writeJSON(w, resp)
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
+	_ = json.NewEncoder(w).Encode(v)
 }

@@ -77,23 +77,15 @@ func auditFilter(r *http.Request) (store.AuditFilter, *auditView) {
 	set("q", v.Q)
 	set("topic", v.Topic)
 	// The days are the browser's, both included.
-	day := func(name string, add int) (string, int, int64) {
-		t, err := time.Parse(time.DateOnly, r.FormValue(name))
-		if err != nil || t.Year() < 2000 || t.Year() > 2200 {
-			return "", 0, 0
-		}
-		tz, _ := strconv.Atoi(r.FormValue(name + "_tz"))
-		if tz < -840 || tz > 840 {
-			tz = 0
-		}
-		set(name, t.Format(time.DateOnly))
-		if tz != 0 {
-			set(name+"_tz", strconv.Itoa(tz))
-		}
-		return t.Format(time.DateOnly), tz, t.AddDate(0, 0, add).Add(time.Duration(tz) * time.Minute).UnixNano()
+	var from, to time.Time
+	v.From, v.FromTZ, from = dayFilter(r, vals, "from", 0)
+	v.To, v.ToTZ, to = dayFilter(r, vals, "to", 1)
+	if !from.IsZero() {
+		f.From = from.UnixNano()
 	}
-	v.From, v.FromTZ, f.From = day("from", 0)
-	v.To, v.ToTZ, f.To = day("to", 1)
+	if !to.IsZero() {
+		f.To = to.UnixNano()
+	}
 	v.Query = template.URL(vals.Encode()) //nolint:gosec // percent-encoded
 	return f, v
 }

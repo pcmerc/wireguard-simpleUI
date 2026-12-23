@@ -71,6 +71,8 @@ type Service struct {
 
 	unlockOnce  sync.Once
 	unlockCheck chan struct{}
+
+	history historian
 }
 
 const (
@@ -317,6 +319,7 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.Collector.Run(ctx)
 	go svc.watchUnlocks(ctx)
 	go svc.watchApplied(ctx)
+	go svc.watchHistory(ctx)
 	if svc.Mailer != nil {
 		go svc.Mailer.Run(ctx)
 	}
@@ -413,6 +416,7 @@ func (svc *Service) purge(ctx context.Context) {
 	_ = svc.Store.PurgeNotifications(ctx, t.AddDate(0, 0, -180).Unix())
 	if s, err := svc.Settings(ctx); err == nil {
 		_ = svc.Store.PurgeAudit(ctx, t.AddDate(0, 0, -s.AuditRetentionDays).UnixNano())
+		svc.purgeHistory(ctx, &s, t)
 	}
 	svc.expiryWarnings(ctx)
 }
@@ -423,6 +427,11 @@ func (svc *Service) purge(ctx context.Context) {
 // interface stays up would fail open). The rules are replaced atomically on
 // the next start.
 func (svc *Service) Shutdown(ctx context.Context) {
+	hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	if err := svc.recordHistory(hctx, time.Now(), true); err != nil {
+		svc.Log.Warn("saving the history of connections failed", "err", err)
+	}
+	cancel()
 	svc.markStopped(ctx)
 	svc.Log.Info("shutting down; WireGuard interface and firewall rules are left in place")
 }

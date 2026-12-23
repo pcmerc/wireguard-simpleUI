@@ -70,6 +70,22 @@
   </section>
 </div>
 
+{{with $d.History}}
+<section class="card">
+  <div class="card-head"><h3>{{$.T "activity.title"}}</h3>{{if .Total}}<a class="btn btn-sm" href="/activity?client={{$c.ID}}">{{$.T "activity.all" .Total}}</a>{{end}}</div>
+  <div class="mini-stats">
+    <div><span class="stat-label">{{$.T "activity.last_connected"}}</span><b>{{if .Last}}{{$.AgoUnix .Last}}{{else}}{{$.T "time.never"}}{{end}}</b></div>
+    <div><span class="stat-label">{{$.T "activity.month_rx"}}</span><b>{{bytes .Rx}}</b></div>
+    <div><span class="stat-label">{{$.T "activity.month_tx"}}</span><b>{{bytes .Tx}}</b></div>
+  </div>
+  <div class="chart-box">
+    <canvas id="usage-chart" data-usage-url="/clients/{{$c.ID}}/usage.json" data-label-rx="{{$.T "client.rx_rate"}}" data-label-tx="{{$.T "client.tx_rate"}}" aria-label="{{$.T "activity.per_day"}}" role="img"></canvas>
+  </div>
+  {{template "connections" (conns $ .Rows false .Location)}}
+  <p class="hint">{{$.T "activity.kept" .Days}} {{$.T "activity.utc"}}</p>
+</section>
+{{end}}
+
 {{if $d.CanSecrets}}
 <section class="card">
   <h3>{{.T "client.configuration"}}</h3>

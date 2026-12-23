@@ -14,6 +14,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
@@ -44,6 +45,9 @@ type Settings struct {
 	// signs them in. It implies Require2FARoles.
 	RequirePasskeyRoles []string `json:"require_passkey_roles"`
 	AuditRetentionDays  int      `json:"audit_retention_days"`
+	// HistoryDays is for how long it is kept when and from where clients
+	// connected and what they moved; 0: it is not recorded.
+	HistoryDays int `json:"history_days"`
 
 	// Email. SMTP fields set in the configuration file override these.
 	SMTP                  SMTPSettings `json:"smtp"`
@@ -92,6 +96,7 @@ func DefaultSettings(cfg *config.Config) Settings {
 		Gravatar:            false,
 		Require2FARoles:     []string{rbac.RoleAdmin},
 		AuditRetentionDays:  365,
+		HistoryDays:         90,
 
 		InviteLinkHours:       72,
 		SelfServiceReset:      true,
@@ -260,6 +265,9 @@ func (s *Settings) Validate() error {
 	s.RequirePasskeyRoles = slices.Compact(s.RequirePasskeyRoles)
 	if s.AuditRetentionDays < 1 {
 		s.AuditRetentionDays = 365
+	}
+	if s.HistoryDays < 0 || s.HistoryDays > store.MaxHistoryDays {
+		add("the history of connections must be kept between 0 (off) and %d days", store.MaxHistoryDays)
 	}
 	if s.InviteLinkHours < 1 || s.InviteLinkHours > 24*30 {
 		add("invitation link lifetime must be between 1 and 720 hours")

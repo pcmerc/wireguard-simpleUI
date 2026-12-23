@@ -1,0 +1,90 @@
+{{define "content"}}
+{{$v := .Data}}
+{{if not $v.Days}}
+<section class="card"><p>{{.T "activity.off"}}</p></section>
+{{else}}
+<nav class="tabs" aria-label="{{.T "activity.title"}}">
+  <a href="/activity"{{if eq $v.Tab "connections"}} class="active" aria-current="page"{{end}}>{{.T "activity.connections"}}</a>
+  <a href="/activity?tab=usage"{{if eq $v.Tab "usage"}} class="active" aria-current="page"{{end}}>{{.T "activity.usage"}}</a>
+  <a href="/activity?tab=unused"{{if eq $v.Tab "unused"}} class="active" aria-current="page"{{end}}>{{.T "activity.unused"}}</a>
+</nav>
+
+{{if eq $v.Tab "connections"}}
+<div class="toolbar">
+  <form class="filters" method="get" action="/activity">
+    {{with $v.Client}}<input type="hidden" name="client" value="{{.ID}}">{{end}}
+    <label class="search"><span class="ico ico-search"></span><input type="search" name="q" value="{{$v.Q}}" placeholder="{{.T "activity.search"}}" maxlength="100" aria-label="{{.T "activity.search"}}"></label>
+    <label class="inline-label">{{.T "audit.from"}} <input type="date" name="from" value="{{$v.From}}"></label>
+    <label class="inline-label">{{.T "audit.to"}} <input type="date" name="to" value="{{$v.To}}"></label>
+    <input type="hidden" name="from_tz" value="{{$v.FromTZ}}" data-day-start="from"><input type="hidden" name="to_tz" value="{{$v.ToTZ}}" data-day-end="to">
+    <label class="check"><input type="checkbox" name="new" value="1"{{if $v.NewOnly}} checked{{end}}> {{.T "activity.new_only"}}</label>
+    <button type="submit" class="btn">{{.T "action.filter"}}</button>
+    {{if $v.Query}}<a class="btn" href="/activity">{{.T "audit.clear"}}</a>{{end}}
+  </form>
+</div>
+{{with $v.Client}}<p>{{$.T "client.title"}}: <a href="/clients/{{.ID}}"><b>{{.Name}}</b></a></p>{{end}}
+<p class="hint">{{.T "activity.kept" $v.Days}} {{.T "activity.new_network_hint"}}</p>
+<div class="card card-flush">{{template "connections" (conns $ $v.Rows true $v.Distributed)}}</div>
+{{if gt $v.Pages 1}}
+<nav class="pager">
+  {{if gt $v.Page 1}}<a href="/activity?{{$v.Query}}&amp;page={{sub $v.Page 1}}">‹ {{.T "clients.prev"}}</a>{{end}}
+  <span class="current">{{$v.Page}} / {{$v.Pages}}</span>
+  {{if lt $v.Page $v.Pages}}<a href="/activity?{{$v.Query}}&amp;page={{add $v.Page 1}}">{{.T "clients.next"}} ›</a>{{end}}
+</nav>
+{{end}}
+
+{{else if eq $v.Tab "usage"}}
+<div class="toolbar">
+  <form class="filters" method="get" action="/activity">
+    <input type="hidden" name="tab" value="usage">
+    <label class="inline-label">{{.T "activity.month"}} <select name="month">{{range $v.Months}}<option value="{{.}}"{{if eq . $v.Month}} selected{{end}}>{{.}}</option>{{end}}</select></label>
+    <button type="submit" class="btn">{{.T "action.filter"}}</button>
+  </form>
+</div>
+<p class="hint">{{.T "activity.usage_hint"}} {{.T "activity.utc"}}</p>
+<div class="card card-flush">
+{{if $v.Usage}}
+<div class="table-wrap">
+<table class="table">
+  <thead><tr><th>{{.T "client.title"}}</th><th>{{.T "client.owner"}}</th><th class="num">{{.T "client.rx"}}</th><th class="num">{{.T "client.tx"}}</th><th class="num">{{.T "activity.total"}}</th><th>{{.T "activity.last_connected"}}</th></tr></thead>
+  <tbody>
+  {{range $v.Usage}}
+  <tr><td><a href="/clients/{{.ID}}"><b>{{.Name}}</b></a></td><td>{{.OwnerName}}</td><td class="num nowrap">{{bytes .Rx}}</td><td class="num nowrap">{{bytes .Tx}}</td><td class="num nowrap"><b>{{bytes .Total}}</b></td><td class="nowrap">{{$.AgoUnix .Last}}</td></tr>
+  {{end}}
+  </tbody>
+  <tfoot><tr><th colspan="2">{{.T "activity.total"}}</th><th class="num nowrap">{{bytes $v.SumRx}}</th><th class="num nowrap">{{bytes $v.SumTx}}</th><th></th><th></th></tr></tfoot>
+</table>
+</div>
+{{else}}
+<p class="empty-small">{{.T "activity.usage_none"}}</p>
+{{end}}
+</div>
+
+{{else}}
+<div class="toolbar">
+  <form class="filters" method="get" action="/activity">
+    <input type="hidden" name="tab" value="unused">
+    <label class="inline-label">{{.T "activity.unused_for"}} <select name="days">{{range $v.Choices}}<option value="{{.}}"{{if eq . $v.UnusedDays}} selected{{end}}>{{$.T "activity.days" .}}</option>{{end}}</select></label>
+    <button type="submit" class="btn">{{.T "action.filter"}}</button>
+  </form>
+</div>
+<p class="hint">{{.T "activity.unused_hint"}} {{if $v.Began}}{{.T "activity.began"}} <time datetime="{{.ISO $v.Began}}" data-local>{{.When $v.Began}}</time>.{{end}}</p>
+<div class="card card-flush">
+{{if $v.Unused}}
+<div class="table-wrap">
+<table class="table">
+  <thead><tr><th>{{.T "client.title"}}</th><th>{{.T "client.owner"}}</th><th>{{.T "activity.last_connected"}}</th></tr></thead>
+  <tbody>
+  {{range $v.Unused}}
+  <tr><td><a href="/clients/{{.ID}}"><b>{{.Name}}</b></a></td><td>{{.OwnerName}}</td><td class="nowrap">{{$.AgoUnix .Last}}</td></tr>
+  {{end}}
+  </tbody>
+</table>
+</div>
+{{else}}
+<p class="empty-small">{{.T "activity.unused_none"}}</p>
+{{end}}
+</div>
+{{end}}
+{{end}}
+{{end}}

@@ -972,6 +972,7 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 	st.DefaultUserQuota = int64(quota)
 	st.Gravatar = r.PostFormValue("gravatar") == "on"
 	atoi("audit_retention_days", &st.AuditRetentionDays)
+	atoi("history_days", &st.HistoryDays)
 	st.Require2FARoles = nil
 	for _, role := range r.PostForm["require_2fa"] {
 		if rbac.ValidRole(role) {

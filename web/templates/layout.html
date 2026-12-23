@@ -24,6 +24,7 @@
       {{if .Can "clients:view"}}
       <a href="/" class="{{if .ActiveIs "dashboard"}}active{{end}}"><span class="ico ico-home"></span>{{.T "nav.dashboard"}}</a>
       <a href="/clients" class="{{if .ActiveIs "clients"}}active{{end}}"><span class="ico ico-devices"></span>{{.T "nav.clients"}}</a>
+      <a href="/activity" class="{{if .ActiveIs "activity"}}active{{end}}"><span class="ico ico-activity"></span>{{.T "activity.title"}}</a>
       {{end}}
       {{if .Can "users:manage"}}
       <div class="nav-section">{{.T "nav.administration"}}</div>

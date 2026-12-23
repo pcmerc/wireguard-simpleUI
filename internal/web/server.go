@@ -190,6 +190,9 @@ func (s *Server) loadTemplates() error {
 			return map[string]any{"P": p, "Rows": rows, "From": ""}
 		},
 		"some": someNames,
+		"conns": func(p *Page, rows []connectionRow, client, location bool) map[string]any {
+			return map[string]any{"P": p, "Rows": rows, "Client": client, "Location": location}
+		},
 		"unlock": func(p *Page, r clientRow, from string) map[string]any {
 			return map[string]any{"P": p, "R": r, "From": from}
 		},
@@ -300,6 +303,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("POST /clients/{id}/psk", s.perm(rbac.ClientsSecrets, s.handleClientPSK))
 	mux.Handle("POST /clients/{id}/otl", s.perm(rbac.ClientsSecrets, s.handleClientOTL))
 	mux.Handle("GET /clients/{id}/stats.json", s.perm(rbac.ClientsView, s.handleClientStats))
+	mux.Handle("GET /clients/{id}/usage.json", s.perm(rbac.ClientsView, s.handleClientUsage))
+	mux.Handle("GET /activity", s.perm(rbac.ClientsView, s.handleActivity))
 
 	// Users and groups (admin).
 	mux.Handle("GET /users", s.perm(rbac.UsersManage, s.handleUsers))

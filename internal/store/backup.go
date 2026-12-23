@@ -61,7 +61,7 @@ func voidRow(table string, row map[string]any) {
 
 // wipeTables are emptied by a restore: every table of the schema.
 var wipeTables = []string{
-	"client_unlocks", "group_policies", "group_resources", "resources",
+	"client_connections", "client_usage", "client_activity", "client_unlocks", "group_policies", "group_resources", "resources",
 	"client_locations", "group_locations", "locations",
 	"sessions", "one_time_links", "account_tokens",
 	"audit_log", "notifications_sent", "clients", "passkeys", "recovery_codes",
@@ -179,6 +179,8 @@ var dumpUpgrades = map[int64]func(*Dump) error{
 		}
 		return nil
 	},
+	// 9: the history, which no backup holds.
+	9: func(*Dump) error { return nil },
 }
 
 // ExportLimits bound the audit log entries Export holds: once it has read

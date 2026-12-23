@@ -77,3 +77,29 @@
 </div>
 {{end}}
 {{end}}
+
+{{define "connections"}}
+{{$p := .P}}{{$client := .Client}}{{$location := .Location}}
+{{if .Rows}}
+<div class="table-wrap">
+<table class="table">
+  <thead><tr>{{if $client}}<th>{{$p.T "client.title"}}</th>{{end}}<th>{{$p.T "activity.address"}}</th>{{if $location}}<th>{{$p.T "activity.location"}}</th>{{end}}<th>{{$p.T "activity.started"}}</th><th>{{$p.T "activity.last_seen"}}</th><th>{{$p.T "activity.duration"}}</th><th class="num">{{$p.T "client.rx"}} / {{$p.T "client.tx"}}</th></tr></thead>
+  <tbody>
+  {{range .Rows}}
+  <tr>
+    {{if $client}}<td><a href="/clients/{{.ClientID}}"><b>{{.ClientName}}</b></a>{{if .OwnerName}} <span class="muted small">{{.OwnerName}}</span>{{end}}</td>{{end}}
+    <td class="nowrap">{{if .Address}}<code>{{.Address}}</code>{{else}}{{$p.T "activity.other_addresses"}}{{end}}{{if .NewNetwork}} <span class="tag tag-warn" title="{{$p.T "activity.new_network_hint"}}">{{$p.T "activity.new_network"}}</span>{{end}}</td>
+    {{if $location}}<td>{{if .Location}}{{.Location}}{{else}}{{$p.T "location.main"}}{{end}}</td>{{end}}
+    <td class="nowrap"><time datetime="{{$p.ISO .StartedAt}}" data-local>{{$p.When .StartedAt}}</time></td>
+    <td class="nowrap">{{if .Live}}<span class="badge badge-ok"><span class="dot"></span>{{$p.T "status.connected"}}</span>{{else}}<time datetime="{{$p.ISO .LastSeen}}" data-local>{{$p.When .LastSeen}}</time>{{end}}</td>
+    <td class="nowrap">{{$p.Took .Seconds}}</td>
+    <td class="num nowrap">{{bytes .RxBytes}} / {{bytes .TxBytes}}</td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+</div>
+{{else}}
+<p class="empty-small">{{$p.T "activity.none"}}</p>
+{{end}}
+{{end}}

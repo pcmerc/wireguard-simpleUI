@@ -251,6 +251,43 @@ var migrations = [][]string{
 		)`,
 		`CREATE INDEX idx_client_unlocks_user ON client_unlocks (user_id)`,
 	},
+	// 9: when and from where clients connected and what they moved (see
+	// history.go).
+	{
+		`CREATE TABLE client_connections (
+			id VARCHAR(64) NOT NULL PRIMARY KEY,
+			client_id VARCHAR(64) NOT NULL,
+			owner_id VARCHAR(64) NOT NULL,
+			location_id VARCHAR(64) NOT NULL,
+			address VARCHAR(64) NOT NULL,
+			network VARCHAR(64) NOT NULL,
+			started_at BIGINT NOT NULL,
+			last_seen BIGINT NOT NULL,
+			rx_bytes BIGINT NOT NULL,
+			tx_bytes BIGINT NOT NULL,
+			new_network BOOLEAN NOT NULL
+		)`,
+		`CREATE INDEX idx_client_connections_client ON client_connections (client_id, last_seen)`,
+		`CREATE INDEX idx_client_connections_seen ON client_connections (last_seen)`,
+		`CREATE TABLE client_usage (
+			client_id VARCHAR(64) NOT NULL,
+			owner_id VARCHAR(64) NOT NULL,
+			location_id VARCHAR(64) NOT NULL,
+			day BIGINT NOT NULL,
+			rx_bytes BIGINT NOT NULL,
+			tx_bytes BIGINT NOT NULL,
+			PRIMARY KEY (client_id, owner_id, location_id, day)
+		)`,
+		`CREATE INDEX idx_client_usage_day ON client_usage (day)`,
+		`CREATE TABLE client_activity (
+			client_id VARCHAR(64) NOT NULL,
+			location_id VARCHAR(64) NOT NULL,
+			rx_bytes BIGINT NOT NULL,
+			tx_bytes BIGINT NOT NULL,
+			last_seen BIGINT NOT NULL,
+			PRIMARY KEY (client_id, location_id)
+		)`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

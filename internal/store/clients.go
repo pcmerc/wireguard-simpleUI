@@ -15,7 +15,7 @@ import (
 
 const clientColumns = `id, name, email, notes, enabled, public_key, private_key, preshared_key, addresses,
 	allowed_ips, routed_ips, dns, mtu, keepalive, filter_enabled, filter_rules, group_id, owner_id,
-	expires_at, created_by, created_at, updated_at`
+	expires_at, sign_in_exempt, created_by, created_at, updated_at`
 
 func encodeList(v []string) string {
 	if v == nil {
@@ -39,7 +39,7 @@ func scanClient(r scanner) (*Client, error) {
 	var addrs, allowed, routed, dns, rules string
 	err := r.Scan(&c.ID, &c.Name, &c.Email, &c.Notes, &c.Enabled, &c.PublicKey, &c.PrivateKey, &c.PresharedKey,
 		&addrs, &allowed, &routed, &dns, &c.MTU, &c.Keepalive, &c.FilterEnabled, &rules, &c.GroupID, &c.OwnerID,
-		&c.ExpiresAt, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt)
+		&c.ExpiresAt, &c.SignInExempt, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return nil, wrapErr(err)
 	}
@@ -86,11 +86,11 @@ func (s *Store) CreateClientWithin(ctx context.Context, c *Client, maxOwned int6
 				return ErrQuota
 			}
 		}
-		_, err := s.exec(ctx, tx, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(22)+`)`,
+		_, err := s.exec(ctx, tx, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(23)+`)`,
 			c.ID, c.Name, c.Email, c.Notes, c.Enabled, c.PublicKey, c.PrivateKey, c.PresharedKey,
 			encodeList(c.Addresses), encodeList(c.AllowedIPs), encodeList(c.RoutedIPs), encodeList(c.DNS),
 			c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID,
-			c.ExpiresAt, c.CreatedBy, c.CreatedAt, c.UpdatedAt)
+			c.ExpiresAt, c.SignInExempt, c.CreatedBy, c.CreatedAt, c.UpdatedAt)
 		if err != nil {
 			return wrapErr(err)
 		}
@@ -113,7 +113,7 @@ func ClientVersion(c *Client, narrowed []string) string {
 	sort.Strings(n)
 	b, _ := json.Marshal([]any{c.ID, c.Name, c.Email, c.Notes, c.Enabled,
 		encodeList(c.Addresses), encodeList(c.AllowedIPs), encodeList(c.RoutedIPs), encodeList(c.DNS),
-		c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID, c.ExpiresAt, n})
+		c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID, c.ExpiresAt, c.SignInExempt, n})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:16])
 }
@@ -160,12 +160,26 @@ func (s *Store) updateClient(ctx context.Context, c *Client, version string, set
 		}
 		_, err = s.exec(ctx, tx, `UPDATE clients SET name = ?, email = ?, notes = ?, enabled = ?, addresses = ?,
 			allowed_ips = ?, routed_ips = ?, dns = ?, mtu = ?, keepalive = ?, filter_enabled = ?, filter_rules = ?,
-			group_id = ?, owner_id = ?, expires_at = ?, updated_at = ? WHERE id = ?`,
+			group_id = ?, owner_id = ?, expires_at = ?, sign_in_exempt = ?, updated_at = ? WHERE id = ?`,
 			c.Name, c.Email, c.Notes, c.Enabled, encodeList(c.Addresses), encodeList(c.AllowedIPs),
 			encodeList(c.RoutedIPs), encodeList(c.DNS), c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules),
-			c.GroupID, c.OwnerID, c.ExpiresAt, t, c.ID)
+			c.GroupID, c.OwnerID, c.ExpiresAt, c.SignInExempt, t, c.ID)
 		if err != nil {
 			return wrapErr(err)
+		}
+		if c.OwnerID != cur.OwnerID {
+			if err := s.lockClient(ctx, tx, c.ID); err != nil {
+				return err
+			}
+		}
+		if c.GroupID != cur.GroupID {
+			hours, err := s.signInHours(ctx, tx, c.GroupID)
+			if err != nil {
+				return err
+			}
+			if err := s.capUnlocks(ctx, tx, hours, `id = ?`, c.ID); err != nil {
+				return err
+			}
 		}
 		// The keys are whatever is stored now, not what was loaded.
 		c.PublicKey, c.PrivateKey, c.PresharedKey = cur.PublicKey, cur.PrivateKey, cur.PresharedKey
@@ -197,33 +211,40 @@ func (s *Store) forUpdate() string {
 // owner, which decide who may change it, are no longer those of c, and
 // ErrConflict when the public key is in use.
 func (s *Store) SetClientKeys(ctx context.Context, c *Client, public, private string) error {
-	return s.setClientColumns(ctx, c, true, `public_key = ?, private_key = ?`, public, private)
+	return s.setClientColumns(ctx, c, true, func(tx *sql.Tx) error { return s.lockClient(ctx, tx, c.ID) },
+		`public_key = ?, private_key = ?`, public, private)
 }
 
 // SetClientPresharedKey replaces the preshared key of the client c ("" for
 // none) and nothing else, and revokes its one-time links, as SetClientKeys
 // does and with its errors.
 func (s *Store) SetClientPresharedKey(ctx context.Context, c *Client, psk string) error {
-	return s.setClientColumns(ctx, c, true, `preshared_key = ?`, psk)
+	return s.setClientColumns(ctx, c, true, nil, `preshared_key = ?`, psk)
 }
 
 // SetClientEnabled enables or disables the client c and changes nothing
 // else, with the errors of SetClientKeys.
 func (s *Store) SetClientEnabled(ctx context.Context, c *Client, enabled bool) error {
-	return s.setClientColumns(ctx, c, false, `enabled = ?`, enabled)
+	return s.setClientColumns(ctx, c, false, nil, `enabled = ?`, enabled)
 }
 
 // setClientColumns updates the columns of set (from the code, never from
 // input) of the client c, if its group and owner are still those of c: the
 // access to c was checked with them. With revokeLinks, the client's
-// one-time links are deleted in the same transaction.
-func (s *Store) setClientColumns(ctx context.Context, c *Client, revokeLinks bool, set string, args ...any) error {
+// one-time links are deleted in the same transaction, in which also, when
+// not nil, runs.
+func (s *Store) setClientColumns(ctx context.Context, c *Client, revokeLinks bool, also func(*sql.Tx) error, set string, args ...any) error {
 	return s.retryTx(ctx, func(tx *sql.Tx) error {
 		if err := s.checkClientScope(ctx, tx, c); err != nil {
 			return err
 		}
 		if _, err := s.exec(ctx, tx, `UPDATE clients SET `+set+`, updated_at = ? WHERE id = ?`, append(args, now(), c.ID)...); err != nil { //nolint:gosec // set is a constant
 			return wrapErr(err)
+		}
+		if also != nil {
+			if err := also(tx); err != nil {
+				return err
+			}
 		}
 		if revokeLinks {
 			_, err := s.exec(ctx, tx, `DELETE FROM one_time_links WHERE client_id = ?`, c.ID)
@@ -337,6 +358,9 @@ func (s *Store) DeleteClient(ctx context.Context, c *Client) error {
 			return err
 		}
 		if _, err := s.exec(ctx, tx, `DELETE FROM client_locations WHERE client_id = ?`, id); err != nil {
+			return err
+		}
+		if err := s.lockClient(ctx, tx, id); err != nil {
 			return err
 		}
 		res, err := s.exec(ctx, tx, `DELETE FROM clients WHERE id = ?`, id)

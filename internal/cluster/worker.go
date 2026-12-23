@@ -92,6 +92,9 @@ type Worker struct {
 	// before does not undo the refusal.
 	revokedMono time.Duration
 	haveRevoked bool
+	// ends is when the first client served now stops being served, by its
+	// expiry or the end of its sign-in; 0: none does.
+	ends        int64
 	failingFrom time.Time
 	lastLog     time.Time
 	// kick asks for a status report now, after a change was applied.
@@ -644,6 +647,7 @@ func (w *Worker) reconcile(ctx context.Context, how int) {
 		return
 	}
 	plan, err := core.PlanFromSnapshot(snap, w.Implementation, w.planTime(), w.Log)
+	w.ends = 0
 	if err != nil {
 		w.applyErr = fmt.Errorf("the main server sent an invalid configuration: %w", err)
 		w.Log.Error("not applying the configuration", "err", err)
@@ -664,6 +668,7 @@ func (w *Worker) reconcile(ctx context.Context, how int) {
 		}
 		return
 	}
+	w.ends = plan.Ends
 	key := fmt.Sprint(w.st.Hash, serving, plan.PeerIDs)
 	if key == w.lastKey && how != applyForce && (how == applyChanged || w.applyErr == nil) {
 		return
@@ -1102,7 +1107,8 @@ func (w *Worker) report(ctx context.Context) {
 }
 
 // watchdog applies the offline limit and client expiry, and re-asserts the
-// configuration every five minutes in case something else changed it.
+// configuration every five minutes in case something else changed it. A
+// client is disconnected within about a second of its end.
 //
 // It also does so within about a second of a resume from suspend: Go's
 // timers run on the monotonic clock, which stands while the host sleeps,
@@ -1125,6 +1131,9 @@ func (w *Worker) watchdog(ctx context.Context) {
 		resumed := now.bootID != "" && now.bootID == last.bootID && (now.boot-last.boot)-(now.mono-last.mono) > time.Second
 		last = now
 		regular := waited >= w.tick
+		w.mu.Lock()
+		ended := w.ends > 0 && w.planTime().Unix() >= w.ends
+		w.mu.Unlock()
 		unrestored := false
 		if unchecked >= w.rulesCheck {
 			unchecked = 0
@@ -1134,7 +1143,7 @@ func (w *Worker) watchdog(ctx context.Context) {
 			}
 			unrestored = err != nil
 		}
-		if !regular && !resumed && !unrestored {
+		if !regular && !resumed && !ended && !unrestored {
 			continue
 		}
 		how := applyRetry

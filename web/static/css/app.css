@@ -261,6 +261,7 @@ td .plain code { white-space: nowrap; }
 .form-narrow { max-width: 480px; }
 .field { display: flex; flex-direction: column; gap: 6px; margin: 0 0 12px; border: 0; padding: 0; min-width: 0; }
 .form .field:last-child { margin-bottom: 0; }
+.field-narrow { max-width: 260px; }
 .field > span, .field legend { font-weight: 550; font-size: 13px; color: var(--text-2); }
 .field small, .hint { color: var(--text-3); font-size: 12px; }
 input[type=text], input[type=password], input[type=email], input[type=number], input[type=search], input[type=date], input[type=datetime-local], select, textarea {

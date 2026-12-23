@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -29,15 +31,20 @@ func (s *Server) groupChoices(r *http.Request, a *store.Access) ([]groupChoice, 
 	return out, nil
 }
 
-// restrictedGroups returns whether a group restricts its clients. When
-// that cannot be read, it says so: a page must not show access as open.
-func (s *Server) restrictedGroups(r *http.Request) func(id string) bool {
+// access returns what the groups allow, or nil when that cannot be read.
+func (s *Server) access(r *http.Request) *store.Access {
 	a, err := s.svc.Store.ReadAccess(r.Context())
 	if err != nil {
 		s.log.Error("reading the access of the groups failed", "err", err)
-		return func(string) bool { return true }
+		return nil
 	}
-	return func(id string) bool { return a.Restricted[a.PolicyGroup(id)] }
+	return a
+}
+
+// restricts reports whether a group restricts its clients. When that could
+// not be read (a is nil), it says so: a page must not show access as open.
+func restricts(a *store.Access, id string) bool {
+	return a == nil || a.Restricted[a.PolicyGroup(id)]
 }
 
 // resourceRow is a resource in the list.
@@ -53,6 +60,30 @@ type accessForm struct {
 	// Shown is the access as the form shows it (encodeShown), sent back
 	// with it. The group form has it in its own.
 	Shown string
+	// NoOwner names the clients of the group that nobody could unlock.
+	NoOwner []string
+	// UnlockURL is where users unlock their clients.
+	UnlockURL string
+}
+
+// Hours is what the form shows for the sign-in hours.
+func (f accessForm) Hours() int64 {
+	if f.SignInHours == 0 {
+		return defaultSignInHours
+	}
+	return f.SignInHours
+}
+
+// defaultSignInHours is what the form suggests.
+const defaultSignInHours = 12
+
+// signInInfo adds to f what the form says about sign-ins, for the clients
+// of the group id.
+func (s *Server) signInInfo(r *http.Request, f *accessForm, id string) error {
+	f.UnlockURL = s.unlockURL()
+	var err error
+	f.NoOwner, err = s.svc.Store.ClientsWithoutOwner(r.Context(), id)
+	return err
 }
 
 func (s *Server) accessForm(r *http.Request, id string) (*accessForm, error) {
@@ -61,14 +92,24 @@ func (s *Server) accessForm(r *http.Request, id string) (*accessForm, error) {
 		return nil, err
 	}
 	f := &accessForm{GroupAccess: a, Shown: encodeShown(a)}
-	f.All, err = s.svc.Store.ListResources(r.Context())
-	return f, err
+	if f.All, err = s.svc.Store.ListResources(r.Context()); err != nil {
+		return nil, err
+	}
+	return f, s.signInInfo(r, f, id)
 }
 
 // parseAccess reads the access part of a form.
 func parseAccess(r *http.Request) store.GroupAccess {
 	_ = r.ParseForm()
-	return store.GroupAccess{Restricted: r.PostFormValue("restricted") == "on", Resources: r.PostForm["resources"]}
+	a := store.GroupAccess{Restricted: r.PostFormValue("restricted") == "on", Resources: r.PostForm["resources"]}
+	if r.PostFormValue("sign_in") == "on" {
+		h, err := strconv.ParseInt(strings.TrimSpace(r.PostFormValue("sign_in_hours")), 10, 64)
+		if err != nil || h < 1 {
+			h = -1 // refused when it is saved
+		}
+		a.SignInHours = h
+	}
+	return a
 }
 
 func (s *Server) resourcesPage(w http.ResponseWriter, r *http.Request, status int, none *accessForm, errs []string) {
@@ -118,6 +159,10 @@ func (s *Server) handleNoGroupAccess(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	before, after, err := s.svc.UpdateNoGroupAccess(r.Context(), shown, want)
+	if errors.Is(err, store.ErrGroupChanged) {
+		s.resourcesPage(w, r, http.StatusUnprocessableEntity, nil, []string{"group.err_changed"})
+		return
+	}
 	if errs := validationErrs(err); errs != nil {
 		f, ferr := s.accessForm(r, "")
 		if ferr != nil {
@@ -173,10 +218,20 @@ func accessState(a store.GroupAccess) string {
 	return "unrestricted"
 }
 
+func signInState(a store.GroupAccess) string {
+	if a.SignInHours == 0 {
+		return "sign-in not needed"
+	}
+	return fmt.Sprintf("sign-in every %d h", a.SignInHours)
+}
+
 // accessDetail adds the access of a group to d. The resources are listed
 // also while they have no effect: they do once the group is restricted.
 func (s *Server) accessDetail(r *http.Request, d *auditDetails, a store.GroupAccess) {
 	d.text("clients " + accessState(a))
+	if a.SignInHours > 0 {
+		d.text(signInState(a))
+	}
 	d.list("resources", s.resourceNames(r, a.Resources))
 }
 
@@ -188,6 +243,11 @@ func (s *Server) accessDiff(r *http.Request, d *auditDetails, before, after stor
 		state = "clients " + accessState(before) + " -> " + accessState(after)
 	}
 	d.text(state)
+	if b, a := signInState(before), signInState(after); b != a {
+		d.text(b + " -> " + a)
+	} else if after.SignInHours > 0 {
+		d.text(a)
+	}
 	d.change("resources", b, a)
 	if before.Restricted != after.Restricted {
 		d.list("resources", a)

@@ -41,6 +41,8 @@ type Snapshot struct {
 	Lists [][]string `json:"lists,omitempty"`
 
 	index map[string]int // of Lists, by content
+	// unlocked is set for the main server, which watches it.
+	unlocked unlockState
 }
 
 // SnapshotPeer is a client as one location's server sees it.
@@ -131,6 +133,7 @@ type Plan struct {
 	Device   wg.DeviceConfig // without the private key
 	PeerIDs  []string        // client ID of each Device.Peers entry
 	Spec     *firewall.Spec  // without the interface
+	Ends     int64           // when the first of the peers expires; 0: none does
 }
 
 var firewallBackends = []string{firewall.BackendAuto, firewall.BackendIPTables, firewall.BackendNFTables, firewall.BackendNone}
@@ -205,6 +208,9 @@ func PlanFromSnapshot(s *Snapshot, implementation string, now time.Time, log *sl
 		seen[c.PublicKey] = true
 		p.Device.Peers = append(p.Device.Peers, wg.ServerPeer{PublicKey: c.PublicKey, PresharedKey: c.PresharedKey, AllowedIPs: allowed})
 		p.PeerIDs = append(p.PeerIDs, c.ID)
+		if c.ExpiresAt > 0 && (p.Ends == 0 || c.ExpiresAt < p.Ends) {
+			p.Ends = c.ExpiresAt
+		}
 		fc := firewall.Client{ID: c.ID, Sources: allowed, Filter: c.Filter}
 		if c.Filter {
 			for _, d := range c.HostDNS {
@@ -373,6 +379,14 @@ func commonRules(old, new *firewall.Spec) *firewall.Spec {
 		}
 	}
 	return &both
+}
+
+// KeepPeers removes the peers of the interface that keep does not have
+// with the same addresses, and changes nothing else.
+func (a *Applier) KeepPeers(ctx context.Context, keep []wg.ServerPeer) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.prune(ctx, keep)
 }
 
 // prune removes the peers of the interface that keep does not have with

@@ -322,6 +322,12 @@ func (f *GroupFields) Refresh(cur GroupFields, fields []string) {
 			f.Description = cur.Description
 		case "client_quota":
 			f.ClientQuota = cur.ClientQuota
+		case "sign_in_hours":
+			if f.Access != nil && cur.Access != nil {
+				access := *f.Access
+				access.SignInHours = cur.Access.SignInHours
+				f.Access = &access
+			}
 		}
 	}
 }

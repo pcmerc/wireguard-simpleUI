@@ -158,17 +158,30 @@ func (s *Store) EndSession(ctx context.Context, userID, idHash string) error {
 	return nil
 }
 
-// DeleteUserSessions removes all sessions of a user except keepHash.
+// DeleteUserSessions removes all sessions of a user except keepHash, and
+// locks the user's clients (see endSessions).
 func (s *Store) DeleteUserSessions(ctx context.Context, userID, keepHash string) error {
-	return s.endSessions(ctx, s.db, userID, keepHash)
+	return s.retryTx(ctx, func(tx *sql.Tx) error {
+		// As in UnlockClient: neither passes the other unseen.
+		if _, err := s.selectUser(ctx, tx, `WHERE id = ?`+s.forUpdate(), userID); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		return s.endSessions(ctx, tx, userID, keepHash)
+	})
 }
 
 // endSessions removes the sessions of the account userID except keep (a
 // session token hash, or ""), in q: the password, 2FA, role and disable
 // writes end them in their own transaction, so no session outlives the
 // change by a moment, nor for good when the deletion fails.
+//
+// It locks the user's clients too (see unlocks.go): whoever had one of
+// those sessions may have unlocked a client with it.
 func (s *Store) endSessions(ctx context.Context, q querier, userID, keep string) error {
-	_, err := s.exec(ctx, q, `DELETE FROM sessions WHERE user_id = ? AND id_hash <> ?`, userID, keep)
+	if _, err := s.exec(ctx, q, `DELETE FROM sessions WHERE user_id = ? AND id_hash <> ?`, userID, keep); err != nil {
+		return err
+	}
+	_, err := s.exec(ctx, q, `DELETE FROM client_unlocks WHERE user_id = ?`, userID)
 	return err
 }
 

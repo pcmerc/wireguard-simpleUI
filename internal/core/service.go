@@ -62,10 +62,15 @@ type Service struct {
 	caErr  error
 
 	syncMu   sync.Mutex
+	applyMu  sync.Mutex // held while a plan is applied, not while the database is read
 	applier  Applier
 	statusMu sync.RWMutex
 	wgErr    error
 	syncedAt time.Time
+	applied  *Snapshot // the main server's, applied last or tried to
+
+	unlockOnce  sync.Once
+	unlockCheck chan struct{}
 }
 
 const (
@@ -206,29 +211,48 @@ func (svc *Service) Status() (time.Time, error) {
 	return svc.syncedAt, svc.wgErr
 }
 
-func (svc *Service) sync(ctx context.Context) error {
+// readTimeout bounds reading what to serve from the database. One that does
+// not answer, such as on a host that is gone, would otherwise hold up every
+// change until the connection fails, which can take many minutes.
+const readTimeout = 30 * time.Second
+
+// ownSnapshot returns what the main server has to serve, and its key.
+func (svc *Service) ownSnapshot(ctx context.Context) (*Snapshot, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
 	s, err := svc.Settings(ctx)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	priv, err := svc.serverPrivateKey(ctx)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	groups, err := svc.Store.LocationGroups(ctx)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	snap, err := svc.buildSnapshot(ctx, s, svc.mainInfo(s, groups))
+	return snap, priv, err
+}
+
+func (svc *Service) sync(ctx context.Context) error {
+	snap, priv, err := svc.ownSnapshot(ctx)
 	if err != nil {
 		return err
 	}
+	svc.applyMu.Lock()
+	defer svc.applyMu.Unlock()
 	plan, err := PlanFromSnapshot(snap, svc.Cfg.WireGuard.Implementation, time.Now(), svc.Log)
 	if err != nil {
 		return err
 	}
 	svc.applier.Device, svc.applier.Firewall, svc.applier.Log = svc.Device, svc.Firewall, svc.Log
-	return svc.applier.Apply(ctx, plan, priv)
+	err = svc.applier.Apply(ctx, plan, priv)
+	svc.statusMu.Lock()
+	svc.applied = snap
+	svc.statusMu.Unlock()
+	return err
 }
 
 // safePeers returns the peers that are safe to keep while the firewall spec
@@ -291,6 +315,8 @@ const RulesInterval = 10 * time.Second
 // RunBackground starts periodic jobs until ctx is cancelled.
 func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.Collector.Run(ctx)
+	go svc.watchUnlocks(ctx)
+	go svc.watchApplied(ctx)
 	if svc.Mailer != nil {
 		go svc.Mailer.Run(ctx)
 	}
@@ -298,8 +324,6 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	purge := time.NewTicker(time.Hour)
 	resync := time.NewTicker(5 * time.Minute)
 	backups := time.NewTicker(5 * time.Minute)
-	rules := time.NewTicker(RulesInterval)
-	defer rules.Stop()
 	retry := time.NewTicker(retryInterval)
 	defer retry.Stop()
 	defer expiry.Stop()
@@ -318,8 +342,6 @@ func (svc *Service) RunBackground(ctx context.Context) {
 			svc.purge(ctx)
 		case <-backups.C:
 			svc.scheduledBackup(ctx, time.Now())
-		case <-rules.C:
-			svc.restoreRules(ctx)
 		case <-retry.C:
 			svc.retrySync(ctx)
 		case <-resync.C:
@@ -350,16 +372,19 @@ func LogRestored(log *slog.Logger, err error) {
 	log.Warn("something else on this host removed the firewall rules; they were applied again")
 }
 
-// restoreRules applies the firewall rules again if they are gone.
+// restoreRules applies the firewall rules again if they are gone. If that
+// fails, retrySync connects the clients again that need none.
 func (svc *Service) restoreRules(ctx context.Context) {
-	svc.syncMu.Lock()
+	svc.applyMu.Lock()
 	gone, err := svc.applier.RestoreRules(ctx)
-	svc.syncMu.Unlock()
+	svc.applyMu.Unlock()
 	if gone {
 		LogRestored(svc.Log, err)
 	}
 	if err != nil {
-		_ = svc.Sync(ctx)
+		svc.statusMu.Lock()
+		svc.wgErr = err
+		svc.statusMu.Unlock()
 	}
 }
 
@@ -383,6 +408,7 @@ func (svc *Service) purge(ctx context.Context) {
 	t := time.Now()
 	_ = svc.Store.PurgeSessions(ctx, t.Unix(), t.Add(-svc.Cfg.Session.IdleTimeout).Unix())
 	_ = svc.Store.PurgeOneTimeLinks(ctx, t.Add(-24*time.Hour).Unix())
+	_ = svc.Store.PurgeUnlocks(ctx, t)
 	_ = svc.Store.PurgeAccountTokens(ctx, t.Add(-24*time.Hour).Unix())
 	_ = svc.Store.PurgeNotifications(ctx, t.AddDate(0, 0, -180).Unix())
 	if s, err := svc.Settings(ctx); err == nil {

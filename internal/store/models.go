@@ -104,6 +104,7 @@ type Client struct {
 	GroupID       string
 	OwnerID       string
 	ExpiresAt     int64 // 0 = never
+	SignInExempt  bool  // served without its owner's sign-in, whatever its group says
 	CreatedBy     string
 	CreatedAt     int64
 	UpdatedAt     int64

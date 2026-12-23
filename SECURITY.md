@@ -209,6 +209,22 @@ private keys, so the web UI is treated as a high-value target.
   after. A restricted group is not deleted while its clients would reach
   more without it, and a page that cannot read a restriction shows the
   client as restricted.
+- **Regular sign-in**: a client that needs one is a peer of the interface
+  only while it is unlocked. Only its owner unlocks it, with proof of
+  identity from the last 10 minutes and from a session that still exists;
+  administrators cannot, and for everyone else the client does not exist
+  (404). The unlock is written in the same locked step that checks the
+  session, the account, the owner, the group and the key, so one sent while
+  the sessions are ended, the account is disabled or the client changes
+  hands unlocks nothing. Everything that ends a user's other sessions
+  removes their unlocks in the same transaction. An unlock dated in the
+  future, made while the clock was wrong, does not count and is removed.
+  Backups contain no unlocks. Workers are sent the end of each unlock and
+  enforce it without the main server; the main server does without the
+  database, also while one that hangs holds up everything else. Neither
+  does while the service is stopped: the interface then stays as it was. Only
+  administrators exempt a client or change the hours, and the audit log
+  records both.
 - A client whose group does not exist counts as one without a group.
 - Users see and end only their own sessions; administrators see those of any
   account. Sessions are named by a public ID, never by their token.
@@ -625,5 +641,6 @@ off rather than ended as if it were complete.
 - [ ] Prefer device-held keys for high-value clients.
 - [ ] Review the audit log regularly; adjust retention in Settings, and forward it to a log server (`WGSUI_AUDIT_FORWARD=tls://…`).
 - [ ] Restrict groups, and clients without a group, to the resources they need.
+- [ ] Require a regular sign-in for the clients of people, and exempt only servers and site-to-site clients.
 - [ ] Keep the image up to date (`make vuln` runs `govulncheck`).
 - [ ] Don't log full request paths at the reverse proxy, or redact `/l/…` and `/account/…`: they carry single-use tokens.

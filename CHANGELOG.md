@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-24
+
+VPN access that needs a regular sign-in. The database schema gains the table `client_unlocks` and the columns `group_policies.sign_in_hours` and `clients.sign_in_exempt`, added automatically at start; a backup made by 0.10.0 can be restored only by 0.10.0 or later. Nothing changes until an administrator turns it on for a group.
+
+### Added
+- **Regular sign-in**: on a group's page, choose for how many hours its clients work after their owner signed in; the same can be set for clients without a group. The owner unlocks each device in use on the new **Unlock devices** page, and one that nobody unlocks stays blocked. When the time is up the client is disconnected until its owner unlocks it again, on workers too. The page must be reachable without the VPN.
+- Administrators can exempt single clients, such as servers and site-to-site clients. The group's page names the clients without an owner, which nobody could unlock.
+- Clients that wait for a sign-in are marked **Locked** in the lists and can be filtered; the dashboard shows your own. The page of a one-time link says where to unlock the device.
+
+### Changed
+- Whatever ends a user's other sessions, such as a new password or an administrator's **Sign out everywhere**, also locks their devices.
+- A group whose clients need a sign-in is not deleted while they would need none without it, or less often.
+- **Expiry**: a client that expires is disconnected within about 10 seconds instead of 30, also while the database does not answer, and on a worker within about a second. A database that stops answering no longer holds up other changes for minutes.
+
 ## [0.9.0] - 2026-12-23
 
 Access by group, active sessions, and audit log export and forwarding. The database schema gains the tables `resources`, `group_resources` and `group_policies`, created automatically at start; a backup made by 0.9.0 can be restored only by 0.9.0 or later. Nothing is restricted until an administrator restricts a group.

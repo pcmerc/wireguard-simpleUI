@@ -11,6 +11,7 @@
   <p>{{.T "otl.intro"}} <strong>{{index .Data "Name"}}</strong></p>
   {{with index .Data "Locations"}}<p class="hint">{{$.T "otl.locations"}} {{range $i, $n := .}}{{if $i}}, {{end}}<b>{{if $n}}{{$n}}{{else}}{{$.T "location.main"}}{{end}}</b>{{end}}</p>{{end}}
   <p class="hint">{{.T "otl.once"}} {{.T "otl.expires"}} <time datetime="{{.ISO (index .Data "Expires")}}" data-local>{{.When (index .Data "Expires")}}</time></p>
+  {{with index .Data "UnlockURL"}}<p class="hint">{{$.T "otl.sign_in" .}}</p>{{end}}
   <div class="stack">
     <form method="post" action="/l/{{index .Data "Token"}}/download">
       {{template "csrf" .}}

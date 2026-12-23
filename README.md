@@ -8,11 +8,14 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.9.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.9.0)**.
-It adds [access by group](#access-by-group) (choose which servers and networks
+**Latest release: [v0.10.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.10.0)**.
+It adds [VPN access that needs a regular sign-in](#regular-sign-in): the
+clients of the groups you choose connect only for some hours after their
+owner signed in and unlocked them (see [Upgrading](#upgrading)). 0.9.0 added
+[access by group](#access-by-group) (choose which servers and networks
 each group's clients can reach), a list of
 [active sessions](#roles-and-access), and export and forwarding of the
-[audit log](#audit-log) (see [Upgrading](#upgrading)). 0.8.0 added
+[audit log](#audit-log). 0.8.0 added
 [passkeys](#two-factor-authentication-and-passkeys): sign in without a
 password, or use a passkey as the second factor, and require passkeys per
 role. Passkeys need `WGSUI_BASE_URL` set to an `https://` address with a
@@ -24,7 +27,7 @@ configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.9.0`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.10.0`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -48,6 +51,7 @@ may still change.
 - IPv4 and IPv6 dual stack, CIDR addressing with automatic allocation, site-to-site routed networks.
 - **Per-client firewall filtering**: allowed destinations by CIDR, protocol and port.
 - **Access by group**: name what is behind the VPN ("NAS", "Git server") and tick which groups reach it. A change applies to all their clients at once, and each client's page says what it can reach and why.
+- **Regular sign-in**: the clients of a group work only for some hours after their owner signed in and unlocked them, so a lost laptop or a copied configuration stops working by itself.
 
 **Monitoring**
 - Live dashboard of connected clients, per-client Tx/Rx charts.
@@ -145,7 +149,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.9.0` in production so upgrades happen only when
+Pin a release tag such as `0.10.0` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -185,6 +189,24 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.10.0.** Adds VPN access that needs a
+[regular sign-in](#regular-sign-in). No configuration changes are needed; the
+database gains a table and two columns, created automatically at start.
+
+- Nothing changes for your clients until you turn it on for a group, or for
+  the clients without one.
+- If several servers share a MySQL or PostgreSQL database, stop all of them
+  before you start the first one on the new version. An earlier version left
+  running does not know which clients are locked and connects them.
+- To go back to 0.9.0, restore a backup made before the upgrade: 0.9.0 does
+  not start on a database that 0.10.0 has used. No client needs a sign-in
+  then.
+- A backup made by 0.10.0 can be restored only by 0.10.0 or later; backups
+  from earlier versions restore as before. After a restore, every client
+  that needs a sign-in is locked until its owner unlocks it again.
+- Update the main server and the [workers](#distributed-mode) in any order:
+  workers on earlier versions disconnect locked clients too.
 
 **Upgrading to 0.9.0.** Adds access by group, active sessions, and audit log
 export and forwarding. No configuration changes are needed; the database
@@ -442,7 +464,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.9.0
+VERSION=0.10.0
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -735,6 +757,58 @@ per-client filtering. A few things to know:
 - Up to 1000 resources with 64 destinations each, and 512 destinations per
   group. A packet is compared with the destinations of its client one after
   the other, so one wide destination is faster than hundreds of small ones.
+
+### Regular sign-in
+
+A WireGuard configuration works for as long as it exists: whoever has the
+device, or a copy of the file, is on the VPN. To make a group's clients
+depend on a sign-in, tick *Clients work only for some time after their owner
+signed in* on the group's page and choose the hours (1 to 2160, 12 by
+default). The same can be set for clients without a group on
+**Resources → Clients without a group**.
+
+![Unlock devices](docs/screenshots/unlock.png)
+
+The owner of a client then signs in on `/unlock`, with a passkey or 2FA if
+they use it, and unlocks the devices in use, one by one. A device that
+nobody unlocks, such as a lost laptop, stays blocked. When the time is up,
+the client is disconnected within about 10 seconds, also on workers and also
+while the database or the main server cannot be reached, until its owner
+unlocks it again. Unlocking it earlier starts the time again. While the
+service itself does not run, the interface stays as it was and nobody is
+disconnected.
+
+Before you turn it on:
+
+- **The web UI must be reachable without the VPN**, over HTTPS, or nobody can
+  unlock anything. Set `WGSUI_BASE_URL`: the pages and one-time links name
+  the address.
+- **People who send all their traffic through the VPN** have to switch it off
+  to reach the page: a locked device gets no answer from the VPN server, so
+  no page opens while it is on.
+- **Clients without an owner** can be unlocked by nobody. The group's page
+  lists them. For servers and site-to-site clients, an administrator ticks
+  *Works without a sign-in* on the client's edit page.
+- **All clients of the group are disconnected** when you save it, until they
+  are unlocked.
+
+A few things to know:
+
+- Only the owner can unlock a client, not an administrator, and only within
+  10 minutes of proving who they are; otherwise the page asks again.
+- Whatever ends a user's other sessions also locks their devices: *Sign out
+  everywhere else*, a changed or reset password, a changed second factor,
+  and an administrator's *Sign out everywhere*, *Disable*, *Unlink SSO* or
+  change of the role. Ending a single session, signing out and an idle session do
+  not.
+- A new key pair or another owner locks the client. A new preshared key does
+  not.
+- Fewer hours count at once, also for a client that moves to a group with
+  fewer; more hours count from the next unlock on.
+- A group with sign-in hours that still has clients is deleted only when
+  clients without a group need a sign-in at least as often.
+- Unlocking and locking are recorded in the audit log.
+- The server's clock decides. Keep it synchronised, on workers too.
 
 ### Audit log
 

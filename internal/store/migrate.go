@@ -238,6 +238,19 @@ var migrations = [][]string{
 			restricted BOOLEAN NOT NULL
 		)`,
 	},
+	// 8: clients that are served only for some hours after their owner
+	// signed in (see unlocks.go).
+	{
+		`ALTER TABLE group_policies ADD COLUMN sign_in_hours BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE clients ADD COLUMN sign_in_exempt BOOLEAN NOT NULL DEFAULT FALSE`,
+		`CREATE TABLE client_unlocks (
+			client_id VARCHAR(64) NOT NULL PRIMARY KEY,
+			user_id VARCHAR(64) NOT NULL,
+			unlocked_at BIGINT NOT NULL,
+			unlocked_until BIGINT NOT NULL
+		)`,
+		`CREATE INDEX idx_client_unlocks_user ON client_unlocks (user_id)`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

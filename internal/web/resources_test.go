@@ -41,12 +41,12 @@ func (e *env) access(id string) store.GroupAccess {
 func TestUnreadableAccess(t *testing.T) {
 	e := newEnv(t)
 	r, _ := http.NewRequest(http.MethodGet, "/", nil)
-	if e.srv.restrictedGroups(r)("") {
+	if restricts(e.srv.access(r), "") {
 		t.Error("restricted from the start")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if !e.srv.restrictedGroups(r.WithContext(ctx))("") {
+	if !restricts(e.srv.access(r.WithContext(ctx)), "") {
 		t.Error("shown as open")
 	}
 }
@@ -264,7 +264,7 @@ func TestGroupFormAccess(t *testing.T) {
 
 	// Its clients would reach everything without it.
 	r := a.post(p+"/delete", nil)
-	if r.StatusCode != http.StatusConflict || !strings.Contains(r.Body, "restricts what its clients can reach") || !strings.Contains(r.Body, "laptop") || !strings.Contains(r.Body, `name="restricted" checked`) {
+	if r.StatusCode != http.StatusConflict || !strings.Contains(r.Body, "these could reach more") || !strings.Contains(r.Body, "laptop") || !strings.Contains(r.Body, `name="restricted" checked`) {
 		t.Errorf("delete: %d", r.StatusCode)
 	}
 	if e.reload(c).GroupID != g.ID {

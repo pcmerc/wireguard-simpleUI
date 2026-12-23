@@ -7,6 +7,13 @@
 // that is recorded: entries wait in a queue, and when the log server cannot
 // be reached for so long that the queue is full, the oldest ones are left
 // out, and an entry that says how many is sent in their place.
+//
+// Syslog has no acknowledgements. All there is to see is a connection that
+// ends: a proxy in front of a stopped log server accepts connections and
+// then closes them, and with TLS 1.3 a server may refuse this one only after
+// its first message. So an entry written over tcp or tls counts as received
+// once its connection stood for confirmAfter. What was written shortly
+// before one ended is sent again, and may arrive twice, with the same ID.
 package auditfwd
 
 import (
@@ -14,11 +21,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +43,20 @@ const (
 	minBackoff   = time.Second
 	maxBackoff   = time.Minute
 
+	confirmAfter = 15 * time.Second
+	// settle is how long a new connection is watched before its first use,
+	// for one that is accepted only to be closed.
+	settle = 300 * time.Millisecond
+	// unackedTimeout ends a connection whose other side is gone without a
+	// word. It must be well below confirmAfter.
+	unackedTimeout = 10 * time.Second
+	// goodbye bounds waiting for the server to close the connection at the
+	// end, which it does once it has read everything.
+	goodbye = time.Second
+	// stopWait bounds waiting for a write that nothing can end, such as one
+	// to an output that nobody reads.
+	stopWait = 2 * time.Second
+
 	// priority is the syslog facility authpriv (10) with severity info (6).
 	priority = 10*8 + 6
 	appName  = "wireguard-simpleui"
@@ -46,6 +69,8 @@ type Forwarder struct {
 	out    io.Writer // for stdout
 	host   string    // this server's name in the messages
 	log    *slog.Logger
+
+	confirm, settle time.Duration // confirmAfter and settle, but for tests
 
 	queue chan []byte // JSON of the entries
 	done  chan struct{}
@@ -61,7 +86,17 @@ type Forwarder struct {
 // New returns a running Forwarder to t; Close ends it. caFile, when set, is a
 // PEM bundle that replaces the system's certificate authorities for tls.
 func New(t config.AuditTarget, caFile string, log *slog.Logger) (*Forwarder, error) {
-	f := &Forwarder{target: t, out: os.Stdout, host: hostname(), log: log, queue: make(chan []byte, queueSize), done: make(chan struct{})}
+	f, err := prepare(t, caFile, log)
+	if err != nil {
+		return nil, err
+	}
+	f.start()
+	return f, nil
+}
+
+func prepare(t config.AuditTarget, caFile string, log *slog.Logger) (*Forwarder, error) {
+	f := &Forwarder{target: t, out: os.Stdout, host: hostname(), log: log, confirm: confirmAfter, settle: settle,
+		queue: make(chan []byte, queueSize), done: make(chan struct{})}
 	if t.Scheme == "tls" {
 		f.tls = &tls.Config{MinVersion: tls.VersionTLS12, ServerName: t.Host}
 		if caFile != "" {
@@ -75,10 +110,13 @@ func New(t config.AuditTarget, caFile string, log *slog.Logger) (*Forwarder, err
 			}
 		}
 	}
+	return f, nil
+}
+
+func (f *Forwarder) start() {
 	ctx, stop := context.WithCancel(context.Background())
 	f.stop = stop
 	go f.run(ctx)
-	return f, nil
 }
 
 // hostname returns this host's name as RFC 5424 allows it.
@@ -167,29 +205,62 @@ func (f *Forwarder) Close(ctx context.Context) {
 		close(f.queue)
 	}
 	f.mu.Unlock()
+	defer f.stop()
 	select {
 	case <-f.done:
+		return
 	case <-ctx.Done():
-		f.stop()
-		<-f.done
 	}
 	f.stop()
+	t := time.NewTimer(stopWait)
+	defer t.Stop()
+	select {
+	case <-f.done:
+	case <-t.C:
+	}
 }
 
 func (f *Forwarder) run(ctx context.Context) {
 	defer close(f.done)
-	c := &conn{f: f}
+	c := &conn{f: f, wait: minBackoff}
 	defer c.close()
-	for b := range f.queue {
+	left := func(n int) {
+		if n += len(c.again) + len(f.queue) + f.takeDropped(); n > 0 {
+			f.log.Error("audit entries were not forwarded before the stop; the audit log has them", "target", f.target.String(), "entries", n)
+		}
+	}
+	for open := true; open; {
+		var b []byte
+		select {
+		case b, open = <-f.queue:
+		case <-c.ended():
+		case <-c.stands:
+			// What failed before works again.
+			c.stands, c.wait = nil, minBackoff
+			f.result(nil)
+			continue
+		}
+		waiting := 0
+		if b != nil {
+			waiting = 1
+		}
 		if n := f.takeDropped(); n > 0 {
 			f.log.Error("audit entries were not forwarded: the queue was full", "target", f.target.String(), "entries", n)
 			gap, _ := json.Marshal(Entry{Time: time.Now().UTC().Format(time.RFC3339Nano), Actor: "system", Action: "audit.forward_dropped",
 				Details: fmt.Sprintf("%d entries were not forwarded while this log server could not be reached; the audit log has them", n)})
 			if !f.deliver(ctx, c, gap) {
+				left(n + waiting)
 				return
 			}
 		}
 		if !f.deliver(ctx, c, b) {
+			left(waiting)
+			return
+		}
+	}
+	for !c.finish(ctx) {
+		if !f.deliver(ctx, c, nil) {
+			left(0)
 			return
 		}
 	}
@@ -203,19 +274,20 @@ func (f *Forwarder) takeDropped() int {
 	return n
 }
 
-// deliver sends one entry, trying again until it succeeds; it reports false
-// when ctx ended first.
+// deliver sends one entry (none when nil) after those to send again, trying
+// again until it succeeds; it reports false when ctx ended first.
 func (f *Forwarder) deliver(ctx context.Context, c *conn, b []byte) bool {
-	for wait := minBackoff; ; wait = min(2*wait, maxBackoff) {
+	for {
 		err := c.write(ctx, b)
-		if ctx.Err() != nil && err != nil {
-			return false
-		}
-		f.result(err)
 		if err == nil {
 			return true
 		}
-		t := time.NewTimer(wait)
+		if ctx.Err() != nil {
+			return false
+		}
+		f.result(err)
+		t := time.NewTimer(c.wait)
+		c.wait = min(2*c.wait, maxBackoff)
 		select {
 		case <-ctx.Done():
 			t.Stop()
@@ -242,87 +314,241 @@ func (f *Forwarder) result(err error) {
 	}
 }
 
+func (f *Forwarder) failing() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.err != nil
+}
+
 // message returns b as a syslog message (RFC 5424).
 func (f *Forwarder) message(b []byte, at time.Time) []byte {
 	return append(fmt.Appendf(nil, "<%d>1 %s %s %s %d audit - ", priority, at.UTC().Format("2006-01-02T15:04:05.000000Z"), f.host, appName, os.Getpid()), b...)
 }
 
-// conn is the connection to a log server, opened when needed.
+// conn is the connection to a log server, opened when needed. Only run's
+// goroutine uses it.
 type conn struct {
 	f    *Forwarder
-	c    net.Conn
-	gone chan struct{} // closed when the server closed the connection
+	l    *link     // nil when there is none
+	sent []written // over l, not received for certain yet, oldest first
+	// again are the entries to send again, before any other.
+	again [][]byte
+	wait  time.Duration // before the next attempt, when one fails
+	// stands fires when l has stood for long enough to say that forwarding
+	// works again; nil when it did not fail.
+	stands <-chan time.Time
+}
+
+type written struct {
+	b  []byte
+	at time.Time
+}
+
+// link is one connection.
+type link struct {
+	net.Conn
+	gone chan struct{} // closed when the server ended the connection
+	at   time.Time     // when that was, and why, nil for a regular end
+	err  error
+}
+
+// endedError says that the server ended the connection.
+func (l *link) endedError() error {
+	if l.err != nil {
+		return fmt.Errorf("the log server ended the connection: %w", l.err)
+	}
+	return errors.New("the log server closed the connection")
+}
+
+// ended returns a channel that is closed when the server ends the
+// connection.
+func (c *conn) ended() <-chan struct{} {
+	if c.l == nil {
+		return nil
+	}
+	return c.l.gone
 }
 
 func (c *conn) close() {
-	if c.c != nil {
-		c.c.Close()
-		c.c = nil
+	if c.l != nil {
+		c.l.Close()
 	}
+	c.l, c.sent, c.stands = nil, nil, nil
+}
+
+// lost closes the connection, and keeps what was written shortly before it
+// ended to send it again.
+func (c *conn) lost() {
+	end := time.Now()
+	select {
+	case <-c.l.gone:
+		end = c.l.at
+	default:
+	}
+	var again [][]byte
+	for _, w := range c.sent {
+		if end.Sub(w.at) < c.f.confirm {
+			again = append(again, w.b)
+		}
+	}
+	again = append(again, c.again...)
+	if n := len(again) - queueSize; n > 0 {
+		c.f.mu.Lock()
+		c.f.dropped += n
+		c.f.mu.Unlock()
+		again = again[n:]
+	}
+	c.close()
+	c.again = again
 }
 
 func (c *conn) write(ctx context.Context, b []byte) error {
 	f := c.f
 	if f.target.Scheme == "stdout" {
-		_, err := f.out.Write(append([]byte(`{"audit":`), append(b, '}', '\n')...))
+		if b == nil {
+			return nil
+		}
+		_, err := f.out.Write(fmt.Appendf(nil, "{\"audit\":%s}\n", b))
+		if err == nil {
+			c.wait = minBackoff
+			f.result(nil)
+		}
 		return err
 	}
-	if c.c != nil {
+	if c.l != nil {
 		select {
-		case <-c.gone:
-			c.close()
+		case <-c.l.gone:
+			err := c.l.endedError()
+			if c.lost(); len(c.again) > 0 {
+				return err
+			}
+			// It was idle, as when the server restarted: nothing is lost.
 		default:
 		}
 	}
-	if c.c == nil {
+	if b == nil && len(c.again) == 0 {
+		return nil
+	}
+	if c.l == nil {
 		if err := c.dial(ctx); err != nil {
 			return err
 		}
 	}
+	for len(c.again) > 0 {
+		if err := c.send(ctx, c.again[0]); err != nil {
+			return err
+		}
+		c.again = c.again[1:]
+	}
+	if b == nil {
+		return nil
+	}
+	return c.send(ctx, b)
+}
+
+func (c *conn) send(ctx context.Context, b []byte) error {
+	f, udp := c.f, c.f.target.Scheme == "udp"
 	msg := f.message(b, time.Now())
-	if f.target.Scheme != "udp" {
+	if !udp {
 		// Octet counting (RFC 6587, RFC 5425).
 		msg = append(fmt.Appendf(nil, "%d ", len(msg)), msg...)
 	}
-	nc := c.c
-	_ = nc.SetWriteDeadline(time.Now().Add(writeTimeout))
+	l := c.l
+	_ = l.SetWriteDeadline(time.Now().Add(writeTimeout))
 	// A context that ends also ends the write.
-	stop := context.AfterFunc(ctx, func() { _ = nc.SetWriteDeadline(time.Now()) })
+	stop := context.AfterFunc(ctx, func() { _ = l.SetWriteDeadline(time.Now()) })
 	defer stop()
-	if _, err := nc.Write(msg); err != nil {
-		c.close()
+	if _, err := l.Write(msg); err != nil {
+		c.lost()
 		return err
 	}
+	if udp {
+		c.wait = minBackoff
+		f.result(nil)
+		return nil
+	}
+	now := time.Now()
+	n := max(0, len(c.sent)+1-queueSize)
+	for n < len(c.sent) && now.Sub(c.sent[n].at) >= f.confirm {
+		n++
+	}
+	c.sent = append(slices.Delete(c.sent, 0, n), written{b, now})
 	return nil
 }
 
 func (c *conn) dial(ctx context.Context) error {
-	t := c.f.target
-	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	f, t := c.f, c.f.target
+	dctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 	network, addr := "tcp", net.JoinHostPort(t.Host, t.Port)
 	if t.Scheme == "udp" {
 		network = "udp"
 	}
 	d := &net.Dialer{KeepAlive: 30 * time.Second}
+	if t.Scheme != "udp" {
+		d.Control = limitUnacked
+	}
 	var nc net.Conn
 	var err error
 	if t.Scheme == "tls" {
-		nc, err = (&tls.Dialer{NetDialer: d, Config: c.f.tls}).DialContext(ctx, network, addr)
+		nc, err = (&tls.Dialer{NetDialer: d, Config: f.tls}).DialContext(dctx, network, addr)
 	} else {
-		nc, err = d.DialContext(ctx, network, addr)
+		nc, err = d.DialContext(dctx, network, addr)
 	}
 	if err != nil {
 		return err
 	}
-	c.c, c.gone = nc, make(chan struct{})
-	if t.Scheme != "udp" {
-		// A log server sends nothing back; a read ends when it closes the
-		// connection, which the next write would not notice.
-		go func(nc net.Conn, gone chan struct{}) {
-			_, _ = io.Copy(io.Discard, nc)
-			close(gone)
-		}(nc, c.gone)
+	l := &link{Conn: nc, gone: make(chan struct{})}
+	c.l = l
+	if t.Scheme == "udp" {
+		return nil
 	}
-	return nil
+	// A log server sends nothing back; a read ends when it ends the
+	// connection, which the next write would not notice.
+	go func() {
+		_, l.err = io.Copy(io.Discard, nc)
+		l.at = time.Now()
+		close(l.gone)
+	}()
+	wait := time.NewTimer(f.settle)
+	defer wait.Stop()
+	select {
+	case <-l.gone:
+		err = l.endedError()
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-wait.C:
+		if f.failing() {
+			c.stands = time.After(f.confirm)
+		}
+		return nil
+	}
+	c.close()
+	return err
+}
+
+// finish ends the connection once the server has read everything. It
+// reports false when something is to be sent again.
+func (c *conn) finish(ctx context.Context) bool {
+	if c.l == nil || c.f.target.Scheme == "udp" {
+		return len(c.again) == 0
+	}
+	l := c.l
+	if w, ok := l.Conn.(interface{ CloseWrite() error }); ok && w.CloseWrite() == nil {
+		t := time.NewTimer(goodbye)
+		defer t.Stop()
+		select {
+		case <-l.gone:
+		case <-ctx.Done():
+		case <-t.C:
+		}
+	}
+	select {
+	case <-l.gone:
+		if l.err != nil {
+			c.lost()
+		}
+	default:
+	}
+	return len(c.again) == 0
 }

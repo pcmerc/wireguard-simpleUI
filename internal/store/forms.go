@@ -365,11 +365,12 @@ func (s *Store) addMember(ctx context.Context, tx *sql.Tx, groupID, userID strin
 // someone else changed meanwhile to another value refuses the save, with a
 // ChangedError (ErrGroupChanged) naming every such field. Accounts in
 // shown that are not members are not removed again. The access is saved
-// (UpdateGroupAccess) when both shown and want have it. It returns the
-// group and its members after the save, ErrNotFound for a deleted group
-// and ErrConflict for a name that exists.
-func (s *Store) UpdateGroupForm(ctx context.Context, id string, shown, want GroupFields) (after *Group, members []string, err error) {
-	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
+// (UpdateGroupAccess) when both shown and want have it. It returns what
+// was saved, ErrNotFound for a deleted group and ErrConflict for a name
+// that exists.
+func (s *Store) UpdateGroupForm(ctx context.Context, id string, shown, want GroupFields) (*GroupSaved, error) {
+	var saved GroupSaved
+	err := s.lockedTx(ctx, func(tx *sql.Tx) error {
 		cur := &Group{}
 		if err := s.queryRow(ctx, tx, `SELECT id, name, description, client_quota, created_at FROM app_groups WHERE id = ?`+s.forUpdate(), id).
 			Scan(&cur.ID, &cur.Name, &cur.Description, &cur.ClientQuota, &cur.CreatedAt); err != nil {
@@ -412,19 +413,28 @@ func (s *Store) UpdateGroupForm(ctx context.Context, id string, shown, want Grou
 				}
 			}
 		}
-		if members, err = s.memberIDs(ctx, tx, id); err != nil {
+		saved = GroupSaved{Group: &g}
+		if saved.Members, err = s.memberIDs(ctx, tx, id); err != nil {
 			return err
 		}
 		if shown.Access != nil && want.Access != nil {
-			if _, _, err := s.updateGroupAccess(ctx, tx, id, *shown.Access, *want.Access); err != nil {
-				return err
-			}
+			saved.Before, saved.After, err = s.updateGroupAccess(ctx, tx, id, *shown.Access, *want.Access)
+			return err
 		}
-		after = &g
-		return nil
+		saved.Before, err = s.groupAccess(ctx, tx, id)
+		saved.After = saved.Before
+		return err
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return after, members, nil
+	return &saved, nil
+}
+
+// GroupSaved is a group and its members after a save, and its access
+// before and after it.
+type GroupSaved struct {
+	*Group
+	Members       []string
+	Before, After GroupAccess
 }

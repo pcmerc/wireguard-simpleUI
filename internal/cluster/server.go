@@ -27,6 +27,10 @@ const (
 	pathJoin   = "/v1/join"
 	pathConfig = "/v1/config"
 	pathStatus = "/v1/status"
+
+	// paramLists is in the configuration request of a worker that reads
+	// the lists of a snapshot; others get it without (see core.Snapshot).
+	paramLists = "lists"
 )
 
 type joinRequest struct {
@@ -478,6 +482,12 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request, l *store.L
 			s.Log.Error("building a worker's snapshot failed", "location", l.ID, "err", err)
 			writeJSON(w, http.StatusInternalServerError, errorResponse{"internal error"})
 			return
+		}
+		if !r.URL.Query().Has(paramLists) {
+			var cut []string
+			if snap, cut = snap.Flat(); len(cut) > 0 {
+				s.Log.Warn("an earlier version runs on a worker and does not take all firewall rules of some clients: they reach less than they may there; update the worker", "location", l.ID, "clients", cut)
+			}
 		}
 		if h := snap.Hash(); h != have {
 			writeJSON(w, http.StatusOK, configResponse{Hash: h, Snapshot: snap})

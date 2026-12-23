@@ -1,9 +1,12 @@
 package web
 
 import (
+	"bufio"
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -30,7 +33,7 @@ func (e *env) addAudit(at time.Time, actor, action, target, details string) {
 
 // Every action the program records is found by one of the page's topics.
 func TestAuditTopicsCoverActions(t *testing.T) {
-	call := regexp.MustCompile(`(?s)(?:\.audit|\.auditSecret|\.Audit|\.AuditErr|auditEntry|Action:)\W[^\n]*?"([a-z0-9]+\.[a-z0-9_]+)"`)
+	call := regexp.MustCompile(`(?:\.audit|\.auditAll|\.auditSecret|\.auditFailure|\.auditAccountFailure|\.Audit|\.AuditErr|auditEntry)\((?:[^"\n]*?, )?"([a-z0-9._]+)"|Action: *"([a-z0-9._]+)"`)
 	seen := 0
 	for _, dir := range []string{"../web", "../core", "../cluster", "../../cmd"} {
 		err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
@@ -43,6 +46,9 @@ func TestAuditTopicsCoverActions(t *testing.T) {
 			}
 			for _, m := range call.FindAllSubmatch(b, -1) {
 				seen++
+				if len(m[1]) == 0 {
+					m[1] = m[2]
+				}
 				found := 0
 				for _, topic := range auditTopics {
 					for _, a := range topic.Actions {
@@ -83,9 +89,12 @@ func TestAuditFilterPage(t *testing.T) {
 		{"q=zoe&to=2026-03-02", "three two one"},
 		{"from=2026-03-02&to=2026-03-02", "three two"},
 		// At UTC+2, 23:00 UTC on the 2nd is the 3rd.
-		{"from=2026-03-02&to=2026-03-02&tz_offset=-120", "two"},
-		{"from=2026-03-03&to=2026-03-03&tz_offset=-120", "four three"},
-		{"q=zoe&from=x&to=9999-99-99&tz_offset=99999", "four three two one"},
+		{"from=2026-03-02&to=2026-03-02&from_tz=-120&to_tz=-120", "two"},
+		{"from=2026-03-03&to=2026-03-03&from_tz=-120&to_tz=-120", "four three"},
+		// The clocks change in between: each day has its own offset.
+		{"from=2026-03-02&to=2026-03-02&from_tz=-120&to_tz=0", "three two"},
+		{"from=2026-03-03&to=2026-03-03&from_tz=60&to_tz=-900", "four"},
+		{"q=zoe&from=x&to=9999-99-99&from_tz=99999&to_tz=x", "four three two one"},
 	} {
 		res := admin.get("/audit?" + c.query)
 		var got []string
@@ -99,8 +108,8 @@ func TestAuditFilterPage(t *testing.T) {
 	for range 60 {
 		e.addAudit(day(5, 1), "zoe", "client.updated", "many", "")
 	}
-	body := admin.get("/audit?q=zoe&topic=clients&from=2026-03-01&tz_offset=-60").Body
-	if want := `href="/audit?from=2026-03-01&amp;q=zoe&amp;topic=clients&amp;tz_offset=-60&amp;page=2"`; !strings.Contains(body, want) {
+	body := admin.get("/audit?q=zoe&topic=clients&from=2026-03-01&from_tz=-60&to_tz=-120").Body
+	if want := `href="/audit?from=2026-03-01&amp;from_tz=-60&amp;q=zoe&amp;topic=clients&amp;page=2"`; !strings.Contains(body, want) {
 		t.Errorf("the link to the next page loses the filter; want %s", want)
 	}
 	if body := admin.get(`/audit?q=%22%3E%3Cscript%3E&topic=clients`).Body; strings.Contains(body, `"><script>`) {
@@ -145,7 +154,7 @@ func TestAuditExport(t *testing.T) {
 		t.Fatalf("%d lines, want %d", len(rows), want)
 	}
 	last := rows[len(rows)-1]
-	if rows[0][0] != "time" || last[0] != "2026-03-01T12:00:00.123456789Z" || last[1] != "'=cmd|'/c calc'!A0" || last[4] != "a,\"b\"\nc" || last[5] != "' \t+1" || last[6] != "192.0.2.7" {
+	if rows[0][0] != "time" || last[0] != "2026-03-01T12:00:00.123456789Z" || last[1] != "'=cmd|'/c calc'!A0" || last[4] != "a,\"b\"\nc" || last[5] != " \t'+1" || last[6] != "192.0.2.7" {
 		t.Errorf("the last line is %q", last)
 	}
 	if a := lastAudit(t, e, "audit.exported"); a == nil || a.Actor != "admin" || !strings.HasPrefix(a.Details, "csv, filter ") {
@@ -171,6 +180,48 @@ func TestAuditExport(t *testing.T) {
 	}
 	if res := admin.post("/audit/export", url.Values{"format": {"xml"}}); res.StatusCode != http.StatusBadRequest {
 		t.Errorf("another format: %d", res.StatusCode)
+	}
+}
+
+// An export ends with the session it was asked for with, and a part of one
+// does not pass for the whole, whatever the protocol.
+func TestAuditExportBrokenOff(t *testing.T) {
+	e := newEnv(t)
+	at := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	// More than fits in the buffers of a connection that is not read.
+	for i := range 4 * auditExportPage {
+		e.addAudit(at.Add(time.Duration(i)*time.Second), "zoe", "client.updated", "t", strings.Repeat("x", 3900))
+	}
+	for _, proto := range []string{"HTTP/1.0", "HTTP/1.1"} {
+		admin := e.login("admin")
+		body := url.Values{"format": {"csv"}, "csrf_token": {admin.csrf()}}.Encode()
+		u, _ := url.Parse(e.ts.URL)
+		var cookies []string
+		for _, c := range admin.c.Jar.Cookies(u) {
+			cookies = append(cookies, c.Name+"="+c.Value)
+		}
+		conn, err := net.Dial("tcp", u.Host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.(*net.TCPConn).SetReadBuffer(64 << 10)
+		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+		fmt.Fprintf(conn, "POST /audit/export %s\r\nHost: %s\r\nOrigin: %s\r\nCookie: %s\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n\r\n%s",
+			proto, u.Host, e.ts.URL, strings.Join(cookies, "; "), len(body), body)
+		res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d", proto, res.StatusCode)
+		}
+		if err := e.svc.Store.DeleteUserSessions(context.Background(), e.users["admin"].ID, ""); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := io.Copy(io.Discard, res.Body); err == nil {
+			t.Errorf("%s: %d bytes that end as if they were all", proto, n)
+		}
+		conn.Close()
 	}
 }
 
@@ -204,8 +255,11 @@ func TestAuditExportScope(t *testing.T) {
 
 func TestCSVText(t *testing.T) {
 	for in, want := range map[string]string{
-		"": "", "bob": "bob", "a=1": "a=1", "=1": "'=1", "+1": "'+1", "-1": "'-1", "@x": "'@x", "\t=1": "'\t=1", "\r\n=1": "'\r\n=1",
-		"\u00a0=1": "'\u00a0=1", "＝1": "'＝1", "'=1": "'=1", "\x00=1": "'\x00=1",
+		"": "", "bob": "bob", "a=1": "a=1", "=1": "'=1", "+1": "'+1", "-1": "'-1", "@x": "'@x", "\t=1": "\t'=1", "\r\n=1": "\r\n'=1",
+		"\u00a0=1": "\u00a0'=1", "＝1": "'＝1", "'=1": "'=1", "\x00=1": "\x00'=1",
+		// A cell that begins within the value, where semicolons separate them.
+		"x;=1;y": "x;'=1;y", "x; =1": "x; '=1", `x;"=1`: `x;"'=1`, "x\n+1": "x\n'+1", "x\r@y": "x\r'@y", "x\t-1": "x\t'-1", ";;=1": ";;'=1",
+		"x; a=1; -> b": "x; a=1; '-> b", "a, =1": "a, =1", "a \"=1\"": "a \"=1\"",
 	} {
 		if got := csvText(in); got != want {
 			t.Errorf("%q: %q, want %q", in, got, want)

@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -121,7 +122,7 @@ func TestResourcePages(t *testing.T) {
 		t.Fatalf("create: %d", r.StatusCode)
 	}
 	nas := e.resource("NAS")
-	if got := lastAudit(t, e, "resource.created"); got == nil || got.Target != "NAS" || got.Details != "groups=[(clients without a group), staff] rules=[192.168.1.10/32 tcp 445]" {
+	if got := lastAudit(t, e, "resource.created"); got == nil || got.Target != "NAS" || got.Details != "groups=[(clients without a group), staff]; rules=[192.168.1.10/32 tcp 445]" {
 		t.Errorf("audit %+v", got)
 	}
 	if r := a.post("/resources", url.Values{"name": {"NAS"}, "rules": {"10.0.0.1"}}); r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "already exists") {
@@ -141,7 +142,7 @@ func TestResourcePages(t *testing.T) {
 	if r := a.post(p, form(shown, "files", "192.168.1.10/32 tcp 445", g.ID, h.ID)); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("save: %d", r.StatusCode)
 	}
-	if got := lastAudit(t, e, "resource.updated"); got.Details != `groups=[(clients without a group), staff] -> [guests, staff]; description="" -> "files"` {
+	if got := lastAudit(t, e, "resource.updated"); got.Details != `groups added=[guests]; groups removed=[(clients without a group)]; description="" -> "files"` {
 		t.Errorf("audit %q", got.Details)
 	}
 	r := a.post(p, form(shown, "photos", "192.168.1.10/32 tcp 443", g.ID, ""))
@@ -158,6 +159,9 @@ func TestResourcePages(t *testing.T) {
 	}
 	if nas = e.resource("NAS"); nas.Rules[0] != "192.168.1.10/32 tcp 443" {
 		t.Errorf("rules %v", nas.Rules)
+	}
+	if got := lastAudit(t, e, "resource.updated"); got.Details != "rules added=[192.168.1.10/32 tcp 443]; rules removed=[192.168.1.10/32 tcp 445]" {
+		t.Errorf("audit %q", got.Details)
 	}
 	for _, s := range []string{"", "junk"} {
 		if r := a.post(p, form(s, "x", "10.0.0.1")); r.StatusCode != http.StatusUnprocessableEntity {
@@ -180,7 +184,7 @@ func TestResourcePages(t *testing.T) {
 	if got := e.access(""); !got.Restricted || !slices.Equal(got.Resources, []string{nas.ID}) {
 		t.Errorf("no group: %+v", got)
 	}
-	if got := lastAudit(t, e, "group.access_updated"); got == nil || got.Target != "(clients without a group)" || got.Details != "unrestricted -> restricted to [NAS]" {
+	if got := lastAudit(t, e, "group.access_updated"); got == nil || got.Target != "(clients without a group)" || got.Details != "clients unrestricted -> restricted; resources added=[NAS]; resources=[NAS]" {
 		t.Errorf("audit %+v", got)
 	}
 
@@ -207,7 +211,7 @@ func TestGroupFormAccess(t *testing.T) {
 	if r := a.post("/groups", url.Values{"name": {"staff"}, "restricted": {"on"}, "resources": {nas}}); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("create: %d", r.StatusCode)
 	}
-	if got := lastAudit(t, e, "group.created"); got.Details != "members=0; clients restricted to [NAS]" {
+	if got := lastAudit(t, e, "group.created"); got.Details != "members=0; clients restricted; resources=[NAS]" {
 		t.Errorf("audit %q", got.Details)
 	}
 	g, err := e.svc.Store.GetGroupByName(context.Background(), "staff")
@@ -230,7 +234,7 @@ func TestGroupFormAccess(t *testing.T) {
 	if r := a.post(p, url.Values{"name": {"staff"}, "restricted": {"on"}, "resources": {nas, git}, "shown": {shown}}); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("save: %d", r.StatusCode)
 	}
-	if got := lastAudit(t, e, "group.updated"); !strings.Contains(got.Details, "clients restricted to [NAS] -> restricted to [Git, NAS]") {
+	if got := lastAudit(t, e, "group.updated"); got.Details != "members=0 quota=-1; clients restricted; resources added=[Git]" {
 		t.Errorf("audit %q", got.Details)
 	}
 	if r := a.post(p, url.Values{"name": {"staff"}, "description": {"x"}, "restricted": {"on"}, "resources": {nas}, "shown": {shown}}); r.StatusCode != http.StatusSeeOther {
@@ -270,10 +274,110 @@ func TestGroupFormAccess(t *testing.T) {
 	if r := a.post(p, url.Values{"name": {"staff"}, "shown": {a.shown(p)}}); r.StatusCode != http.StatusSeeOther || e.access(g.ID).Restricted {
 		t.Errorf("lifting it: %d", r.StatusCode)
 	}
-	if got := lastAudit(t, e, "group.updated"); !strings.Contains(got.Details, "restricted to [Git, NAS] -> unrestricted") {
+	if got := lastAudit(t, e, "group.updated"); !strings.HasSuffix(got.Details, "clients restricted -> unrestricted; resources removed=[Git, NAS]; resources=[]") {
+		t.Errorf("audit %q", got.Details)
+	}
+	// What an open group lists takes effect once it is restricted: that is
+	// logged too, also when the group is deleted.
+	if r := a.post(p, url.Values{"name": {"staff"}, "resources": {git}, "shown": {a.shown(p)}}); r.StatusCode != http.StatusSeeOther {
+		t.Errorf("listing one: %d", r.StatusCode)
+	}
+	if got := lastAudit(t, e, "group.updated"); !strings.HasSuffix(got.Details, "clients unrestricted; resources added=[Git]") {
 		t.Errorf("audit %q", got.Details)
 	}
 	if r := a.post(p+"/delete", nil); r.StatusCode != http.StatusSeeOther {
 		t.Errorf("delete: %d", r.StatusCode)
+	}
+	if got := lastAudit(t, e, "group.deleted"); got.Details != "clients unrestricted; resources=[Git]" {
+		t.Errorf("audit %q", got.Details)
+	}
+}
+
+// However long a list is, the log has all of it: the change that matters
+// could be the one that is left out.
+func TestLongAuditDetails(t *testing.T) {
+	e := newEnv(t)
+	a := e.login("admin")
+	var rules []string
+	for i := range 60 {
+		rules = append(rules, fmt.Sprintf("2001:db8:1111:2222:3333:4444:5555:%x/128 tcp 10000-20000", 0x1000+i))
+	}
+	if r := a.post("/resources", url.Values{"name": {"Lab"}, "rules": {strings.Join(rules, "\n")}}); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("create: %d", r.StatusCode)
+	}
+	lab := e.resource("Lab")
+	form := url.Values{"name": {"Lab"}, "description": {"changed"}, "rules": {strings.Join(rules, "\n") + "\n0.0.0.0/0"}, "shown": {a.shown("/resources/" + lab.ID)}}
+	if r := a.post("/resources/"+lab.ID, form); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("update: %d", r.StatusCode)
+	}
+	if got := lastAudit(t, e, "resource.updated"); got.Details != `rules added=[0.0.0.0/0]; description="" -> "changed"` {
+		t.Errorf("audit %q", got.Details)
+	}
+	if r := a.post("/resources/"+lab.ID, url.Values{"name": {"Lab"}, "rules": {"10.0.0.1"}, "shown": {a.shown("/resources/" + lab.ID)}}); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("update: %d", r.StatusCode)
+	}
+	list, _, err := e.svc.Store.ListAudit(context.Background(), store.AuditFilter{Actions: []string{"resource."}}, 100, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, removed := "", ""
+	for _, en := range slices.Backward(list) {
+		if len(en.Details) > store.MaxAuditDetails || strings.HasSuffix(en.Details, "[cut]") {
+			t.Errorf("cut: %q", en.Details)
+		}
+		switch {
+		case en.Action == "resource.created":
+			created += en.Details
+		case strings.Contains(en.Details, "removed"):
+			removed += en.Details
+		}
+	}
+	for _, r := range e.resource("Lab").Rules {
+		if r != "10.0.0.1/32" {
+			t.Errorf("rule %s", r)
+		}
+	}
+	for _, r := range append(slices.Clone(lab.Rules), "0.0.0.0/0") {
+		if r != "0.0.0.0/0" && strings.Count(created, r) != 1 {
+			t.Errorf("%s was not recorded as created", r)
+		}
+		if strings.Count(removed, r) != 1 {
+			t.Errorf("%s was not recorded as removed", r)
+		}
+	}
+}
+
+func TestAuditDetailParts(t *testing.T) {
+	d := &auditDetails{}
+	d.text("members=3")
+	d.list("none", nil)
+	d.list("resources", []string{"a", "b"})
+	d.change("groups", []string{"x", "y"}, []string{"y"})
+	if got := d.entries(); !slices.Equal(got, []string{"members=3; none=[]; resources=[a, b]; groups removed=[x]"}) {
+		t.Errorf("%q", got)
+	}
+	long := strings.Repeat("n", 512)
+	d = &auditDetails{}
+	d.text(strings.Repeat("t", auditDetailBytes-100))
+	var items []string
+	for i := range 40 {
+		items = append(items, fmt.Sprintf("%02d%s", i, long))
+	}
+	d.list("l", items)
+	d.text("end")
+	got := d.entries()
+	for i, s := range got {
+		if len(s) > store.MaxAuditDetails || !strings.HasPrefix(s, fmt.Sprintf("(part %d of %d) ", i+1, len(got))) {
+			t.Errorf("part %d: %d bytes, %.40q", i+1, len(s), s)
+		}
+	}
+	all := strings.Join(got, "")
+	for _, it := range items {
+		if strings.Count(all, it) != 1 {
+			t.Errorf("%.4s is missing", it)
+		}
+	}
+	if len(got) != 7 || strings.Count(all, "l=[") != 6 || !strings.HasSuffix(all, "]; end") {
+		t.Errorf("%d parts: %.60q", len(got), got)
 	}
 }

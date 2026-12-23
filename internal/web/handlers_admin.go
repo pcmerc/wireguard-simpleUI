@@ -688,7 +688,10 @@ func (s *Server) handleGroupCreate(w http.ResponseWriter, r *http.Request) {
 		s.groupFormPage(w, r, http.StatusUnprocessableEntity, &groupForm{IsNew: true, G: g, Members: members, Access: accessForm{GroupAccess: access}}, errs)
 		return
 	}
-	s.audit(r, "group.created", g.Name, fmt.Sprintf("members=%d; clients %s", len(members), s.accessDetail(r, access)))
+	d := &auditDetails{}
+	d.text(fmt.Sprintf("members=%d", len(members)))
+	s.accessDetail(r, d, access)
+	s.auditAll(r, "group.created", g.Name, d)
 	redirect(w, r, "/groups?flash=flash.group_saved")
 }
 
@@ -737,14 +740,10 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	sentShown := r.PostFormValue("shown")
 	access := parseAccess(r)
-	before, err := s.svc.Store.GroupAccess(r.Context(), g.ID)
-	if err != nil {
-		s.serverError(w, r, err)
-		return
-	}
+	var saved *store.GroupSaved
 	if len(errs) == 0 {
 		want := store.GroupFormFields(g, members, &access)
-		after, saved, err := s.svc.UpdateGroup(r.Context(), g.ID, shown, want)
+		saved, err = s.svc.UpdateGroup(r.Context(), g.ID, shown, want)
 		ve := validationErrs(err)
 		var ce *store.ChangedError
 		switch {
@@ -770,18 +769,16 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 		case err != nil:
 			s.serverError(w, r, err)
 			return
-		default:
-			g, members = after, saved
 		}
 	}
 	if len(errs) > 0 {
 		s.groupFormPage(w, r, http.StatusUnprocessableEntity, &groupForm{G: g, Members: members, Access: accessForm{GroupAccess: access}, Shown: sentShown}, errs)
 		return
 	}
-	if access, err = s.svc.Store.GroupAccess(r.Context(), g.ID); err != nil {
-		s.log.Error("reading the access of a group failed", "group", g.ID, "err", err)
-	}
-	s.audit(r, "group.updated", g.Name, fmt.Sprintf("members=%d quota=%d; clients %s", len(members), g.ClientQuota, s.accessDiff(r, before, access)))
+	d := &auditDetails{}
+	d.text(fmt.Sprintf("members=%d quota=%d", len(saved.Members), saved.ClientQuota))
+	s.accessDiff(r, d, saved.Before, saved.After)
+	s.auditAll(r, "group.updated", saved.Name, d)
 	redirect(w, r, "/groups?flash=flash.group_saved")
 }
 
@@ -792,7 +789,8 @@ func (s *Server) handleGroupDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var we *core.WidenError
-	if err := s.svc.DeleteGroup(r.Context(), g.ID); errors.As(err, &we) {
+	access, err := s.svc.DeleteGroup(r.Context(), g.ID)
+	if errors.As(err, &we) {
 		key := "group.err_widen"
 		if we.Access {
 			key = "group.err_widen_access"
@@ -809,7 +807,9 @@ func (s *Server) handleGroupDelete(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	s.audit(r, "group.deleted", g.Name, "")
+	d := &auditDetails{}
+	s.accessDetail(r, d, access)
+	s.auditAll(r, "group.deleted", g.Name, d)
 	redirect(w, r, "/groups?flash=flash.group_deleted")
 }
 

@@ -103,7 +103,7 @@ func TestUpdateUserFormKeepsOtherChanges(t *testing.T) {
 
 	// A group deleted meanwhile is not joined.
 	shown = FormFields(reloadUser(t, s, u.ID), userGroups(t, s, u.ID))
-	if err := s.DeleteGroup(ctx, g[1].ID); err != nil {
+	if _, err := s.DeleteGroup(ctx, g[1].ID); err != nil {
 		t.Fatal(err)
 	}
 	want = shown
@@ -598,10 +598,11 @@ func TestUpdateGroupFormKeepsOtherChanges(t *testing.T) {
 	// The stale form renames the group and checks d.
 	want := shown
 	want.Name, want.Members = "first", []string{a.ID, b.ID, d.ID}
-	after, saved, err := s.UpdateGroupForm(ctx, g.ID, shown, want)
+	res, err := s.UpdateGroupForm(ctx, g.ID, shown, want)
 	if err != nil {
 		t.Fatal(err)
 	}
+	after, saved := res.Group, res.Members
 	if after.Name != "first" || after.ClientQuota != 4 {
 		t.Fatalf("after save: %+v", after)
 	}
@@ -622,7 +623,7 @@ func TestUpdateGroupFormKeepsOtherChanges(t *testing.T) {
 	shown = GroupFormFields(after, members, nil)
 	want = shown
 	want.Members = []string{c.ID, d.ID}
-	if _, saved, err := s.UpdateGroupForm(ctx, g.ID, shown, want); err != nil || !slices.Equal(saved, sorted(c.ID, d.ID)) {
+	if saved, err := s.UpdateGroupForm(ctx, g.ID, shown, want); err != nil || !slices.Equal(saved.Members, sorted(c.ID, d.ID)) {
 		t.Fatalf("unchecking: %v %v", saved, err)
 	}
 	if ids := userGroups(t, s, a.ID); !slices.Equal(ids, []string{other.ID}) {
@@ -639,7 +640,7 @@ func TestUpdateGroupFormKeepsOtherChanges(t *testing.T) {
 	}
 	want = shown
 	want.Description, want.Members = "mine", []string{a.ID}
-	if _, _, err := s.UpdateGroupForm(ctx, g.ID, shown, want); !errors.Is(err, ErrGroupChanged) {
+	if _, err := s.UpdateGroupForm(ctx, g.ID, shown, want); !errors.Is(err, ErrGroupChanged) {
 		t.Fatalf("both changed: %v", err)
 	}
 	if m, _ := s.GroupMemberIDs(ctx, g.ID); !slices.Equal(m, sorted(c.ID, d.ID)) {
@@ -653,15 +654,15 @@ func TestUpdateGroupFormKeepsOtherChanges(t *testing.T) {
 	shown.Description = "theirs"
 	want = shown
 	want.Members = append(want.Members, a.ID)
-	if _, saved, err := s.UpdateGroupForm(ctx, g.ID, shown, want); err != nil || !slices.Equal(saved, sorted(c.ID, d.ID)) {
+	if saved, err := s.UpdateGroupForm(ctx, g.ID, shown, want); err != nil || !slices.Equal(saved.Members, sorted(c.ID, d.ID)) {
 		t.Fatalf("deleted account: %v %v", saved, err)
 	}
 	want = shown
 	want.Name = "two"
-	if _, _, err := s.UpdateGroupForm(ctx, g.ID, shown, want); !errors.Is(err, ErrConflict) {
+	if _, err := s.UpdateGroupForm(ctx, g.ID, shown, want); !errors.Is(err, ErrConflict) {
 		t.Fatalf("name in use: %v", err)
 	}
-	if _, _, err := s.UpdateGroupForm(ctx, "missing", shown, shown); !errors.Is(err, ErrNotFound) {
+	if _, err := s.UpdateGroupForm(ctx, "missing", shown, shown); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted group: %v", err)
 	}
 
@@ -722,7 +723,7 @@ func TestFormConflictsNamedAndRefreshed(t *testing.T) {
 	}
 	gWant := gShown
 	gWant.Name, gWant.Description, gWant.ClientQuota, gWant.Members = "mine", "mine", 4, []string{u.ID}
-	_, _, err = s.UpdateGroupForm(ctx, g.ID, gShown, gWant)
+	_, err = s.UpdateGroupForm(ctx, g.ID, gShown, gWant)
 	if !errors.As(err, &ce) || !slices.Equal(ce.Fields, []string{"name", "description"}) || !errors.Is(err, ErrGroupChanged) {
 		t.Fatalf("group conflicts: %v", err)
 	}
@@ -730,8 +731,8 @@ func TestFormConflictsNamedAndRefreshed(t *testing.T) {
 	gNow := GroupFormFields(cur, nil, nil)
 	gShown.Refresh(gNow, ce.Fields)
 	gWant.Refresh(gNow, ce.Fields)
-	if _, members, err := s.UpdateGroupForm(ctx, g.ID, gShown, gWant); err != nil || !slices.Equal(members, []string{u.ID}) {
-		t.Fatalf("refreshed group form: %v %v", members, err)
+	if saved, err := s.UpdateGroupForm(ctx, g.ID, gShown, gWant); err != nil || !slices.Equal(saved.Members, []string{u.ID}) {
+		t.Fatalf("refreshed group form: %v %v", saved, err)
 	}
 	if got, _ := s.GetGroup(ctx, g.ID); got.Name != "theirs" || got.ClientQuota != 4 {
 		t.Fatalf("group after the refreshed save: %+v", got)
@@ -771,8 +772,8 @@ func TestFormIgnoresUnknownIDs(t *testing.T) {
 	gShown.Members = append(gShown.Members, bogus...)
 	gWant := GroupFormFields(gs[0], []string{v.ID}, nil)
 	gStart := time.Now()
-	if _, members, err := s.UpdateGroupForm(ctx, gs[0].ID, gShown, gWant); err != nil || !slices.Equal(members, []string{v.ID}) {
-		t.Fatalf("group form: %v %v", members, err)
+	if saved, err := s.UpdateGroupForm(ctx, gs[0].ID, gShown, gWant); err != nil || !slices.Equal(saved.Members, []string{v.ID}) {
+		t.Fatalf("group form: %v %v", saved, err)
 	}
 	gTook := time.Since(gStart)
 	t.Logf("user form %v, group form %v", took, gTook)

@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -526,4 +528,80 @@ func TestServerLimits(t *testing.T) {
 	if got := post(pathStatus, `{}`); got != http.StatusUnauthorized {
 		t.Fatalf("status of an unknown worker: %d", got)
 	}
+}
+
+// A worker that knows lists of rules gets those of its clients once; an
+// earlier version gets the rules of each client.
+func TestConfigLists(t *testing.T) {
+	ctx := context.Background()
+	m := newMain(t)
+	l := m.location(t, "fra")
+	client := joinedClient(t, m, m.token(t, l))
+	r, err := m.svc.CreateResource(ctx, store.ResourceFields{Name: "NAS", Rules: "192.0.2.10 tcp 443\n192.0.2.11", Groups: []string{m.group.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	access := store.GroupAccess{Resources: []string{r.ID}}
+	want := access
+	want.Restricted = true
+	if _, err := m.svc.UpdateGroup(ctx, m.group.ID, store.GroupFormFields(m.group, nil, &access), store.GroupFormFields(m.group, nil, &want)); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		if _, err := m.svc.CreateClient(ctx, core.ClientInput{Name: name, Enabled: true, Keepalive: -1, GroupID: m.group.ID, FilterEnabled: name == "b", FilterRules: []string{"192.0.2.0/24 tcp"}}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.srv.LongPoll = 10 * time.Millisecond
+	hashes := map[string]bool{}
+	for query, want := range map[string]string{
+		"lists=1": "[[192.0.2.10/32 tcp 443 192.0.2.11/32] [192.0.2.0/24 tcp]] a [0] [] b [0 1] []",
+		"":        "[] a [] [192.0.2.10/32 tcp 443 192.0.2.11/32] b [] [192.0.2.10/32 tcp 443 192.0.2.11/32 tcp]",
+	} {
+		get := func(have string) *http.Response {
+			resp, err := client.Get("https://" + m.addr + pathConfig + "?" + query + "&have=" + have)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { resp.Body.Close() })
+			return resp
+		}
+		var cr configResponse
+		if err := json.NewDecoder(get("").Body).Decode(&cr); err != nil {
+			t.Fatal(err)
+		}
+		names := map[string]string{}
+		all, err := m.svc.Store.ListClients(ctx, store.ClientScope{All: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range all {
+			names[c.ID] = c.Name
+		}
+		peers := map[string]string{}
+		for _, p := range cr.Snapshot.Peers {
+			if !p.Filter {
+				t.Errorf("%q: %s is not restricted", query, names[p.ID])
+			}
+			peers[names[p.ID]] = fmt.Sprint(p.Within, " ", p.Allow)
+		}
+		if got := fmt.Sprint(cr.Snapshot.Lists, " a ", peers["a"], " b ", peers["b"]); got != want {
+			t.Errorf("%q: %s, want %s", query, got, want)
+		}
+		if resp := get(cr.Hash); resp.StatusCode != http.StatusNoContent {
+			t.Errorf("%q: the configuration it has is sent again: %d", query, resp.StatusCode)
+		}
+		hashes[cr.Hash] = true
+	}
+	if len(hashes) != 2 {
+		t.Error("both forms have the same hash")
+	}
+	// The worker asks for the lists.
+	w := newWorker(t, t.TempDir(), newBox(t), m.token(t, l))
+	start(t, w)
+	eventually(t, "the worker's configuration", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.st != nil && w.st.Snapshot != nil && len(w.st.Snapshot.Lists) == 2 && hashes[w.st.Hash]
+	})
 }

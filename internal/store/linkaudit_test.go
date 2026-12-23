@@ -273,7 +273,7 @@ func TestAuditCleansText(t *testing.T) {
 			t.Errorf("stored %q", v)
 		}
 	}
-	if got.Actor != "a\uFFFDb" || got.Details != "bad\uFFFD" || got.Target != strings.Repeat("x", 249) {
+	if got.Actor != "a\uFFFDb" || got.Details != "bad\uFFFD" || got.Target != strings.Repeat("x", 244)+" [cut]" {
 		t.Errorf("stored %q / %q / %q", got.Actor, got.Details, got.Target)
 	}
 }

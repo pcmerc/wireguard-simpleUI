@@ -33,8 +33,8 @@ backup:
   keep: 7                  # newest backups kept
   interval: 24h            # at least 1h
 
-# Copies every audit log entry to another place as it is written: stdout, or
-# a syslog server (tls://, or the unencrypted tcp:// and udp://).
+# Copies the audit log entries to another place as they are written: stdout,
+# or a syslog server (tls://, or the unencrypted tcp:// and udp://).
 # audit:
 #   forward: tls://logs.example.com:6514
 #   ca_file: /etc/ssl/logs-ca.pem   # only for a private certificate

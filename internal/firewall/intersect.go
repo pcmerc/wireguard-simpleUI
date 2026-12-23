@@ -1,6 +1,9 @@
 package firewall
 
-import "slices"
+import (
+	"net/netip"
+	"slices"
+)
 
 // ports returns the range of ports r allows; any port is 0 to 65535.
 func (r Rule) ports() (from, to int) {
@@ -52,46 +55,63 @@ func (r Rule) covers(o Rule) bool {
 		(r.Proto == "" || r.Proto == o.Proto) && a <= c && d <= b
 }
 
-// Simplify returns rules without duplicates and without those another one
-// covers, in their order, and at most limit of them. Dropping rules only
-// ever allows less; cut reports that it did.
-func Simplify(rules []Rule, limit int) (out []Rule, cut bool) {
-	seen := make(map[Rule]bool, min(len(rules), limit))
-	for _, r := range rules {
-		r.Dest = r.Dest.Masked()
-		if r.PortTo == r.PortFrom {
-			r.PortTo = 0
-		}
-		if seen[r] {
-			continue
-		}
-		if len(out) == limit {
-			cut = true
-			break
-		}
-		seen[r] = true
-		out = append(out, r)
+// normalize gives rules that mean the same the same value.
+func (r Rule) normalize() Rule {
+	r.Dest = r.Dest.Masked()
+	if r.PortTo == r.PortFrom {
+		r.PortTo = 0
 	}
-	// Two different rules never cover each other, as they are normalized.
-	all := out
-	out = slices.DeleteFunc(slices.Clone(all), func(r Rule) bool {
-		return slices.ContainsFunc(all, func(o Rule) bool { return o != r && o.covers(r) })
-	})
-	return out, cut
+	return r
 }
 
-// Intersect returns the rules for what both a and b allow, simplified, and
-// at most limit of them (see Simplify).
-func Intersect(a, b []Rule, limit int) (out []Rule, cut bool) {
+// Simplify returns rules without duplicates and without those another one
+// covers, in their order.
+func Simplify(rules []Rule) []Rule {
+	seen := make(map[Rule]bool, len(rules))
+	byDest := map[netip.Prefix][]Rule{}
+	lengths := map[int]bool{} // of the prefixes
 	var all []Rule
+	for _, r := range rules {
+		if r = r.normalize(); seen[r] {
+			continue
+		}
+		seen[r] = true
+		all = append(all, r)
+		byDest[r.Dest] = append(byDest[r.Dest], r)
+		lengths[r.Dest.Bits()] = true
+	}
+	// Two different rules never cover each other, as they are normalized.
+	return slices.DeleteFunc(all, func(r Rule) bool {
+		for n := range lengths {
+			if n > r.Dest.Bits() {
+				continue
+			}
+			wider := netip.PrefixFrom(r.Dest.Addr(), n).Masked()
+			if slices.ContainsFunc(byDest[wider], func(o Rule) bool { return o != r && o.covers(r) }) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// Intersect returns the rules for what both a and b allow, and at most limit
+// of them. Leaving rules out only ever allows less; cut reports that it did.
+// Two lists that are simplified make the fewest rules.
+func Intersect(a, b []Rule, limit int) (out []Rule, cut bool) {
 	seen := map[Rule]bool{}
 	for _, x := range a {
 		for _, y := range b {
-			if r, ok := x.and(y); ok && !seen[r] {
-				seen[r] = true
-				all = append(all, r)
+			r, ok := x.and(y)
+			if !ok || seen[r] {
+				continue
 			}
+			if len(out) == limit {
+				return out, true
+			}
+			seen[r] = true
+			out = append(out, r)
 		}
 	}
-	return Simplify(all, limit)
+	return out, false
 }

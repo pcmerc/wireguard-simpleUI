@@ -332,6 +332,10 @@ func (s *Store) PurgeOneTimeLinks(ctx context.Context, before int64) error {
 
 // ---- audit ----
 
+// MaxAuditDetails is the most bytes the details of an audit entry have;
+// longer ones are cut, and say so.
+const MaxAuditDetails = 4000
+
 // AddAudit appends an audit entry.
 func (s *Store) AddAudit(ctx context.Context, e *AuditEntry) error {
 	return s.addAudit(ctx, s.db, e)
@@ -352,7 +356,7 @@ func (s *Store) addAudit(ctx context.Context, q querier, e *AuditEntry) error {
 	// refuse when they are not UTF-8 or hold a NUL: the entry would be
 	// lost. e keeps the text as stored, for the copies made of it.
 	e.ActorID, e.Actor, e.Action = clean(e.ActorID, 64), clean(e.Actor, 250), clean(e.Action, 64)
-	e.Target, e.Details, e.IP = clean(e.Target, 250), clean(e.Details, 4000), clean(e.IP, 64)
+	e.Target, e.Details, e.IP = cut(e.Target, 250), cut(e.Details, MaxAuditDetails), clean(e.IP, 64)
 	_, err := s.exec(ctx, q, `INSERT INTO audit_log (id, at, actor_id, actor, action, target, details, ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		e.ID, e.At, e.ActorID, e.Actor, e.Action, e.Target, e.Details, e.IP)
 	return err
@@ -508,6 +512,16 @@ func (s *Store) setSetting(ctx context.Context, tx *sql.Tx, name, val string) er
 // clean returns s as valid UTF-8 without NUL, at most n bytes long: each
 // invalid byte sequence and each NUL becomes U+FFFD.
 func clean(s string, n int) string { return truncate(validText(s), n) }
+
+// cut is clean, and marks what it cut: a reader must not take the rest for
+// all there was.
+func cut(s string, n int) string {
+	const mark = " [cut]"
+	if s = validText(s); len(s) <= n {
+		return s
+	}
+	return truncate(s, n-len(mark)) + mark
+}
 
 // validText returns s as valid UTF-8 without NUL characters, which
 // PostgreSQL and MySQL refuse: invalid bytes and NULs become U+FFFD.

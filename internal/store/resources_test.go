@@ -112,13 +112,13 @@ func TestResources(t *testing.T) {
 		t.Errorf("a missing resource: %v", err)
 	}
 
-	if err := s.DeleteResource(ctx, nas.ID); err != nil {
+	if _, _, err := s.DeleteResource(ctx, nas.ID); err != nil {
 		t.Fatal(err)
 	}
 	if a := groupAccess(t, s, ""); len(a.Resources) != 0 {
 		t.Errorf("still assigned: %+v", a)
 	}
-	if err := s.DeleteResource(ctx, nas.ID); !errors.Is(err, ErrNotFound) {
+	if _, _, err := s.DeleteResource(ctx, nas.ID); !errors.Is(err, ErrNotFound) {
 		t.Errorf("deleting it again: %v", err)
 	}
 }
@@ -211,14 +211,14 @@ func TestGroupAccess(t *testing.T) {
 	f := GroupFormFields(g, nil, nil)
 	w := f
 	w.Name, w.Access = "team", &GroupAccess{}
-	if _, _, err := s.UpdateGroupForm(ctx, g.ID, f, w); err != nil || !groupAccess(t, s, g.ID).Restricted {
+	if _, err := s.UpdateGroupForm(ctx, g.ID, f, w); err != nil || !groupAccess(t, s, g.ID).Restricted {
 		t.Fatalf("a form without access changed it: %v", err)
 	}
 	now := groupAccess(t, s, g.ID)
 	f = GroupFormFields(&Group{Name: "team", ClientQuota: -1}, nil, &now)
 	w = f
 	w.Access = &GroupAccess{Resources: []string{a.ID}}
-	if _, _, err := s.UpdateGroupForm(ctx, g.ID, f, w); err != nil {
+	if _, err := s.UpdateGroupForm(ctx, g.ID, f, w); err != nil {
 		t.Fatal(err)
 	}
 	if got := groupAccess(t, s, g.ID); got.Restricted || !slices.Equal(got.Resources, []string{a.ID}) {
@@ -266,7 +266,7 @@ func TestDeleteRestrictedGroup(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err := s.DeleteGroup(ctx, g.ID)
+			_, err := s.DeleteGroup(ctx, g.ID)
 			var we *WidenError
 			if c.ok && err != nil {
 				t.Fatal(err)

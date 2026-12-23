@@ -3,24 +3,23 @@ package firewall
 import (
 	"context"
 	"fmt"
-	"strconv"
+	"slices"
 	"strings"
 )
 
-// Chain names owned by wireguard-simpleUI.
-const (
-	chainForward = "WGSUI-FORWARD"
-	chainInput   = "WGSUI-INPUT"
-	chainPost    = "WGSUI-POSTROUTING"
-	// chainAllow begins the names of the chains with what filtered clients
-	// may reach; a number follows, from 0 without gaps.
-	chainAllow = "WGSUI-ALLOW-"
-)
+// iptPrefix begins the names of the chains owned by wireguard-simpleUI.
+const iptPrefix = "WGSUI-"
 
 // IPTables implements Backend with iptables-restore/ip6tables-restore.
-// Each apply replaces the contents of the WGSUI-* chains atomically per
-// table (--noflush keeps every other chain untouched) and makes sure a
-// single jump rule exists in FORWARD, INPUT and POSTROUTING.
+//
+// The guard is in the mangle table, which a packet passes before the filter
+// table: Docker and others put their rules on top of that one, and what
+// they accept there would never reach a guard below them. The filter table
+// has what lets clients through where the host's own rules may not.
+//
+// Each apply replaces the contents of the WGSUI-* chains and adds the jumps
+// to them that are missing (--noflush keeps every other chain untouched),
+// atomically per table, the guard first.
 type IPTables struct {
 	run Runner
 }
@@ -37,170 +36,230 @@ var (
 	fam6 = family{bin: "ip6tables", restore: "ip6tables-restore", v6: true}
 )
 
+// iptHook is a chain of the kernel and the table it is in; the chain with
+// iptPrefix before its name holds the rules for it.
+type iptHook struct{ table, chain string }
+
+var (
+	iptTables = []string{"mangle", "filter", "nat"} // in the order they are loaded
+	iptHooks  = []iptHook{
+		{"mangle", guardForward}, {"mangle", guardInput}, {"mangle", guardOutput},
+		{"filter", "FORWARD"}, {"filter", "INPUT"}, {"nat", "POSTROUTING"},
+	}
+)
+
 func (b *IPTables) Apply(ctx context.Context, s *Spec) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
-	lists, _ := s.allowLists()
 	for _, f := range []family{fam4, fam6} {
-		script := RenderIPTables(s, f.v6)
-		if _, err := b.run(ctx, script, f.restore, "-w", "--noflush"); err != nil {
-			if f.v6 {
-				// IPv6 may be disabled on the host; only fail if IPv6 is in
-				// use by the server or by any client (routed networks).
-				if !s.usesIPv6() {
-					continue
-				}
+		if err := b.applyFamily(ctx, s, f); err != nil {
+			// IPv6 may be disabled on the host; only fail if IPv6 is in
+			// use by the server or by any client (routed networks).
+			if f.v6 && !s.usesIPv6() {
+				continue
 			}
-			return fmt.Errorf("firewall: %s: %w", f.restore, err)
+			return err
 		}
-		hooks := []struct{ table, chain, target string }{
-			{"filter", "FORWARD", chainForward},
-			{"filter", "INPUT", chainInput},
-			{"nat", "POSTROUTING", chainPost},
-		}
-		for _, h := range hooks {
-			if _, err := b.run(ctx, "", f.bin, "-w", "-t", h.table, "-C", h.chain, "-j", h.target); err != nil {
-				if _, err := b.run(ctx, "", f.bin, "-w", "-t", h.table, "-I", h.chain, "1", "-j", h.target); err != nil {
-					return fmt.Errorf("firewall: insert %s jump: %w", h.chain, err)
-				}
-			}
-		}
-		b.removeAllowChains(ctx, f, len(lists))
 	}
 	return nil
 }
 
-// removeAllowChains removes the chains of allow lists from number n on,
-// which nothing refers to any more. One that stays is not used.
-func (b *IPTables) removeAllowChains(ctx context.Context, f family, n int) {
-	out, err := b.run(ctx, "", f.bin, "-w", "-S")
+func (b *IPTables) applyFamily(ctx context.Context, s *Spec, f family) error {
+	var missing []iptHook
+	for _, h := range iptHooks {
+		if _, err := b.run(ctx, "", f.bin, "-w", "-t", h.table, "-C", h.chain, "-j", iptPrefix+h.chain); err != nil {
+			missing = append(missing, h)
+		}
+	}
+	tables := RenderIPTables(s, f.v6, missing)
+	if _, err := b.run(ctx, strings.Join(tables, ""), f.restore, "-w", "--noflush"); err != nil {
+		return fmt.Errorf("firewall: %s: %w", f.restore, err)
+	}
+	for i, table := range iptTables {
+		b.removeChains(ctx, f, table, tables[i])
+	}
+	return nil
+}
+
+// removeChains removes the chains of a table that script, which was
+// applied, does not have; nothing refers to them any more. One that stays
+// is not used.
+func (b *IPTables) removeChains(ctx context.Context, f family, table, script string) {
+	out, err := b.run(ctx, "", f.bin, "-w", "-t", table, "-S")
 	if err != nil {
 		return
 	}
+	var flush, remove strings.Builder
 	for line := range strings.Lines(out) {
-		num, ok := strings.CutPrefix(strings.TrimSpace(line), "-N "+chainAllow)
-		if i, err := strconv.Atoi(num); !ok || err != nil || i < n {
+		name, ok := strings.CutPrefix(strings.TrimSpace(line), "-N ")
+		if !ok || !strings.HasPrefix(name, iptPrefix) || strings.Contains(script, ":"+name+" ") {
 			continue
 		}
-		_, _ = b.run(ctx, "", f.bin, "-w", "-F", chainAllow+num)
-		_, _ = b.run(ctx, "", f.bin, "-w", "-X", chainAllow+num)
+		fmt.Fprintf(&flush, "-F %s\n", name)
+		fmt.Fprintf(&remove, "-X %s\n", name)
+	}
+	if flush.Len() > 0 {
+		_, _ = b.run(ctx, "*"+table+"\n"+flush.String()+remove.String()+"COMMIT\n", f.restore, "-w", "--noflush")
 	}
 }
 
 func (b *IPTables) Cleanup(ctx context.Context, _ string) error {
 	for _, f := range []family{fam4, fam6} {
-		for _, h := range []struct{ table, chain, target string }{
-			{"filter", "FORWARD", chainForward},
-			{"filter", "INPUT", chainInput},
-			{"nat", "POSTROUTING", chainPost},
-		} {
+		for _, h := range slices.Backward(iptHooks) { // the guard last
 			for i := 0; i < 10; i++ { // remove duplicate jumps too
-				if _, err := b.run(ctx, "", f.bin, "-w", "-t", h.table, "-D", h.chain, "-j", h.target); err != nil {
+				if _, err := b.run(ctx, "", f.bin, "-w", "-t", h.table, "-D", h.chain, "-j", iptPrefix+h.chain); err != nil {
 					break
 				}
 			}
-			_, _ = b.run(ctx, "", f.bin, "-w", "-t", h.table, "-F", h.target)
-			_, _ = b.run(ctx, "", f.bin, "-w", "-t", h.table, "-X", h.target)
 		}
-		b.removeAllowChains(ctx, f, 0)
+		for _, table := range iptTables {
+			b.removeChains(ctx, f, table, "")
+		}
 	}
 	return nil
 }
 
-// RenderIPTables renders the iptables-restore input for one address family.
-func RenderIPTables(s *Spec, v6 bool) string {
-	var b strings.Builder
-	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
-	nets4, nets6 := split(s.Networks)
-	nets := nets4
+// RenderIPTables renders the input for iptables-restore for one address
+// family, for each of iptTables, with the jumps to add.
+func RenderIPTables(s *Spec, v6 bool, jumps []iptHook) []string {
+	var out []string
+	for i, render := range []func(func(string, ...any), *Spec, bool){renderGuard, renderFilter, renderNAT} {
+		var b strings.Builder
+		w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
+		w("*%s", iptTables[i])
+		render(w, s, v6)
+		for _, h := range jumps {
+			if h.table == iptTables[i] {
+				w("-I %s 1 -j %s%s", h.chain, iptPrefix, h.chain)
+			}
+		}
+		w("COMMIT")
+		out = append(out, b.String())
+	}
+	return out
+}
+
+func renderChains(w func(string, ...any), chains []gChain, iface string, v6 bool) {
+	for _, c := range chains {
+		w(":%s%s - [0:0]", iptPrefix, c.name)
+	}
+	for _, c := range chains {
+		for _, r := range c.rules {
+			w("-A %s%s%s", iptPrefix, c.name, iptRule(r, iface, v6))
+		}
+	}
+}
+
+func renderGuard(w func(string, ...any), s *Spec, v6 bool) {
+	renderChains(w, s.guard(v6), s.Interface, v6)
+}
+
+func renderFilter(w func(string, ...any), s *Spec, v6 bool) {
+	const forward, input, passed = iptPrefix + "FORWARD", iptPrefix + "INPUT", "PASSED"
+	iface := s.Interface
+	var filtered []leaf
+	for _, c := range s.Clients {
+		for _, src := range c.Sources {
+			if c.Filter && src.Addr().Is6() == v6 {
+				filtered = append(filtered, leaf{src.Masked(), passed, c.ID})
+			}
+		}
+	}
+
+	w(":%s - [0:0]", forward)
+	w(":%s - [0:0]", input)
+	if s.OpenListenPort && s.ListenPort > 0 {
+		w("-A %s -p udp --dport %d -m comment --comment wgsui-listen -j ACCEPT", input, s.ListenPort)
+	}
+	if len(filtered) > 0 {
+		// What the guard let through of a filtered client is what its
+		// rules allow: the host's own rules need not.
+		w(":%s%s - [0:0]", iptPrefix, passed)
+		w("-A %s%s -j ACCEPT", iptPrefix, passed)
+		from := lookup(guardFrom, false, filtered, "")
+		renderChains(w, from, iface, v6)
+		w("-A %s -i %s -j %s%s", input, iface, iptPrefix, from[0].name)
+	}
+	// Return traffic for established flows.
+	w("-A %s ! -i %s -o %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", forward, iface, iface)
+	w("-A %s -i %s -j ACCEPT", forward, iface)
+}
+
+func renderNAT(w func(string, ...any), s *Spec, v6 bool) {
+	const post = iptPrefix + "POSTROUTING"
+	w(":%s - [0:0]", post)
+	if !s.NAT {
+		return
+	}
+	nets, nets6 := split(s.Networks)
 	if v6 {
 		nets = nets6
 	}
+	for _, n := range nets {
+		if s.WANInterface != "" {
+			w("-A %s -s %s -o %s -j MASQUERADE", post, n, s.WANInterface)
+		} else {
+			w("-A %s -s %s ! -o %s -j MASQUERADE", post, n, s.Interface)
+		}
+	}
+}
+
+func iptRule(r gRule, iface string, v6 bool) string {
+	var b strings.Builder
+	add := func(format string, a ...any) { fmt.Fprintf(&b, " "+format, a...) }
 	icmp := "icmp"
 	if v6 {
 		icmp = "ipv6-icmp"
 	}
-	iface := s.Interface
-
-	w("*filter")
-	w(":%s - [0:0]", chainForward)
-	w(":%s - [0:0]", chainInput)
-	lists, listOf := s.allowLists()
-	for i := range lists {
-		w(":%s%d - [0:0]", chainAllow, i)
+	if r.notIn {
+		add("! -i %s", iface)
 	}
-	for i, l := range lists {
-		for _, r := range l.rules(v6) {
-			w("-A %s%d -d %s%s -j ACCEPT", chainAllow, i, r.Dest.Masked(), iptMatch(r, icmp))
-		}
-		w("-A %s%d -j DROP", chainAllow, i)
+	if r.out {
+		add("-o %s", iface)
 	}
-	// Every packet a filtered client sends on a connection it opened is
-	// checked, not only the first one: when its rules change, they hold for
-	// the connections it has open too. Its answers on connections opened to
-	// it pass, as opening them is not restricted.
-	filtered := func(chain string) {
-		w("-A %s -i %s -m conntrack --ctstate RELATED -j ACCEPT", chain, iface)
-		w("-A %s -i %s -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j ACCEPT", chain, iface)
-		for i, c := range s.Clients {
-			n, ok := listOf[i]
-			if !ok {
-				continue
-			}
-			src4, src6 := split(c.Sources)
-			srcs := src4
-			if v6 {
-				srcs = src6
-			}
-			for _, src := range srcs {
-				w("-A %s -i %s -s %s -m comment --comment wgsui-%s -j %s%d", chain, iface, src, c.ID, chainAllow, n)
-			}
-		}
+	if r.src.IsValid() {
+		add("-s %s", r.src)
 	}
-	if s.OpenListenPort && s.ListenPort > 0 {
-		w("-A %s -p udp --dport %d -m comment --comment wgsui-listen -j ACCEPT", chainInput, s.ListenPort)
+	if r.dst.IsValid() {
+		add("-d %s", r.dst)
 	}
-	// Filtered clients reach the server itself only as their rules allow
-	// (plus DNS on server addresses they use as resolvers).
-	if s.hasFiltered() {
-		filtered(chainInput)
-		w("-A %s -i %s -m conntrack --ctstate ESTABLISHED -j ACCEPT", chainInput, iface)
+	switch r.conn {
+	case newConn:
+		add("-m conntrack --ctstate NEW")
+	case midStream:
+		add("-p tcp ! --tcp-flags SYN,ACK SYN -m conntrack --ctstate NEW")
+	case answer:
+		add("-m conntrack --ctstate ESTABLISHED --ctdir REPLY")
+	case errorOf:
+		add("-p %s -m conntrack --ctstate RELATED", icmp)
 	}
-	// Return traffic for established flows.
-	w("-A %s ! -i %s -o %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", chainForward, iface, iface)
-	// Per-client filtering: allowed destinations, then drop.
-	filtered(chainForward)
-	if s.ClientIsolation {
-		w("-A %s -i %s -o %s -j DROP", chainForward, iface, iface)
+	port := "--dport"
+	if r.back {
+		port = "--sport"
 	}
-	w("-A %s -i %s -j ACCEPT", chainForward, iface)
-	w("COMMIT")
-
-	w("*nat")
-	w(":%s - [0:0]", chainPost)
-	if s.NAT {
-		for _, n := range nets {
-			if s.WANInterface != "" {
-				w("-A %s -s %s -o %s -j MASQUERADE", chainPost, n, s.WANInterface)
-			} else {
-				w("-A %s -s %s ! -o %s -j MASQUERADE", chainPost, n, iface)
-			}
-		}
+	switch {
+	case r.proto == "icmp":
+		add("-p %s", icmp)
+	case r.proto != "" && r.from == 0:
+		add("-p %s", r.proto)
+	case r.proto != "" && r.to > r.from:
+		add("-p %s %s %d:%d", r.proto, port, r.from, r.to)
+	case r.proto != "":
+		add("-p %s %s %d", r.proto, port, r.from)
 	}
-	w("COMMIT")
+	if r.client != "" {
+		add("-m comment --comment wgsui-%s", r.client)
+	}
+	switch r.verdict {
+	case pass:
+		add("-j RETURN")
+	case jump:
+		add("-j %s%s", iptPrefix, r.chain)
+	case goTo:
+		add("-g %s%s", iptPrefix, r.chain)
+	default:
+		add("-j DROP")
+	}
 	return b.String()
-}
-
-func iptMatch(r Rule, icmp string) string {
-	switch r.Proto {
-	case "tcp", "udp":
-		if r.PortFrom > 0 {
-			return fmt.Sprintf(" -p %s --dport %s", r.Proto, r.portSpec(":"))
-		}
-		return " -p " + r.Proto
-	case "icmp":
-		return " -p " + icmp
-	}
-	return ""
 }

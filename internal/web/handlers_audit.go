@@ -1,8 +1,11 @@
 package web
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -12,7 +15,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auditfwd"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -27,7 +29,7 @@ type auditTopic struct {
 
 // auditTopics cover every action (see TestAuditTopicsCoverActions).
 var auditTopics = []auditTopic{
-	{"signin", "audit.topic_signin", []string{"login.", "reauth.", "password.", "2fa.", "passkey.", "profile."}},
+	{"signin", "audit.topic_signin", []string{"login.", "logout", "reauth.", "password.", "2fa.", "passkey.", "profile."}},
 	{"users", "nav.users", []string{"user.", "users."}},
 	{"clients", "nav.clients", []string{"client.", "clients.", "otl."}},
 	{"groups", "nav.groups", []string{"group.", "resource."}},
@@ -45,9 +47,9 @@ type auditView struct {
 	Topics             []auditTopic
 	// Query is the filter as a query string, for the links to other pages.
 	Query template.URL
-	// TZ is the browser's offset from UTC in minutes, by which From and To
-	// were read.
-	TZ int
+	// FromTZ and ToTZ are the browser's offsets from UTC in minutes where
+	// From begins and To ends; they differ across a clock change.
+	FromTZ, ToTZ int
 	// Forward is the state of the forwarding, or nil when it is off.
 	Forward *auditfwd.Status
 }
@@ -66,29 +68,32 @@ func auditFilter(r *http.Request) (store.AuditFilter, *auditView) {
 	if i := slices.IndexFunc(auditTopics, func(t auditTopic) bool { return t.ID == r.FormValue("topic") }); i >= 0 {
 		v.Topic, f.Actions = auditTopics[i].ID, auditTopics[i].Actions
 	}
-	v.TZ, _ = strconv.Atoi(r.FormValue("tz_offset"))
-	if v.TZ < -840 || v.TZ > 840 {
-		v.TZ = 0
+	vals := url.Values{}
+	set := func(k, val string) {
+		if val != "" {
+			vals.Set(k, val)
+		}
 	}
+	set("q", v.Q)
+	set("topic", v.Topic)
 	// The days are the browser's, both included.
-	day := func(name string, add int) (string, int64) {
+	day := func(name string, add int) (string, int, int64) {
 		t, err := time.Parse(time.DateOnly, r.FormValue(name))
 		if err != nil || t.Year() < 2000 || t.Year() > 2200 {
-			return "", 0
+			return "", 0, 0
 		}
-		return t.Format(time.DateOnly), t.AddDate(0, 0, add).Add(time.Duration(v.TZ) * time.Minute).UnixNano()
-	}
-	v.From, f.From = day("from", 0)
-	v.To, f.To = day("to", 1)
-	vals := url.Values{}
-	for k, s := range map[string]string{"q": v.Q, "topic": v.Topic, "from": v.From, "to": v.To} {
-		if s != "" {
-			vals.Set(k, s)
+		tz, _ := strconv.Atoi(r.FormValue(name + "_tz"))
+		if tz < -840 || tz > 840 {
+			tz = 0
 		}
+		set(name, t.Format(time.DateOnly))
+		if tz != 0 {
+			set(name+"_tz", strconv.Itoa(tz))
+		}
+		return t.Format(time.DateOnly), tz, t.AddDate(0, 0, add).Add(time.Duration(tz) * time.Minute).UnixNano()
 	}
-	if (v.From != "" || v.To != "") && v.TZ != 0 {
-		vals.Set("tz_offset", strconv.Itoa(v.TZ))
-	}
+	v.From, v.FromTZ, f.From = day("from", 0)
+	v.To, v.ToTZ, f.To = day("to", 1)
 	v.Query = template.URL(vals.Encode()) //nolint:gosec // percent-encoded
 	return f, v
 }
@@ -117,6 +122,9 @@ const (
 	// auditExportWrite bounds sending one page of an export: a reader that
 	// takes longer is cut off.
 	auditExportWrite = 30 * time.Second
+	// auditExportTime bounds a whole export: enough for any log over a slow
+	// line, where other requests have detachedTimeout.
+	auditExportTime = 2 * time.Hour
 )
 
 // handleAuditExport sends every entry the filter selects as CSV or JSON.
@@ -157,7 +165,13 @@ func (s *Server) handleAuditExport(w http.ResponseWriter, r *http.Request) {
 		write, end = auditJSON(w)
 	}
 	rc := http.NewResponseController(w)
-	err := s.svc.Store.EachAudit(r.Context(), f, auditExportPage, func(page []*store.AuditEntry) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), auditExportTime)
+	defer cancel()
+	sender := s.senderCheck(r.WithContext(ctx))
+	err := s.svc.Store.EachAudit(ctx, f, auditExportPage, func(page []*store.AuditEntry) error {
+		if !sender.ok() {
+			return errors.New("the sender was signed out or their account changed")
+		}
 		// The server's own limit on the whole answer would cut long ones.
 		_ = rc.SetWriteDeadline(time.Now().Add(auditExportWrite))
 		if err := write(page); err != nil {
@@ -172,11 +186,30 @@ func (s *Server) handleAuditExport(w http.ResponseWriter, r *http.Request) {
 		err = end()
 	}
 	if err != nil {
-		// Ends the connection, so that the browser reports a failed
-		// download rather than keeping a file that looks complete.
 		s.log.Error("exporting the audit log failed", "err", err)
-		panic(http.ErrAbortHandler)
+		breakOff(w, r)
 	}
+}
+
+// breakOff ends an answer that was sent in part so that the browser reports
+// a failed download, rather than keeping a file that looks complete.
+func breakOff(w http.ResponseWriter, r *http.Request) {
+	// The end of an HTTP/1.0 answer is the end of its connection, which
+	// must then not be a regular one. nginx speaks HTTP/1.0 to a server
+	// behind it unless it is told otherwise.
+	if !r.ProtoAtLeast(1, 1) {
+		if c, _, err := http.NewResponseController(w).Hijack(); err == nil {
+			if t, ok := c.(*tls.Conn); ok {
+				c = t.NetConn()
+			}
+			if t, ok := c.(interface{ SetLinger(int) error }); ok {
+				_ = t.SetLinger(0)
+			}
+			_ = c.Close()
+			return
+		}
+	}
+	panic(http.ErrAbortHandler)
 }
 
 // auditCSV returns a writer of entries as CSV with a header line.
@@ -198,16 +231,29 @@ func auditCSV(w http.ResponseWriter) func([]*store.AuditEntry) error {
 }
 
 // csvText returns s so that a spreadsheet shows it as text: anyone can put a
-// name of their choice in the audit log, and spreadsheets run what begins
-// like a formula.
+// name of their choice in the audit log, and spreadsheets run a cell that
+// begins like a formula. A cell can begin within s: many languages separate
+// cells by semicolons, for which the quotes around a value with commas mean
+// nothing, and then a line break ends the row as well.
 func csvText(s string) string {
-	// Also after white space, and in the full-width forms some of them take
-	// for the same characters.
-	c, _ := utf8.DecodeRuneInString(strings.TrimLeftFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) || r == '\ufeff' }))
-	if strings.ContainsRune("=+-@|%＝＋－＠", c) {
-		return "'" + s
+	var b strings.Builder
+	begins := true
+	for _, c := range s {
+		switch {
+		case c == ';' || c == '\u2028' || c == '\u2029' || unicode.IsControl(c):
+			begins = true
+		case unicode.IsSpace(c) || c == '\ufeff' || c == '"':
+			// The cell may still begin after it.
+		case begins:
+			// Also the full-width forms that some take for the same.
+			if strings.ContainsRune("=+-@|%＝＋－＠", c) {
+				b.WriteByte('\'')
+			}
+			begins = false
+		}
+		b.WriteRune(c)
 	}
-	return s
+	return b.String()
 }
 
 // auditJSON returns a writer of entries as one JSON array, and its end.

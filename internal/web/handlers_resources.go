@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strings"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -38,7 +37,7 @@ func (s *Server) restrictedGroups(r *http.Request) func(id string) bool {
 		s.log.Error("reading the access of the groups failed", "err", err)
 		return func(string) bool { return true }
 	}
-	return func(id string) bool { return a.Restricted[id] }
+	return func(id string) bool { return a.Restricted[a.PolicyGroup(id)] }
 }
 
 // resourceRow is a resource in the list.
@@ -132,53 +131,74 @@ func (s *Server) handleNoGroupAccess(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	s.audit(r, "group.access_updated", noGroupLabel, s.accessDiff(r, before, after))
+	d := &auditDetails{}
+	s.accessDiff(r, d, before, after)
+	s.auditAll(r, "group.access_updated", noGroupLabel, d)
 	redirect(w, r, "/resources?flash=flash.access_saved")
 }
 
 // noGroupLabel names the clients without a group in the audit log.
 const noGroupLabel = "(clients without a group)"
 
-// accessDetail describes the access of a group for the audit log.
-func (s *Server) accessDetail(r *http.Request, a store.GroupAccess) string {
-	if !a.Restricted {
-		return "unrestricted"
+// resourceNames returns the names of the resources ids for the audit log.
+func (s *Server) resourceNames(r *http.Request, ids []string) []string {
+	byID := map[string]string{}
+	all, err := s.svc.Store.ListResources(r.Context())
+	if err != nil {
+		s.log.Error("reading the names of the resources failed", "err", err)
 	}
-	var names []string
-	if all, err := s.svc.Store.ListResources(r.Context()); err == nil {
-		for _, x := range all {
-			if slices.Contains(a.Resources, x.ID) {
-				names = append(names, x.Name)
-			}
-		}
+	for _, x := range all {
+		byID[x.ID] = x.Name
 	}
-	return "restricted to [" + strings.Join(names, ", ") + "]"
+	return names(byID, ids)
 }
 
-func (s *Server) accessDiff(r *http.Request, before, after store.GroupAccess) string {
-	b, a := s.accessDetail(r, before), s.accessDetail(r, after)
-	if a == b {
-		return a
+// groupLabels names the groups ids in the audit log.
+func (s *Server) groupLabels(r *http.Request, ids []string) []string {
+	byID := map[string]string{"": noGroupLabel}
+	groups, err := s.svc.Store.ListGroups(r.Context())
+	if err != nil {
+		s.log.Error("reading the names of the groups failed", "err", err)
 	}
-	return b + " -> " + a
+	for _, g := range groups {
+		byID[g.ID] = g.Name
+	}
+	return names(byID, ids)
 }
 
-// groupLabels names groups in the audit log.
-func (s *Server) groupLabels(r *http.Request, ids []string) string {
-	names := map[string]string{"": noGroupLabel}
-	if groups, err := s.svc.Store.ListGroups(r.Context()); err == nil {
-		for _, g := range groups {
-			names[g.ID] = g.Name
-		}
+func accessState(a store.GroupAccess) string {
+	if a.Restricted {
+		return "restricted"
 	}
-	var out []string
-	for _, id := range ids {
-		if n, ok := names[id]; ok {
-			out = append(out, n)
-		}
+	return "unrestricted"
+}
+
+// accessDetail adds the access of a group to d. The resources are listed
+// also while they have no effect: they do once the group is restricted.
+func (s *Server) accessDetail(r *http.Request, d *auditDetails, a store.GroupAccess) {
+	d.text("clients " + accessState(a))
+	d.list("resources", s.resourceNames(r, a.Resources))
+}
+
+// accessDiff adds a change of the access of a group to d.
+func (s *Server) accessDiff(r *http.Request, d *auditDetails, before, after store.GroupAccess) {
+	b, a := s.resourceNames(r, before.Resources), s.resourceNames(r, after.Resources)
+	state := "clients " + accessState(after)
+	if before.Restricted != after.Restricted {
+		state = "clients " + accessState(before) + " -> " + accessState(after)
 	}
-	slices.Sort(out)
-	return "[" + strings.Join(slices.Compact(out), ", ") + "]"
+	d.text(state)
+	d.change("resources", b, a)
+	if before.Restricted != after.Restricted {
+		d.list("resources", a)
+	}
+}
+
+// auditAll records one action in as many entries as its details need.
+func (s *Server) auditAll(r *http.Request, action, target string, d *auditDetails) {
+	for _, details := range d.entries() {
+		s.audit(r, action, target, details)
+	}
 }
 
 type resourceForm struct {
@@ -226,7 +246,7 @@ func (s *Server) handleResourceCreate(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	s.audit(r, "resource.created", res.Name, fmt.Sprintf("groups=%s rules=[%s]", s.groupLabels(r, want.Groups), strings.Join(res.Rules, ", ")))
+	s.auditAll(r, "resource.created", res.Name, s.resourceDetail(r, res, want.Groups))
 	redirect(w, r, "/resources?flash=flash.resource_saved")
 }
 
@@ -277,33 +297,37 @@ func (s *Server) handleResourceUpdate(w http.ResponseWriter, r *http.Request) {
 		s.resourceFormPage(w, r, http.StatusUnprocessableEntity, f, errs)
 		return
 	}
-	s.audit(r, "resource.updated", ch.After.Name, s.resourceDiff(r, ch))
+	s.auditAll(r, "resource.updated", ch.After.Name, s.resourceDiff(r, ch))
 	redirect(w, r, "/resources?flash=flash.resource_saved")
 }
 
+// resourceDetail describes a resource for the audit log.
+func (s *Server) resourceDetail(r *http.Request, res *store.Resource, groups []string) *auditDetails {
+	d := &auditDetails{}
+	d.list("groups", s.groupLabels(r, groups))
+	d.list("rules", res.Rules)
+	return d
+}
+
 // resourceDiff describes a change of a resource for the audit log.
-func (s *Server) resourceDiff(r *http.Request, ch *core.ResourceChange) string {
-	var out []string
-	add := func(what, before, after string) {
-		if before != after {
-			out = append(out, what+"="+before+" -> "+after)
-		}
+func (s *Server) resourceDiff(r *http.Request, ch *core.ResourceChange) *auditDetails {
+	d := &auditDetails{}
+	if ch.Before.Name != ch.After.Name {
+		d.text("name=" + ch.Before.Name + " -> " + ch.After.Name)
 	}
-	add("name", ch.Before.Name, ch.After.Name)
-	add("groups", s.groupLabels(r, ch.GroupsBefore), s.groupLabels(r, ch.GroupsAfter))
-	add("rules", "["+strings.Join(ch.Before.Rules, ", ")+"]", "["+strings.Join(ch.After.Rules, ", ")+"]")
-	add("description", fmt.Sprintf("%q", ch.Before.Description), fmt.Sprintf("%q", ch.After.Description))
-	if len(out) == 0 {
-		return "no changes"
+	d.change("groups", s.groupLabels(r, ch.GroupsBefore), s.groupLabels(r, ch.GroupsAfter))
+	d.change("rules", ch.Before.Rules, ch.After.Rules)
+	if ch.Before.Description != ch.After.Description {
+		d.text(fmt.Sprintf("description=%q -> %q", ch.Before.Description, ch.After.Description))
 	}
-	return strings.Join(out, "; ")
+	if d.cur == "" {
+		d.text("no changes")
+	}
+	return d
 }
 
 func (s *Server) handleResourceDelete(w http.ResponseWriter, r *http.Request) {
-	res, groups, err := s.svc.Store.GetResource(r.Context(), r.PathValue("id"))
-	if err == nil {
-		err = s.svc.DeleteResource(r.Context(), res.ID)
-	}
+	res, groups, err := s.svc.DeleteResource(r.Context(), r.PathValue("id"))
 	if errors.Is(err, store.ErrNotFound) {
 		s.notFound(w, r)
 		return
@@ -311,6 +335,6 @@ func (s *Server) handleResourceDelete(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	s.audit(r, "resource.deleted", res.Name, fmt.Sprintf("groups=%s rules=[%s]", s.groupLabels(r, groups), strings.Join(res.Rules, ", ")))
+	s.auditAll(r, "resource.deleted", res.Name, s.resourceDetail(r, res, groups))
 	redirect(w, r, "/resources?flash=flash.resource_deleted")
 }

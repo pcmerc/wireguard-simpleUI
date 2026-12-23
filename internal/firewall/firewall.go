@@ -2,7 +2,7 @@
 // for the WireGuard interface with iptables or nftables.
 //
 // Both backends own their objects exclusively (iptables: WGSUI-* chains plus
-// one jump rule per hook; nftables: the "inet wgsimpleui" table) and replace
+// jump rules; nftables: the "inet wgsimpleui" table) and replace
 // them atomically on every change, so they never edit rules they did not
 // create. Every value written into a rule set is a typed, validated value
 // (netip prefixes, validated interface names, integers); no free-form user
@@ -52,13 +52,6 @@ func (r Rule) String() string {
 		}
 	}
 	return s
-}
-
-func (r Rule) portSpec(sep string) string {
-	if r.PortTo > r.PortFrom {
-		return strconv.Itoa(r.PortFrom) + sep + strconv.Itoa(r.PortTo)
-	}
-	return strconv.Itoa(r.PortFrom)
 }
 
 // ParseRule parses "CIDR [tcp|udp|icmp] [port|from-to]".
@@ -132,8 +125,10 @@ func parsePrefix(s string) (netip.Prefix, error) {
 type Client struct {
 	ID      string         // hex identifier, used in rule comments
 	Sources []netip.Prefix // client tunnel addresses and routed networks
-	Filter  bool           // restrict to Allow
-	Allow   []Rule
+	Filter  bool           // restrict to Within
+	// Within are lists of destinations: a filtered client reaches what
+	// every one of them allows, and nothing when there is none.
+	Within [][]Rule
 	// HostDNS are server addresses the client uses as DNS resolvers; a
 	// filtered client may always reach them on port 53.
 	HostDNS []netip.Addr
@@ -142,7 +137,7 @@ type Client struct {
 // Equal reports whether c and o produce the same rules.
 func (c Client) Equal(o Client) bool {
 	return c.ID == o.ID && c.Filter == o.Filter && slices.Equal(c.Sources, o.Sources) &&
-		slices.Equal(c.Allow, o.Allow) && slices.Equal(c.HostDNS, o.HostDNS)
+		slices.EqualFunc(c.Within, o.Within, func(a, b []Rule) bool { return slices.Equal(a, b) }) && slices.Equal(c.HostDNS, o.HostDNS)
 }
 
 // Spec is the complete desired firewall state.
@@ -165,11 +160,6 @@ var (
 // NeedsFiltering reports whether s relies on a firewall to restrict clients.
 func (s *Spec) NeedsFiltering() bool {
 	return s.ClientIsolation || slices.ContainsFunc(s.Clients, func(c Client) bool { return c.Filter })
-}
-
-// hasFiltered reports whether any client is filtered.
-func (s *Spec) hasFiltered() bool {
-	return slices.ContainsFunc(s.Clients, func(c Client) bool { return c.Filter })
 }
 
 // dnsRules returns DNS (udp and tcp port 53) rules for resolvers on the
@@ -214,14 +204,16 @@ func (s *Spec) Validate() error {
 		if !idRe.MatchString(c.ID) {
 			return errors.New("firewall: invalid client id")
 		}
-		for _, r := range c.Allow {
-			switch r.Proto {
-			case "", "tcp", "udp", "icmp":
-			default:
-				return errors.New("firewall: invalid protocol")
-			}
-			if r.PortFrom < 0 || r.PortFrom > 65535 || r.PortTo < 0 || r.PortTo > 65535 {
-				return errors.New("firewall: invalid port")
+		for _, list := range c.Within {
+			for _, r := range list {
+				switch r.Proto {
+				case "", "tcp", "udp", "icmp":
+				default:
+					return errors.New("firewall: invalid protocol")
+				}
+				if r.PortFrom < 0 || r.PortFrom > 65535 || r.PortTo < 0 || r.PortTo > 65535 {
+					return errors.New("firewall: invalid port")
+				}
 			}
 		}
 	}
@@ -381,52 +373,4 @@ func split(ps []netip.Prefix) (v4, v6 []netip.Prefix) {
 		}
 	}
 	return
-}
-
-// allowList is what one or more filtered clients may reach. The rule sets
-// hold each list once, however many clients share it (those of a group do).
-type allowList struct {
-	Allow   []Rule
-	HostDNS []netip.Addr
-}
-
-// allowLists returns the different lists of the filtered clients, and the
-// index of each filtered client's list by its place in s.Clients.
-func (s *Spec) allowLists() (lists []allowList, of map[int]int) {
-	of = map[int]int{}
-	byKey := map[string]int{}
-	for i, c := range s.Clients {
-		if !c.Filter {
-			continue
-		}
-		var key strings.Builder
-		for _, r := range c.Allow {
-			fmt.Fprintf(&key, "%s %s %d %d\n", r.Dest.Masked(), r.Proto, r.PortFrom, r.PortTo)
-		}
-		fmt.Fprintf(&key, "dns %v", c.HostDNS)
-		n, ok := byKey[key.String()]
-		if !ok {
-			n = len(lists)
-			byKey[key.String()] = n
-			lists = append(lists, allowList{Allow: c.Allow, HostDNS: c.HostDNS})
-		}
-		of[i] = n
-	}
-	return lists, of
-}
-
-// rules returns the rules of l for one address family, those for DNS on
-// the server's own addresses included.
-func (l allowList) rules(v6 bool) []Rule {
-	return append(rulesFor(l.Allow, v6), dnsRules(l.HostDNS, v6)...)
-}
-
-func rulesFor(rs []Rule, v6 bool) []Rule {
-	var out []Rule
-	for _, r := range rs {
-		if r.Dest.Addr().Is6() == v6 {
-			out = append(out, r)
-		}
-	}
-	return out
 }

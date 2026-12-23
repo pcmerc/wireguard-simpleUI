@@ -203,12 +203,18 @@ gains three tables, created automatically at start.
   from earlier versions restore as before.
 - Firewall rules now apply to connections that are already open: a client
   whose access is narrowed, or client isolation turned on, ends them.
-- With the iptables backend, allowed destinations are in new chains named
-  `WGSUI-ALLOW-<n>`. If you remove the rules by hand, remove these too.
+- With the iptables backend, the rules that restrict clients are now in the
+  `mangle` table, before the rules of Docker and others in the `filter`
+  table. If you remove the rules by hand, use the commands under
+  [Firewall](#firewall), also after going back to 0.8.1, which does not know
+  the new chains.
+- If you use a connection tracking helper with restricted clients, such as
+  the one for FTP, the extra connections it expects now need a rule too.
 - Update the main server and the [workers](#distributed-mode) in any order:
   a main server on 0.9.0 sends the access of groups to workers on 0.8.1 as
   client rules, which they enforce, but there a change does not cut
-  connections that are already open.
+  connections that are already open, and a client whose own rules and group
+  together make more than 1024 rules reaches less than they allow.
 
 **Upgrading to 0.8.1.** Security and reliability fixes. No configuration
 changes are needed; the `passkeys` table gains a column, added
@@ -577,7 +583,7 @@ To try passkeys locally, start the dev server with
   sign-in through a single sign-on identity that an administrator unlinks
   meanwhile.
 - **Active sessions**: **Profile** lists where you are signed in (browser,
-  address, how you signed in, and when), and ends one session or all others.
+  address, and when), and ends one session or all others.
   Administrators see and end the sessions of any account on its user page.
 - **Sessions end with account changes**: a password change or reset, a 2FA
   enrolment, reset or removal, a passkey added or removed, new recovery
@@ -702,7 +708,9 @@ per-client filtering. A few things to know:
 - The **client's** group counts, not the groups of its owner.
 - A client's own rules (*Restrict this client*) narrow the group's further,
   never widen them: it reaches only what both allow. An operator who may
-  edit a client can therefore never give it more than its group.
+  edit a client can therefore never give it more than its group. The one
+  exception is DNS on the VPN server itself: a client that has one of the
+  server's tunnel addresses as its DNS server may ask it (port 53).
 - If the clients use a DNS server other than the VPN server, make it a
   resource too (`udp 53` and `tcp 53`), or names stop resolving.
 - A destination that includes the VPN's own network also opens the VPN
@@ -717,18 +725,21 @@ per-client filtering. A few things to know:
 - With the firewall backend `none`, clients of restricted groups are not
   connected, since nothing would enforce the rules.
 - Up to 1000 resources with 64 destinations each, and 512 destinations per
-  group.
+  group. A packet is compared with the destinations of its client one after
+  the other, so one wide destination is faster than hundreds of small ones.
 
 ### Audit log
 
 The **Audit log** page filters by text, topic and date, and exports what it
 shows as CSV or JSON. An export needs a recent sign-in, is limited to 20 an
-hour and is itself recorded. In the CSV, a value that a spreadsheet would
-take for a formula starts with an apostrophe. How long entries are kept is
-set on the Settings page.
+hour and is itself recorded. In the CSV, an apostrophe stands before every
+character that a spreadsheet would take for the start of a formula. An
+export that cannot be finished shows as a failed download, never as a
+complete file. How long entries are kept is set on the Settings page.
 
-`WGSUI_AUDIT_FORWARD` sends a copy of every entry to another place as it is
-written, which someone who takes over this server cannot change afterwards:
+`WGSUI_AUDIT_FORWARD` sends a copy of the entries to another place as they
+are written, which someone who takes over this server cannot change
+afterwards:
 
 | Value | Where |
 |---|---|
@@ -740,9 +751,20 @@ written, which someone who takes over this server cannot change afterwards:
 The message is the entry as JSON (`id`, `time`, `actor`, `actor_id`,
 `action`, `target`, `details`, `ip`). Entries contain names and addresses, so
 use `tls://` across a network; an unencrypted target is warned about at
-start. Forwarding never delays or refuses an action: while the server cannot
-be reached, up to 4096 entries wait, then the oldest are left out and an
-entry says how many. The Audit log page shows the target and the last error.
+start. Client certificates are not supported. The `backup` and `restore`
+commands forward what they record too, except to `stdout`.
+
+Forwarding never delays or refuses an action, so the audit log of the server
+stays the complete record:
+
+- While the log server cannot be reached, up to 4096 entries wait. Then the
+  oldest are left out, and an entry says how many. Entries still waiting
+  when the service stops are not sent; the service's log says how many.
+- Syslog has no acknowledgements. When the log server closes a connection,
+  the entries of the last 15 seconds are sent again on the next one, with
+  the same `id`, so an entry can arrive twice. Let the log server keep idle
+  connections open for longer than that.
+- The Audit log page shows the target and the last error.
 
 ## Two-factor authentication and passkeys
 
@@ -1248,10 +1270,15 @@ wireguard-simpleUI manages only its own rules, so existing firewall setups
 stay intact:
 
 - **nftables**: an `inet wgsimpleui` table, replaced atomically on every change.
-- **iptables**: `WGSUI-FORWARD`, `WGSUI-INPUT` and `WGSUI-POSTROUTING` chains,
-  and a `WGSUI-ALLOW-<n>` chain per list of allowed destinations (IPv4 and
-  IPv6), loaded with `iptables-restore --noflush`, plus jump rules.
-  Each address family is replaced atomically.
+- **iptables**: chains whose names start with `WGSUI-` (IPv4 and IPv6),
+  loaded with `iptables-restore --noflush`, plus jump rules. Those in the
+  `mangle` table restrict clients; a packet passes them before the `filter`
+  table, so whatever Docker or others accept there cannot bypass them. Those
+  in the `filter` and `nat` tables let clients through and hide their
+  addresses. Each table is replaced atomically, the restrictions first.
+- **Many clients**: a packet is compared with a few dozen rules to find its
+  client, also with thousands of them, and clients with the same allowed
+  destinations share one list.
 - **auto**: nftables if `nft` works, else iptables, else none.
 - **Fail closed**: rules are applied before WireGuard peers. If they cannot be
   applied, clients whose rules are not already active are disconnected, and
@@ -1267,8 +1294,12 @@ stay intact:
   connected.
 - Rules stay in place when the service stops, so filtering is still enforced
   while it restarts (the interface also stays up). To remove everything:
-  `ip link del wg0` and `nft delete table inet wgsimpleui` (or delete the
-  `WGSUI-*` chains and their jump rules with iptables/ip6tables).
+  `ip link del wg0`, then `nft delete table inet wgsimpleui`, or with
+  iptables:
+
+  ```bash
+  for t in iptables ip6tables; do sudo $t-save | grep -v WGSUI- | sudo $t-restore; done
+  ```
 
 Per-client filtering: enable *Restrict this client* and list allowed
 destinations, one per line: `CIDR [tcp|udp|icmp] [port|from-to]`.
@@ -1304,8 +1335,10 @@ refused.
   client's address.
 - Rules are checked for every packet a restricted client sends on a
   connection it opened, so taking access away, or turning isolation on, also
-  cuts connections that are already open. Answers to connections opened
-  towards a client pass.
+  cuts connections that are already open, and a server that goes on sending
+  cannot bring one back. Answers to connections opened towards a client pass.
+- Rules hold for the address and port a packet goes to. Extra connections
+  that a protocol opens, such as those of FTP, need a rule of their own.
 
 ## Metrics
 

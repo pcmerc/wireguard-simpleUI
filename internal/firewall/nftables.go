@@ -9,17 +9,13 @@ import (
 // nftTable is the table owned by wireguard-simpleUI.
 const nftTable = "wgsimpleui"
 
-// nftAllow begins the names of the chains with what filtered clients may
-// reach; a number follows.
-const nftAllow = "allow"
-
 // NFTables implements Backend by atomically replacing the "inet wgsimpleui"
 // table with a single `nft -f -` transaction.
 //
 // Note: in nftables an accept verdict only ends evaluation of the current
 // base chain. If another table (for example Docker's iptables-nft rules with
 // a DROP policy) drops forwarded packets, the host must allow WireGuard
-// traffic there too. Drop verdicts (client filtering, isolation) are final.
+// traffic there too. Drop verdicts, which are all the guard has, are final.
 type NFTables struct {
 	run Runner
 }
@@ -57,64 +53,45 @@ func RenderNFTables(s *Spec) string {
 	w(0, "delete table inet %s", nftTable)
 	w(0, "table inet %s {", nftTable)
 
-	lists, listOf := s.allowLists()
-	for i, l := range lists {
-		w(1, "chain %s%d {", nftAllow, i)
-		for _, v6 := range []bool{false, true} {
-			fam, icmp := "ip", "icmp"
-			if v6 {
-				fam, icmp = "ip6", "ipv6-icmp"
-			}
-			for _, r := range l.rules(v6) {
-				w(2, "%s daddr %s%s accept", fam, r.Dest.Masked(), nftMatch(r, icmp))
-			}
-		}
-		w(2, "drop")
-		w(1, "}")
-	}
-	// Every packet a filtered client sends on a connection it opened is
-	// checked, not only the first one: when its rules change, they hold for
-	// the connections it has open too. Its answers on connections opened to
-	// it pass, as opening them is not restricted.
-	filtered := func() {
-		w(2, "iifname %s ct state related accept", iface)
-		w(2, "iifname %s ct state established ct direction reply accept", iface)
-		for i, c := range s.Clients {
-			n, ok := listOf[i]
-			if !ok {
+	// The guard has chains of its own for each address family.
+	used := map[string]bool{}
+	for _, v6 := range []bool{false, true} {
+		for _, c := range s.guard(v6) {
+			if len(c.rules) == 0 {
 				continue
 			}
-			for _, src := range c.Sources {
-				fam := "ip"
-				if src.Addr().Is6() {
-					fam = "ip6"
-				}
-				w(2, "iifname %s %s saddr %s jump %s%d comment \"wgsui-%s\"", iface, fam, src.Masked(), nftAllow, n, c.ID)
+			used[nftName(c.name, v6)] = true
+			w(1, "chain %s {", nftName(c.name, v6))
+			for _, r := range c.rules {
+				w(2, "%s", nftRule(r, iface, v6))
+			}
+			w(1, "}")
+		}
+	}
+	guard := func(hook string) {
+		for _, v6 := range []bool{false, true} {
+			if name := nftName(hook, v6); used[name] {
+				w(2, "meta nfproto %s jump %s", map[bool]string{false: "ipv4", true: "ipv6"}[v6], name)
 			}
 		}
 	}
 
 	w(1, "chain input {")
 	w(2, "type filter hook input priority filter; policy accept;")
+	guard(guardInput)
 	if s.OpenListenPort && s.ListenPort > 0 {
 		w(2, "udp dport %d accept comment \"wgsui-listen\"", s.ListenPort)
 	}
-	// Filtered clients reach the server itself only as their rules allow
-	// (plus DNS on server addresses they use as resolvers).
-	if s.hasFiltered() {
-		filtered()
-		w(2, "iifname %s ct state established accept", iface)
-	}
+	w(1, "}")
+
+	w(1, "chain output {")
+	w(2, "type filter hook output priority filter; policy accept;")
+	guard(guardOutput)
 	w(1, "}")
 
 	w(1, "chain forward {")
 	w(2, "type filter hook forward priority filter - 5; policy accept;")
-	w(2, "iifname != %s oifname %s ct state related,established accept", iface, iface)
-	filtered()
-	if s.ClientIsolation {
-		w(2, "iifname %s oifname %s drop", iface, iface)
-	}
-	w(2, "iifname %s accept", iface)
+	guard(guardForward)
 	w(1, "}")
 
 	w(1, "chain postrouting {")
@@ -137,17 +114,73 @@ func RenderNFTables(s *Spec) string {
 	return b.String()
 }
 
-func nftMatch(r Rule, icmp string) string {
-	switch r.Proto {
-	case "tcp", "udp":
-		if r.PortFrom > 0 {
-			return fmt.Sprintf(" %s dport %s", r.Proto, r.portSpec("-"))
-		}
-		return fmt.Sprintf(" meta l4proto %s", r.Proto)
-	case "icmp":
-		return " meta l4proto " + icmp
+// nftName returns the name of a chain of the guard in the table, which
+// holds those of both address families.
+func nftName(name string, v6 bool) string {
+	fam := "v4_"
+	if v6 {
+		fam = "v6_"
 	}
-	return ""
+	return fam + strings.ReplaceAll(strings.ToLower(name), "-", "_")
+}
+
+func nftRule(r gRule, iface string, v6 bool) string {
+	var m []string
+	add := func(format string, a ...any) { m = append(m, fmt.Sprintf(format, a...)) }
+	fam, icmp := "ip", "icmp"
+	if v6 {
+		fam, icmp = "ip6", "ipv6-icmp"
+	}
+	if r.notIn {
+		add("iifname != %s", iface)
+	}
+	if r.out {
+		add("oifname %s", iface)
+	}
+	switch r.conn {
+	case newConn:
+		add("ct state new")
+	case midStream:
+		add("ct state new tcp flags & (syn|ack) != syn")
+	case answer:
+		add("ct state established ct direction reply")
+	case errorOf:
+		add("ct state related meta l4proto %s", icmp)
+	}
+	if r.src.IsValid() {
+		add("%s saddr %s", fam, r.src)
+	}
+	if r.dst.IsValid() {
+		add("%s daddr %s", fam, r.dst)
+	}
+	port := "dport"
+	if r.back {
+		port = "sport"
+	}
+	switch {
+	case r.proto == "icmp":
+		add("meta l4proto %s", icmp)
+	case r.proto != "" && r.from == 0:
+		add("meta l4proto %s", r.proto)
+	case r.proto != "" && r.to > r.from:
+		add("%s %s %d-%d", r.proto, port, r.from, r.to)
+	case r.proto != "":
+		add("%s %s %d", r.proto, port, r.from)
+	}
+	switch r.verdict {
+	case pass:
+		add("return")
+	case jump:
+		add("jump %s", nftName(r.chain, v6))
+	case goTo:
+		add("goto %s", nftName(r.chain, v6))
+	default:
+		add("drop")
+	}
+	if r.client != "" {
+		add("comment \"wgsui-%s\"", r.client)
+	}
+	return strings.Join(m, " ")
 }
 
 // quote wraps an already validated interface name in double quotes.

@@ -932,7 +932,7 @@ func (w *Worker) configLoop(ctx context.Context) {
 		if fresh {
 			have = ""
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+pathConfig+"?have="+url.QueryEscape(have), nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+pathConfig+"?"+paramLists+"=1&have="+url.QueryEscape(have), nil)
 		if err != nil {
 			w.Log.Error("invalid main server address", "err", err)
 			return

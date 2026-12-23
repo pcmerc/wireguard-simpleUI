@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,7 +28,7 @@ const testPass = "backup passphrase 1"
 // input is not a terminal unless the test says so.
 func cli(t *testing.T, dataDir string) *bytes.Buffer {
 	t.Helper()
-	for _, k := range []string{"WGSUI_CONFIG", "WGSUI_SECRET_KEY", "WGSUI_SECRET_KEY_FILE", "WGSUI_BACKUP_PASSPHRASE", "WGSUI_BACKUP_PASSPHRASE_FILE", "WGSUI_BACKUP_DIR", "WGSUI_DB_DRIVER", "WGSUI_DB_DSN"} {
+	for _, k := range []string{"WGSUI_CONFIG", "WGSUI_SECRET_KEY", "WGSUI_SECRET_KEY_FILE", "WGSUI_BACKUP_PASSPHRASE", "WGSUI_BACKUP_PASSPHRASE_FILE", "WGSUI_BACKUP_DIR", "WGSUI_DB_DRIVER", "WGSUI_DB_DSN", "WGSUI_AUDIT_FORWARD"} {
 		t.Setenv(k, "")
 		os.Unsetenv(k)
 	}
@@ -765,5 +766,71 @@ func TestRestoreKeyOutRemovedOnFailure(t *testing.T) {
 	}
 	if _, clients, _ := state(t, dst); clients[0] != "phone" {
 		t.Fatalf("changed: %v", clients)
+	}
+}
+
+// What the commands record goes to the log server too, but never to
+// standard output, which may be the backup.
+func TestCommandsForwardAudit(t *testing.T) {
+	src := t.TempDir()
+	startServer(t, src, "laptop")
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	got := make(chan string, 2)
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			b, _ := io.ReadAll(c)
+			c.Close()
+			got <- string(b)
+		}
+	}()
+	next := func(action string) {
+		t.Helper()
+		select {
+		case s := <-got:
+			if !strings.Contains(s, action) {
+				t.Errorf("forwarded %q, want %s", s, action)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s was not forwarded", action)
+		}
+	}
+	forward := func(to string) { t.Setenv("WGSUI_AUDIT_FORWARD", to) }
+	create := func(out string) {
+		t.Helper()
+		if err := runBackup("", passFile(t, testPass), out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := filepath.Join(t.TempDir(), "server.wgsbk")
+	forward("tcp://" + l.Addr().String())
+	create(file)
+	next("backup.created")
+	out := cli(t, t.TempDir())
+	forward("tcp://" + l.Addr().String())
+	if err := runRestore(restoreOptions{passFile: passFile(t, testPass), yes: true, file: file}); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	next("backup.restored")
+
+	// A log server that is away is no reason to fail.
+	l.Close()
+	cli(t, src)
+	forward("tcp://" + l.Addr().String())
+	create(filepath.Join(t.TempDir(), "b.wgsbk"))
+
+	forward("stdout")
+	var b bytes.Buffer
+	stdout = &b
+	create("-")
+	if bytes.Contains(b.Bytes(), []byte("backup.created")) {
+		t.Error("an entry is in the backup")
 	}
 }

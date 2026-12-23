@@ -37,6 +37,10 @@ type Snapshot struct {
 	Amnezia         wg.Amnezia     `json:"amnezia"`
 	OfflineLimit    int64          `json:"offline_limit"` // seconds a worker keeps going without the main
 	Peers           []SnapshotPeer `json:"peers"`
+	// Lists are the lists of destinations that peers are restricted to.
+	Lists [][]string `json:"lists,omitempty"`
+
+	index map[string]int // of Lists, by content
 }
 
 // SnapshotPeer is a client as one location's server sees it.
@@ -45,10 +49,71 @@ type SnapshotPeer struct {
 	PublicKey    string   `json:"public_key"`
 	PresharedKey string   `json:"preshared_key,omitempty"`
 	AllowedIPs   []string `json:"allowed_ips"`
-	Filter       bool     `json:"filter,omitempty"`
-	Allow        []string `json:"allow,omitempty"`
-	HostDNS      []string `json:"host_dns,omitempty"`
-	ExpiresAt    int64    `json:"expires_at,omitempty"`
+	// Filter restricts it to what every one of the Lists named by Within
+	// allows. Without any, it is what Allow says: that is how main servers
+	// before 0.9.0 send it, and all that such workers read.
+	Filter    bool     `json:"filter,omitempty"`
+	Within    []int    `json:"within,omitempty"`
+	Allow     []string `json:"allow,omitempty"`
+	HostDNS   []string `json:"host_dns,omitempty"`
+	ExpiresAt int64    `json:"expires_at,omitempty"`
+}
+
+// addList adds a list for Within, once however many peers have it, and
+// returns its index.
+func (s *Snapshot) addList(list []string) int {
+	key := strings.Join(list, "\n")
+	i, ok := s.index[key]
+	if !ok {
+		i = len(s.Lists)
+		s.Lists = append(s.Lists, append([]string{}, list...))
+		if s.index == nil {
+			s.index = map[string]int{}
+		}
+		s.index[key] = i
+	}
+	return i
+}
+
+// Flat returns the snapshot for a worker that knows no Lists: each peer has
+// all its rules itself. Two lists can make more than it gets; cut are the
+// clients that so reach less than they may.
+func (s *Snapshot) Flat() (flat *Snapshot, cut []string) {
+	type result struct {
+		allow []string
+		cut   bool
+	}
+	lists := make([][]firewall.Rule, len(s.Lists))
+	for i, l := range s.Lists {
+		lists[i] = firewall.Simplify(parseRules(l))
+	}
+	done := map[string]result{}
+	out := *s
+	out.Lists, out.index = nil, nil
+	out.Peers = slices.Clone(s.Peers)
+	for i := range out.Peers {
+		p := &out.Peers[i]
+		if len(p.Within) == 0 {
+			continue
+		}
+		key := fmt.Sprint(p.Within)
+		r, ok := done[key]
+		if !ok {
+			rules := lists[p.Within[0]]
+			for _, n := range p.Within[1:] {
+				var c bool
+				rules, c = firewall.Intersect(rules, lists[n], maxFlatRules)
+				r.cut = r.cut || c
+			}
+			r.allow = ruleStrings(rules)
+			done[key] = r
+		}
+		p.Within, p.Allow = nil, r.allow
+		if r.cut {
+			cut = append(cut, p.ID)
+		}
+	}
+	return &out, cut
 }
 
 // Hash identifies the snapshot's content.
@@ -118,6 +183,10 @@ func PlanFromSnapshot(s *Snapshot, implementation string, now time.Time, log *sl
 	if !s.Enabled {
 		return p, nil
 	}
+	lists := make([][]firewall.Rule, len(s.Lists))
+	for i, l := range s.Lists {
+		lists[i] = parseRules(l)
+	}
 	seen := map[string]bool{}
 	for _, c := range s.Peers {
 		if c.ExpiresAt > 0 && c.ExpiresAt <= now.Unix() {
@@ -143,10 +212,15 @@ func PlanFromSnapshot(s *Snapshot, implementation string, now time.Time, log *sl
 					fc.HostDNS = append(fc.HostDNS, a)
 				}
 			}
-			for _, r := range c.Allow {
-				if rule, err := firewall.ParseRule(r); err == nil {
-					fc.Allow = append(fc.Allow, rule)
+			for _, i := range c.Within {
+				var list []firewall.Rule // nothing, for one that is not there
+				if i >= 0 && i < len(lists) {
+					list = lists[i]
 				}
+				fc.Within = append(fc.Within, list)
+			}
+			if len(c.Within) == 0 {
+				fc.Within = [][]firewall.Rule{parseRules(c.Allow)}
 			}
 		}
 		p.Spec.Clients = append(p.Spec.Clients, fc)

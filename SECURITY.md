@@ -209,6 +209,7 @@ private keys, so the web UI is treated as a high-value target.
   after. A restricted group is not deleted while its clients would reach
   more without it, and a page that cannot read a restriction shows the
   client as restricted.
+- A client whose group does not exist counts as one without a group.
 - Users see and end only their own sessions; administrators see those of any
   account. Sessions are named by a public ID, never by their token.
 - A self-service user's client quota is counted in the same transaction
@@ -513,8 +514,8 @@ private keys, so the web UI is treated as a high-value target.
   protocols, IDs) are parsed into typed values and validated before rendering.
 - WireGuard configuration is written to a 0600 temporary file in a 0700
   directory and removed immediately after `wg syncconf`.
-- Firewall rules are applied atomically (with iptables, per address family)
-  and stay in place while the service is stopped, so per-client filtering does not fail open during restarts.
+- Firewall rules are applied atomically (with iptables, per table, the
+  restrictions first) and stay in place while the service is stopped, so per-client filtering does not fail open during restarts.
 - Firewall rules are applied before WireGuard peers, and a peer whose rules
   could not be applied is not connected. After a failed apply, only the
   rules the old and the new configuration have in common count as in force
@@ -529,8 +530,17 @@ private keys, so the web UI is treated as a high-value target.
 - Filters, of a client and of its group, apply to traffic addressed to the
   server itself as well as to forwarded traffic, and to every packet the
   client sends on a connection it opened, so access that is taken away also
-  ends on open connections. A list of rules that is too long for the
-  firewall is cut, never widened, and logged.
+  ends on open connections. Packets towards a restricted client that belong
+  to no known TCP connection are dropped, so a connection that was cut
+  cannot come back as one opened by the other side.
+- The rules that restrict clients only drop packets or leave them to the
+  host's own rules. With iptables they are in the `mangle` table, which comes
+  before the `filter` table, so rules that others put on top there, such as
+  Docker's, cannot let through what they drop.
+- The lists of a client (its own and its group's) are checked one after the
+  other, so their number of rules adds up and never multiplies. A worker of
+  an earlier version gets them combined, and at most 1024 rules per client:
+  the rest is left out, never widened, and logged.
 - The service runs with umask 077 and removes group and other access from the
   data directory, master key and database files at startup. The container
   has only `NET_ADMIN` and `NET_RAW` and cannot load kernel modules.
@@ -567,12 +577,18 @@ Whoever controls the server can change its database, so entries can be
 copied to a log server as they are written (`WGSUI_AUDIT_FORWARD`). Over
 `tls://` the server's certificate is always verified, with TLS 1.2 or later;
 `tcp://` and `udp://` are not encrypted, which is logged as a warning.
-Forwarding is best effort: the database stays the record, entries that had to
-be left out are counted in an entry sent in their place, and the page shows
-the last error. The target is part of the configuration, not of the
+Forwarding is best effort: the database stays the record. Entries that had to
+be left out are counted in an entry sent in their place, or in the service's
+log when it stops, and the page shows the last error. Syslog has no
+acknowledgements, so the entries of the last 15 seconds before the log
+server closed a connection are sent again, with the same ID. The `backup`
+and `restore` commands forward what they record as well: replacing the audit
+log is itself reported. The target is part of the configuration, not of the
 settings, so an administrator of the web UI cannot redirect it. Exports are
 for administrators with a recent sign-in, are recorded before anything is
-sent, and escape values that a spreadsheet would run as a formula.
+sent, and escape text that a spreadsheet would run as a formula, wherever
+in a value a cell could begin. An export that cannot be finished is broken
+off rather than ended as if it were complete.
 
 ## Hardening checklist
 

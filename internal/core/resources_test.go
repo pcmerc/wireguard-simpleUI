@@ -2,21 +2,22 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
-func peerOf(t *testing.T, svc *Service, c *store.Client) SnapshotPeer {
+func peerOf(t *testing.T, snap *Snapshot, c *store.Client) SnapshotPeer {
 	t.Helper()
-	snap, err := svc.MainSnapshot(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, p := range snap.Peers {
 		if p.ID == c.ID {
 			return p
@@ -24,6 +25,41 @@ func peerOf(t *testing.T, svc *Service, c *store.Client) SnapshotPeer {
 	}
 	t.Fatalf("%s is not served", c.Name)
 	return SnapshotPeer{}
+}
+
+// planned returns the client as the firewall gets it.
+func planned(t *testing.T, snap *Snapshot, c *store.Client) firewall.Client {
+	t.Helper()
+	b, err := json.Marshal(snap) // as a worker reads it
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Snapshot
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	p, err := PlanFromSnapshot(&got, "wireguard", time.Now(), slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range p.Spec.Clients {
+		if x.ID == c.ID {
+			return x
+		}
+	}
+	t.Fatalf("%s is not in the plan", c.Name)
+	return firewall.Client{}
+}
+
+// within writes lists of rules, sorted, for comparing them.
+func within(lists [][]firewall.Rule) string {
+	var out []string
+	for _, l := range lists {
+		s := ruleStrings(l)
+		slices.Sort(s)
+		out = append(out, strings.Join(s, " "))
+	}
+	return strings.Join(out, " and ")
 }
 
 func TestGroupReach(t *testing.T) {
@@ -71,10 +107,38 @@ func TestGroupReach(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			p := peerOf(t, svc, cl)
-			slices.Sort(p.Allow)
-			if got := strings.Join(p.Allow, " "); p.Filter != c.restricted || got != c.allow {
-				t.Errorf("filter %t, allow %q; want %t, %q", p.Filter, got, c.restricted, c.allow)
+			snap, err := svc.MainSnapshot(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := peerOf(t, snap, cl)
+			// Every list by itself: the client's own, and its group's.
+			var lists []string
+			if c.group == both {
+				lists = append(lists, "10.20.0.0/16 192.168.1.10/32 tcp 443 192.168.1.10/32 tcp 445")
+			} else if c.group == none {
+				lists = append(lists, "")
+			}
+			if c.filter {
+				own := slices.Clone(cl.FilterRules)
+				slices.Sort(own)
+				lists = append(lists, strings.Join(own, " "))
+			}
+			if x := planned(t, snap, cl); x.Filter != c.restricted || within(x.Within) != strings.Join(lists, " and ") || len(p.Allow) > 0 {
+				t.Errorf("filter %t, within %q; want %t, %q (%+v)", x.Filter, within(x.Within), c.restricted, lists, p)
+			}
+			// For a worker before 0.9.0: what all of them allow.
+			flat, cut := snap.Flat()
+			f := peerOf(t, flat, cl)
+			slices.Sort(f.Allow)
+			if got := strings.Join(f.Allow, " "); f.Filter != c.restricted || got != c.allow || len(f.Within) > 0 || len(flat.Lists) > 0 || len(cut) > 0 {
+				t.Errorf("flat: filter %t, allow %q; want %t, %q (%+v)", f.Filter, got, c.restricted, c.allow, f)
+			}
+			if x := planned(t, flat, cl); c.restricted && (!x.Filter || within(x.Within) != c.allow) {
+				t.Errorf("flat: within %q, want %q", within(x.Within), c.allow)
+			}
+			if len(peerOf(t, snap, cl).Within) != len(lists) {
+				t.Error("making it flat changed the snapshot")
 			}
 			// DNS on the server stays open, as for any restricted client.
 			if got := strings.Join(p.HostDNS, " "); c.restricted && got != "10.8.0.1" || !c.restricted && got != "" {
@@ -92,7 +156,7 @@ func TestGroupReach(t *testing.T) {
 				}
 				got = strings.Join(list, "; ")
 			}
-			if r.Restricted != c.restricted || r.Own != c.filter || r.Group != (c.group == both || c.group == none) || got != c.shown || r.Cut {
+			if r.Restricted != c.restricted || r.Own != c.filter || r.Group != (c.group == both || c.group == none) || got != c.shown {
 				t.Errorf("shown %q (%+v), want %q", got, r, c.shown)
 			}
 		})
@@ -125,7 +189,7 @@ func TestAccessChangesApply(t *testing.T) {
 				if c.ID == id {
 					got = "all"
 					if c.Filter {
-						got = strings.Join(ruleStrings(c.Allow), " ")
+						got = within(c.Within)
 					}
 				}
 			}
@@ -158,7 +222,7 @@ func TestAccessChangesApply(t *testing.T) {
 		b.Restricted = restricted
 		return store.GroupFormFields(g, nil, &b)
 	}
-	if _, _, err := svc.UpdateGroup(ctx, g.ID, fields(false), fields(true)); err != nil {
+	if _, err := svc.UpdateGroup(ctx, g.ID, fields(false), fields(true)); err != nil {
 		t.Fatal(err)
 	}
 	check("the group is restricted", "10.0.0.1/32", "all")
@@ -177,7 +241,7 @@ func TestAccessChangesApply(t *testing.T) {
 	}
 	check("clients without a group are restricted", "10.0.0.2/32", "10.0.0.2/32")
 	changed("clients without a group")
-	if err := svc.DeleteResource(ctx, r.ID); err != nil {
+	if _, _, err := svc.DeleteResource(ctx, r.ID); err != nil {
 		t.Fatal(err)
 	}
 	check("the resource is deleted", "", "")
@@ -211,24 +275,69 @@ func TestCheckResource(t *testing.T) {
 	}
 }
 
-// With more rules than the firewall gets for a client, it reaches less
-// than they allow, never more, and its page says so.
-func TestReachIsCut(t *testing.T) {
-	a := &assignments{access: &store.Access{Restricted: map[string]bool{"g": true}, Resources: map[string][]string{"g": {"r", "gone"}},
-		ByID: map[string]*store.Resource{"r": {}}}}
+// Two lists can make more rules than a worker before 0.9.0 gets: the client
+// then reaches less than they allow, never more. Others get both lists.
+func TestFlatIsCut(t *testing.T) {
+	snap := &Snapshot{Peers: []SnapshotPeer{{ID: "a", Filter: true, Within: []int{0, 1}}, {ID: "b", Filter: true, Within: []int{0, 1}},
+		{ID: "c", Filter: true, Within: []int{0}}, {ID: "d", Filter: true, Within: []int{0, 2}}, {ID: "e"}}, Lists: make([][]string, 3)}
 	for i := range 40 {
-		a.access.ByID["r"].Rules = append(a.access.ByID["r"].Rules, fmt.Sprintf("10.0.%d.0/24", i))
+		snap.Lists[0] = append(snap.Lists[0], fmt.Sprintf("10.0.%d.0/24", i))
+		snap.Lists[1] = append(snap.Lists[1], fmt.Sprintf("10.0.0.0/8 tcp %d", i+1))
 	}
-	c := &store.Client{GroupID: "g", FilterEnabled: true}
-	for i := range 40 {
-		c.FilterRules = append(c.FilterRules, fmt.Sprintf("10.0.0.0/8 tcp %d", i+1))
+	snap.Lists[2] = snap.Lists[1][:25]
+	flat, cut := snap.Flat()
+	if !slices.Equal(cut, []string{"a", "b"}) {
+		t.Errorf("cut %v", cut)
 	}
-	restricted, allow, cut := a.reach(c)
-	if !restricted || !cut || len(allow) != maxClientRules {
-		t.Errorf("restricted %t, %d rules, cut %t", restricted, len(allow), cut)
+	for i, want := range []int{maxFlatRules, maxFlatRules, 40, 1000, 0} {
+		p := flat.Peers[i]
+		if len(p.Allow) != want || p.Filter != (p.ID != "e") {
+			t.Errorf("%s: filter %t, %d rules, want %d", p.ID, p.Filter, len(p.Allow), want)
+		}
 	}
-	c.FilterRules = c.FilterRules[:25]
-	if _, allow, cut := a.reach(c); cut || len(allow) != 1000 {
-		t.Errorf("%d rules, cut %t", len(allow), cut)
+	for _, r := range parseRules(flat.Peers[0].Allow) {
+		if r.Proto != "tcp" || r.Dest.Bits() != 24 || r.PortFrom < 1 || r.PortFrom > 40 {
+			t.Fatalf("allows %s", r)
+		}
+	}
+}
+
+// A client of a group that does not exist is one without a group.
+func TestUnknownGroup(t *testing.T) {
+	r := map[string]*store.Resource{"r": {Rules: []string{"10.0.0.1/32"}}, "s": {Rules: []string{"10.0.0.2/32"}}}
+	a := &assignments{access: &store.Access{Groups: map[string]bool{"open": true, "closed": true},
+		Restricted: map[string]bool{"": true, "closed": true, "gone": true},
+		Resources:  map[string][]string{"": {"r"}, "closed": {"s", "none"}}, ByID: r}}
+	for group, want := range map[string]string{"": "10.0.0.1/32", "open": "all", "closed": "10.0.0.2/32", "unknown": "10.0.0.1/32", "gone": ""} {
+		restricted, lists := a.reach(&store.Client{GroupID: group})
+		got := "all"
+		if restricted {
+			got = strings.Join(lists[0], " ")
+		}
+		if got != want || len(lists) > 1 {
+			t.Errorf("group %q: %q, want %q", group, got, want)
+		}
+	}
+}
+
+// Clients share the lists of their groups.
+func TestSnapshotLists(t *testing.T) {
+	s := &Snapshot{}
+	a, b := s.addList([]string{"x", "y"}), s.addList([]string{"z"})
+	if c := s.addList([]string{"x", "y"}); a != 0 || b != 1 || c != a || len(s.Lists) != 2 {
+		t.Errorf("%d %d %d, %v", a, b, c, s.Lists)
+	}
+	// A list that is not there allows nothing, and neither does none.
+	kp, _ := wg.GenerateKeyPair()
+	for _, within := range [][]int{{-1}, {2}, {0, 7}, nil} {
+		s := &Snapshot{Enabled: true, ListenPort: 51820, Addresses: []string{"10.8.0.1/24"}, FirewallBackend: "nftables", Lists: [][]string{{"0.0.0.0/0"}, {}},
+			Peers: []SnapshotPeer{{ID: "a1", PublicKey: kp.Public, AllowedIPs: []string{"10.8.0.2/32"}, Filter: true, Within: within}}}
+		p, err := PlanFromSnapshot(s, "wireguard", time.Now(), slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c := p.Spec.Clients[0]; !c.Filter || !slices.ContainsFunc(c.Within, func(l []firewall.Rule) bool { return len(l) == 0 }) {
+			t.Errorf("%v: %+v", within, c)
+		}
 	}
 }

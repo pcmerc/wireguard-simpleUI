@@ -13,10 +13,9 @@ import (
 const (
 	// MaxResourceRules is the most rules one resource can have.
 	MaxResourceRules = 64
-	// maxClientRules is the most rules the firewall gets for one client.
-	// The rules of a restricted group and of the client itself together
-	// can make more; the client may then reach less than they say.
-	maxClientRules = 1024
+	// maxFlatRules is the most rules a worker of an earlier version gets
+	// for one client (see Snapshot.Flat).
+	maxFlatRules = 1024
 )
 
 // parseRules parses stored rules. One that cannot be read allows nothing.
@@ -38,64 +37,38 @@ func ruleStrings(rules []firewall.Rule) []string {
 	return out
 }
 
-// allowed are the rules for what is allowed; cut reports that there were
-// more than the firewall gets.
-type allowed struct {
-	rules []firewall.Rule
-	cut   bool
-}
-
-// groupRules returns the rules of the resources of a group.
-func (a *assignments) groupRules(groupID string) []firewall.Rule {
-	var out []firewall.Rule
-	for _, id := range a.access.Resources[groupID] {
-		if r := a.access.ByID[id]; r != nil {
-			out = append(out, parseRules(r.Rules)...)
-		}
-	}
-	return out
-}
-
-// groupAllows returns what the group allows, narrowed to own unless nil.
-func (a *assignments) groupAllows(groupID string, own []string) ([]firewall.Rule, bool) {
-	key := groupID
-	if own != nil {
-		key += "\n" + strings.Join(own, "\n")
-	}
-	r, ok := a.allowed[key]
+// groupList returns what the resources of a group allow, simplified.
+func (a *assignments) groupList(groupID string) []string {
+	list, ok := a.groupLists[groupID]
 	if !ok {
-		if own != nil {
-			r.rules, r.cut = firewall.Intersect(a.groupRules(groupID), parseRules(own), maxClientRules)
-		} else {
-			r.rules, r.cut = firewall.Simplify(a.groupRules(groupID), maxClientRules)
+		var rules []firewall.Rule
+		for _, id := range a.access.Resources[groupID] {
+			if r := a.access.ByID[id]; r != nil {
+				rules = append(rules, parseRules(r.Rules)...)
+			}
 		}
-		if a.allowed == nil {
-			a.allowed = map[string]allowed{}
+		list = ruleStrings(firewall.Simplify(rules))
+		if a.groupLists == nil {
+			a.groupLists = map[string][]string{}
 		}
-		a.allowed[key] = r
+		a.groupLists[groupID] = list
 	}
-	return r.rules, r.cut
+	return list
 }
 
 // reach returns whether a client is restricted, and to what: to the
 // resources of its group when the group is restricted, to its own rules
-// when it has a filter, and with both to what both allow. An operator who
-// may change a client's own rules can so never give it more than its
-// group. cut reports that there were more rules than the firewall gets.
-func (a *assignments) reach(c *store.Client) (restricted bool, allow []firewall.Rule, cut bool) {
-	group := a.access.Restricted[c.GroupID]
-	switch {
-	case group && c.FilterEnabled:
-		// Never nil, which would leave out the client's own rules.
-		allow, cut = a.groupAllows(c.GroupID, append([]string{}, c.FilterRules...))
-	case group:
-		allow, cut = a.groupAllows(c.GroupID, nil)
-	case c.FilterEnabled:
-		allow = parseRules(c.FilterRules)
-	default:
-		return false, nil, false
+// when it has a filter, and with both to what every one of the lists
+// allows. An operator who may change a client's own rules can so never give
+// it more than its group.
+func (a *assignments) reach(c *store.Client) (restricted bool, within [][]string) {
+	if group := a.access.PolicyGroup(c.GroupID); a.access.Restricted[group] {
+		within = append(within, a.groupList(group))
 	}
-	return true, allow, cut
+	if c.FilterEnabled {
+		within = append(within, c.FilterRules)
+	}
+	return len(within) > 0, within
 }
 
 // ResourceReach is what a client can reach of one resource.
@@ -117,8 +90,6 @@ type Reach struct {
 	Own bool
 	// Rules are its own rules, when the group does not restrict it.
 	Rules []string
-	// Cut: there are more rules than the firewall gets.
-	Cut bool
 }
 
 // ClientReach explains what a client can reach.
@@ -127,20 +98,22 @@ func (svc *Service) ClientReach(ctx context.Context, c *store.Client) (*Reach, e
 	if err != nil {
 		return nil, err
 	}
-	out := &Reach{Own: c.FilterEnabled, Group: a.access.Restricted[c.GroupID]}
-	out.Restricted, _, out.Cut = a.reach(c)
+	group := a.access.PolicyGroup(c.GroupID)
+	out := &Reach{Own: c.FilterEnabled, Group: a.access.Restricted[group]}
+	out.Restricted, _ = a.reach(c)
 	if !out.Group {
 		out.Rules = c.FilterRules
 		return out, nil
 	}
-	for _, id := range a.access.Resources[c.GroupID] {
+	for _, id := range a.access.Resources[group] {
 		r := a.access.ByID[id]
 		if r == nil {
 			continue
 		}
 		rules := parseRules(r.Rules)
 		if c.FilterEnabled {
-			rules, _ = firewall.Intersect(rules, parseRules(c.FilterRules), maxClientRules)
+			rules, _ = firewall.Intersect(rules, parseRules(c.FilterRules), len(rules)*len(c.FilterRules))
+			rules = firewall.Simplify(rules)
 		}
 		out.Resources = append(out.Resources, ResourceReach{Name: r.Name, Rules: ruleStrings(rules)})
 	}
@@ -242,13 +215,15 @@ func (svc *Service) UpdateResource(ctx context.Context, id string, shown, want s
 	return &ch, nil
 }
 
-// DeleteResource removes a resource, and applies it.
-func (svc *Service) DeleteResource(ctx context.Context, id string) error {
-	if err := svc.Store.DeleteResource(ctx, id); err != nil {
-		return err
+// DeleteResource removes a resource, and applies it. It returns the
+// resource and the groups that could reach it.
+func (svc *Service) DeleteResource(ctx context.Context, id string) (*store.Resource, []string, error) {
+	r, groups, err := svc.Store.DeleteResource(ctx, id)
+	if err != nil {
+		return nil, nil, err
 	}
 	_ = svc.Sync(ctx)
-	return nil
+	return r, groups, nil
 }
 
 // CreateGroup creates a group with members and access.
@@ -259,13 +234,13 @@ func (svc *Service) CreateGroup(ctx context.Context, g *store.Group, members []s
 
 // UpdateGroup saves the group form (see store.UpdateGroupForm), and
 // applies the access of the group's clients.
-func (svc *Service) UpdateGroup(ctx context.Context, id string, shown, want store.GroupFields) (*store.Group, []string, error) {
-	g, members, err := svc.Store.UpdateGroupForm(ctx, id, shown, want)
+func (svc *Service) UpdateGroup(ctx context.Context, id string, shown, want store.GroupFields) (*store.GroupSaved, error) {
+	saved, err := svc.Store.UpdateGroupForm(ctx, id, shown, want)
 	if err != nil {
-		return nil, nil, accessErr(err)
+		return nil, accessErr(err)
 	}
 	_ = svc.Sync(ctx)
-	return g, members, nil
+	return saved, nil
 }
 
 // UpdateNoGroupAccess saves the access of the clients without a group (see

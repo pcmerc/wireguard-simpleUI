@@ -215,9 +215,8 @@ type assignments struct {
 	groups  map[string][]string // group ID -> locations
 	clients map[string][]string // client ID -> the locations it was narrowed to
 	access  *store.Access
-	// allowed keeps what groups allow, alone or with a client's own rules:
-	// many clients share it.
-	allowed map[string]allowed
+	// groupLists keeps what groups allow: their clients share it.
+	groupLists map[string][]string
 }
 
 func (svc *Service) assignments(ctx context.Context) (*assignments, error) {
@@ -449,10 +448,7 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 			continue
 		}
 		routed, _ := wg.ParsePrefixes(c.RoutedIPs)
-		restricted, allow, cut := a.reach(c)
-		if cut {
-			svc.Log.Warn("a client has too many firewall rules with those of its group: it reaches less than they allow", "client", c.ID, "limit", maxClientRules)
-		}
+		restricted, within := a.reach(c)
 		p := SnapshotPeer{
 			ID: c.ID, PublicKey: c.PublicKey, Filter: restricted, ExpiresAt: c.ExpiresAt,
 			AllowedIPs: wg.Strings(append(addrs[:len(addrs):len(addrs)], routed...)),
@@ -469,7 +465,9 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 			for _, a := range hostResolvers(cdns, nets) {
 				p.HostDNS = append(p.HostDNS, a.String())
 			}
-			p.Allow = ruleStrings(allow)
+			for _, l := range within {
+				p.Within = append(p.Within, snap.addList(l))
+			}
 		}
 		snap.Peers = append(snap.Peers, p)
 	}
@@ -742,13 +740,15 @@ func (svc *Service) DeleteLocation(ctx context.Context, l *store.Location) error
 // another is narrowed to its current ones. A client that may use none
 // would fall back to all of theirs, so the group is not deleted while
 // there is one: a *WidenError names them. The group is deleted even if
-// WireGuard cannot be updated; Sync logs that and the status shows it.
-func (svc *Service) DeleteGroup(ctx context.Context, id string) error {
-	if err := svc.Store.DeleteGroup(ctx, id); err != nil {
-		return svc.widenErr(ctx, err)
+// WireGuard cannot be updated; Sync logs that and the status shows it. It
+// returns what the clients of the group could reach.
+func (svc *Service) DeleteGroup(ctx context.Context, id string) (store.GroupAccess, error) {
+	access, err := svc.Store.DeleteGroup(ctx, id)
+	if err != nil {
+		return access, svc.widenErr(ctx, err)
 	}
 	_ = svc.Sync(ctx)
-	return nil
+	return access, nil
 }
 
 // ---- joining ----

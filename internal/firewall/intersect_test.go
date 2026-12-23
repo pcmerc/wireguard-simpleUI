@@ -52,7 +52,7 @@ func TestIntersect(t *testing.T) {
 			if swap {
 				a, b = b, a
 			}
-			got, cut := Intersect(a, b, 100)
+			got, cut := Intersect(Simplify(a), Simplify(b), 100)
 			if ruleStrings(got) != c.want || cut {
 				t.Errorf("%v and %v: %q (cut %t), want %q", c.a, c.b, ruleStrings(got), cut, c.want)
 			}
@@ -108,7 +108,7 @@ func TestIntersectMeaning(t *testing.T) {
 		if cut {
 			t.Fatal("cut")
 		}
-		simple, _ := Simplify(a, 1000)
+		simple := Simplify(a)
 		for range 40 {
 			p := packet{addr(), []string{"tcp", "udp", "icmp", "gre"}[rng.IntN(4)], 0}
 			if p.proto == "tcp" || p.proto == "udp" {
@@ -132,15 +132,18 @@ func TestIntersectMeaning(t *testing.T) {
 }
 
 func TestSimplify(t *testing.T) {
-	in := parseRules(t, "10.0.0.5 tcp 22", "10.0.0.0/8 tcp", "10.0.0.5 tcp 22-22", "10.0.0.5 udp 53", "10.0.0.0/8 tcp")
-	got, cut := Simplify(in, 100)
-	if s := ruleStrings(got); s != "10.0.0.0/8 tcp; 10.0.0.5/32 udp 53" || cut {
-		t.Errorf("%q, cut %t", s, cut)
+	in := parseRules(t, "10.0.0.5 tcp 22", "10.0.0.0/8 tcp", "10.0.0.5 tcp 22-22", "10.0.0.5 udp 53", "10.0.0.0/8 tcp", "0.0.0.0/0 icmp", "fd00::1 icmp")
+	if s := ruleStrings(Simplify(in)); s != "10.0.0.0/8 tcp; 10.0.0.5/32 udp 53; 0.0.0.0/0 icmp; fd00::1/128 icmp" {
+		t.Errorf("%q", s)
 	}
-	if got, cut := Simplify(in, 3); len(got) != 2 || cut {
+}
+
+func TestIntersectLimit(t *testing.T) {
+	a, b := parseRules(t, "10.0.0.0/8 tcp 1", "10.0.0.0/8 tcp 2"), parseRules(t, "10.0.0.1", "10.0.0.2")
+	if got, cut := Intersect(a, b, 4); len(got) != 4 || cut {
 		t.Errorf("exactly the limit: %q, cut %t", ruleStrings(got), cut)
 	}
-	if got, cut := Simplify(in, 2); len(got) != 1 || !cut {
+	if got, cut := Intersect(a, b, 3); ruleStrings(got) != "10.0.0.1/32 tcp 1; 10.0.0.2/32 tcp 1; 10.0.0.1/32 tcp 2" || !cut {
 		t.Errorf("over the limit: %q, cut %t", ruleStrings(got), cut)
 	}
 }

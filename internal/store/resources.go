@@ -50,6 +50,17 @@ type Access struct {
 	Restricted map[string]bool      // group ID -> restricted
 	Resources  map[string][]string  // group ID -> resource IDs
 	ByID       map[string]*Resource // every resource
+	Groups     map[string]bool      // the ID of every group
+}
+
+// PolicyGroup returns the group whose access holds for the clients of the
+// group id: for a group that does not exist, that of the clients without
+// one, which is what they are.
+func (a *Access) PolicyGroup(id string) string {
+	if a.Groups[id] || a.Restricted[id] {
+		return id
+	}
+	return ""
 }
 
 const (
@@ -119,17 +130,25 @@ func (s *Store) ReadAccess(ctx context.Context) (*Access, error) {
 }
 
 func (s *Store) readAccess(ctx context.Context, tx *sql.Tx) (*Access, error) {
-	a := &Access{Restricted: map[string]bool{}, ByID: map[string]*Resource{}}
-	rows, err := s.query(ctx, tx, `SELECT group_id FROM group_policies WHERE restricted = ?`, true)
-	if err != nil {
+	a := &Access{ByID: map[string]*Resource{}}
+	set := func(query string, args ...any) (map[string]bool, error) {
+		rows, err := s.query(ctx, tx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		ids, err := scanStrings(rows)
+		out := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			out[id] = true
+		}
+		return out, err
+	}
+	var err error
+	if a.Groups, err = set(`SELECT id FROM app_groups`); err != nil {
 		return nil, err
 	}
-	ids, err := scanStrings(rows)
-	if err != nil {
+	if a.Restricted, err = set(`SELECT group_id FROM group_policies WHERE restricted = ?`, true); err != nil {
 		return nil, err
-	}
-	for _, id := range ids {
-		a.Restricted[id] = true
 	}
 	if a.Resources, err = s.pairsIn(ctx, tx, groupResourcesQuery); err != nil {
 		return nil, err
@@ -310,21 +329,20 @@ func (s *Store) UpdateResourceForm(ctx context.Context, id string, shown, want R
 }
 
 // DeleteResource removes a resource. The clients of restricted groups can
-// no longer reach it, unless another of their resources allows it.
-func (s *Store) DeleteResource(ctx context.Context, id string) error {
-	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+// no longer reach it, unless another of their resources allows it. It
+// returns the resource and the groups that could reach it.
+func (s *Store) DeleteResource(ctx context.Context, id string) (was *Resource, groups []string, err error) {
+	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
+		if was, groups, err = s.getResource(ctx, tx, id, ""); err != nil {
+			return err
+		}
 		if _, err := s.exec(ctx, tx, `DELETE FROM group_resources WHERE resource_id = ?`, id); err != nil {
 			return err
 		}
-		res, err := s.exec(ctx, tx, `DELETE FROM resources WHERE id = ?`, id)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrNotFound
-		}
-		return nil
+		_, err := s.exec(ctx, tx, `DELETE FROM resources WHERE id = ?`, id)
+		return err
 	})
+	return was, groups, err
 }
 
 // GroupAccess is what the access part of the group form shows and edits.

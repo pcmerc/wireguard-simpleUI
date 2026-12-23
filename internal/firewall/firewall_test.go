@@ -41,7 +41,7 @@ func spec(t *testing.T) *Spec {
 		Interface: "wg0", ListenPort: 51820, NAT: true, ClientIsolation: true, OpenListenPort: true,
 		Networks: []netip.Prefix{netip.MustParsePrefix("10.8.0.0/24"), netip.MustParsePrefix("fd42::/64")},
 		Clients: []Client{
-			{ID: "abc123", Sources: []netip.Prefix{netip.MustParsePrefix("10.8.0.2/32"), netip.MustParsePrefix("fd42::2/128")}, Filter: true, Allow: []Rule{r1, r2}},
+			{ID: "abc123", Sources: []netip.Prefix{netip.MustParsePrefix("10.8.0.2/32"), netip.MustParsePrefix("fd42::2/128")}, Filter: true, Within: [][]Rule{{r1, r2}}},
 			{ID: "def456", Sources: []netip.Prefix{netip.MustParsePrefix("10.8.0.3/32")}},
 		},
 	}
@@ -57,7 +57,7 @@ func TestSpecValidate(t *testing.T) {
 		func(s *Spec) { s.Interface = "" },
 		func(s *Spec) { s.WANInterface = "eth0\"" },
 		func(s *Spec) { s.Clients[0].ID = "ABC\n" },
-		func(s *Spec) { s.Clients[0].Allow[0].Proto = "gre" },
+		func(s *Spec) { s.Clients[0].Within[0][0].Proto = "gre" },
 		func(s *Spec) { s.ListenPort = 70000 },
 	} {
 		s := spec(t)
@@ -70,28 +70,54 @@ func TestSpecValidate(t *testing.T) {
 
 func TestRenderIPTables(t *testing.T) {
 	s := spec(t)
-	v4 := RenderIPTables(s, false)
-	mustContain(t, v4,
-		"*filter", ":WGSUI-FORWARD - [0:0]",
-		"-A WGSUI-INPUT -p udp --dport 51820",
-		":WGSUI-ALLOW-0 - [0:0]\n",
-		"-A WGSUI-ALLOW-0 -d 192.168.1.0/24 -p tcp --dport 80:443 -j ACCEPT\n-A WGSUI-ALLOW-0 -j DROP\n",
-		"-A WGSUI-FORWARD -i wg0 -s 10.8.0.2/32 -m comment --comment wgsui-abc123 -j WGSUI-ALLOW-0\n",
-		"-A WGSUI-FORWARD -i wg0 -o wg0 -j DROP",
-		"-A WGSUI-POSTROUTING -s 10.8.0.0/24 ! -o wg0 -j MASQUERADE",
-		"COMMIT")
-	mustNotContain(t, v4, "fd42", "fd00", "def456")
-	// accept for the filtered client must precede its drop, and isolation must
-	// come after per-client rules.
-	order(t, v4, "--dport 80:443", "WGSUI-ALLOW-0 -j DROP", "WGSUI-FORWARD -i wg0 -s 10.8.0.2/32", "-o wg0 -j DROP", "-i wg0 -j ACCEPT")
-	openConnectionsChecked(t, v4[strings.Index(v4, "-A WGSUI-FORWARD"):], "-s 10.8.0.2/32", "ESTABLISHED --ctdir REPLY")
+	jumps := []iptHook{{"mangle", "FORWARD"}, {"filter", "INPUT"}}
+	v4 := RenderIPTables(s, false, jumps)
+	if len(v4) != len(iptTables) {
+		t.Fatalf("%d tables", len(v4))
+	}
+	for i, table := range v4 {
+		if !strings.HasPrefix(table, "*"+iptTables[i]+"\n") || !strings.HasSuffix(table, "\nCOMMIT\n") || strings.Count(table, "COMMIT") != 1 {
+			t.Errorf("table %s:\n%s", iptTables[i], table)
+		}
+	}
+	guard, filter, nat := v4[0], v4[1], v4[2]
+	mustContain(t, guard,
+		":WGSUI-FORWARD - [0:0]\n",
+		"-A WGSUI-FORWARD -o wg0 -p tcp ! --tcp-flags SYN,ACK SYN -m conntrack --ctstate NEW -j WGSUI-LOST-0\n",
+		"-A WGSUI-FORWARD ! -i wg0 -j RETURN\n",
+		"-A WGSUI-FORWARD -p icmp -m conntrack --ctstate RELATED -j RETURN\n",
+		"-A WGSUI-FORWARD -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j RETURN\n",
+		"-A WGSUI-FORWARD -g WGSUI-FROM-0\n",
+		"-A WGSUI-FROM-0 -s 10.8.0.2/32 -m comment --comment wgsui-abc123 -g WGSUI-ALLOW-0\n",
+		"-A WGSUI-ALLOW-0 -d 192.168.1.0/24 -p tcp --dport 80:443 -j RETURN\n-A WGSUI-ALLOW-0 -j DROP\n",
+		"-A WGSUI-OTHERS -o wg0 -j DROP\n",
+		"-A WGSUI-FORWARD -o wg0 -m conntrack --ctstate ESTABLISHED --ctdir REPLY -g WGSUI-TO-0\n",
+		"-A WGSUI-BACK-0 -s 192.168.1.0/24 -p tcp --sport 80:443 -j RETURN\n-A WGSUI-BACK-0 -j DROP\n",
+		"-I FORWARD 1 -j WGSUI-FORWARD\n")
+	mustNotContain(t, guard, "ACCEPT", "fd42", "fd00", "def456", "-I INPUT")
+	mustContain(t, filter,
+		"-A WGSUI-INPUT -p udp --dport 51820 -m comment --comment wgsui-listen -j ACCEPT\n",
+		"-A WGSUI-INPUT -i wg0 -j WGSUI-FROM-0\n",
+		"-A WGSUI-FROM-0 -s 10.8.0.2/32 -m comment --comment wgsui-abc123 -g WGSUI-PASSED\n",
+		"-A WGSUI-PASSED -j ACCEPT\n",
+		"-A WGSUI-FORWARD ! -i wg0 -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n",
+		"-A WGSUI-FORWARD -i wg0 -j ACCEPT\n",
+		"-I INPUT 1 -j WGSUI-INPUT\n")
+	mustNotContain(t, filter, "10.8.0.3", "def456", "-I FORWARD")
+	mustContain(t, nat, "-A WGSUI-POSTROUTING -s 10.8.0.0/24 ! -o wg0 -j MASQUERADE\n")
+	mustNotContain(t, nat, "-I ")
 
-	v6 := RenderIPTables(s, true)
-	mustContain(t, v6, "-d fd00::1/128 -p ipv6-icmp", "-s fd42::/64 ! -o wg0 -j MASQUERADE")
-	mustNotContain(t, v6, "10.8.0")
+	v6 := strings.Join(RenderIPTables(s, true, nil), "")
+	mustContain(t, v6, "-d fd00::1/128 -p ipv6-icmp -j RETURN", "-p ipv6-icmp -m conntrack --ctstate RELATED", "-s fd42::/64 ! -o wg0 -j MASQUERADE")
+	mustNotContain(t, v6, "10.8.0", "-I ")
 
-	s.NAT = false
-	mustNotContain(t, RenderIPTables(s, false), "MASQUERADE")
+	// Without a filtered client the host's own rules decide what reaches it.
+	s.NAT, s.Clients[0].Filter = false, false
+	all := strings.Join(RenderIPTables(s, false, nil), "")
+	mustNotContain(t, all, "MASQUERADE", "WGSUI-INPUT -i wg0", "10.8.0.2", "WGSUI-FROM")
+	mustContain(t, all, "-A WGSUI-FORWARD -o wg0 -j DROP\n") // isolation
+	s.ClientIsolation = false
+	mustNotContain(t, strings.Join(RenderIPTables(s, false, nil), ""), "DROP")
 }
 
 func TestRenderNFTables(t *testing.T) {
@@ -99,28 +125,36 @@ func TestRenderNFTables(t *testing.T) {
 	out := RenderNFTables(s)
 	mustContain(t, out,
 		"table inet wgsimpleui\ndelete table inet wgsimpleui\n",
-		"type filter hook forward priority filter - 5;",
-		"\tchain allow0 {\n\t\tip daddr 192.168.1.0/24 tcp dport 80-443 accept\n\t\tip6 daddr fd00::1/128 meta l4proto ipv6-icmp accept\n\t\tdrop\n\t}\n",
-		`iifname "wg0" ip saddr 10.8.0.2/32 jump allow0 comment "wgsui-abc123"`,
-		`iifname "wg0" ip6 saddr fd42::2/128 jump allow0 comment "wgsui-abc123"`,
-		`iifname "wg0" oifname "wg0" drop`,
+		"\tchain v4_allow_0 {\n\t\tip daddr 192.168.1.0/24 tcp dport 80-443 return\n\t\tdrop\n\t}\n",
+		"\tchain v6_allow_0 {\n\t\tip6 daddr fd00::1/128 meta l4proto ipv6-icmp return\n\t\tdrop\n\t}\n",
+		"\tchain v4_from_0 {\n\t\tip saddr 10.8.0.2/32 goto v4_allow_0 comment \"wgsui-abc123\"\n\t\tgoto v4_others\n\t}\n",
+		"\t\tip6 saddr fd42::2/128 goto v6_allow_0 comment \"wgsui-abc123\"\n",
+		"\tchain v4_others {\n\t\toifname \"wg0\" drop\n\t}\n",
+		"\t\toifname \"wg0\" ct state new tcp flags & (syn|ack) != syn jump v4_lost_0\n",
+		"\t\toifname \"wg0\" ct state established ct direction reply goto v4_to_0\n",
+		"\tchain v4_back_0 {\n\t\tip saddr 192.168.1.0/24 tcp sport 80-443 return\n\t\tdrop\n\t}\n",
+		"\t\tct state established ct direction reply return\n",
+		"\t\tct state related meta l4proto ipv6-icmp return\n",
+		"\t\ttype filter hook input priority filter; policy accept;\n\t\tmeta nfproto ipv4 jump v4_input\n\t\tmeta nfproto ipv6 jump v6_input\n",
+		"\t\ttype filter hook output priority filter; policy accept;\n\t\tmeta nfproto ipv4 jump v4_output\n",
+		"\t\ttype filter hook forward priority filter - 5; policy accept;\n\t\tmeta nfproto ipv4 jump v4_forward\n",
 		`ip saddr 10.8.0.0/24 oifname != "wg0" masquerade`,
 		`udp dport 51820 accept`)
-	forward := out[strings.Index(out, "chain forward"):]
-	order(t, forward, `saddr 10.8.0.2/32 jump allow0`, `oifname "wg0" drop`, `iifname "wg0" accept`)
-	openConnectionsChecked(t, forward, "saddr 10.8.0.2/32", "established ct direction reply")
+	mustNotContain(t, out, "10.8.0.3", "def456")
 	if strings.Count(out, "{") != strings.Count(out, "}") {
 		t.Fatal("unbalanced braces")
 	}
 	s.ClientIsolation, s.OpenListenPort, s.NAT = false, false, false
 	out = RenderNFTables(s)
-	mustNotContain(t, out, "masquerade", "dport 51820", `oifname "wg0" drop`)
+	mustNotContain(t, out, "masquerade", "dport 51820", "others")
+	s.Clients[0].Filter = false
+	mustNotContain(t, RenderNFTables(s), "drop", "jump", "goto")
 }
 
 type recorder struct{ calls []string }
 
 func (r *recorder) run(_ context.Context, stdin, name string, args ...string) (string, error) {
-	r.calls = append(r.calls, name+" "+strings.Join(args, " "))
+	r.calls = append(r.calls, name+" "+strings.Join(args, " ")+"\n"+stdin)
 	return "", nil
 }
 
@@ -161,19 +195,6 @@ func mustNotContain(t *testing.T, s string, subs ...string) {
 	}
 }
 
-func order(t *testing.T, s string, subs ...string) {
-	t.Helper()
-	last := -1
-	for _, sub := range subs {
-		i := strings.Index(s, sub)
-		if i < 0 || i < last {
-			t.Errorf("%q out of order", sub)
-			return
-		}
-		last = i
-	}
-}
-
 // failing runs commands like recorder but fails every command whose name is
 // in fail.
 type failing struct {
@@ -201,7 +222,7 @@ func TestManagerSwitchKeepsOldRulesOnFailure(t *testing.T) {
 		t.Fatal("failed apply reported success")
 	}
 	for _, c := range f.calls {
-		if strings.Contains(c, " -D ") || strings.Contains(c, " -F ") || strings.Contains(c, " -X ") {
+		if strings.Contains(c, " -D ") || strings.Contains(c, "-F ") || strings.Contains(c, "-X ") {
 			t.Fatalf("old backend cleaned up before the new one applied: %s", c)
 		}
 	}
@@ -213,8 +234,8 @@ func TestManagerSwitchKeepsOldRulesOnFailure(t *testing.T) {
 	if err := m.Apply(ctx, BackendNFTables, spec(t)); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.ContainsFunc(f.calls, func(c string) bool { return strings.Contains(c, "-X "+chainForward) }) {
-		t.Fatalf("old iptables chains not removed: %v", f.calls)
+	if !slices.ContainsFunc(f.calls, func(c string) bool { return strings.Contains(c, "-D FORWARD -j WGSUI-FORWARD") }) {
+		t.Fatalf("old iptables rules not removed: %v", f.calls)
 	}
 	if name, _ := m.Status(); name != BackendNFTables {
 		t.Fatalf("status %q", name)
@@ -248,137 +269,83 @@ func TestIPTablesIPv6FailureWithIPv6Clients(t *testing.T) {
 	}
 }
 
-// Filtered clients must not reach services on the server itself beyond
-// their rules; DNS on a server address they use as resolver stays open.
-func TestFilteredClientsRestrictedOnInput(t *testing.T) {
-	s := spec(t)
-	s.Clients[0].HostDNS = []netip.Addr{netip.MustParseAddr("10.8.0.1"), netip.MustParseAddr("fd42::1")}
-
-	v4 := RenderIPTables(s, false)
-	mustContain(t, v4,
-		"-A WGSUI-ALLOW-0 -d 192.168.1.0/24 -p tcp --dport 80:443 -j ACCEPT\n"+
-			"-A WGSUI-ALLOW-0 -d 10.8.0.1/32 -p udp --dport 53 -j ACCEPT\n"+
-			"-A WGSUI-ALLOW-0 -d 10.8.0.1/32 -p tcp --dport 53 -j ACCEPT\n"+
-			"-A WGSUI-ALLOW-0 -j DROP\n",
-		"-A WGSUI-INPUT -i wg0 -s 10.8.0.2/32 -m comment --comment wgsui-abc123 -j WGSUI-ALLOW-0\n")
-	order(t, v4, "-A WGSUI-INPUT -p udp --dport 51820", "WGSUI-INPUT -i wg0 -m conntrack", "WGSUI-INPUT -i wg0 -s 10.8.0.2/32", "*nat")
-	mustNotContain(t, v4, "WGSUI-INPUT -i wg0 -s 10.8.0.3") // unfiltered client
-	mustContain(t, RenderIPTables(s, true), "-A WGSUI-ALLOW-0 -d fd42::1/128 -p udp --dport 53", "-A WGSUI-INPUT -i wg0 -s fd42::2/128 -m comment")
-	in4 := v4[strings.Index(v4, "-A WGSUI-INPUT"):strings.Index(v4, "-A WGSUI-FORWARD")]
-	openConnectionsChecked(t, in4, "-s 10.8.0.2/32", "ESTABLISHED --ctdir REPLY")
-
-	nft := RenderNFTables(s)
-	input := nft[:strings.Index(nft, "chain forward")]
-	mustContain(t, input,
-		"\t\tip daddr 10.8.0.1/32 udp dport 53 accept\n",
-		"\t\tip6 daddr fd42::1/128 tcp dport 53 accept\n\t\tdrop\n",
-		`iifname "wg0" ip saddr 10.8.0.2/32 jump allow0 comment "wgsui-abc123"`,
-		`iifname "wg0" ip6 saddr fd42::2/128 jump allow0 comment "wgsui-abc123"`)
-	openConnectionsChecked(t, input[strings.Index(input, "chain input"):], "saddr 10.8.0.2/32", "established ct direction reply")
-
-	// No filtered client: the input chain is unchanged.
-	s.Clients[0].Filter = false
-	if strings.Contains(RenderIPTables(s, false), "WGSUI-INPUT -i wg0") {
-		t.Fatal("input rules without filtered clients")
-	}
+// kernel answers iptables commands like one with the chains and jumps it
+// has, and records what is loaded.
+type kernel struct {
+	have   map[string]string // table -> output of iptables -S
+	loaded []string
+	order  []string
 }
 
-// openConnectionsChecked checks a chain: before the rule for a filtered
-// client, only answers on established connections are accepted, so that a
-// new rule set also holds for the connections the client has open.
-func openConnectionsChecked(t *testing.T, chain, client, answers string) {
-	t.Helper()
-	seen := false
-	for line := range strings.Lines(chain) {
-		l := strings.ToLower(line)
-		if strings.Contains(line, client) {
-			if !seen {
-				t.Errorf("answers of clients are not accepted before %q", client)
-			}
-			return
-		}
-		toClients := strings.Contains(line, "! -i wg0") || strings.Contains(line, `iifname != "wg0"`)
-		if strings.Contains(l, "established") && !toClients {
-			seen = seen || strings.Contains(line, answers)
-			if !strings.Contains(line, answers) {
-				t.Errorf("open connections pass unchecked: %s", line)
-			}
-		}
+func (k *kernel) run(_ context.Context, stdin, name string, args ...string) (string, error) {
+	if strings.HasPrefix(name, "ip6") {
+		return "", errors.New("no IPv6")
 	}
-	t.Errorf("no rule for %q", client)
-}
-
-// Clients with the same rules share one list, so a group's rules are in
-// the rule set once however many clients it has.
-func TestSharedAllowLists(t *testing.T) {
-	a, _ := ParseRule("192.168.1.10 tcp 443")
-	b, _ := ParseRule("192.168.1.10 tcp 444")
-	client := func(id, src string, dns string, rules ...Rule) Client {
-		c := Client{ID: id, Sources: []netip.Prefix{netip.MustParsePrefix(src)}, Filter: true, Allow: rules}
-		if dns != "" {
-			c.HostDNS = []netip.Addr{netip.MustParseAddr(dns)}
-		}
-		return c
-	}
-	s := &Spec{Interface: "wg0", Clients: []Client{
-		client("a1", "10.8.0.2/32", "", a),
-		client("a2", "10.8.0.3/32", "", b),
-		{ID: "a3", Sources: []netip.Prefix{netip.MustParsePrefix("10.8.0.4/32")}},
-		client("a4", "10.8.0.5/32", "", a),
-		client("a5", "10.8.0.6/32", "10.8.0.1", a),
-		client("a6", "10.8.0.7/32", ""), // may reach nothing
-	}}
-	v4, nft := RenderIPTables(s, false), RenderNFTables(s)
-	for i, want := range map[string]string{"10.8.0.2": "0", "10.8.0.3": "1", "10.8.0.5": "0", "10.8.0.6": "2", "10.8.0.7": "3"} {
-		mustContain(t, nft, "ip saddr "+i+"/32 jump allow"+want+" ")
-		for _, chain := range []string{"INPUT", "FORWARD"} {
-			if !strings.Contains(v4, "-A WGSUI-"+chain+" -i wg0 -s "+i+"/32 ") || !strings.Contains(v4, "-j WGSUI-ALLOW-"+want+"\n") {
-				t.Errorf("%s: no jump to list %s in %s", i, want, chain)
-			}
-		}
-	}
-	mustContain(t, nft, "\tchain allow3 {\n\t\tdrop\n\t}\n")
-	mustContain(t, v4, "-A WGSUI-ALLOW-3 -j DROP\n")
-	mustNotContain(t, v4, "WGSUI-ALLOW-4", "10.8.0.4")
-	mustNotContain(t, nft, "allow4", "10.8.0.4")
-	for _, out := range []string{v4, nft} {
-		if n := strings.Count(out, "192.168.1.10"); n != 3 {
-			t.Errorf("%d rules for the destination, want 3 in:\n%s", n, out)
-		}
-	}
-}
-
-// After an apply, iptables chains of lists that are gone are removed, and
-// no others.
-func TestIPTablesRemovesOldLists(t *testing.T) {
-	var calls []string
-	run := func(_ context.Context, stdin, name string, args ...string) (string, error) {
-		calls = append(calls, name+" "+strings.Join(args, " "))
-		if slices.Equal(args, []string{"-w", "-S"}) {
-			return "-P FORWARD ACCEPT\n-N DOCKER\n-N WGSUI-ALLOW-0\n-N WGSUI-ALLOW-1\n-N WGSUI-ALLOW-7\n-N WGSUI-ALLOW-x\n-N WGSUI-FORWARD\n-A WGSUI-ALLOW-1 -j DROP\n", nil
-		}
+	if name == "iptables-restore" {
+		k.loaded = append(k.loaded, stdin)
+		k.order = append(k.order, "load")
 		return "", nil
 	}
-	b := &IPTables{run: run}
-	removed := func() (out []string) {
-		for _, c := range calls {
-			if name, ok := strings.CutPrefix(c, "iptables -w -X "); ok {
-				out = append(out, name)
-			}
+	table, rest := args[2], strings.Join(args[3:], " ")
+	switch {
+	case rest == "-S":
+		return k.have[table], nil
+	case strings.HasPrefix(rest, "-C "):
+		if !strings.Contains(k.have[table], "-A "+rest[3:]+"\n") {
+			return "", errors.New("no such rule")
 		}
-		return out
+	case strings.HasPrefix(rest, "-D "):
+		rule := "-A " + rest[3:] + "\n"
+		if !strings.Contains(k.have[table], rule) {
+			return "", errors.New("no such rule")
+		}
+		k.have[table] = strings.Replace(k.have[table], rule, "", 1)
+		k.order = append(k.order, table+" "+rest)
+	default:
+		return "", errors.New("unexpected " + rest)
 	}
-	if err := b.Apply(context.Background(), spec(t)); err != nil { // one list
+	return "", nil
+}
+
+// Everything is loaded in one step, with the jumps that are missing; then
+// the chains that are not used any more are removed, and no others.
+func TestIPTablesApply(t *testing.T) {
+	s := spec(t)
+	s.Networks, s.Clients[0].Sources = s.Networks[:1], s.Clients[0].Sources[:1]
+	k := &kernel{have: map[string]string{
+		"mangle": "-P FORWARD ACCEPT\n-N DOCKER\n-N WGSUI-ALLOW-0\n-N WGSUI-ALLOW-7\n-N WGSUI-FORWARD\n-A FORWARD -j WGSUI-FORWARD\n-A WGSUI-ALLOW-7 -j DROP\n",
+		"filter": "-N DOCKER-USER\n-N WGSUI-FORWARD\n-N WGSUI-FROM-9\n-A FORWARD -j DOCKER-USER\n-A FORWARD -j WGSUI-FORWARD\n",
+	}}
+	b := &IPTables{run: k.run}
+	if err := b.Apply(context.Background(), s); err != nil {
 		t.Fatal(err)
 	}
-	if got := removed(); !slices.Equal(got, []string{"WGSUI-ALLOW-1", "WGSUI-ALLOW-7"}) {
-		t.Errorf("removed %v", got)
+	if len(k.loaded) != 3 {
+		t.Fatalf("%d loads: %q", len(k.loaded), k.loaded)
 	}
-	calls = nil
+	mustContain(t, k.loaded[0], "*mangle\n", "*filter\n", "*nat\n",
+		"-I INPUT 1 -j WGSUI-INPUT\n", "-I OUTPUT 1 -j WGSUI-OUTPUT\n", "-I POSTROUTING 1 -j WGSUI-POSTROUTING\n")
+	mustNotContain(t, k.loaded[0], "-I FORWARD")
+	if i, j := strings.Index(k.loaded[0], "*mangle"), strings.Index(k.loaded[0], "*filter"); i > j {
+		t.Error("clients are let through before they are restricted")
+	}
+	if want := "*mangle\n-F WGSUI-ALLOW-7\n-X WGSUI-ALLOW-7\nCOMMIT\n"; k.loaded[1] != want {
+		t.Errorf("mangle: %q, want %q", k.loaded[1], want)
+	}
+	if want := "*filter\n-F WGSUI-FROM-9\n-X WGSUI-FROM-9\nCOMMIT\n"; k.loaded[2] != want {
+		t.Errorf("filter: %q, want %q", k.loaded[2], want)
+	}
+
+	// The guard goes last, when nothing lets clients through any more.
+	k.loaded, k.order = nil, nil
 	if err := b.Cleanup(context.Background(), "wg0"); err != nil {
 		t.Fatal(err)
 	}
-	if got := removed(); !slices.Equal(got, []string{"WGSUI-ALLOW-0", "WGSUI-ALLOW-1", "WGSUI-ALLOW-7"}) {
-		t.Errorf("cleanup removed %v", got)
+	if got := strings.Join(k.order, "; "); got != "filter -D FORWARD -j WGSUI-FORWARD; mangle -D FORWARD -j WGSUI-FORWARD; load; load" {
+		t.Errorf("order %s", got)
+	}
+	if got := strings.Join(k.loaded, ""); got != "*mangle\n-F WGSUI-ALLOW-0\n-F WGSUI-ALLOW-7\n-F WGSUI-FORWARD\n-X WGSUI-ALLOW-0\n-X WGSUI-ALLOW-7\n-X WGSUI-FORWARD\nCOMMIT\n"+
+		"*filter\n-F WGSUI-FORWARD\n-F WGSUI-FROM-9\n-X WGSUI-FORWARD\n-X WGSUI-FROM-9\nCOMMIT\n" {
+		t.Errorf("cleanup loads %s", got)
 	}
 }

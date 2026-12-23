@@ -14,11 +14,13 @@ Access by group, active sessions, and audit log export and forwarding. The datab
 - **Access by group**: name servers and networks behind the VPN on the new **Resources** page, and tick on a group's page which of them its clients can reach. The same can be set for clients without a group, which include those that users create themselves. A change applies to all their clients at once, on workers too. A client's own rules narrow what its group allows and never widen it. Each client's page shows what it can reach and why, and the lists mark restricted groups and clients.
 - **Active sessions**: **Profile** lists where you are signed in and ends one session or all others; administrators do the same for any account on its user page.
 - **Audit log**: filter by topic and date, and export what the filter shows as CSV or JSON. An export needs a recent sign-in and is recorded.
-- **Audit log forwarding**: `WGSUI_AUDIT_FORWARD` copies every entry as it is written to a syslog server (`tls://`, `tcp://` or `udp://`) or to `stdout`.
+- **Audit log forwarding**: `WGSUI_AUDIT_FORWARD` copies the entries as they are written to a syslog server (`tls://`, `tcp://` or `udp://`) or to `stdout`. The `backup` and `restore` commands forward what they record too.
 
 ### Changed
-- **Firewall**: rules are checked for every packet a client sends on a connection it opened, instead of only when the connection is opened. Taking access away from a client, or turning client isolation on, now also cuts connections that are already open.
-- **Firewall**: clients with the same allowed destinations share one list, so large setups need far fewer rules. With iptables these are new chains named `WGSUI-ALLOW-<n>`.
+- **Firewall**: rules are checked for every packet a client sends on a connection it opened, instead of only when the connection is opened. Taking access away from a client, or turning client isolation on, now also cuts connections that are already open. Extra connections that a connection tracking helper expects, such as those of FTP, need a rule of their own.
+- **Firewall**: with iptables, the rules that restrict clients are in the `mangle` table, before the rules that Docker and others put in the `filter` table. The names of the chains still start with `WGSUI-`.
+- **Firewall**: a packet is compared with a few dozen rules to find its client, however many clients there are, and clients with the same allowed destinations share one list, so large setups need far fewer rules.
+- The audit log records changes of a group's members, access and resources with what was added and removed.
 - A group that restricts its clients is not deleted while they would reach more without it; the page names them.
 
 ## [0.8.1] - 2026-12-22

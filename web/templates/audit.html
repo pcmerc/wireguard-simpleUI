@@ -9,13 +9,13 @@
     </select>
     <label class="inline-label">{{.T "audit.from"}} <input type="date" name="from" value="{{$v.From}}"></label>
     <label class="inline-label">{{.T "audit.to"}} <input type="date" name="to" value="{{$v.To}}"></label>
-    <input type="hidden" name="tz_offset" value="{{$v.TZ}}" data-tz-offset>
+    <input type="hidden" name="from_tz" value="{{$v.FromTZ}}" data-day-start="from"><input type="hidden" name="to_tz" value="{{$v.ToTZ}}" data-day-end="to">
     <button type="submit" class="btn">{{.T "action.filter"}}</button>
     {{if $v.Query}}<a class="btn" href="/audit">{{.T "audit.clear"}}</a>{{end}}
   </form>
   <form class="toolbar-actions" method="post" action="/audit/export">
     {{template "csrf" .}}
-    <input type="hidden" name="q" value="{{$v.Q}}"><input type="hidden" name="topic" value="{{$v.Topic}}"><input type="hidden" name="from" value="{{$v.From}}"><input type="hidden" name="to" value="{{$v.To}}"><input type="hidden" name="tz_offset" value="{{$v.TZ}}">
+    <input type="hidden" name="q" value="{{$v.Q}}"><input type="hidden" name="topic" value="{{$v.Topic}}"><input type="hidden" name="from" value="{{$v.From}}"><input type="hidden" name="from_tz" value="{{$v.FromTZ}}"><input type="hidden" name="to" value="{{$v.To}}"><input type="hidden" name="to_tz" value="{{$v.ToTZ}}">
     <button type="submit" class="btn" name="format" value="csv" title="{{.T "audit.export_hint"}}"><span class="ico ico-download"></span>CSV</button>
     <button type="submit" class="btn" name="format" value="json" title="{{.T "audit.export_hint"}}"><span class="ico ico-download"></span>JSON</button>
   </form>

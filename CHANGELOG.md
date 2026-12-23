@@ -23,6 +23,7 @@ Access by group, active sessions, and audit log export and forwarding. The datab
 - **Firewall**: when something else on the host removes the rules, for example a firewall that is loaded again, they are applied again within about 10 seconds instead of 5 minutes, on workers too. If they cannot be applied, the clients they restrict are disconnected until they can.
 - **Firewall**: rules of a firewall backend that is no longer used are removed also after a restart or a switch that failed halfway.
 - **Firewall**: ICMP errors from a client pass only when they are about one of its own connections, and SCTP associations can no longer be opened towards a restricted client.
+- When applying a change fails on the main server, it is tried again after 30 seconds instead of 5 minutes, as on workers.
 - The audit log records changes of a group's members, access and resources with what was added and removed.
 - A group that restricts its clients is not deleted while they would reach more without it; the page names them.
 

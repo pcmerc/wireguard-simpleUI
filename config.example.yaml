@@ -164,6 +164,11 @@ smtp:
   # PEM bundle for a server with a certificate from a private CA.
   # ca_file: /etc/ssl/private-ca.pem
 
+alerts:
+  # Channels are added on the Alerts page. Their webhooks go only to public
+  # addresses unless this is true.
+  allow_private_webhooks: false
+
 metrics:
   enabled: true
   # Scrapers send "Authorization: Bearer <token>" (>= 16 characters).

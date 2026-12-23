@@ -8,10 +8,14 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.10.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.10.0)**.
-It adds [VPN access that needs a regular sign-in](#regular-sign-in): the
+**Latest release: [v0.11.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.11.0)**.
+It adds [keys that devices make for themselves](#keys-made-on-the-device)
+through a one-time link, [alerts](#alerts) by email, Slack, Microsoft Teams
+or webhook, and a [history of connections](#history-of-connections) and
+monthly usage, which is on after the upgrade (see [Upgrading](#upgrading)).
+0.10.0 added [VPN access that needs a regular sign-in](#regular-sign-in): the
 clients of the groups you choose connect only for some hours after their
-owner signed in and unlocked them (see [Upgrading](#upgrading)). 0.9.0 added
+owner signed in and unlocked them. 0.9.0 added
 [access by group](#access-by-group) (choose which servers and networks
 each group's clients can reach), a list of
 [active sessions](#roles-and-access), and export and forwarding of the
@@ -27,7 +31,7 @@ configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.10.0`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.11.0`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -42,7 +46,7 @@ may still change.
 **Clients**
 - List, create, edit, delete, enable and disable clients.
 - Search, filter (status, group), sort and paginate; bulk enable, disable and delete.
-- Generate keys in the app, or register a device's own public key (the private key never leaves the device).
+- Generate keys in the app, let the device make its own through a one-time link, or register its public key by hand. In the last two cases the private key never leaves the device, and a setting makes that the rule.
 - Download or copy the full configuration, or a template when the device holds the key.
 - QR code and PNG export when the app manages the private key.
 - Rotate key pairs; add, rotate or remove preshared keys.
@@ -55,6 +59,8 @@ may still change.
 
 **Monitoring**
 - Live dashboard of connected clients, per-client Tx/Rx charts.
+- **History**: when and from which address each client connected, first connections from a new network, data moved per day and month, and clients that nobody uses.
+- **Alerts** by email, Slack, Microsoft Teams or signed webhook when a worker is offline, settings cannot be applied, a scheduled backup fails, the audit log is not forwarded, or accounts are locked; and when it works again.
 - Prometheus `/metrics` and JSON `/api/v1/metrics`, protected by a bearer token.
 
 **Users and security**
@@ -81,7 +87,8 @@ may still change.
 **Email (SMTP)**
 - Invite users by email: they choose their own password through a single-use link.
 - Self-service password reset ("Forgot password?") with rate limits and no account enumeration.
-- Email a client its one-time configuration link (the configuration itself is never attached).
+- Email a client its one-time link to the configuration or to set up its own key (the configuration itself is never attached).
+- Send alerts to an email address.
 - Security notices for password, 2FA, passkey and email address changes and account lockouts.
 - Warnings before a client expires.
 
@@ -149,7 +156,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.10.0` in production so upgrades happen only when
+Pin a release tag such as `0.11.0` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -189,6 +196,25 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.11.0.** Adds keys made on the device, alerts, and a history
+of connections. No configuration changes are needed; the database gains
+tables and two columns, created automatically at start.
+
+- **The [history of connections](#history-of-connections) is on after the
+  upgrade** and kept for 90 days. It holds the addresses that clients
+  connect from, which are personal data: tell your users, or change or turn
+  it off on the Settings page (0 days) before they connect. Nothing from
+  before the upgrade is in it.
+- Nobody gets an alert until an administrator adds a channel, and keys are
+  made as before unless you choose otherwise.
+- If several servers share a MySQL or PostgreSQL database, stop all of them
+  before you start the first one on the new version.
+- To go back to 0.10.0, restore a backup made before the upgrade: 0.10.0 does
+  not start on a database that 0.11.0 has used.
+- A backup made by 0.11.0 can be restored only by 0.11.0 or later; backups
+  from earlier versions restore as before. No backup holds the history.
+- Update the main server and the [workers](#distributed-mode) in any order.
 
 **Upgrading to 0.10.0.** Adds VPN access that needs a
 [regular sign-in](#regular-sign-in). No configuration changes are needed; the
@@ -464,7 +490,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.10.0
+VERSION=0.11.0
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -698,7 +724,9 @@ lobby-kiosk,,,,Front desk,
   date alone expires at the start of that day).
 - **Keys and network settings can't be imported.** Each client's key pair is
   generated on the server and its private key encrypted at rest, as for a client
-  created on the form. Addresses come from the pool, and allowed IPs, DNS, MTU
+  created on the form; when private keys are only made on the devices, each
+  client waits for its [device to make one](#keys-made-on-the-device).
+  Addresses come from the pool, and allowed IPs, DNS, MTU
   and keepalive use the server defaults. Columns such as `private_key` or
   `addresses` are refused.
 - **One-time links**: optionally email each client a one-time link to its
@@ -713,6 +741,47 @@ lobby-kiosk,,,,Front desk,
   in the audit log. The import checks its sender again before each row and
   stops, keeping what it created, once they are signed out or disabled or
   given another role or groups; the audit log says so.
+
+### Keys made on the device
+
+By default the server makes a client's key pair and keeps the private key,
+encrypted, so that the configuration can be downloaded again. For the
+private key to exist only on the device, choose *Set up on the device* for a
+new client, or tick *The device makes its own key* before you create a
+one-time link for an existing one, and give the link to whoever has the
+device. On the page behind it:
+
+- The browser makes the key pair, sends the public half and puts the private
+  one into the configuration, which the user downloads or scans as a QR code.
+  The server never receives the private key.
+- Do this on the device itself. When a phone scans the QR code from a
+  computer's screen, the key has been on that computer too.
+- The configuration cannot be shown again. When it is lost, create a new
+  link; the device then gets a new key.
+- An existing client keeps its key until the link is used. Then the old key
+  stops working, a private key that the server kept is deleted, and so are
+  the client's other links. A client with a [regular
+  sign-in](#regular-sign-in) is locked until its owner unlocks it.
+- The page needs HTTPS and a browser from 2025 or later (Chrome and Edge from
+  133, Firefox from 130, Safari from 17). An older one says so and leaves the
+  link unused.
+- The address, and the preshared key if the client has one, still come from
+  the server.
+
+A client whose device has not made its key yet is marked **Key pending**, and
+nobody can connect with it.
+
+*Settings → Private keys are only made and kept on the devices* makes this
+the rule: the server no longer makes keys, imported clients wait for their
+device, and every link to a client whose key is still stored here replaces
+that key. Links created before you turn it on keep working. Keys that are
+stored already stay until their client is set up again, and in the backups
+made until then.
+
+What this protects against is someone who later gets the database, a backup
+or an administrator's account: none of them gives them a private key. It does not
+protect against a server that is already in somebody's hands while the page
+is open, because the page comes from that server.
 
 ### Access by group
 
@@ -848,6 +917,86 @@ stays the complete record:
   connections open for longer than that.
 - The Audit log page shows the target and the last error.
 
+### History of connections
+
+The **Activity** page shows when each client connected, from which address
+and at which location, until when it was last seen and how much data it moved,
+and has a page for the data per client and month and one for enabled clients
+that have not connected for a while. Each client's page shows its own.
+Everybody sees the clients they may see otherwise: users their own,
+operators those of their groups. Of a client that had another owner before,
+its new owner sees only what happened since.
+
+- **It is on after an installation or upgrade and kept for 90 days.** Change
+  that on the Settings page, up to 365 days; 0 turns it off and deletes what
+  was recorded. The addresses are personal data, so tell your users and keep
+  them no longer than you need.
+- **New network** marks the first connection of a client from a network (a
+  /24 for IPv4, a /48 for IPv6) it has not used in the time kept. A phone on the
+  move does this all the time; a server at a fixed place does not.
+- A client that is back at the same address within 15 minutes continues its
+  connection. WireGuard has no sign-off, so the end is when the client was
+  last seen, to within about 3 minutes.
+- The history does not say where in the network a client went, and the
+  server does not record it anywhere else.
+- Deleting a client deletes its history. No backup holds the history.
+- Days and months are counted in UTC. In distributed mode the workers report
+  what they see; while one has no contact, its connections are missing, but
+  the data is counted once it is back.
+
+### Alerts
+
+On the **Alerts** page an administrator adds channels that get a message when
+something stops working, and another one when it works again:
+
+| Problem | A message is sent |
+|---|---|
+| Location without contact | after 5 minutes (distributed mode) |
+| Settings not applied: the VPN or firewall settings of a server failed | after 1 minute |
+| Scheduled backup failed | at once |
+| Audit log not forwarded | after 5 minutes |
+| Accounts locked after wrong passwords | at once, then no more until it was quiet for an hour |
+
+A problem is over when it is gone for 5 minutes, so one that comes and goes
+is told once. This server cannot tell you that it is down itself: watch
+`/healthz` from elsewhere for that.
+
+A channel is an email address (this needs [email](#email)), a Slack incoming
+webhook, a Microsoft Teams workflow ("When a Teams webhook request is
+received") or any other webhook. It has its own language and choice of
+problems; *Send test message* tries it out. A message that cannot be delivered is
+tried again for a day, and the page shows since when it fails.
+
+Messages go through the services of others, so they name the location or the
+accounts and the problem, but no addresses, keys or error texts. Those are
+on the Alerts page.
+
+A plain webhook gets JSON:
+
+```json
+{
+  "id": "msg_1f0c…",
+  "type": "alert.raised",
+  "timestamp": "2026-12-23T10:15:00Z",
+  "server": "https://vpn.example.com",
+  "text": "wireguard-simpleUI: Problem: The location Frankfurt has had no contact …",
+  "data": {"alert": "9b2e…", "kind": "worker_offline", "location": "Frankfurt", "raised_at": "2026-12-23T10:10:00Z"}
+}
+```
+
+`type` is `alert.raised`, `alert.resolved` or `alert.test`. The request is
+signed as [Standard Webhooks](https://www.standardwebhooks.com) describes:
+`webhook-signature` is `v1,` and the Base64 HMAC-SHA256 of
+`{webhook-id}.{webhook-timestamp}.{body}` with the channel's secret, which
+is shown once (`whsec_…`, decode the Base64 after the prefix). Check it, and
+refuse old timestamps. The same `webhook-id` means the same message.
+
+Webhooks need `https://` with a valid certificate and go only to public
+addresses; redirects are not followed. For a receiver in your own network,
+set `WGSUI_ALERTS_ALLOW_PRIVATE_WEBHOOKS=true`. This server itself and
+link-local addresses, where clouds keep their credentials, are refused also
+then.
+
 ## Two-factor authentication and passkeys
 
 Each user sets up two-factor authentication on **Profile → Two-factor
@@ -900,8 +1049,8 @@ Configuration is read from an optional YAML file (`-config` or `WGSUI_CONFIG`;
 see [config.example.yaml](config.example.yaml)), then `WGSUI_*` environment
 variables. Every secret can also be read from a file (`*_FILE`). Settings that
 change at runtime (addresses, port, DNS, MTU, firewall backend, NAT, isolation,
-2FA policy, quotas, link lifetime, email, AmneziaWG) live in the database and are
-edited on the **Settings** page.
+2FA policy, quotas, link lifetime, history, where keys are made, email,
+AmneziaWG) live in the database and are edited on the **Settings** page.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -929,6 +1078,7 @@ edited on the **Settings** page.
 | `WGSUI_LOCAL_LOGIN` | `true` | Allow username/password login |
 | `WGSUI_AUDIT_FORWARD` | – | Copy every audit log entry to `stdout` or a syslog server, `tls://`, `tcp://` or `udp://host[:port]` (see [Audit log](#audit-log)) |
 | `WGSUI_AUDIT_FORWARD_CA_FILE` | – | PEM CA bundle for a `tls://` server with a private certificate |
+| `WGSUI_ALERTS_ALLOW_PRIVATE_WEBHOOKS` | `false` | Let [alerts](#alerts) go to webhooks in private networks |
 | `WGSUI_METRICS_ENABLED` | `false` | Enable `/metrics` and `/api/v1/metrics` |
 | `WGSUI_METRICS_TOKEN` / `_FILE` | – | Bearer token (≥ 16 characters) |
 | `WGSUI_ADMIN_USERNAME` | `admin` | First administrator (first start only) |

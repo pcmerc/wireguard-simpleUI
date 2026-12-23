@@ -580,7 +580,7 @@ func TestUpdateGroupFormKeepsOtherChanges(t *testing.T) {
 		}
 	}
 	members, _ := s.GroupMemberIDs(ctx, g.ID)
-	shown := GroupFormFields(g, members)
+	shown := GroupFormFields(g, members, nil)
 
 	// Meanwhile b leaves the group, c joins it, and its quota changes.
 	if err := s.SetUserGroups(ctx, b.ID, nil); err != nil {
@@ -619,7 +619,7 @@ func TestUpdateGroupFormKeepsOtherChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	members, _ = s.GroupMemberIDs(ctx, g.ID)
-	shown = GroupFormFields(after, members)
+	shown = GroupFormFields(after, members, nil)
 	want = shown
 	want.Members = []string{c.ID, d.ID}
 	if _, saved, err := s.UpdateGroupForm(ctx, g.ID, shown, want); err != nil || !slices.Equal(saved, sorted(c.ID, d.ID)) {
@@ -632,7 +632,7 @@ func TestUpdateGroupFormKeepsOtherChanges(t *testing.T) {
 	// A field both changed, to different values, refuses the save.
 	g2, _ := s.GetGroup(ctx, g.ID)
 	members, _ = s.GroupMemberIDs(ctx, g.ID)
-	shown = GroupFormFields(g2, members)
+	shown = GroupFormFields(g2, members, nil)
 	cur = &Group{ID: g2.ID, Name: g2.Name, Description: "theirs", ClientQuota: g2.ClientQuota}
 	if err := s.UpdateGroup(ctx, cur); err != nil {
 		t.Fatal(err)
@@ -667,13 +667,13 @@ func TestUpdateGroupFormKeepsOtherChanges(t *testing.T) {
 
 	// Created with members in one go; a deleted account is skipped.
 	ng := &Group{Name: "new", ClientQuota: -1}
-	if err := s.CreateGroupWithMembers(ctx, ng, []string{c.ID, a.ID, c.ID, ""}); err != nil {
+	if err := s.CreateGroupWithMembers(ctx, ng, []string{c.ID, a.ID, c.ID, ""}, GroupAccess{}); err != nil {
 		t.Fatal(err)
 	}
 	if m, _ := s.GroupMemberIDs(ctx, ng.ID); !slices.Equal(m, []string{c.ID}) {
 		t.Fatalf("created with members: %v", m)
 	}
-	if err := s.CreateGroupWithMembers(ctx, &Group{Name: "new", ClientQuota: -1}, nil); !errors.Is(err, ErrConflict) {
+	if err := s.CreateGroupWithMembers(ctx, &Group{Name: "new", ClientQuota: -1}, nil, GroupAccess{}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("name in use at create: %v", err)
 	}
 }
@@ -714,7 +714,7 @@ func TestFormConflictsNamedAndRefreshed(t *testing.T) {
 	}
 
 	g := newGroups(t, s, "staff")[0]
-	gShown := GroupFormFields(g, nil)
+	gShown := GroupFormFields(g, nil, nil)
 	cur, _ := s.GetGroup(ctx, g.ID)
 	cur.Name, cur.Description = "theirs", "theirs"
 	if err := s.UpdateGroup(ctx, cur); err != nil {
@@ -727,7 +727,7 @@ func TestFormConflictsNamedAndRefreshed(t *testing.T) {
 		t.Fatalf("group conflicts: %v", err)
 	}
 	cur, _ = s.GetGroup(ctx, g.ID)
-	gNow := GroupFormFields(cur, nil)
+	gNow := GroupFormFields(cur, nil, nil)
 	gShown.Refresh(gNow, ce.Fields)
 	gWant.Refresh(gNow, ce.Fields)
 	if _, members, err := s.UpdateGroupForm(ctx, g.ID, gShown, gWant); err != nil || !slices.Equal(members, []string{u.ID}) {
@@ -767,9 +767,9 @@ func TestFormIgnoresUnknownIDs(t *testing.T) {
 	}
 	took := time.Since(start)
 
-	gShown := GroupFormFields(gs[0], []string{u.ID, v.ID})
+	gShown := GroupFormFields(gs[0], []string{u.ID, v.ID}, nil)
 	gShown.Members = append(gShown.Members, bogus...)
-	gWant := GroupFormFields(gs[0], []string{v.ID})
+	gWant := GroupFormFields(gs[0], []string{v.ID}, nil)
 	gStart := time.Now()
 	if _, members, err := s.UpdateGroupForm(ctx, gs[0].ID, gShown, gWant); err != nil || !slices.Equal(members, []string{v.ID}) {
 		t.Fatalf("group form: %v %v", members, err)

@@ -368,3 +368,35 @@ func TestProviderAllowlistNormalized(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditTarget(t *testing.T) {
+	for in, want := range map[string]string{
+		"stdout": "stdout", "udp://logs.example.com": "udp://logs.example.com:514", "tcp://192.0.2.1:1514": "tcp://192.0.2.1:1514",
+		"tls://logs.example.com/": "tls://logs.example.com:6514", "tls://[2001:db8::1]:99": "tls://[2001:db8::1]:99",
+	} {
+		if got, err := ParseAuditTarget(in); err != nil || got.String() != want {
+			t.Errorf("%q: %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"stderr", "logs.example.com:514", "http://logs.example.com", "udp://", "tcp://:514", "tcp://h:0", "tcp://h:70000",
+		"tls://user@h", "tls://h/path", "tls://h?x=1", "tls://h#f"} {
+		if got, err := ParseAuditTarget(in); err == nil {
+			t.Errorf("%q is accepted as %s", in, got)
+		}
+	}
+	for in, plain := range map[string]bool{"stdout": false, "tls://h": false, "udp://h": true, "tcp://192.0.2.1": true,
+		"udp://127.0.0.1": false, "tcp://[::1]": false, "tcp://localhost": false} {
+		if tg, err := ParseAuditTarget(in); err != nil || tg.Plain() != plain {
+			t.Errorf("%q: plain %t, %v", in, tg.Plain(), err)
+		}
+	}
+	c := Default()
+	c.Audit = AuditConfig{Forward: "tcp://h", CAFile: "ca.pem"}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "audit.ca_file") {
+		t.Errorf("a CA file without tls: %v", err)
+	}
+	t.Setenv("WGSUI_AUDIT_FORWARD", "nonsense")
+	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "audit.forward") {
+		t.Errorf("a bad target: %v", err)
+	}
+}

@@ -42,6 +42,7 @@ type Config struct {
 	Metrics        MetricsConfig   `yaml:"metrics"`
 	SMTP           SMTPConfig      `yaml:"smtp"`
 	Backup         BackupConfig    `yaml:"backup"`
+	Audit          AuditConfig     `yaml:"audit"`
 	Cluster        ClusterConfig   `yaml:"cluster"`
 	Bootstrap      BootstrapConfig `yaml:"bootstrap"`
 
@@ -185,6 +186,65 @@ type BackupConfig struct {
 	Keep int `yaml:"keep"`
 	// Interval between backups; default 24h, at least 1h.
 	Interval time.Duration `yaml:"interval"`
+}
+
+// AuditConfig sends a copy of every audit log entry elsewhere. It is part of
+// the configuration, not of the settings page, so that a taken-over
+// administrator account cannot turn it off.
+type AuditConfig struct {
+	// Forward is stdout, or udp://, tcp:// or tls:// with the host and port
+	// of a syslog server; "" (the default) forwards nothing.
+	Forward string `yaml:"forward"`
+	// CAFile is a PEM bundle used instead of the system roots to verify a
+	// tls:// server.
+	CAFile string `yaml:"ca_file"`
+}
+
+// AuditTarget is a parsed audit.forward.
+type AuditTarget struct {
+	Scheme string // stdout, udp, tcp or tls
+	Host   string // without brackets
+	Port   string
+}
+
+// ParseAuditTarget parses "stdout" or {udp,tcp,tls}://host[:port].
+func ParseAuditTarget(s string) (AuditTarget, error) {
+	if s == "stdout" {
+		return AuditTarget{Scheme: "stdout"}, nil
+	}
+	bad := errors.New("must be stdout, or udp://, tcp:// or tls:// with a host and an optional port")
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return AuditTarget{}, bad
+	}
+	t := AuditTarget{Scheme: u.Scheme, Host: u.Hostname(), Port: u.Port()}
+	def, ok := map[string]string{"udp": "514", "tcp": "601", "tls": "6514"}[t.Scheme]
+	if !ok || t.Host == "" {
+		return AuditTarget{}, bad
+	}
+	if t.Port == "" {
+		t.Port = def
+	} else if n, err := strconv.Atoi(t.Port); err != nil || n < 1 || n > 65535 {
+		return AuditTarget{}, bad
+	}
+	return t, nil
+}
+
+// String returns the target as it is shown to administrators.
+func (t AuditTarget) String() string {
+	if t.Scheme == "stdout" {
+		return t.Scheme
+	}
+	return t.Scheme + "://" + net.JoinHostPort(t.Host, t.Port)
+}
+
+// Plain reports whether entries cross a network without encryption.
+func (t AuditTarget) Plain() bool {
+	if t.Scheme != "udp" && t.Scheme != "tcp" {
+		return false
+	}
+	a, err := netip.ParseAddr(t.Host)
+	return t.Host != "localhost" && (err != nil || !a.Unmap().IsLoopback())
 }
 
 // Cluster modes.
@@ -379,6 +439,8 @@ func (c *Config) applyEnv() error {
 	str("WGSUI_BACKUP_DIR", &c.Backup.Dir)
 	integer("WGSUI_BACKUP_KEEP", &c.Backup.Keep)
 	dur("WGSUI_BACKUP_INTERVAL", &c.Backup.Interval)
+	str("WGSUI_AUDIT_FORWARD", &c.Audit.Forward)
+	str("WGSUI_AUDIT_FORWARD_CA_FILE", &c.Audit.CAFile)
 	str("WGSUI_CLUSTER_MODE", &c.Cluster.Mode)
 	str("WGSUI_CLUSTER_LISTEN", &c.Cluster.Listen)
 	str("WGSUI_CLUSTER_ADDRESS", &c.Cluster.Address)
@@ -669,6 +731,13 @@ func (c *Config) Validate() error {
 	}
 	if c.Backup.Interval < time.Hour {
 		add("backup.interval must be at least 1h")
+	}
+	if c.Audit.Forward = strings.TrimSpace(c.Audit.Forward); c.Audit.Forward != "" {
+		if t, err := ParseAuditTarget(c.Audit.Forward); err != nil {
+			add("audit.forward %v", err)
+		} else if c.Audit.CAFile != "" && t.Scheme != "tls" {
+			add("audit.ca_file needs a tls:// audit.forward")
+		}
 	}
 	switch c.Cluster.Mode {
 	case "", ModeStandalone:

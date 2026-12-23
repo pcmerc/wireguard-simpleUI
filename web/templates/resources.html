@@ -1,0 +1,38 @@
+{{define "content"}}
+{{$d := .Data}}
+<div class="toolbar">
+  <p class="muted">{{.T "resources.intro"}}</p>
+  <a class="btn btn-primary" href="/resources/new"><span class="ico ico-plus"></span>{{.T "resource.new"}}</a>
+</div>
+<div class="card card-flush">
+{{if $d.Rows}}
+<div class="table-wrap">
+<table class="table table-hover">
+  <thead><tr><th>{{.T "group.name"}}</th><th>{{.T "resource.rules"}}</th><th>{{.T "resource.groups"}}</th></tr></thead>
+  <tbody>
+  {{range $d.Rows}}
+  <tr>
+    <td><a href="/resources/{{.ID}}"><b>{{.Name}}</b></a>{{if .Description}}<br><small class="muted">{{.Description}}</small>{{end}}</td>
+    <td><ul class="plain">{{range .Rules}}<li><code>{{.}}</code></li>{{end}}</ul></td>
+    <td>{{range .Groups}}<span class="tag{{if not .Restricted}} tag-warn{{end}}">{{.Name}}{{if not .Restricted}}: {{$.T "access.everything"}}{{end}}</span> {{else}}<span class="muted">{{$.T "resource.no_groups"}}</span>{{end}}</td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+</div>
+{{else}}
+<div class="empty"><p>{{.T "resources.empty"}}</p></div>
+{{end}}
+</div>
+<form method="post" action="/resources/no-group" class="form form-wide">
+  {{template "csrf" .}}
+  <input type="hidden" name="shown" value="{{$d.None.Shown}}">
+  <section class="card" id="no-group">
+    <h2>{{.T "location.no_group"}}</h2>
+    <p class="hint">{{.T "access.no_group_hint"}}</p>
+    {{if $d.NoneOpen}}<div class="alert alert-warn">{{.T "access.no_group_open"}}</div>{{end}}
+    {{template "access_fields" (access . $d.None)}}
+    <div class="form-actions"><button type="submit" class="btn btn-primary">{{.T "action.save"}}</button></div>
+  </section>
+</form>
+{{end}}

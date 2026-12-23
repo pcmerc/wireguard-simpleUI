@@ -41,7 +41,7 @@ func backupService(t *testing.T) *Service {
 
 func auditActions(t *testing.T, svc *Service) []string {
 	t.Helper()
-	entries, _, err := svc.Store.ListAudit(context.Background(), "backup.", 100, 0)
+	entries, _, err := svc.Store.ListAudit(context.Background(), store.AuditFilter{Query: "backup."}, 100, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

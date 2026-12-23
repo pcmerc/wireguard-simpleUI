@@ -32,6 +32,9 @@
       {{if .Can "groups:manage"}}
       <a href="/groups" class="{{if .ActiveIs "groups"}}active{{end}}"><span class="ico ico-groups"></span>{{.T "nav.groups"}}</a>
       {{end}}
+      {{if .Can "resources:manage"}}
+      <a href="/resources" class="{{if .ActiveIs "resources"}}active{{end}}"><span class="ico ico-resources"></span>{{.T "nav.resources"}}</a>
+      {{end}}
       {{if and (.Can "locations:manage") .Distributed}}
       <a href="/locations" class="{{if .ActiveIs "locations"}}active{{end}}"><span class="ico ico-locations"></span>{{.T "nav.locations"}}</a>
       {{end}}

@@ -450,7 +450,7 @@ func TestJoin(t *testing.T) {
 	if _, err := svc.WorkerByPin(ctx, ok.Pin); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("the replaced worker is still known: %v", err)
 	}
-	entries, _, _ := svc.Store.ListAudit(ctx, "location.joined", 10, 0)
+	entries, _, _ := svc.Store.ListAudit(ctx, store.AuditFilter{Query: "location.joined"}, 10, 0)
 	if len(entries) != 2 {
 		t.Fatalf("audit: %d entries", len(entries))
 	}

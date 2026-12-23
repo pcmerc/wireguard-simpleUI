@@ -332,7 +332,7 @@ func TestBulkRecordsWhatChanged(t *testing.T) {
 		if w.Code != http.StatusSeeOther {
 			t.Fatalf("%s: %d", action, w.Code)
 		}
-		entries, _, err := e.svc.Store.ListAudit(ctx, "client.bulk_"+action, 10, 0)
+		entries, _, err := e.svc.Store.ListAudit(ctx, store.AuditFilter{Query: "client.bulk_" + action}, 10, 0)
 		if err != nil || len(entries) != 1 {
 			t.Fatalf("%s: %d entries, %v", action, len(entries), err)
 		}

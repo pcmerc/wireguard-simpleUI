@@ -110,7 +110,7 @@ func state(t *testing.T, dataDir string) (key string, clients, actions []string)
 	for _, c := range cs {
 		clients = append(clients, c.Name)
 	}
-	entries, _, err := st.ListAudit(ctx, "", 100, 0)
+	entries, _, err := st.ListAudit(ctx, store.AuditFilter{}, 100, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

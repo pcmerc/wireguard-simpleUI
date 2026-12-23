@@ -1,0 +1,29 @@
+{{define "content"}}
+{{$f := .Data}}
+<form method="post" action="{{if $f.IsNew}}/resources{{else}}/resources/{{$f.ID}}{{end}}" class="form form-wide">
+  {{template "csrf" .}}
+  {{if not $f.IsNew}}<input type="hidden" name="shown" value="{{$f.Shown}}">{{end}}
+  <section class="card">
+    <label class="field"><span>{{.T "group.name"}} *</span><input type="text" name="name" value="{{$f.F.Name}}" required maxlength="128" placeholder="NAS"></label>
+    <label class="field"><span>{{.T "group.description"}}</span><input type="text" name="description" value="{{$f.F.Description}}" maxlength="500"></label>
+    <label class="field"><span>{{.T "resource.rules"}} *</span>
+      <textarea name="rules" rows="5" class="mono" required placeholder="192.168.1.10 tcp 443&#10;192.168.1.10 tcp 445">{{$f.F.Rules}}</textarea>
+      <small>{{.T "client.filter_hint"}}</small></label>
+    <fieldset class="field"><legend>{{.T "resource.groups"}}</legend>
+      <div class="check-grid">{{range $f.All}}<label class="check"><input type="checkbox" name="groups" value="{{.ID}}" {{if contains $f.F.Groups .ID}}checked{{end}}> <span>{{.Name}}{{if not .Restricted}} <small class="muted">{{$.T "access.everything"}}</small>{{end}}</span></label>{{end}}</div>
+      <small>{{.T "resource.groups_hint"}}</small></fieldset>
+  </section>
+  <div class="form-actions">
+    <a class="btn" href="/resources">{{.T "action.cancel"}}</a>
+    <button type="submit" class="btn btn-primary">{{.T "action.save"}}</button>
+  </div>
+</form>
+{{if not $f.IsNew}}
+<section class="card card-danger">
+  <div class="card-head">
+    <div><h3>{{.T "resource.delete"}}</h3><p class="hint">{{.T "resource.delete_hint"}}</p></div>
+    <form method="post" action="/resources/{{$f.ID}}/delete" data-confirm="{{.T "resource.delete_confirm" $f.F.Name}}">{{template "csrf" .}}<button class="btn btn-danger" type="submit">{{.T "action.delete"}}</button></form>
+  </div>
+</section>
+{{end}}
+{{end}}

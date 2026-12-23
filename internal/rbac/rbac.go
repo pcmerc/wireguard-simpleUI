@@ -67,11 +67,13 @@ const (
 	// LocationsManage covers worker locations and their join tokens: a
 	// worker receives the keys of the clients it serves.
 	LocationsManage Permission = "locations:manage"
+	// ResourcesManage covers what the clients of a group can reach.
+	ResourcesManage Permission = "resources:manage"
 )
 
 var matrix = map[string][]Permission{
 	RoleAdmin: {ClientsView, ClientsCreate, ClientsEdit, ClientsDelete, ClientsSecrets, ClientsState,
-		ClientsNetwork, ClientsImport, UsersManage, GroupsManage, SettingsManage, AuditView, BackupDownload, LocationsManage},
+		ClientsNetwork, ClientsImport, UsersManage, GroupsManage, SettingsManage, AuditView, BackupDownload, LocationsManage, ResourcesManage},
 	RoleOperator: {ClientsView, ClientsCreate, ClientsEdit, ClientsDelete, ClientsSecrets, ClientsState, ClientsNetwork},
 	RoleViewer:   {ClientsView},
 	RoleUser:     {ClientsView, ClientsCreate, ClientsEdit, ClientsDelete, ClientsSecrets},

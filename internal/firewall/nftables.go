@@ -9,6 +9,10 @@ import (
 // nftTable is the table owned by wireguard-simpleUI.
 const nftTable = "wgsimpleui"
 
+// nftAllow begins the names of the chains with what filtered clients may
+// reach; a number follows.
+const nftAllow = "allow"
+
 // NFTables implements Backend by atomically replacing the "inet wgsimpleui"
 // table with a single `nft -f -` transaction.
 //
@@ -53,6 +57,43 @@ func RenderNFTables(s *Spec) string {
 	w(0, "delete table inet %s", nftTable)
 	w(0, "table inet %s {", nftTable)
 
+	lists, listOf := s.allowLists()
+	for i, l := range lists {
+		w(1, "chain %s%d {", nftAllow, i)
+		for _, v6 := range []bool{false, true} {
+			fam, icmp := "ip", "icmp"
+			if v6 {
+				fam, icmp = "ip6", "ipv6-icmp"
+			}
+			for _, r := range l.rules(v6) {
+				w(2, "%s daddr %s%s accept", fam, r.Dest.Masked(), nftMatch(r, icmp))
+			}
+		}
+		w(2, "drop")
+		w(1, "}")
+	}
+	// Every packet a filtered client sends on a connection it opened is
+	// checked, not only the first one: when its rules change, they hold for
+	// the connections it has open too. Its answers on connections opened to
+	// it pass, as opening them is not restricted.
+	filtered := func() {
+		w(2, "iifname %s ct state related accept", iface)
+		w(2, "iifname %s ct state established ct direction reply accept", iface)
+		for i, c := range s.Clients {
+			n, ok := listOf[i]
+			if !ok {
+				continue
+			}
+			for _, src := range c.Sources {
+				fam := "ip"
+				if src.Addr().Is6() {
+					fam = "ip6"
+				}
+				w(2, "iifname %s %s saddr %s jump %s%d comment \"wgsui-%s\"", iface, fam, src.Masked(), nftAllow, n, c.ID)
+			}
+		}
+	}
+
 	w(1, "chain input {")
 	w(2, "type filter hook input priority filter; policy accept;")
 	if s.OpenListenPort && s.ListenPort > 0 {
@@ -61,16 +102,15 @@ func RenderNFTables(s *Spec) string {
 	// Filtered clients reach the server itself only as their rules allow
 	// (plus DNS on server addresses they use as resolvers).
 	if s.hasFiltered() {
-		w(2, "iifname %s ct state related,established accept", iface)
+		filtered()
+		w(2, "iifname %s ct state established accept", iface)
 	}
-	nftClientRules(w, s, iface)
 	w(1, "}")
 
 	w(1, "chain forward {")
 	w(2, "type filter hook forward priority filter - 5; policy accept;")
-	w(2, "oifname %s ct state related,established accept", iface)
-	w(2, "iifname %s ct state related,established accept", iface)
-	nftClientRules(w, s, iface)
+	w(2, "iifname != %s oifname %s ct state related,established accept", iface, iface)
+	filtered()
 	if s.ClientIsolation {
 		w(2, "iifname %s oifname %s drop", iface, iface)
 	}
@@ -95,26 +135,6 @@ func RenderNFTables(s *Spec) string {
 	w(1, "}")
 	w(0, "}")
 	return b.String()
-}
-
-// nftClientRules writes the per-client allow rules followed by a drop.
-func nftClientRules(w func(int, string, ...any), s *Spec, iface string) {
-	for _, c := range s.Clients {
-		if !c.Filter {
-			continue
-		}
-		for _, src := range c.Sources {
-			fam, icmp := "ip", "icmp"
-			if src.Addr().Is6() {
-				fam, icmp = "ip6", "ipv6-icmp"
-			}
-			for _, r := range append(rulesFor(c.Allow, src.Addr().Is6()), c.dnsRules(src.Addr().Is6())...) {
-				w(2, "iifname %s %s saddr %s %s daddr %s%s accept comment \"wgsui-%s\"",
-					iface, fam, src.Masked(), fam, r.Dest.Masked(), nftMatch(r, icmp), c.ID)
-			}
-			w(2, "iifname %s %s saddr %s drop comment \"wgsui-%s\"", iface, fam, src.Masked(), c.ID)
-		}
-	}
 }
 
 func nftMatch(r Rule, icmp string) string {

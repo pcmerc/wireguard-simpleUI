@@ -28,6 +28,7 @@ type profileData struct {
 	Recovery int
 	Groups   []string
 	Required bool
+	Sessions []sessionRow
 }
 
 func (s *Server) profilePage(w http.ResponseWriter, r *http.Request, status int, errs []string) {
@@ -40,6 +41,11 @@ func (s *Server) profilePage(w http.ResponseWriter, r *http.Request, status int,
 		d.Groups = append(d.Groups, gm[id])
 	}
 	d.Required = s.requires2FA(r, rc.user.Role)
+	var err error
+	if d.Sessions, err = s.sessionRows(r, rc.user.ID); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
 	s.render(w, r, status, "profile", &Page{Title: "profile.title", Active: "profile", Data: d, Errors: errs})
 }
 

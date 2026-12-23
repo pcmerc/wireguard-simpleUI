@@ -33,4 +33,13 @@
   </dl>
 </section>
 </div>
+
+<section class="card">
+  <h2>{{.T "session.title"}}</h2>
+  <p class="hint">{{.T "session.intro"}}</p>
+  {{template "session_list" (sessions $ $d.Sessions "/profile/sessions")}}
+  {{if gt (len $d.Sessions) 1}}
+  <form method="post" action="/profile/sessions">{{template "csrf" .}}<button class="btn btn-sm" type="submit" name="all" value="1">{{.T "session.end_others"}}</button></form>
+  {{end}}
+</section>
 {{end}}

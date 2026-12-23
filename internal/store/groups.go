@@ -105,7 +105,8 @@ func (s *Store) memberIDs(ctx context.Context, q querier, groupID string) ([]str
 // that could then use a location it may not use now is narrowed to the
 // locations it may use now. A client that may use none would fall back to
 // all of them; the group is not deleted while there is one: a *WidenError
-// names them.
+// names them. So it does while the group restricts its clients to
+// resources and, without a group, they could reach more.
 func (s *Store) DeleteGroup(ctx context.Context, id string) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		groups, err := s.pairsIn(ctx, tx, `SELECT group_id, location_id FROM group_locations WHERE group_id IN (?, ?)`, id, "")
@@ -142,6 +143,18 @@ func (s *Store) DeleteGroup(ctx context.Context, id string) error {
 		}
 		if len(widen) > 0 {
 			return &WidenError{ClientIDs: widen}
+		}
+		if len(clients) > 0 {
+			if more, err := s.widensAccess(ctx, tx, id); err != nil {
+				return err
+			} else if more {
+				return &WidenError{ClientIDs: clients, Access: true}
+			}
+		}
+		for _, table := range []string{"group_resources", "group_policies"} {
+			if _, err := s.exec(ctx, tx, `DELETE FROM `+table+` WHERE group_id = ?`, id); err != nil {
+				return err
+			}
 		}
 		if _, err := s.exec(ctx, tx, `DELETE FROM group_members WHERE group_id = ?`, id); err != nil {
 			return err

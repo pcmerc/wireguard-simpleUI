@@ -3,6 +3,7 @@ package firewall
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -11,6 +12,9 @@ const (
 	chainForward = "WGSUI-FORWARD"
 	chainInput   = "WGSUI-INPUT"
 	chainPost    = "WGSUI-POSTROUTING"
+	// chainAllow begins the names of the chains with what filtered clients
+	// may reach; a number follows, from 0 without gaps.
+	chainAllow = "WGSUI-ALLOW-"
 )
 
 // IPTables implements Backend with iptables-restore/ip6tables-restore.
@@ -37,6 +41,7 @@ func (b *IPTables) Apply(ctx context.Context, s *Spec) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
+	lists, _ := s.allowLists()
 	for _, f := range []family{fam4, fam6} {
 		script := RenderIPTables(s, f.v6)
 		if _, err := b.run(ctx, script, f.restore, "-w", "--noflush"); err != nil {
@@ -61,8 +66,26 @@ func (b *IPTables) Apply(ctx context.Context, s *Spec) error {
 				}
 			}
 		}
+		b.removeAllowChains(ctx, f, len(lists))
 	}
 	return nil
+}
+
+// removeAllowChains removes the chains of allow lists from number n on,
+// which nothing refers to any more. One that stays is not used.
+func (b *IPTables) removeAllowChains(ctx context.Context, f family, n int) {
+	out, err := b.run(ctx, "", f.bin, "-w", "-S")
+	if err != nil {
+		return
+	}
+	for line := range strings.Lines(out) {
+		num, ok := strings.CutPrefix(strings.TrimSpace(line), "-N "+chainAllow)
+		if i, err := strconv.Atoi(num); !ok || err != nil || i < n {
+			continue
+		}
+		_, _ = b.run(ctx, "", f.bin, "-w", "-F", chainAllow+num)
+		_, _ = b.run(ctx, "", f.bin, "-w", "-X", chainAllow+num)
+	}
 }
 
 func (b *IPTables) Cleanup(ctx context.Context, _ string) error {
@@ -80,6 +103,7 @@ func (b *IPTables) Cleanup(ctx context.Context, _ string) error {
 			_, _ = b.run(ctx, "", f.bin, "-w", "-t", h.table, "-F", h.target)
 			_, _ = b.run(ctx, "", f.bin, "-w", "-t", h.table, "-X", h.target)
 		}
+		b.removeAllowChains(ctx, f, 0)
 	}
 	return nil
 }
@@ -102,20 +126,51 @@ func RenderIPTables(s *Spec, v6 bool) string {
 	w("*filter")
 	w(":%s - [0:0]", chainForward)
 	w(":%s - [0:0]", chainInput)
+	lists, listOf := s.allowLists()
+	for i := range lists {
+		w(":%s%d - [0:0]", chainAllow, i)
+	}
+	for i, l := range lists {
+		for _, r := range l.rules(v6) {
+			w("-A %s%d -d %s%s -j ACCEPT", chainAllow, i, r.Dest.Masked(), iptMatch(r, icmp))
+		}
+		w("-A %s%d -j DROP", chainAllow, i)
+	}
+	// Every packet a filtered client sends on a connection it opened is
+	// checked, not only the first one: when its rules change, they hold for
+	// the connections it has open too. Its answers on connections opened to
+	// it pass, as opening them is not restricted.
+	filtered := func(chain string) {
+		w("-A %s -i %s -m conntrack --ctstate RELATED -j ACCEPT", chain, iface)
+		w("-A %s -i %s -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j ACCEPT", chain, iface)
+		for i, c := range s.Clients {
+			n, ok := listOf[i]
+			if !ok {
+				continue
+			}
+			src4, src6 := split(c.Sources)
+			srcs := src4
+			if v6 {
+				srcs = src6
+			}
+			for _, src := range srcs {
+				w("-A %s -i %s -s %s -m comment --comment wgsui-%s -j %s%d", chain, iface, src, c.ID, chainAllow, n)
+			}
+		}
+	}
 	if s.OpenListenPort && s.ListenPort > 0 {
 		w("-A %s -p udp --dport %d -m comment --comment wgsui-listen -j ACCEPT", chainInput, s.ListenPort)
 	}
 	// Filtered clients reach the server itself only as their rules allow
 	// (plus DNS on server addresses they use as resolvers).
 	if s.hasFiltered() {
-		w("-A %s -i %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", chainInput, iface)
+		filtered(chainInput)
+		w("-A %s -i %s -m conntrack --ctstate ESTABLISHED -j ACCEPT", chainInput, iface)
 	}
-	iptClientRules(w, s, chainInput, v6, icmp)
 	// Return traffic for established flows.
-	w("-A %s -o %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", chainForward, iface)
-	w("-A %s -i %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", chainForward, iface)
+	w("-A %s ! -i %s -o %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", chainForward, iface, iface)
 	// Per-client filtering: allowed destinations, then drop.
-	iptClientRules(w, s, chainForward, v6, icmp)
+	filtered(chainForward)
 	if s.ClientIsolation {
 		w("-A %s -i %s -o %s -j DROP", chainForward, iface, iface)
 	}
@@ -135,28 +190,6 @@ func RenderIPTables(s *Spec, v6 bool) string {
 	}
 	w("COMMIT")
 	return b.String()
-}
-
-// iptClientRules writes the per-client allow rules followed by a drop.
-func iptClientRules(w func(string, ...any), s *Spec, chain string, v6 bool, icmp string) {
-	iface := s.Interface
-	for _, c := range s.Clients {
-		if !c.Filter {
-			continue
-		}
-		src4, src6 := split(c.Sources)
-		srcs := src4
-		if v6 {
-			srcs = src6
-		}
-		for _, src := range srcs {
-			for _, r := range append(rulesFor(c.Allow, v6), c.dnsRules(v6)...) {
-				w("-A %s -i %s -s %s -d %s%s -m comment --comment wgsui-%s -j ACCEPT",
-					chain, iface, src, r.Dest.Masked(), iptMatch(r, icmp), c.ID)
-			}
-			w("-A %s -i %s -s %s -m comment --comment wgsui-%s -j DROP", chain, iface, src, c.ID)
-		}
-	}
 }
 
 func iptMatch(r Rule, icmp string) string {

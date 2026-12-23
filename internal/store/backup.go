@@ -37,6 +37,9 @@ var backupTables = []string{
 	"locations",
 	"group_locations",
 	"client_locations",
+	"resources",
+	"group_resources",
+	"group_policies",
 }
 
 // voidColumns are columns a backup does not keep, with the values it
@@ -58,6 +61,7 @@ func voidRow(table string, row map[string]any) {
 
 // wipeTables are emptied by a restore: every table of the schema.
 var wipeTables = []string{
+	"group_policies", "group_resources", "resources",
 	"client_locations", "group_locations", "locations",
 	"sessions", "one_time_links", "account_tokens",
 	"audit_log", "notifications_sent", "clients", "passkeys", "recovery_codes",
@@ -155,6 +159,13 @@ var dumpUpgrades = map[int64]func(*Dump) error{
 	6: func(d *Dump) error {
 		for _, p := range d.Tables["passkeys"] {
 			p["rp_id"] = ""
+		}
+		return nil
+	},
+	// 7: resources. A backup from before has none, and restricts no group.
+	7: func(d *Dump) error {
+		for _, t := range []string{"resources", "group_resources", "group_policies"} {
+			d.Tables[t] = []map[string]any{}
 		}
 		return nil
 	},
@@ -296,7 +307,7 @@ func (s *Store) HasData(ctx context.Context) (bool, error) {
 	for _, q := range []string{
 		`SELECT 1 FROM app_settings WHERE name NOT LIKE '` + instancePrefix + `%'`,
 		`SELECT 1 FROM app_users`, `SELECT 1 FROM app_groups`, `SELECT 1 FROM clients`,
-		`SELECT 1 FROM locations`, `SELECT 1 FROM audit_log`,
+		`SELECT 1 FROM locations`, `SELECT 1 FROM resources`, `SELECT 1 FROM audit_log`,
 	} {
 		var one int
 		err := s.queryRow(ctx, s.db, q+` LIMIT 1`).Scan(&one)

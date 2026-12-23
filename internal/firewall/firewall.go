@@ -172,11 +172,11 @@ func (s *Spec) hasFiltered() bool {
 	return slices.ContainsFunc(s.Clients, func(c Client) bool { return c.Filter })
 }
 
-// dnsRules returns DNS (udp and tcp port 53) rules for the client's
-// resolvers on the server, for one address family.
-func (c Client) dnsRules(v6 bool) []Rule {
+// dnsRules returns DNS (udp and tcp port 53) rules for resolvers on the
+// server, for one address family.
+func dnsRules(resolvers []netip.Addr, v6 bool) []Rule {
 	var out []Rule
-	for _, a := range c.HostDNS {
+	for _, a := range resolvers {
 		if !a.IsValid() || a.Zone() != "" || a.Is6() != v6 {
 			continue
 		}
@@ -381,6 +381,44 @@ func split(ps []netip.Prefix) (v4, v6 []netip.Prefix) {
 		}
 	}
 	return
+}
+
+// allowList is what one or more filtered clients may reach. The rule sets
+// hold each list once, however many clients share it (those of a group do).
+type allowList struct {
+	Allow   []Rule
+	HostDNS []netip.Addr
+}
+
+// allowLists returns the different lists of the filtered clients, and the
+// index of each filtered client's list by its place in s.Clients.
+func (s *Spec) allowLists() (lists []allowList, of map[int]int) {
+	of = map[int]int{}
+	byKey := map[string]int{}
+	for i, c := range s.Clients {
+		if !c.Filter {
+			continue
+		}
+		var key strings.Builder
+		for _, r := range c.Allow {
+			fmt.Fprintf(&key, "%s %s %d %d\n", r.Dest.Masked(), r.Proto, r.PortFrom, r.PortTo)
+		}
+		fmt.Fprintf(&key, "dns %v", c.HostDNS)
+		n, ok := byKey[key.String()]
+		if !ok {
+			n = len(lists)
+			byKey[key.String()] = n
+			lists = append(lists, allowList{Allow: c.Allow, HostDNS: c.HostDNS})
+		}
+		of[i] = n
+	}
+	return lists, of
+}
+
+// rules returns the rules of l for one address family, those for DNS on
+// the server's own addresses included.
+func (l allowList) rules(v6 bool) []Rule {
+	return append(rulesFor(l.Allow, v6), dnsRules(l.HostDNS, v6)...)
 }
 
 func rulesFor(rs []Rule, v6 bool) []Rule {

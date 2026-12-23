@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/auditfwd"
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
@@ -42,6 +43,8 @@ type Service struct {
 	Mailer *mail.Mailer
 	// I18n translates emails.
 	I18n *i18n.Bundle
+	// Forward, when set, gets a copy of every audit log entry.
+	Forward *auditfwd.Forwarder
 	// Master is the master secret key, which backups hold.
 	Master []byte
 	// Version is the version of this program.
@@ -404,9 +407,12 @@ func auditEntry(actor *store.User, ip, action, target, details string) *store.Au
 	return e
 }
 
-// logAudit writes e to the log too.
+// logAudit writes e to the log too, and forwards it where that is set up.
 func (svc *Service) logAudit(e *store.AuditEntry) {
 	svc.Log.Info("audit", "actor", e.Actor, "action", e.Action, "target", e.Target, "ip", e.IP)
+	if svc.Forward != nil {
+		svc.Forward.Send(e)
+	}
 }
 
 // forwardingSysctls are the sysctls that must be 1 for clients to reach

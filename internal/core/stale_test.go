@@ -444,7 +444,7 @@ func TestAuditIgnoresCancel(t *testing.T) {
 	if err := svc.AuditErr(ctx, nil, "192.0.2.1", "client.config_downloaded", "c", ""); err != nil {
 		t.Fatal(err)
 	}
-	all, _, err := svc.Store.ListAudit(context.Background(), "", 100, 0)
+	all, _, err := svc.Store.ListAudit(context.Background(), store.AuditFilter{}, 100, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

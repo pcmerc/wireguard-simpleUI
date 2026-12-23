@@ -209,10 +209,15 @@ func (svc *Service) Location(ctx context.Context, id string) (LocationInfo, erro
 	return LocationInfo{}, store.ErrNotFound
 }
 
-// assignments say which clients may use which locations.
+// assignments say which clients may use which locations, and what they may
+// reach there.
 type assignments struct {
 	groups  map[string][]string // group ID -> locations
 	clients map[string][]string // client ID -> the locations it was narrowed to
+	access  *store.Access
+	// allowed keeps what groups allow, alone or with a client's own rules:
+	// many clients share it.
+	allowed map[string]allowed
 }
 
 func (svc *Service) assignments(ctx context.Context) (*assignments, error) {
@@ -227,7 +232,7 @@ func (svc *Service) clientAssignments(ctx context.Context, withClients bool) ([]
 	if err != nil {
 		return nil, nil, err
 	}
-	return r.Clients, &assignments{groups: r.Groups, clients: r.Narrowed}, nil
+	return r.Clients, &assignments{groups: r.Groups, clients: r.Narrowed, access: r.Access}, nil
 }
 
 // allows reports whether a client may use a location: its group may, and
@@ -444,15 +449,19 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 			continue
 		}
 		routed, _ := wg.ParsePrefixes(c.RoutedIPs)
+		restricted, allow, cut := a.reach(c)
+		if cut {
+			svc.Log.Warn("a client has too many firewall rules with those of its group: it reaches less than they allow", "client", c.ID, "limit", maxClientRules)
+		}
 		p := SnapshotPeer{
-			ID: c.ID, PublicKey: c.PublicKey, Filter: c.FilterEnabled, ExpiresAt: c.ExpiresAt,
+			ID: c.ID, PublicKey: c.PublicKey, Filter: restricted, ExpiresAt: c.ExpiresAt,
 			AllowedIPs: wg.Strings(append(addrs[:len(addrs):len(addrs)], routed...)),
 		}
 		if p.PresharedKey, err = svc.locationPSK(c, li.ID); err != nil {
 			svc.Log.Error("cannot decrypt preshared key; skipping client", "client", c.ID)
 			continue
 		}
-		if c.FilterEnabled {
+		if restricted {
 			cdns := dns
 			if len(c.DNS) > 0 {
 				cdns = c.DNS
@@ -460,7 +469,7 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 			for _, a := range hostResolvers(cdns, nets) {
 				p.HostDNS = append(p.HostDNS, a.String())
 			}
-			p.Allow = append([]string{}, c.FilterRules...)
+			p.Allow = ruleStrings(allow)
 		}
 		snap.Peers = append(snap.Peers, p)
 	}
@@ -678,9 +687,16 @@ func (svc *Service) SaveMainLocation(ctx context.Context, name string, enabled b
 
 // WidenError is returned for a change that would let clients use
 // locations they may not use now. Clients names them.
-type WidenError struct{ Clients []string }
+type WidenError struct {
+	Clients []string
+	// Access: they could reach more, rather than use more locations.
+	Access bool
+}
 
 func (e *WidenError) Error() string {
+	if e.Access {
+		return fmt.Sprintf("core: the change would let clients reach more: %s", strings.Join(e.Clients, ", "))
+	}
 	return fmt.Sprintf("core: the change would let clients use more locations: %s", strings.Join(e.Clients, ", "))
 }
 
@@ -694,7 +710,7 @@ func (svc *Service) widenErr(ctx context.Context, err error) error {
 	if !errors.As(err, &we) {
 		return err
 	}
-	out := &WidenError{}
+	out := &WidenError{Access: we.Access}
 	for i, id := range we.ClientIDs {
 		if i == maxWidenNames {
 			out.Clients = append(out.Clients, fmt.Sprintf("+%d", len(we.ClientIDs)-i))

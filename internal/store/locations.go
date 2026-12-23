@@ -11,10 +11,17 @@ import (
 )
 
 // WidenError is returned for a change that would let clients use locations
-// they may not use now. ClientIDs names them; nothing was changed.
-type WidenError struct{ ClientIDs []string }
+// they may not use now or, with Access, reach more than now. ClientIDs
+// names them; nothing was changed.
+type WidenError struct {
+	ClientIDs []string
+	Access    bool
+}
 
 func (e *WidenError) Error() string {
+	if e.Access {
+		return fmt.Sprintf("store: the change would let %d clients reach more", len(e.ClientIDs))
+	}
 	return fmt.Sprintf("store: the change would let %d clients use more locations", len(e.ClientIDs))
 }
 
@@ -224,17 +231,18 @@ func (s *Store) ClientLocations(ctx context.Context) (map[string][]string, error
 }
 
 // Assignments is one consistent reading of which clients may use which
-// locations.
+// locations and reach which resources.
 type Assignments struct {
 	Clients  []*Client           // every client, when asked for
+	Access   *Access             // what the groups restrict their clients to
 	Groups   map[string][]string // as LocationGroups returns them
 	Narrowed map[string][]string // as ClientLocations returns them
 }
 
-// ReadAssignments reads the locations of the groups, the narrowing of the
-// clients and, withClients, every client, in one snapshot: a change to a
-// client's group and its narrowing that commits together is seen together,
-// never half of it.
+// ReadAssignments reads the locations and the access of the groups, the
+// narrowing of the clients and, withClients, every client, in one snapshot:
+// a change to a client's group and its narrowing that commits together is
+// seen together, never half of it.
 func (s *Store) ReadAssignments(ctx context.Context, withClients bool) (*Assignments, error) {
 	opts := &sql.TxOptions{ReadOnly: true}
 	if s.d != dialectSQLite {
@@ -256,6 +264,9 @@ func (s *Store) ReadAssignments(ctx context.Context, withClients bool) (*Assignm
 		return nil, err
 	}
 	if a.Narrowed, err = s.pairsIn(ctx, tx, clientLocationsQuery); err != nil {
+		return nil, err
+	}
+	if a.Access, err = s.readAccess(ctx, tx); err != nil {
 		return nil, err
 	}
 	return a, nil

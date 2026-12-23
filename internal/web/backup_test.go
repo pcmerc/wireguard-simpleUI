@@ -10,6 +10,7 @@ import (
 
 	"github.com/pcmerc/wireguard-simpleui/internal/backup"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
 )
 
 const backupPass = "a long backup passphrase"
@@ -20,7 +21,7 @@ func backupForm(pass string) url.Values {
 
 func backupAudits(t *testing.T, e *env) []string {
 	t.Helper()
-	entries, _, err := e.svc.Store.ListAudit(context.Background(), "backup.", 100, 0)
+	entries, _, err := e.svc.Store.ListAudit(context.Background(), store.AuditFilter{Query: "backup."}, 100, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

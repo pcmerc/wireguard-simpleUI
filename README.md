@@ -8,10 +8,11 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.8.1](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.8.1)**,
-with security fixes for passkeys, single sign-on and
-[distributed mode](#distributed-mode); upgrading is recommended, above all
-from 0.8.0 (see [Upgrading](#upgrading)). 0.8.0 added
+**Latest release: [v0.9.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.9.0)**.
+It adds [access by group](#access-by-group) (choose which servers and networks
+each group's clients can reach), a list of
+[active sessions](#roles-and-access), and export and forwarding of the
+[audit log](#audit-log) (see [Upgrading](#upgrading)). 0.8.0 added
 [passkeys](#two-factor-authentication-and-passkeys): sign in without a
 password, or use a passkey as the second factor, and require passkeys per
 role. Passkeys need `WGSUI_BASE_URL` set to an `https://` address with a
@@ -23,7 +24,7 @@ configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.8.1`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.9.0`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -46,6 +47,7 @@ may still change.
 - Client expiry with date and time; expired clients are disabled automatically.
 - IPv4 and IPv6 dual stack, CIDR addressing with automatic allocation, site-to-site routed networks.
 - **Per-client firewall filtering**: allowed destinations by CIDR, protocol and port.
+- **Access by group**: name what is behind the VPN ("NAS", "Git server") and tick which groups reach it. A change applies to all their clients at once, and each client's page says what it can reach and why.
 
 **Monitoring**
 - Live dashboard of connected clients, per-client Tx/Rx charts.
@@ -66,6 +68,10 @@ may still change.
   downloading a client configuration, QR code or backup, also through a
   one-time link, is always recorded, and refused when it cannot be; so is
   creating or emailing a one-time link.
+- Audit log filters by topic and date, export as CSV or JSON, and optional
+  forwarding of every entry to a syslog server or the service's output.
+- Active sessions: users see where they are signed in and end one session or
+  all others; administrators do the same for any account.
 - Encrypted backups of the database and the secret key: scheduled, downloaded by administrators or made on the command line, and restored with one command, also onto a new server or another database.
 
 **Email (SMTP)**
@@ -139,7 +145,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.8.1` in production so upgrades happen only when
+Pin a release tag such as `0.9.0` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -179,6 +185,30 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.9.0.** Adds access by group, active sessions, and audit log
+export and forwarding. No configuration changes are needed; the database
+gains three tables, created automatically at start.
+
+- Nothing changes for your clients until you restrict a group, or the
+  clients without one, on the **Groups** and **Resources** pages.
+- If several servers share a MySQL or PostgreSQL database, stop all of them
+  before you start the first one on the new version. An earlier version left
+  running does not know which groups are restricted and lets their clients
+  reach everything.
+- To go back to 0.8.1, restore a backup made before the upgrade: 0.8.1 does
+  not start on a database that 0.9.0 has used. Groups restrict nothing then;
+  only the clients' own rules do.
+- A backup made by 0.9.0 can be restored only by 0.9.0 or later; backups
+  from earlier versions restore as before.
+- Firewall rules now apply to connections that are already open: a client
+  whose access is narrowed, or client isolation turned on, ends them.
+- With the iptables backend, allowed destinations are in new chains named
+  `WGSUI-ALLOW-<n>`. If you remove the rules by hand, remove these too.
+- Update the main server and the [workers](#distributed-mode) in any order:
+  a main server on 0.9.0 sends the access of groups to workers on 0.8.1 as
+  client rules, which they enforce, but there a change does not cut
+  connections that are already open.
 
 **Upgrading to 0.8.1.** Security and reliability fixes. No configuration
 changes are needed; the `passkeys` table gains a column, added
@@ -399,7 +429,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.8.1
+VERSION=0.9.0
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -514,11 +544,14 @@ To try passkeys locally, start the dev server with
 | Addresses, AllowedIPs, routes, DNS, **firewall rules** | ✓ | ✓ | – | – |
 | Delete clients | ✓ | ✓ | – | ✓ |
 | Import clients from CSV | ✓ | – | – | – |
-| Users, groups, settings, audit log | ✓ | – | – | – |
+| Users, groups, resources, settings, audit log | ✓ | – | – | – |
 
 - **Groups** scope access. A client belongs to at most one group and may have an
   owner. Operators and viewers see their groups' clients and clients they own.
   Operators can only assign clients to groups they belong to.
+  An operator in several groups can move a client from one to another, which
+  also changes what it can reach when a group is
+  [restricted](#access-by-group).
 - **Concurrent changes**: saving a client's form is refused when the client,
   or its locations, changed in any way after the form was opened, for example
   by another user: reload the page and make the changes again. Changing a
@@ -543,6 +576,9 @@ To try passkeys locally, start the dev server with
   resets its password or resets its 2FA gets no session, and neither does a
   sign-in through a single sign-on identity that an administrator unlinks
   meanwhile.
+- **Active sessions**: **Profile** lists where you are signed in (browser,
+  address, how you signed in, and when), and ends one session or all others.
+  Administrators see and end the sessions of any account on its user page.
 - **Sessions end with account changes**: a password change or reset, a 2FA
   enrolment, reset or removal, a passkey added or removed, new recovery
   codes, and a new role, a disable or **Unlink SSO** set on the Users page
@@ -643,6 +679,69 @@ lobby-kiosk,,,,Front desk,
   stops, keeping what it created, once they are signed out or disabled or
   given another role or groups; the audit log says so.
 
+### Access by group
+
+By default a connected client reaches everything the VPN server can reach. To
+limit that by group:
+
+1. On **Resources**, name each server or network and list its destinations,
+   in the form used for [per-client filtering](#firewall): for example `NAS`
+   with `192.168.1.10 tcp 445`.
+2. On a group's page, tick *Clients can reach only the resources ticked
+   below* and tick its resources.
+3. On **Resources → Clients without a group**, decide the same for clients
+   without one. Clients that users create themselves have no group, so this
+   is what applies to them; the page warns while some groups are restricted
+   and these clients are not.
+
+Everything else is blocked for the clients of a restricted group, as with
+per-client filtering. A few things to know:
+
+- The **client's** group counts, not the groups of its owner.
+- A client's own rules (*Restrict this client*) narrow the group's further,
+  never widen them: it reaches only what both allow. An operator who may
+  edit a client can therefore never give it more than its group.
+- If the clients use a DNS server other than the VPN server, make it a
+  resource too (`udp 53` and `tcp 53`), or names stop resolving.
+- A destination that includes the VPN's own network also opens the VPN
+  server and, with client isolation on, the other clients. List only what is
+  meant.
+- Changes apply at once on the main server and on
+  [workers](#distributed-mode), also to connections that are already open.
+- A resource alone restricts nobody, and neither do groups that a single
+  sign-on or an import refers to: a new group starts unrestricted.
+- A restricted group with clients is deleted only when they would not reach
+  more without it; move them to another group first.
+- With the firewall backend `none`, clients of restricted groups are not
+  connected, since nothing would enforce the rules.
+- Up to 1000 resources with 64 destinations each, and 512 destinations per
+  group.
+
+### Audit log
+
+The **Audit log** page filters by text, topic and date, and exports what it
+shows as CSV or JSON. An export needs a recent sign-in, is limited to 20 an
+hour and is itself recorded. In the CSV, a value that a spreadsheet would
+take for a formula starts with an apostrophe. How long entries are kept is
+set on the Settings page.
+
+`WGSUI_AUDIT_FORWARD` sends a copy of every entry to another place as it is
+written, which someone who takes over this server cannot change afterwards:
+
+| Value | Where |
+|---|---|
+| `tls://logs.example.com:6514` | Syslog (RFC 5424) over TLS (RFC 5425), default port 6514; the certificate is verified, with `WGSUI_AUDIT_FORWARD_CA_FILE` for a private CA |
+| `tcp://192.0.2.10:601` | Syslog over TCP, default port 601, **unencrypted** |
+| `udp://192.0.2.10:514` | Syslog over UDP, default port 514, **unencrypted**, and lost entries go unnoticed |
+| `stdout` | The service's output, for `docker logs`, journald or a log collector |
+
+The message is the entry as JSON (`id`, `time`, `actor`, `actor_id`,
+`action`, `target`, `details`, `ip`). Entries contain names and addresses, so
+use `tls://` across a network; an unencrypted target is warned about at
+start. Forwarding never delays or refuses an action: while the server cannot
+be reached, up to 4096 entries wait, then the oldest are left out and an
+entry says how many. The Audit log page shows the target and the last error.
+
 ## Two-factor authentication and passkeys
 
 Each user sets up two-factor authentication on **Profile → Two-factor
@@ -722,6 +821,8 @@ edited on the **Settings** page.
 | `WGSUI_FIREWALL_BACKEND` | `auto` | Initial backend: `auto`, `nftables`, `iptables`, `none` |
 | `WGSUI_WAN_INTERFACE` | – | Restrict masquerading to this interface |
 | `WGSUI_LOCAL_LOGIN` | `true` | Allow username/password login |
+| `WGSUI_AUDIT_FORWARD` | – | Copy every audit log entry to `stdout` or a syslog server, `tls://`, `tcp://` or `udp://host[:port]` (see [Audit log](#audit-log)) |
+| `WGSUI_AUDIT_FORWARD_CA_FILE` | – | PEM CA bundle for a `tls://` server with a private certificate |
 | `WGSUI_METRICS_ENABLED` | `false` | Enable `/metrics` and `/api/v1/metrics` |
 | `WGSUI_METRICS_TOKEN` / `_FILE` | – | Bearer token (≥ 16 characters) |
 | `WGSUI_ADMIN_USERNAME` | `admin` | First administrator (first start only) |
@@ -1145,8 +1246,9 @@ wireguard-simpleUI manages only its own rules, so existing firewall setups
 stay intact:
 
 - **nftables**: an `inet wgsimpleui` table, replaced atomically on every change.
-- **iptables**: `WGSUI-FORWARD`, `WGSUI-INPUT` and `WGSUI-POSTROUTING` chains
-  (IPv4 and IPv6) loaded with `iptables-restore --noflush`, plus jump rules.
+- **iptables**: `WGSUI-FORWARD`, `WGSUI-INPUT` and `WGSUI-POSTROUTING` chains,
+  and a `WGSUI-ALLOW-<n>` chain per list of allowed destinations (IPv4 and
+  IPv6), loaded with `iptables-restore --noflush`, plus jump rules.
   Each address family is replaced atomically.
 - **auto**: nftables if `nft` works, else iptables, else none.
 - **Fail closed**: rules are applied before WireGuard peers. If they cannot be
@@ -1176,7 +1278,8 @@ destinations, one per line: `CIDR [tcp|udp|icmp] [port|from-to]`.
 fd00::/8 icmp
 ```
 
-Everything else from that client is dropped, including traffic to the VPN
+To give many clients the same access, use
+[resources and groups](#access-by-group) instead. Everything else from that client is dropped, including traffic to the VPN
 server itself (web UI, SSH and other services on the host). DNS to a server
 tunnel address that the client uses as its resolver stays allowed; other
 services on the server need a rule (for example `10.8.0.1 tcp 443`). Rules are
@@ -1194,8 +1297,13 @@ refused.
   `DOCKER-USER` chain).
 - Alpine-based images use the nf_tables variant of `iptables`. If the host
   still uses legacy iptables, prefer the `nftables` backend.
-- Client isolation blocks client-to-client traffic unless a per-client rule
-  explicitly allows the other client's address.
+- Client isolation blocks client-to-client traffic unless a client's own
+  rules, or the resources of its restricted group, include the other
+  client's address.
+- Rules are checked for every packet a restricted client sends on a
+  connection it opened, so taking access away, or turning isolation on, also
+  cuts connections that are already open. Answers to connections opened
+  towards a client pass.
 
 ## Metrics
 

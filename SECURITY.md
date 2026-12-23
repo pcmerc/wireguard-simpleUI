@@ -183,8 +183,8 @@ private keys, so the web UI is treated as a high-value target.
   changed, not those that were selected.
 - **Step-up authentication**: creating users, changes to administrator
   accounts, changing or confirming another user's email address, password
-  and 2FA resets, account links, SSO unlinking, user deletion and settings
-  need proof of identity within the last 10 minutes. So do enrolling a second
+  and 2FA resets, account links, SSO unlinking, user deletion, audit log
+  exports and settings need proof of identity within the last 10 minutes. So do enrolling a second
   factor, and, for SSO-only accounts, setting a first password or changing
   their email address. Proof is a password, an authenticator code (not
   for a user who must use their passkey), a
@@ -201,6 +201,16 @@ private keys, so the web UI is treated as a high-value target.
 - Objects outside the subject's scope return 404, not 403.
 - Form fields the role may not change (state, group, owner, network,
   firewall rules) are ignored server-side, not just hidden in the UI.
+- What a client can reach is decided on the server from its own group and
+  rules. When both restrict it, it gets the intersection, so a role that may
+  edit a client's rules cannot widen what an administrator set for the
+  group. Resources and the access of groups can be changed only by
+  administrators, and every change is recorded with the access before and
+  after. A restricted group is not deleted while its clients would reach
+  more without it, and a page that cannot read a restriction shows the
+  client as restricted.
+- Users see and end only their own sessions; administrators see those of any
+  account. Sessions are named by a public ID, never by their token.
 - A self-service user's client quota is counted in the same transaction
   that creates the client, so creations sent at the same moment cannot
   exceed it or use up the address pool.
@@ -516,8 +526,11 @@ private keys, so the web UI is treated as a high-value target.
   its rules. This holds on the main server and on workers. Switching backends keeps the old
   rules until the new ones are in place, and filtering or isolation without
   a firewall backend is refused rather than ignored.
-- Per-client filters apply to traffic addressed to the server itself as well
-  as to forwarded traffic.
+- Filters, of a client and of its group, apply to traffic addressed to the
+  server itself as well as to forwarded traffic, and to every packet the
+  client sends on a connection it opened, so access that is taken away also
+  ends on open connections. A list of rules that is too long for the
+  firewall is cut, never widened, and logged.
 - The service runs with umask 077 and removes group and other access from the
   data directory, master key and database files at startup. The container
   has only `NET_ADMIN` and `NET_RAW` and cannot load kernel modules.
@@ -550,6 +563,17 @@ deadline has passed, also after waiting for an earlier summary. Names, addresses
 UTF-8 without NUL characters and cut to the column's length, so a
 malformed name is recorded rather than refused by the database.
 
+Whoever controls the server can change its database, so entries can be
+copied to a log server as they are written (`WGSUI_AUDIT_FORWARD`). Over
+`tls://` the server's certificate is always verified, with TLS 1.2 or later;
+`tcp://` and `udp://` are not encrypted, which is logged as a warning.
+Forwarding is best effort: the database stays the record, entries that had to
+be left out are counted in an entry sent in their place, and the page shows
+the last error. The target is part of the configuration, not of the
+settings, so an administrator of the web UI cannot redirect it. Exports are
+for administrators with a recent sign-in, are recorded before anything is
+sent, and escape values that a spreadsheet would run as a formula.
+
 ## Hardening checklist
 
 - [ ] Put the UI behind HTTPS (reverse proxy or built-in ACME) and set `WGSUI_BASE_URL=https://…`.
@@ -563,6 +587,7 @@ malformed name is recorded rather than refused by the database.
 - [ ] In distributed mode, open the cluster port (5001) only to your workers, run the same version everywhere, and delete a location whose worker is lost.
 - [ ] If you enable email, use `starttls` or `tls`, a dedicated SMTP account, and keep security notifications on.
 - [ ] Prefer device-held keys for high-value clients.
-- [ ] Review the audit log regularly; adjust retention in Settings.
+- [ ] Review the audit log regularly; adjust retention in Settings, and forward it to a log server (`WGSUI_AUDIT_FORWARD=tls://…`).
+- [ ] Restrict groups, and clients without a group, to the resources they need.
 - [ ] Keep the image up to date (`make vuln` runs `govulncheck`).
 - [ ] Don't log full request paths at the reverse proxy, or redact `/l/…` and `/account/…`: they carry single-use tokens.

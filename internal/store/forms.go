@@ -301,12 +301,14 @@ type GroupFields struct {
 	Description string   `json:"description"`
 	ClientQuota int64    `json:"client_quota"`
 	Members     []string `json:"members"`
+	// Access, when set, is changed too.
+	Access *GroupAccess `json:"access,omitempty"`
 }
 
 // GroupFormFields returns the group form's fields of g with the members
-// members.
-func GroupFormFields(g *Group, members []string) GroupFields {
-	return GroupFields{Name: g.Name, Description: g.Description, ClientQuota: g.ClientQuota, Members: idSet(members)}
+// members and the access access.
+func GroupFormFields(g *Group, members []string, access *GroupAccess) GroupFields {
+	return GroupFields{Name: g.Name, Description: g.Description, ClientQuota: g.ClientQuota, Members: idSet(members), Access: access}
 }
 
 // Refresh sets the fields named, by their JSON names (ChangedError), to
@@ -325,10 +327,14 @@ func (f *GroupFields) Refresh(cur GroupFields, fields []string) {
 }
 
 // CreateGroupWithMembers creates g with the accounts members as its
-// members, in one transaction. An account deleted meanwhile is skipped.
-func (s *Store) CreateGroupWithMembers(ctx context.Context, g *Group, members []string) error {
+// members and the access access, in one transaction. An account deleted
+// meanwhile is skipped.
+func (s *Store) CreateGroupWithMembers(ctx context.Context, g *Group, members []string, access GroupAccess) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		if err := s.createGroup(ctx, tx, g); err != nil {
+			return err
+		}
+		if _, _, err := s.updateGroupAccess(ctx, tx, g.ID, GroupAccess{}, access); err != nil {
 			return err
 		}
 		for _, id := range idSet(members) {
@@ -358,9 +364,10 @@ func (s *Store) addMember(ctx context.Context, tx *sql.Tx, groupID, userID strin
 // the group; the memberships of other groups are not touched. A field
 // someone else changed meanwhile to another value refuses the save, with a
 // ChangedError (ErrGroupChanged) naming every such field. Accounts in
-// shown that are not members are not removed again. It returns the group
-// and its members after the save, ErrNotFound for a deleted group and
-// ErrConflict for a name that exists.
+// shown that are not members are not removed again. The access is saved
+// (UpdateGroupAccess) when both shown and want have it. It returns the
+// group and its members after the save, ErrNotFound for a deleted group
+// and ErrConflict for a name that exists.
 func (s *Store) UpdateGroupForm(ctx context.Context, id string, shown, want GroupFields) (after *Group, members []string, err error) {
 	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
 		cur := &Group{}
@@ -407,6 +414,11 @@ func (s *Store) UpdateGroupForm(ctx context.Context, id string, shown, want Grou
 		}
 		if members, err = s.memberIDs(ctx, tx, id); err != nil {
 			return err
+		}
+		if shown.Access != nil && want.Access != nil {
+			if _, _, err := s.updateGroupAccess(ctx, tx, id, *shown.Access, *want.Access); err != nil {
+				return err
+			}
 		}
 		after = &g
 		return nil

@@ -123,6 +123,41 @@ func (s *Store) DeleteSession(ctx context.Context, idHash string) error {
 	return err
 }
 
+// ListSessions returns the sessions the account userID is signed in with at
+// time at, most recently active first: past their second sign-in step, not
+// expired, and active since idleBefore.
+func (s *Store) ListSessions(ctx context.Context, userID string, at, idleBefore int64) ([]*Session, error) {
+	rows, err := s.query(ctx, s.db, `SELECT id_hash, user_id, mfa_pending, created_at, last_seen, expires_at, ip, user_agent
+		FROM sessions WHERE user_id = ? AND mfa_pending = ? AND expires_at > ? AND last_seen >= ?
+		ORDER BY last_seen DESC, created_at DESC, id_hash`, userID, false, at, idleBefore)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Session
+	for rows.Next() {
+		ss := &Session{}
+		if err := rows.Scan(&ss.IDHash, &ss.UserID, &ss.MFAPending, &ss.CreatedAt, &ss.LastSeen, &ss.ExpiresAt, &ss.IP, &ss.UserAgent); err != nil {
+			return nil, err
+		}
+		out = append(out, ss)
+	}
+	return out, rows.Err()
+}
+
+// EndSession removes one session of the account userID; it returns
+// ErrNotFound when the account has no such session (any more).
+func (s *Store) EndSession(ctx context.Context, userID, idHash string) error {
+	res, err := s.exec(ctx, s.db, `DELETE FROM sessions WHERE id_hash = ? AND user_id = ?`, idHash, userID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // DeleteUserSessions removes all sessions of a user except keepHash.
 func (s *Store) DeleteUserSessions(ctx context.Context, userID, keepHash string) error {
 	return s.endSessions(ctx, s.db, userID, keepHash)
@@ -315,41 +350,114 @@ func (s *Store) addAudit(ctx context.Context, q querier, e *AuditEntry) error {
 	}
 	// Text from requests may be any bytes, which PostgreSQL and MySQL
 	// refuse when they are not UTF-8 or hold a NUL: the entry would be
-	// lost.
+	// lost. e keeps the text as stored, for the copies made of it.
+	e.ActorID, e.Actor, e.Action = clean(e.ActorID, 64), clean(e.Actor, 250), clean(e.Action, 64)
+	e.Target, e.Details, e.IP = clean(e.Target, 250), clean(e.Details, 4000), clean(e.IP, 64)
 	_, err := s.exec(ctx, q, `INSERT INTO audit_log (id, at, actor_id, actor, action, target, details, ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		e.ID, e.At, clean(e.ActorID, 64), clean(e.Actor, 250), clean(e.Action, 64), clean(e.Target, 250), clean(e.Details, 4000), clean(e.IP, 64))
+		e.ID, e.At, e.ActorID, e.Actor, e.Action, e.Target, e.Details, e.IP)
 	return err
 }
 
-// ListAudit returns entries newest first. When query is not empty only
-// entries whose actor, action or target contain it are returned.
-func (s *Store) ListAudit(ctx context.Context, query string, limit, offset int) ([]*AuditEntry, int, error) {
-	where := ""
+// AuditFilter selects audit entries; the zero value selects all.
+type AuditFilter struct {
+	Query string // the actor, action or target contains it, whatever its case
+	// Actions are the beginnings of the actions to select, such as
+	// "client."; none selects every action.
+	Actions []string
+	// From and To bound the time, in unix nanoseconds: From <= at < To,
+	// where 0 is no bound.
+	From, To int64
+}
+
+func (f AuditFilter) where() (string, []any) {
+	var conds []string
 	var args []any
-	if query = strings.ToLower(strings.TrimSpace(query)); query != "" {
-		pat := "%" + escapeLike(query) + "%"
-		where = ` WHERE LOWER(actor) LIKE ? ESCAPE '!' OR LOWER(action) LIKE ? ESCAPE '!' OR LOWER(target) LIKE ? ESCAPE '!'`
-		args = []any{pat, pat, pat}
+	if q := strings.ToLower(strings.TrimSpace(f.Query)); q != "" {
+		pat := "%" + escapeLike(q) + "%"
+		conds = append(conds, `(LOWER(actor) LIKE ? ESCAPE '!' OR LOWER(action) LIKE ? ESCAPE '!' OR LOWER(target) LIKE ? ESCAPE '!')`)
+		args = append(args, pat, pat, pat)
 	}
+	if len(f.Actions) > 0 {
+		var or []string
+		for _, a := range f.Actions {
+			or = append(or, `action LIKE ? ESCAPE '!'`)
+			args = append(args, escapeLike(a)+"%")
+		}
+		conds = append(conds, "("+strings.Join(or, " OR ")+")")
+	}
+	if f.From != 0 {
+		conds = append(conds, `at >= ?`)
+		args = append(args, f.From)
+	}
+	if f.To != 0 {
+		conds = append(conds, `at < ?`)
+		args = append(args, f.To)
+	}
+	if len(conds) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+const auditColumns = `id, at, actor_id, actor, action, target, details, ip`
+
+// ListAudit returns the entries f selects, newest first, and how many there
+// are in all.
+func (s *Store) ListAudit(ctx context.Context, f AuditFilter, limit, offset int) ([]*AuditEntry, int, error) {
+	where, args := f.where()
 	var total int
 	if err := s.queryRow(ctx, s.db, `SELECT COUNT(*) FROM audit_log`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.query(ctx, s.db, `SELECT id, at, actor_id, actor, action, target, details, ip FROM audit_log`+where+
-		` ORDER BY at DESC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+	out, err := s.auditRows(ctx, where+` ORDER BY at DESC, id DESC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+	return out, total, err
+}
+
+// EachAudit calls fn with the entries f selects, newest first, size at a
+// time, without holding a transaction meanwhile: fn may take its time, as
+// when it sends them to a slow client. An error from fn ends it.
+func (s *Store) EachAudit(ctx context.Context, f AuditFilter, size int, fn func([]*AuditEntry) error) error {
+	where, args := f.where()
+	join := " WHERE "
+	if where != "" {
+		join = " AND "
+	}
+	var last *AuditEntry
+	for {
+		w, a := where, args[:len(args):len(args)]
+		if last != nil {
+			w += join + `at <= ? AND (at < ? OR id < ?)`
+			a = append(a, last.At, last.At, last.ID)
+		}
+		page, err := s.auditRows(ctx, w+` ORDER BY at DESC, id DESC LIMIT ?`, append(a, size)...)
+		if err != nil || len(page) == 0 {
+			return err
+		}
+		if err := fn(page); err != nil {
+			return err
+		}
+		if len(page) < size {
+			return nil
+		}
+		last = page[len(page)-1]
+	}
+}
+
+func (s *Store) auditRows(ctx context.Context, clauses string, args ...any) ([]*AuditEntry, error) {
+	rows, err := s.query(ctx, s.db, `SELECT `+auditColumns+` FROM audit_log`+clauses, args...)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	defer rows.Close()
 	var out []*AuditEntry
 	for rows.Next() {
 		e := &AuditEntry{}
 		if err := rows.Scan(&e.ID, &e.At, &e.ActorID, &e.Actor, &e.Action, &e.Target, &e.Details, &e.IP); err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		out = append(out, e)
 	}
-	return out, total, rows.Err()
+	return out, rows.Err()
 }
 
 // PurgeAudit deletes entries older than before (unix nanoseconds).

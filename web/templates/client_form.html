@@ -46,7 +46,7 @@
       <label class="field"><span>{{.T "client.group"}}</span>
         <select name="group_id">
           {{if eq .Role "admin"}}<option value="">{{.T "client.no_group"}}</option>{{end}}
-          {{range $f.Groups}}<option value="{{.ID}}" {{if eq .ID $f.In.GroupID}}selected{{end}}>{{.Name}}</option>{{end}}
+          {{range $f.Groups}}<option value="{{.ID}}" {{if eq .ID $f.In.GroupID}}selected{{end}}>{{.Name}}{{if .Restricted}} ({{$.T "access.listed"}}){{end}}</option>{{end}}
         </select></label>
       <label class="field"><span>{{.T "client.owner"}}</span>
         <select name="owner_id">
@@ -91,7 +91,7 @@
     <label class="check"><input type="checkbox" name="filter_enabled" {{if $f.In.FilterEnabled}}checked{{end}}> {{.T "client.filter_enable"}}</label>
     <label class="field"><span>{{.T "client.filter_rules"}}</span>
       <textarea name="filter_rules" rows="4" class="mono" placeholder="10.0.0.0/8&#10;192.168.1.10 tcp 443&#10;192.168.1.53 udp 53">{{lines $f.In.FilterRules}}</textarea>
-      <small>{{.T "client.filter_hint"}}</small></label>
+      <small>{{.T "client.filter_hint"}} {{.T "client.filter_group_hint"}}</small></label>
   </details>
   {{end}}
 

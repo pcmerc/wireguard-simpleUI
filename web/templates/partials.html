@@ -23,3 +23,28 @@
 {{else if not .Current}}<span class="badge badge-warn">{{$p.T "location.updating"}}</span>
 {{else}}<span class="badge badge-ok"><span class="dot"></span>{{$p.T "location.online"}}</span>{{end}}
 {{end}}{{end}}
+
+{{define "session_list"}}{{$p := .P}}{{$action := .Action}}
+{{range .Rows}}
+<div class="passkey session">
+  <div class="passkey-head">
+    <strong title="{{.UserAgent}}">{{if and .Browser .OS}}{{.Browser}} · {{.OS}}{{else if .Browser}}{{.Browser}}{{else if .OS}}{{.OS}}{{else}}{{$p.T "session.unknown"}}{{end}}</strong>
+    {{if .IP}}<code class="muted">{{.IP}}</code>{{end}}
+    {{if .Current}}<span class="tag tag-info">{{$p.T "session.this"}}</span>{{else}}
+    <form method="post" action="{{$action}}">{{template "csrf" $p}}<input type="hidden" name="action" value="end_session"><input type="hidden" name="session" value="{{.Ref}}"><button class="btn btn-sm" type="submit">{{$p.T "session.end"}}</button></form>{{end}}
+  </div>
+  <small class="muted"><span title="{{$p.When .CreatedAt}}">{{$p.T "session.since" ($p.AgoUnix .CreatedAt)}}</span> · {{$p.T "session.active" ($p.AgoUnix .LastSeen)}}</small>
+</div>
+{{else}}
+<p class="muted">{{$p.T "session.none"}}</p>
+{{end}}
+{{end}}
+
+{{define "access_fields"}}
+{{$p := .P}}{{$a := .A}}
+<label class="check"><input type="checkbox" name="restricted" {{if $a.Restricted}}checked{{end}}> {{$p.T "access.restricted"}}</label>
+<fieldset class="field"><legend>{{$p.T "nav.resources"}}</legend>
+  {{if $a.All}}<div class="check-grid">{{range $a.All}}<label class="check"><input type="checkbox" name="resources" value="{{.ID}}" {{if contains $a.Resources .ID}}checked{{end}}> <span>{{.Name}}{{if .Description}} <small class="muted">{{.Description}}</small>{{end}}</span></label>{{end}}</div>
+  {{else}}<p class="hint">{{$p.T "access.no_resources"}}</p>{{end}}
+  <small>{{$p.T "access.resources_hint"}}</small></fieldset>
+{{end}}

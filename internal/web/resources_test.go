@@ -36,6 +36,20 @@ func (e *env) access(id string) store.GroupAccess {
 	return a
 }
 
+// When the access of the groups cannot be read, no page shows it as open.
+func TestUnreadableAccess(t *testing.T) {
+	e := newEnv(t)
+	r, _ := http.NewRequest(http.MethodGet, "/", nil)
+	if e.srv.restrictedGroups(r)("") {
+		t.Error("restricted from the start")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if !e.srv.restrictedGroups(r.WithContext(ctx))("") {
+		t.Error("shown as open")
+	}
+}
+
 // Only administrators see and change what groups can reach.
 func TestResourcesAccess(t *testing.T) {
 	e := newEnv(t)
@@ -153,7 +167,8 @@ func TestResourcePages(t *testing.T) {
 
 	// Clients without a group.
 	shown = a.shown("/resources")
-	if r := a.post("/resources/no-group", url.Values{"restricted": {"on"}, "resources": {"missing"}, "shown": {shown}}); r.StatusCode != http.StatusUnprocessableEntity || e.access("").Restricted {
+	if r := a.post("/resources/no-group", url.Values{"restricted": {"on"}, "resources": {"missing"}, "shown": {shown}}); r.StatusCode != http.StatusUnprocessableEntity || e.access("").Restricted ||
+		!strings.Contains(r.Body, `name="restricted" checked`) || !strings.Contains(r.Body, `value="`+shown+`"`) {
 		t.Errorf("a missing resource: %d", r.StatusCode)
 	}
 	if r := a.post("/resources/no-group", url.Values{"restricted": {"on"}, "resources": {nas.ID}}); r.StatusCode != http.StatusUnprocessableEntity || e.access("").Restricted {

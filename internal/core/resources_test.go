@@ -61,6 +61,7 @@ func TestGroupReach(t *testing.T) {
 		{"group", both, false, nil, true, "10.20.0.0/16 192.168.1.10/32 tcp 443 192.168.1.10/32 tcp 445", "NAS: 192.168.1.10/32 tcp 443, 192.168.1.10/32 tcp 445; Net: 10.20.0.0/16"},
 		{"group without resources", none, false, nil, true, "", ""},
 		{"group without resources, own rules", none, true, []string{"0.0.0.0/0"}, true, "", ""},
+		{"group, own rules that allow nothing", both, true, nil, true, "", "NAS: ; Net: "},
 		{"own rules narrow the group", both, true, []string{"10.20.1.0/24 tcp", "192.168.1.0/24 tcp 440-444", "8.8.8.8"}, true, "10.20.1.0/24 tcp 192.168.1.10/32 tcp 443", "NAS: 192.168.1.10/32 tcp 443; Net: 10.20.1.0/24 tcp"},
 		{"own rules never widen it", both, true, []string{"0.0.0.0/0"}, true, "10.20.0.0/16 192.168.1.10/32 tcp 443 192.168.1.10/32 tcp 445", "NAS: 192.168.1.10/32 tcp 443, 192.168.1.10/32 tcp 445; Net: 10.20.0.0/16"},
 		{"own rules leave one resource", both, true, []string{"10.0.0.0/8"}, true, "10.20.0.0/16", "NAS: ; Net: 10.20.0.0/16"},

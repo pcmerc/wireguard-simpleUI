@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	. "github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -320,5 +321,53 @@ func TestSessionNeedsLinkedIdentity(t *testing.T) {
 	}
 	if sessionLeft(s, "s2") || sessionLeft(s, "s3") || sessionLeft(s, "s4") {
 		t.Fatal("a refused session was stored")
+	}
+}
+
+// Sessions are listed by account, the last used first, without those that
+// ended or wait for a second step; only the account's own can be ended.
+func TestSessionList(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	ann, ben := &User{Username: "ann", Role: "user"}, &User{Username: "ben", Role: "user"}
+	for _, u := range []*User{ann, ben} {
+		if err := s.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ss := range []*Session{
+		{IDHash: "old", UserID: ann.ID, CreatedAt: 100, LastSeen: 150, ExpiresAt: 1000},
+		{IDHash: "new", UserID: ann.ID, CreatedAt: 120, LastSeen: 190, ExpiresAt: 1000},
+		{IDHash: "idle", UserID: ann.ID, CreatedAt: 100, LastSeen: 110, ExpiresAt: 1000},
+		{IDHash: "over", UserID: ann.ID, CreatedAt: 100, LastSeen: 195, ExpiresAt: 199},
+		{IDHash: "pending", UserID: ann.ID, MFAPending: true, CreatedAt: 180, LastSeen: 180, ExpiresAt: 1000},
+		{IDHash: "ben", UserID: ben.ID, CreatedAt: 180, LastSeen: 180, ExpiresAt: 1000},
+	} {
+		if err := s.CreateSession(ctx, ss, SessionFor{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := func(u *User) string {
+		l, err := s.ListSessions(ctx, u.ID, 200, 140)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, x := range l {
+			out = append(out, x.IDHash)
+		}
+		return strings.Join(out, " ")
+	}
+	if got := list(ann); got != "new old" {
+		t.Fatalf("sessions %q", got)
+	}
+	if err := s.EndSession(ctx, ann.ID, "ben"); !errors.Is(err, ErrNotFound) || list(ben) != "ben" {
+		t.Errorf("ended another account's session: %v", err)
+	}
+	if err := s.EndSession(ctx, ann.ID, "old"); err != nil || list(ann) != "new" {
+		t.Errorf("end: %v, left %q", err, list(ann))
+	}
+	if err := s.EndSession(ctx, ann.ID, "old"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("ended twice: %v", err)
 	}
 }

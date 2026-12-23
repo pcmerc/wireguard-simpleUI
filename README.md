@@ -694,6 +694,8 @@ limit that by group:
    is what applies to them; the page warns while some groups are restricted
    and these clients are not.
 
+![Resources](docs/screenshots/resources.png)
+
 Everything else is blocked for the clients of a restricted group, as with
 per-client filtering. A few things to know:
 

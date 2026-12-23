@@ -35,6 +35,7 @@ type dashboard struct {
 	ServerKey                           string
 	Locations                           []locationRow
 	Gated                               []clientRow // the user's own clients that need a sign-in
+	Alerts                              int         // problems that last
 }
 
 func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
@@ -79,6 +80,13 @@ func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
 			d.Endpoint = wg.FormatEndpoint(st.Endpoint, st.ListenPort)
 		}
 		d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
+	}
+	if rc.subject.Can(rbac.SettingsManage) {
+		open, err := s.svc.Store.OpenAlerts(r.Context())
+		if err != nil {
+			return nil, err
+		}
+		d.Alerts = len(open)
 	}
 	if s.svc.Distributed() && rc.subject.Can(rbac.LocationsManage) {
 		if d.Locations, err = s.locationRows(r); err != nil {

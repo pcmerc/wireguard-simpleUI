@@ -1,0 +1,57 @@
+{{define "content"}}
+{{$f := .Data}}{{$c := $f.Channel}}{{$in := $f.In}}
+{{if $f.Secret}}
+<div class="alert alert-success">
+  <p><b>{{.T "alerts.secret"}}</b> {{.T "alerts.secret_once"}}</p>
+  <div class="copy-row">
+    <input type="text" readonly value="{{$f.Secret}}" id="channel-secret" class="mono" aria-label="{{.T "alerts.secret"}}">
+    <button type="button" class="btn btn-sm" data-copy-target="#channel-secret">{{.T "action.copy"}}</button>
+  </div>
+</div>
+{{end}}
+<form method="post" action="{{if $c}}/alerts/channels/{{$c.ID}}{{else}}/alerts/channels{{end}}" class="form form-wide" autocomplete="off">
+  {{template "csrf" .}}
+  <section class="card">
+    <div class="grid-2">
+      <label class="field"><span>{{.T "alerts.name"}} *</span><input type="text" name="name" value="{{$in.Name}}" required maxlength="128"></label>
+      {{if $c}}
+      <div class="field"><span>{{.T "alerts.type"}}</span><p>{{.T (printf "alert.format.%s" $c.Format)}}{{if $c.Host}} · {{$c.Host}}{{end}}</p></div>
+      {{else}}
+      <label class="field"><span>{{.T "alerts.type"}}</span>
+        <select name="format">{{range $f.Formats}}<option value="{{.}}" {{if eq . $in.Format}}selected{{end}}>{{$.T (printf "alert.format.%s" .)}}</option>{{end}}</select></label>
+      {{end}}
+    </div>
+    {{if $f.Webhook}}
+    <label class="field"><span>{{.T "alerts.url"}}</span><input type="text" inputmode="url" name="target" value="" maxlength="2048" class="mono" autocomplete="off" spellcheck="false" placeholder="https://"><small>{{.T "alerts.keep_hint"}}</small></label>
+    {{else if $c}}
+    <label class="field"><span>{{.T "alerts.email"}} *</span><input type="email" name="target" value="{{$in.Target}}" required maxlength="254"></label>
+    {{else}}
+    <label class="field"><span>{{.T "alerts.target"}} *</span><input type="text" name="target" value="{{$in.Target}}" required maxlength="2048" autocomplete="off" spellcheck="false"><small>{{.T "alerts.target_hint"}}</small></label>
+    {{end}}
+    <label class="field"><span>{{.T "alerts.language"}}</span>
+      <select name="language">{{range .Languages}}<option value="{{.Code}}" {{if eq .Code $in.Language}}selected{{end}}>{{.Name}}</option>{{end}}</select></label>
+    <fieldset class="field"><legend>{{.T "alerts.kinds"}}</legend>
+      <div class="check-grid">{{range $f.Kinds}}<label class="check"><input type="checkbox" name="kinds" value="{{.}}" {{if contains $in.Kinds .}}checked{{end}}> <span>{{$.T (printf "alert.%s" .)}}</span></label>{{end}}</div></fieldset>
+    <label class="check"><input type="checkbox" name="enabled" {{if $in.Enabled}}checked{{end}}> {{.T "alerts.enabled"}}</label>
+    {{if $f.Signed}}<label class="check"><input type="checkbox" name="new_secret"> {{.T "alerts.new_secret"}}</label>{{end}}
+  </section>
+  <div class="form-actions">
+    <a class="btn" href="/alerts">{{.T "action.cancel"}}</a>
+    <button type="submit" class="btn btn-primary">{{.T "action.save"}}</button>
+  </div>
+</form>
+{{if $c}}
+<section class="card">
+  <div class="card-head">
+    <div><h3>{{.T "alerts.state"}}</h3><p>{{template "channel_state" (alertRow . $c)}}</p><p class="hint">{{.T "alerts.test_hint"}}</p></div>
+    <form method="post" action="/alerts/channels/{{$c.ID}}/test">{{template "csrf" .}}<button class="btn" type="submit">{{.T "alerts.test"}}</button></form>
+  </div>
+</section>
+<section class="card card-danger">
+  <div class="card-head">
+    <div><h3>{{.T "alerts.delete"}}</h3><p class="hint">{{.T "alerts.delete_hint"}}</p></div>
+    <form method="post" action="/alerts/channels/{{$c.ID}}/delete" data-confirm="{{.T "alerts.delete_confirm" $c.Name}}">{{template "csrf" .}}<button class="btn btn-danger" type="submit">{{.T "action.delete"}}</button></form>
+  </div>
+</section>
+{{end}}
+{{end}}

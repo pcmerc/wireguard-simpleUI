@@ -1,0 +1,64 @@
+{{define "content"}}
+{{$d := .Data}}
+<p class="muted">{{.T "alerts.intro"}}</p>
+<section class="card">
+  <h2>{{.T "alerts.open"}}</h2>
+  {{if $d.Open}}
+  <div class="table-wrap">
+  <table class="table">
+    <thead><tr><th>{{.T "alerts.problem"}}</th><th>{{.T "alerts.began"}}</th><th>{{.T "alerts.details"}}</th></tr></thead>
+    <tbody>{{range $d.Open}}
+    <tr>
+      <td><span class="badge badge-warn">{{$.T (printf "alert.%s" .Kind)}}</span> {{template "alert_subject" (alertRow $ .)}}</td>
+      <td class="nowrap"><time datetime="{{$.ISO .RaisedAt}}" data-local>{{$.When .RaisedAt}}</time></td>
+      <td>{{if .Detail}}<code class="break">{{.Detail}}</code>{{else}}—{{end}}</td>
+    </tr>{{end}}
+    </tbody>
+  </table>
+  </div>
+  <p class="hint">{{.T "alerts.details_hint"}}</p>
+  {{else}}
+  <p class="muted">{{.T "alerts.none_open"}}</p>
+  {{end}}
+</section>
+<section class="card">
+  <div class="card-head"><h2>{{.T "alerts.channels"}}</h2><a class="btn btn-primary" href="/alerts/channels/new"><span class="ico ico-plus"></span>{{.T "alerts.new"}}</a></div>
+  {{if $d.Channels}}
+  <div class="table-wrap">
+  <table class="table table-hover">
+    <thead><tr><th>{{.T "alerts.name"}}</th><th>{{.T "alerts.type"}}</th><th>{{.T "alerts.sent_to"}}</th><th>{{.T "alerts.state"}}</th></tr></thead>
+    <tbody>{{range $d.Channels}}
+    <tr>
+      <td><a href="/alerts/channels/{{.ID}}"><b>{{.Name}}</b></a></td>
+      <td>{{$.T (printf "alert.format.%s" .Format)}}</td>
+      <td>{{if .Host}}{{.Host}}{{else}}{{.Target}}{{end}}</td>
+      <td>{{template "channel_state" (alertRow $ .)}}</td>
+    </tr>{{end}}
+    </tbody>
+  </table>
+  </div>
+  {{else}}
+  <p class="muted">{{.T "alerts.no_channels"}}</p>
+  {{end}}
+</section>
+{{if $d.Past}}
+<section class="card">
+  <h2>{{.T "alerts.past"}}</h2>
+  <div class="table-wrap">
+  <table class="table">
+    <thead><tr><th>{{.T "alerts.problem"}}</th><th>{{.T "alerts.began"}}</th><th>{{.T "alerts.ended"}}</th><th>{{.T "alerts.details"}}</th></tr></thead>
+    <tbody>{{range $d.Past}}
+    <tr>
+      <td>{{$.T (printf "alert.%s" .Kind)}} {{template "alert_subject" (alertRow $ .)}}</td>
+      <td class="nowrap"><time datetime="{{$.ISO .RaisedAt}}" data-local>{{$.When .RaisedAt}}</time></td>
+      <td class="nowrap"><time datetime="{{$.ISO .ResolvedAt}}" data-local>{{$.When .ResolvedAt}}</time></td>
+      <td>{{if .Detail}}<code class="break">{{.Detail}}</code>{{else}}—{{end}}</td>
+    </tr>{{end}}
+    </tbody>
+  </table>
+  </div>
+</section>
+{{end}}
+{{end}}
+
+{{define "alert_subject"}}{{if .X.Name}}<b>{{.X.Name}}</b>{{else if eq .X.Kind "not_applied"}}<b>{{.P.T "location.main"}}</b>{{end}}{{end}}

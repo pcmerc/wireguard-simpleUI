@@ -196,6 +196,7 @@ func (s *Server) loadTemplates() error {
 		"unlock": func(p *Page, r clientRow, from string) map[string]any {
 			return map[string]any{"P": p, "R": r, "From": from}
 		},
+		"alertRow": func(p *Page, x any) map[string]any { return map[string]any{"P": p, "X": x} },
 		"locBadge": func(p *Page, l locationRow) map[string]any {
 			return map[string]any{"P": p, "L": l}
 		},
@@ -330,6 +331,13 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("POST /resources/{id}/delete", s.perm(rbac.ResourcesManage, s.handleResourceDelete))
 
 	// Settings and audit (admin).
+	mux.Handle("GET /alerts", s.perm(rbac.SettingsManage, s.handleAlerts))
+	mux.Handle("GET /alerts/channels/new", s.perm(rbac.SettingsManage, s.handleChannelNew))
+	mux.Handle("POST /alerts/channels", s.perm(rbac.SettingsManage, s.handleChannelCreate))
+	mux.Handle("GET /alerts/channels/{id}", s.perm(rbac.SettingsManage, s.handleChannelEdit))
+	mux.Handle("POST /alerts/channels/{id}", s.perm(rbac.SettingsManage, s.handleChannelUpdate))
+	mux.Handle("POST /alerts/channels/{id}/test", s.perm(rbac.SettingsManage, s.handleChannelTest))
+	mux.Handle("POST /alerts/channels/{id}/delete", s.perm(rbac.SettingsManage, s.handleChannelDelete))
 	mux.Handle("GET /settings", s.perm(rbac.SettingsManage, s.handleSettings))
 	mux.Handle("POST /settings", s.perm(rbac.SettingsManage, s.handleSettingsSave))
 	mux.Handle("POST /settings/amnezia/randomize", s.perm(rbac.SettingsManage, s.handleAmneziaRandomize))

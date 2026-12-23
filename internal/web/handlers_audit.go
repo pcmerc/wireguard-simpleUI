@@ -34,7 +34,7 @@ var auditTopics = []auditTopic{
 	{"clients", "nav.clients", []string{"client.", "clients.", "otl."}},
 	{"groups", "nav.groups", []string{"group.", "resource."}},
 	{"locations", "nav.locations", []string{"location."}},
-	{"settings", "nav.settings", []string{"settings."}},
+	{"settings", "nav.settings", []string{"settings.", "alert."}},
 	{"backup", "nav.backup", []string{"backup."}},
 	{"audit", "nav.audit", []string{"audit."}},
 }

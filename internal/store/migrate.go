@@ -288,6 +288,47 @@ var migrations = [][]string{
 			PRIMARY KEY (client_id, location_id)
 		)`,
 	},
+	// 10: alerts, the channels they are sent to and the messages to them.
+	{
+		`CREATE TABLE alert_channels (
+			id VARCHAR(64) NOT NULL PRIMARY KEY,
+			name VARCHAR(255) NOT NULL,
+			format VARCHAR(16) NOT NULL,
+			target TEXT NOT NULL,
+			host VARCHAR(255) NOT NULL,
+			secret TEXT NOT NULL,
+			language VARCHAR(16) NOT NULL,
+			kinds TEXT NOT NULL,
+			enabled BOOLEAN NOT NULL,
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL,
+			sent_at BIGINT NOT NULL,
+			failed_at BIGINT NOT NULL,
+			error TEXT NOT NULL
+		)`,
+		`CREATE TABLE alerts (
+			id VARCHAR(64) NOT NULL PRIMARY KEY,
+			kind VARCHAR(64) NOT NULL,
+			subject VARCHAR(64) NOT NULL,
+			name TEXT NOT NULL,
+			detail TEXT NOT NULL,
+			raised_at BIGINT NOT NULL,
+			resolved_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX idx_alerts_resolved ON alerts (resolved_at)`,
+		`CREATE TABLE alert_messages (
+			id VARCHAR(64) NOT NULL PRIMARY KEY,
+			channel_id VARCHAR(64) NOT NULL,
+			alert_id VARCHAR(64) NOT NULL,
+			resolved BOOLEAN NOT NULL,
+			created_at BIGINT NOT NULL,
+			attempts BIGINT NOT NULL,
+			next_at BIGINT NOT NULL,
+			done_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX idx_alert_messages_channel ON alert_messages (channel_id, done_at)`,
+		`CREATE INDEX idx_alert_messages_alert ON alert_messages (alert_id)`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

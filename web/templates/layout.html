@@ -40,6 +40,7 @@
       <a href="/locations" class="{{if .ActiveIs "locations"}}active{{end}}"><span class="ico ico-locations"></span>{{.T "nav.locations"}}</a>
       {{end}}
       {{if .Can "settings:manage"}}
+      <a href="/alerts" class="{{if .ActiveIs "alerts"}}active{{end}}"><span class="ico ico-alerts"></span>{{.T "nav.alerts"}}</a>
       <a href="/settings" class="{{if .ActiveIs "settings"}}active{{end}}"><span class="ico ico-settings"></span>{{.T "nav.settings"}}</a>
       {{end}}
       {{if .Can "backup:download"}}

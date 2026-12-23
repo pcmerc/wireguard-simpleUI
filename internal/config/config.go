@@ -43,6 +43,7 @@ type Config struct {
 	SMTP           SMTPConfig      `yaml:"smtp"`
 	Backup         BackupConfig    `yaml:"backup"`
 	Audit          AuditConfig     `yaml:"audit"`
+	Alerts         AlertsConfig    `yaml:"alerts"`
 	Cluster        ClusterConfig   `yaml:"cluster"`
 	Bootstrap      BootstrapConfig `yaml:"bootstrap"`
 
@@ -198,6 +199,14 @@ type AuditConfig struct {
 	// CAFile is a PEM bundle used instead of the system roots to verify a
 	// tls:// server.
 	CAFile string `yaml:"ca_file"`
+}
+
+// AlertsConfig is the part of the alerts that is not on their page.
+type AlertsConfig struct {
+	// AllowPrivateWebhooks lets webhooks go to private networks. Without
+	// it an administrator account could be used to reach services inside
+	// the network of the server.
+	AllowPrivateWebhooks bool `yaml:"allow_private_webhooks"`
 }
 
 // AuditTarget is a parsed audit.forward.
@@ -441,6 +450,7 @@ func (c *Config) applyEnv() error {
 	dur("WGSUI_BACKUP_INTERVAL", &c.Backup.Interval)
 	str("WGSUI_AUDIT_FORWARD", &c.Audit.Forward)
 	str("WGSUI_AUDIT_FORWARD_CA_FILE", &c.Audit.CAFile)
+	boolean("WGSUI_ALERTS_ALLOW_PRIVATE_WEBHOOKS", &c.Alerts.AllowPrivateWebhooks)
 	str("WGSUI_CLUSTER_MODE", &c.Cluster.Mode)
 	str("WGSUI_CLUSTER_LISTEN", &c.Cluster.Listen)
 	str("WGSUI_CLUSTER_ADDRESS", &c.Cluster.Address)

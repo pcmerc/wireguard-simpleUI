@@ -52,7 +52,7 @@
   <tr><td><a href="/clients/{{.ID}}"><b>{{.Name}}</b></a></td><td>{{.OwnerName}}</td><td class="num nowrap">{{bytes .Rx}}</td><td class="num nowrap">{{bytes .Tx}}</td><td class="num nowrap"><b>{{bytes .Total}}</b></td><td class="nowrap">{{$.AgoUnix .Last}}</td></tr>
   {{end}}
   </tbody>
-  <tfoot><tr><th colspan="2">{{.T "activity.total"}}</th><th class="num nowrap">{{bytes $v.SumRx}}</th><th class="num nowrap">{{bytes $v.SumTx}}</th><th></th><th></th></tr></tfoot>
+  <tfoot><tr><td colspan="2"><b>{{.T "activity.total"}}</b></td><td class="num nowrap">{{bytes $v.SumRx}}</td><td class="num nowrap">{{bytes $v.SumTx}}</td><td></td><td></td></tr></tfoot>
 </table>
 </div>
 {{else}}

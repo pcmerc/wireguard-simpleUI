@@ -25,6 +25,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/webhook"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
@@ -73,6 +74,10 @@ type Service struct {
 	unlockCheck chan struct{}
 
 	history historian
+
+	alerts        alertState
+	webhookOnce   sync.Once
+	webhookSender *webhook.Sender
 }
 
 const (
@@ -320,6 +325,7 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.watchUnlocks(ctx)
 	go svc.watchApplied(ctx)
 	go svc.watchHistory(ctx)
+	go svc.watchAlerts(ctx)
 	if svc.Mailer != nil {
 		go svc.Mailer.Run(ctx)
 	}
@@ -412,6 +418,7 @@ func (svc *Service) purge(ctx context.Context) {
 	_ = svc.Store.PurgeSessions(ctx, t.Unix(), t.Add(-svc.Cfg.Session.IdleTimeout).Unix())
 	_ = svc.Store.PurgeOneTimeLinks(ctx, t.Add(-24*time.Hour).Unix())
 	_ = svc.Store.PurgeUnlocks(ctx, t)
+	_ = svc.Store.PurgeAlerts(ctx, t.Add(-alertKeep).Unix())
 	_ = svc.Store.PurgeAccountTokens(ctx, t.Add(-24*time.Hour).Unix())
 	_ = svc.Store.PurgeNotifications(ctx, t.AddDate(0, 0, -180).Unix())
 	if s, err := svc.Settings(ctx); err == nil {

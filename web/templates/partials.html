@@ -15,6 +15,13 @@
 {{else}}<span class="badge badge-idle"><span class="dot"></span>{{.P.T "status.offline"}}</span>{{end}}
 {{end}}
 
+{{define "channel_state"}}{{$p := .P}}{{with .X}}
+{{if not .Enabled}}<span class="badge badge-muted">{{$p.T "alerts.off"}}</span>
+{{else if .FailedAt}}<span class="badge badge-warn">{{$p.T "alerts.failing"}} <time datetime="{{$p.ISO .FailedAt}}" data-local>{{$p.When .FailedAt}}</time></span> <code class="break">{{.Error}}</code>
+{{else}}<span class="badge badge-ok">{{$p.T "alerts.on"}}</span>{{end}}
+<small class="muted">{{if .SentAt}}{{$p.T "alerts.last_sent"}}: <time datetime="{{$p.ISO .SentAt}}" data-local>{{$p.When .SentAt}}</time>{{else}}{{$p.T "alerts.never_sent"}}{{end}}</small>
+{{end}}{{end}}
+
 {{define "location_badge"}}{{$p := .P}}{{with .L}}
 {{if not .Enabled}}<span class="badge badge-muted">{{$p.T "status.disabled"}}</span>
 {{else if not .Ready}}<span class="badge badge-warn">{{$p.T "location.waiting"}}</span>
@@ -83,7 +90,7 @@
 {{if .Rows}}
 <div class="table-wrap">
 <table class="table">
-  <thead><tr>{{if $client}}<th>{{$p.T "client.title"}}</th>{{end}}<th>{{$p.T "activity.address"}}</th>{{if $location}}<th>{{$p.T "activity.location"}}</th>{{end}}<th>{{$p.T "activity.started"}}</th><th>{{$p.T "activity.last_seen"}}</th><th>{{$p.T "activity.duration"}}</th><th class="num">{{$p.T "client.rx"}} / {{$p.T "client.tx"}}</th></tr></thead>
+  <thead><tr>{{if $client}}<th>{{$p.T "client.title"}}</th>{{end}}<th>{{$p.T "activity.address"}}</th>{{if $location}}<th>{{$p.T "activity.location"}}</th>{{end}}<th>{{$p.T "activity.started"}}</th><th>{{$p.T "activity.last_seen"}}</th><th class="num">{{$p.T "client.rx"}} / {{$p.T "client.tx"}}</th></tr></thead>
   <tbody>
   {{range .Rows}}
   <tr>
@@ -91,8 +98,7 @@
     <td class="nowrap">{{if .Address}}<code>{{.Address}}</code>{{else}}{{$p.T "activity.other_addresses"}}{{end}}{{if .NewNetwork}} <span class="tag tag-warn" title="{{$p.T "activity.new_network_hint"}}">{{$p.T "activity.new_network"}}</span>{{end}}</td>
     {{if $location}}<td>{{if .Location}}{{.Location}}{{else}}{{$p.T "location.main"}}{{end}}</td>{{end}}
     <td class="nowrap"><time datetime="{{$p.ISO .StartedAt}}" data-local>{{$p.When .StartedAt}}</time></td>
-    <td class="nowrap">{{if .Live}}<span class="badge badge-ok"><span class="dot"></span>{{$p.T "status.connected"}}</span>{{else}}<time datetime="{{$p.ISO .LastSeen}}" data-local>{{$p.When .LastSeen}}</time>{{end}}</td>
-    <td class="nowrap">{{$p.Took .Seconds}}</td>
+    <td class="nowrap">{{if .Live}}<span class="badge badge-ok"><span class="dot"></span>{{$p.T "status.connected"}}</span>{{else}}<time datetime="{{$p.ISO .LastSeen}}" data-local>{{$p.When .LastSeen}}</time>{{end}}<br><small class="muted">{{$p.Took .Seconds}}</small></td>
     <td class="num nowrap">{{bytes .RxBytes}} / {{bytes .TxBytes}}</td>
   </tr>
   {{end}}

@@ -17,6 +17,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/mail"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
 func totpAAD(userID string) string { return "user:" + userID + ":totp" }
@@ -518,10 +519,64 @@ func (s *Server) handleOTLPage(w http.ResponseWriter, r *http.Request) {
 	}
 	// Viewing the page does not consume the link (link previews would
 	// otherwise burn it); only the POST actions do.
-	s.render(w, r, http.StatusOK, "otl", &Page{Title: "otl.title", Data: map[string]any{
+	page := "otl"
+	if l.Kind == store.LinkSetup {
+		page = "setup"
+	}
+	s.render(w, r, http.StatusOK, page, &Page{Title: "otl.title", Data: map[string]any{
 		"Name": c.Name, "Managed": c.Managed(), "Expires": l.ExpiresAt, "Token": r.PathValue("token"),
 		"Locations": otlLocations(configs), "UnlockURL": unlock,
+		"HasKey": !c.KeyPending, "Placeholder": wg.PrivateKeyPlaceholder,
 	}})
+}
+
+// setupConfig is a configuration as the setup page receives it: the browser
+// puts the device's private key in the place of the placeholder.
+type setupConfig struct {
+	Name string `json:"name"` // of the location; "" when there is only one
+	File string `json:"file"`
+	Text string `json:"text"`
+}
+
+// handleOTLSetup registers the public key that the browser made for the
+// device behind a setup link, and returns the configuration for it. The
+// private key never leaves the browser; it is not even asked for here.
+func (s *Server) handleOTLSetup(w http.ResponseWriter, r *http.Request) {
+	l, c, ok := s.loadOTL(w, r)
+	if !ok {
+		return
+	}
+	if l.Kind != store.LinkSetup {
+		s.errorPage(w, r, http.StatusNotFound, "otl.invalid")
+		return
+	}
+	configs, ok, err := s.svc.SetupClient(r.Context(), l.TokenHash, c, r.PostFormValue("public_key"), getRC(r).ip)
+	var ve *core.ValidationError
+	switch {
+	case errors.As(err, &ve): // the link keeps working
+		s.errorPage(w, r, http.StatusBadRequest, "flash.err_key_invalid")
+		return
+	case err != nil:
+		s.serverError(w, r, err)
+		return
+	case !ok:
+		s.errorPage(w, r, http.StatusGone, "otl.invalid")
+		return
+	case len(configs) == 0:
+		s.errorPage(w, r, http.StatusNotFound, "otl.no_location")
+		return
+	}
+	out := make([]setupConfig, len(configs))
+	lang := s.i18n.Resolve("", r)
+	for i, lc := range configs {
+		out[i] = setupConfig{File: lc.Filename, Text: lc.Text}
+		if len(configs) > 1 {
+			if out[i].Name = lc.Location.Name; out[i].Name == "" {
+				out[i].Name = s.i18n.T(lang, "location.main")
+			}
+		}
+	}
+	writeJSON(w, map[string]any{"configs": out})
 }
 
 // otlQR is one QR code on the one-time link page; Named when the client
@@ -550,6 +605,10 @@ func otlLocations(configs []core.LocationConfig) []string {
 func (s *Server) consumeOTL(w http.ResponseWriter, r *http.Request) (*store.Client, []core.LocationConfig, bool) {
 	l, c, ok := s.loadOTL(w, r)
 	if !ok {
+		return nil, nil, false
+	}
+	if l.Kind != store.LinkConfig {
+		s.errorPage(w, r, http.StatusNotFound, "otl.invalid")
 		return nil, nil, false
 	}
 	configs, err := s.svc.ClientConfigs(r.Context(), c)

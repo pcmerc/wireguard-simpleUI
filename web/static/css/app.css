@@ -337,7 +337,10 @@ input[type=checkbox], input[type=radio] { width: 16px; height: 16px; accent-colo
 .config-view { margin-top: 4px; }
 .qr-box { display: flex; justify-content: center; padding: 16px; background: #fff; border-radius: var(--radius); margin: 14px auto; width: fit-content; border: 1px solid var(--border); }
 .qr-title { font-size: 1rem; text-align: center; margin: 18px 0 0; }
-.qr-box img { display: block; max-width: 100%; height: auto; image-rendering: pixelated; }
+.qr-box img, .qr-box canvas { display: block; max-width: 100%; height: auto; image-rendering: pixelated; }
+.setup-config + .setup-config { margin-top: 18px; }
+.stack { display: flex; flex-direction: column; gap: 10px; }
+.stack .qr-box, .stack .code { margin-top: 0; margin-bottom: 0; }
 
 .empty { text-align: center; padding: 48px 20px; color: var(--text-2); }
 .empty-code { font-size: 52px; font-weight: 800; color: var(--text-3); letter-spacing: -.03em; }

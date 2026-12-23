@@ -15,7 +15,7 @@ import (
 
 const clientColumns = `id, name, email, notes, enabled, public_key, private_key, preshared_key, addresses,
 	allowed_ips, routed_ips, dns, mtu, keepalive, filter_enabled, filter_rules, group_id, owner_id,
-	expires_at, sign_in_exempt, created_by, created_at, updated_at`
+	expires_at, sign_in_exempt, key_pending, created_by, created_at, updated_at`
 
 func encodeList(v []string) string {
 	if v == nil {
@@ -39,7 +39,7 @@ func scanClient(r scanner) (*Client, error) {
 	var addrs, allowed, routed, dns, rules string
 	err := r.Scan(&c.ID, &c.Name, &c.Email, &c.Notes, &c.Enabled, &c.PublicKey, &c.PrivateKey, &c.PresharedKey,
 		&addrs, &allowed, &routed, &dns, &c.MTU, &c.Keepalive, &c.FilterEnabled, &rules, &c.GroupID, &c.OwnerID,
-		&c.ExpiresAt, &c.SignInExempt, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt)
+		&c.ExpiresAt, &c.SignInExempt, &c.KeyPending, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return nil, wrapErr(err)
 	}
@@ -86,11 +86,11 @@ func (s *Store) CreateClientWithin(ctx context.Context, c *Client, maxOwned int6
 				return ErrQuota
 			}
 		}
-		_, err := s.exec(ctx, tx, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(23)+`)`,
+		_, err := s.exec(ctx, tx, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(24)+`)`,
 			c.ID, c.Name, c.Email, c.Notes, c.Enabled, c.PublicKey, c.PrivateKey, c.PresharedKey,
 			encodeList(c.Addresses), encodeList(c.AllowedIPs), encodeList(c.RoutedIPs), encodeList(c.DNS),
 			c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID,
-			c.ExpiresAt, c.SignInExempt, c.CreatedBy, c.CreatedAt, c.UpdatedAt)
+			c.ExpiresAt, c.SignInExempt, c.KeyPending, c.CreatedBy, c.CreatedAt, c.UpdatedAt)
 		if err != nil {
 			return wrapErr(err)
 		}
@@ -182,7 +182,7 @@ func (s *Store) updateClient(ctx context.Context, c *Client, version string, set
 			}
 		}
 		// The keys are whatever is stored now, not what was loaded.
-		c.PublicKey, c.PrivateKey, c.PresharedKey = cur.PublicKey, cur.PrivateKey, cur.PresharedKey
+		c.PublicKey, c.PrivateKey, c.PresharedKey, c.KeyPending = cur.PublicKey, cur.PrivateKey, cur.PresharedKey, cur.KeyPending
 		if !setLocations {
 			return nil
 		}
@@ -205,14 +205,63 @@ func (s *Store) forUpdate() string {
 }
 
 // SetClientKeys replaces the key pair of the client c (private is "" when
-// the device holds it) and nothing else, and revokes its one-time links in
+// the device holds it), which is no longer awaited then, and nothing else, and revokes its one-time links in
 // the same transaction: they would hand out the new key. It returns
 // ErrNotFound when the client does not exist, ErrChanged when its group or
 // owner, which decide who may change it, are no longer those of c, and
 // ErrConflict when the public key is in use.
 func (s *Store) SetClientKeys(ctx context.Context, c *Client, public, private string) error {
 	return s.setClientColumns(ctx, c, true, func(tx *sql.Tx) error { return s.lockClient(ctx, tx, c.ID) },
-		`public_key = ?, private_key = ?`, public, private)
+		`public_key = ?, private_key = ?, key_pending = ?`, public, private, false)
+}
+
+// SetupClient uses up the setup link with tokenHash to the client c and
+// makes public, whose private half only the device has, the client's key in
+// its place: a private key stored for the client is deleted. As in
+// SetClientKeys, the client is locked and its other links are revoked. e is
+// written in the same transaction: a setup that cannot be recorded changes
+// nothing. It returns false when the link was used, revoked or has expired,
+// or the client is gone, disabled or expired, and ErrConflict, leaving the
+// link as it was, when the key is in use.
+func (s *Store) SetupClient(ctx context.Context, tokenHash string, at int64, c *Client, public string, e *AuditEntry) (bool, error) {
+	done := false
+	err := s.retryTx(ctx, func(tx *sql.Tx) error {
+		done = false
+		// The client first, as everything else that changes its links.
+		var enabled bool
+		var expires int64
+		err := s.queryRow(ctx, tx, `SELECT enabled, expires_at FROM clients WHERE id = ?`+s.forUpdate(), c.ID).Scan(&enabled, &expires)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && (!enabled || expires > 0 && expires <= at) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		res, err := s.exec(ctx, tx, `UPDATE one_time_links SET used_at = ? WHERE token_hash = ? AND client_id = ? AND kind = ? AND used_at = 0 AND expires_at > ?`,
+			at, tokenHash, c.ID, LinkSetup, at)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n != 1 {
+			return err
+		}
+		if _, err := s.exec(ctx, tx, `UPDATE clients SET public_key = ?, private_key = '', key_pending = ?, updated_at = ? WHERE id = ?`, public, false, at, c.ID); err != nil {
+			return wrapErr(err)
+		}
+		if err := s.lockClient(ctx, tx, c.ID); err != nil {
+			return err
+		}
+		if _, err := s.exec(ctx, tx, `DELETE FROM one_time_links WHERE client_id = ? AND token_hash <> ?`, c.ID, tokenHash); err != nil {
+			return err
+		}
+		done = true
+		return s.addAudit(ctx, tx, e)
+	})
+	if err != nil {
+		return false, err
+	}
+	return done, nil
 }
 
 // SetClientPresharedKey replaces the preshared key of the client c ("" for

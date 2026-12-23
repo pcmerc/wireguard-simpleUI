@@ -419,7 +419,7 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 		}
 		c, err := r.Cookie(s.cookieName("wgsui_csrf"))
 		if err != nil || token == "" || !secure.Equal(token, c.Value) || !secure.Equal(token, rc.csrf) {
-			s.log.Warn("CSRF validation failed", "path", r.URL.Path, "ip", rc.ip)
+			s.log.Warn("CSRF validation failed", "path", logPath(r), "ip", rc.ip)
 			s.errorPage(w, r, http.StatusForbidden, "error.csrf")
 			return
 		}

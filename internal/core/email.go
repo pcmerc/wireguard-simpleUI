@@ -317,40 +317,42 @@ func (svc *Service) RequestPasswordReset(ctx context.Context, u *store.User, lan
 	return svc.enqueue(ctx, m) == nil
 }
 
-// SendClientLink creates a one-time configuration link for c and emails it
-// to the client's address, recorded as client.link_emailed with the link.
-// The configuration itself is never emailed.
-func (svc *Service) SendClientLink(ctx context.Context, c *store.Client, by *store.User, ip, lang string) (time.Time, error) {
+// SendClientLink creates a one-time link for c, as CreateOneTimeLink does,
+// and emails it to the client's address, recorded as client.link_emailed
+// with the link. The configuration itself is never emailed.
+func (svc *Service) SendClientLink(ctx context.Context, c *store.Client, setup bool, by *store.User, ip, lang string) error {
 	if !svc.MailReady(ctx) || c.Email == "" {
-		return time.Time{}, ErrMailUnavailable
+		return ErrMailUnavailable
 	}
 	// Recorded with the link, before the mail is sent.
-	token, exp, err := svc.createOneTimeLink(ctx, c, by, ip, "client.link_emailed", func(exp time.Time) string {
-		return "to " + c.Email + "; expires " + exp.UTC().Format(time.RFC3339)
-	})
+	link, err := svc.createOneTimeLink(ctx, c, setup, by, ip, "client.link_emailed", "to "+c.Email+"; ")
 	if err != nil {
-		return time.Time{}, err
+		return err
 	}
 	if c.OwnerID != "" {
 		if owner, err := svc.Store.GetUser(ctx, c.OwnerID); err == nil && mail.SameAddress(owner.Email, c.Email) {
 			lang = svc.LangFor(owner, lang)
 		}
 	}
+	body, then := "mail.link.body", "mail.link.import"
+	if link.Setup {
+		body, then = "mail.link.setup_body", "mail.link.setup_import"
+	}
 	m := svc.compose(lang, c.Email, "", svc.tr(lang, "mail.link.subject", c.Name),
-		svc.tr(lang, "mail.link.body", by.Name(), c.Name),
-		svc.tr(lang, "mail.link_valid", mailTime(exp)), svc.Cfg.BaseURL+"/l/"+token,
-		svc.tr(lang, "mail.link.import"))
+		svc.tr(lang, body, by.Name(), c.Name),
+		svc.tr(lang, "mail.link_valid", mailTime(link.Expires)), svc.Cfg.BaseURL+"/l/"+link.Token,
+		svc.tr(lang, then))
 	if err := svc.enqueue(ctx, m); err != nil {
 		// Do not leave a working link behind that nobody received; the
 		// client's other links stay.
-		if derr := svc.Store.DeleteOneTimeLink(ctx, secure.HashToken(token)); derr != nil {
+		if derr := svc.Store.DeleteOneTimeLink(ctx, secure.HashToken(link.Token)); derr != nil {
 			svc.Log.Error("removing a one-time link whose email could not be sent failed", "client", c.Name, "err", derr)
 		} else {
 			svc.Audit(ctx, by, ip, "client.links_revoked", c.Name, "the email with the link could not be sent; only that link was revoked")
 		}
-		return time.Time{}, err
+		return err
 	}
-	return exp, nil
+	return nil
 }
 
 // ---- security notifications ----

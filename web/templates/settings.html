@@ -75,6 +75,8 @@
       <label class="field"><span>{{.T "settings.audit_retention"}}</span><input type="number" name="audit_retention_days" value="{{$s.AuditRetentionDays}}" min="1" max="3650"></label>
       <label class="field"><span>{{.T "settings.history_days"}}</span><input type="number" name="history_days" value="{{$s.HistoryDays}}" min="0" max="365" required><small>{{.T "settings.history_hint"}}</small></label>
     </div>
+    <label class="check"><input type="checkbox" name="device_keys_only" {{if $s.DeviceKeysOnly}}checked{{end}}> {{.T "settings.device_keys_only"}}</label>
+    <p class="hint">{{.T "settings.device_keys_only_hint"}}</p>
     <label class="check"><input type="checkbox" name="gravatar" {{if $s.Gravatar}}checked{{end}}> {{.T "settings.gravatar"}}</label>
   </section>
 

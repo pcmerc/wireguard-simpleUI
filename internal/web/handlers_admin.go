@@ -975,6 +975,7 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 	st.ClientIsolation = r.PostFormValue("client_isolation") == "on"
 	st.OpenListenPort = r.PostFormValue("open_listen_port") == "on"
 	atoi("one_time_link_hours", &st.OneTimeLinkHours)
+	st.DeviceKeysOnly = r.PostFormValue("device_keys_only") == "on"
 	var quota int
 	atoi("default_user_quota", &quota)
 	st.DefaultUserQuota = int64(quota)

@@ -329,6 +329,12 @@ var migrations = [][]string{
 		`CREATE INDEX idx_alert_messages_channel ON alert_messages (channel_id, done_at)`,
 		`CREATE INDEX idx_alert_messages_alert ON alert_messages (alert_id)`,
 	},
+	// 11: keys that devices make for themselves through a one-time link
+	// (see SetupClient).
+	{
+		`ALTER TABLE clients ADD COLUMN key_pending BOOLEAN NOT NULL DEFAULT FALSE`,
+		`ALTER TABLE one_time_links ADD COLUMN kind VARCHAR(16) NOT NULL DEFAULT ''`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

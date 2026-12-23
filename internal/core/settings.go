@@ -36,7 +36,11 @@ type Settings struct {
 
 	Amnezia wg.Amnezia `json:"amnezia"`
 
-	OneTimeLinkHours int      `json:"one_time_link_hours"`
+	OneTimeLinkHours int `json:"one_time_link_hours"`
+	// DeviceKeysOnly keeps private keys off the server: devices make their
+	// own, through a setup link or by themselves. Keys stored before stay
+	// until their client gets a new one.
+	DeviceKeysOnly   bool     `json:"device_keys_only"`
 	DefaultUserQuota int64    `json:"default_user_quota"`
 	Gravatar         bool     `json:"gravatar"`
 	Require2FARoles  []string `json:"require_2fa_roles"`

@@ -289,10 +289,11 @@ func TestLinkPageSaysHowToUnlock(t *testing.T) {
 	e.svc.Cfg.BaseURL = testBaseURL
 	staff := e.group("staff")
 	c := e.client("laptop", staff.ID, "")
-	token, _, err := e.svc.CreateOneTimeLink(context.Background(), c, e.users["admin"], "")
+	link, err := e.svc.CreateOneTimeLink(context.Background(), c, false, e.users["admin"], "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	token := link.Token
 	hint := testBaseURL + "/unlock"
 	if strings.Contains(e.anon().get("/l/"+token).Body, hint) {
 		t.Error("said without a need")

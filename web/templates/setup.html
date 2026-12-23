@@ -1,0 +1,34 @@
+{{define "content"}}
+<h1 class="auth-title">{{.T "setup.heading"}}</h1>
+<form method="post" action="/l/{{index .Data "Token"}}/setup" data-setup data-placeholder="{{index .Data "Placeholder"}}" data-failed="{{.T "setup.failed"}}" data-invalid="{{.T "otl.invalid"}}" data-limited="{{.T "error.rate_limited"}}">
+  {{template "csrf" .}}
+  <p>{{.T "otl.intro"}} <strong>{{index .Data "Name"}}</strong></p>
+  <p class="hint">{{.T "setup.intro"}}</p>
+  {{with index .Data "Locations"}}<p class="hint">{{$.T "otl.locations"}} {{range $i, $n := .}}{{if $i}}, {{end}}<b>{{if $n}}{{$n}}{{else}}{{$.T "location.main"}}{{end}}</b>{{end}}</p>{{end}}
+  {{if index .Data "HasKey"}}<p class="hint">{{.T "setup.replaces"}}</p>{{end}}
+  <p class="hint">{{.T "otl.once"}} {{.T "otl.expires"}} <time datetime="{{.ISO (index .Data "Expires")}}" data-local>{{.When (index .Data "Expires")}}</time></p>
+  {{with index .Data "UnlockURL"}}<p class="hint">{{$.T "otl.sign_in" .}}</p>{{end}}
+  <noscript><p class="alert alert-warn">{{.T "setup.unsupported"}}</p></noscript>
+  <p class="alert alert-warn" data-setup-unsupported hidden>{{.T "setup.unsupported"}}</p>
+  <p class="alert alert-error" data-setup-error role="alert" hidden></p>
+  <button type="submit" class="btn btn-primary btn-block" hidden>{{.T "setup.start"}}</button>
+</form>
+<div data-setup-done hidden>
+  <p class="alert alert-success">{{.T "setup.done"}}</p>
+  <p class="hint">{{.T "setup.save_now"}}</p>
+</div>
+<template data-setup-config>
+  <section class="setup-config">
+    <h2 class="qr-title" data-name></h2>
+    <div class="stack">
+      <button type="button" class="btn btn-primary btn-block" data-save><span class="ico ico-download"></span>{{.T "otl.download"}}</button>
+      <button type="button" class="btn btn-block" data-show-qr><span class="ico ico-qr"></span>{{.T "otl.show_qr"}}</button>
+      <div class="qr-box" data-qr hidden><canvas role="img" aria-label="{{.T "client.qr"}}"></canvas></div>
+      <button type="button" class="btn btn-block" data-show-text>{{.T "client.show_config"}}</button>
+      <pre class="code" data-text hidden></pre>
+    </div>
+  </section>
+</template>
+<script src="/static/vendor/qrcode.js?v={{.Ver}}" defer></script>
+<script src="/static/js/setup.js?v={{.Ver}}" defer></script>
+{{end}}

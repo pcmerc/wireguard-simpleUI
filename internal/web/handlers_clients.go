@@ -371,6 +371,8 @@ type clientDetail struct {
 	// NewLinkIsPath marks NewLink as a path that the browser completes with
 	// its own origin (no base_url configured).
 	NewLinkIsPath bool
+	NewLinkSetup  bool // the device makes its own key with it
+	NeedsSetup    bool // every link is one that lets the device do so
 	CanEdit       bool
 	CanDelete     bool
 	CanSecrets    bool
@@ -450,7 +452,7 @@ func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *sto
 	}
 	d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
 	d.Amnezia = s.cfg.WireGuard.Implementation == "amneziawg"
-	d.MailReady = s.svc.MailReady(r.Context())
+	d.MailReady, d.NeedsSetup = s.svc.MailReady(r.Context()), st.NeedsSetup(c)
 	d.CanEmail = s.canEmailClient(rc, c)
 	if d.Distributed = s.svc.Distributed(); d.Distributed {
 		locs, err := s.svc.ClientLocations(r.Context(), c)
@@ -600,6 +602,9 @@ func (s *Server) handleClientNew(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
 	f := &clientForm{IsNew: true, KeyMode: "generate", PSK: true, In: core.ClientInput{Enabled: true, Keepalive: -1}}
 	s.formOptions(r, f)
+	if f.Settings.DeviceKeysOnly {
+		f.KeyMode = "setup"
+	}
 	if rc.subject.Role == rbac.RoleOperator && len(f.Groups) > 0 {
 		f.In.GroupID = f.Groups[0].ID
 	}
@@ -749,12 +754,15 @@ func (s *Server) handleClientCreate(w http.ResponseWriter, r *http.Request) {
 	in := core.ClientInput{Enabled: true, Keepalive: -1}
 	s.applyForm(r, &in, &errs)
 	keyMode := r.PostFormValue("key_mode")
-	if keyMode == "device" {
+	switch keyMode {
+	case "device":
 		in.PublicKey = r.PostFormValue("public_key")
 		if strings.TrimSpace(in.PublicKey) == "" {
 			errs = append(errs, "a public key is required when the device holds its private key")
 		}
-	} else {
+	case "setup":
+		in.DeviceKey = true
+	default:
 		keyMode = "generate"
 	}
 	in.PresharedKey = r.PostFormValue("psk") == "on"
@@ -802,6 +810,9 @@ func (s *Server) handleClientCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	details := fmt.Sprintf("id=%s managed_key=%t psk=%t", c.ID, c.Managed(), c.HasPSK()) + locationsDetail(in)
+	if c.KeyPending {
+		details += "; the device makes its own key"
+	}
 	if c.SignInExempt {
 		details += "; works without a sign-in"
 	}
@@ -1119,6 +1130,10 @@ func (s *Server) handleClientConfig(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if c.KeyPending { // no device could use it
+		s.errorPage(w, r, http.StatusBadRequest, "client.key_pending_hint")
+		return
+	}
 	kind := "config"
 	if !c.Managed() {
 		kind = "template"
@@ -1259,6 +1274,9 @@ func (s *Server) handleClientKeys(w http.ResponseWriter, r *http.Request) {
 		case errors.As(err, &ve):
 			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_key_invalid")
 			return
+		case errors.Is(err, core.ErrDeviceKeysOnly):
+			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_device_keys_only")
+			return
 		case errors.Is(err, store.ErrNotFound): // deleted meanwhile
 			s.notFound(w, r)
 			return
@@ -1322,6 +1340,7 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 		redirect(w, r, "/clients/"+c.ID+"?flash=flash.links_revoked")
 		return
 	}
+	setup := r.PostFormValue("setup") == "on"
 	if r.PostFormValue("action") == "email" {
 		rc := getRC(r)
 		if !c.Enabled || c.Expired(time.Now()) {
@@ -1337,7 +1356,7 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_rate_limited")
 			return
 		}
-		if _, err := s.svc.SendClientLink(r.Context(), c, rc.user, rc.ip, s.i18n.Resolve(rc.user.Language, r)); err != nil {
+		if err := s.svc.SendClientLink(r.Context(), c, setup, rc.user, rc.ip, s.i18n.Resolve(rc.user.Language, r)); err != nil {
 			s.log.Warn("one-time link email not sent", "client", c.ID, "err", err)
 			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_link_not_sent")
 			return
@@ -1346,7 +1365,7 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rc := getRC(r)
-	token, exp, err := s.svc.CreateOneTimeLink(r.Context(), c, rc.user, rc.ip)
+	link, err := s.svc.CreateOneTimeLink(r.Context(), c, setup, rc.user, rc.ip)
 	switch {
 	case errors.Is(err, store.ErrNotFound): // deleted meanwhile
 		s.notFound(w, r)
@@ -1361,7 +1380,7 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 	// The link is built from base_url, never from the request's Host header.
 	// Without base_url the page shows the path and the browser adds its own
 	// origin (app.js), so a forged Host header can't redirect the link.
-	d := &clientDetail{NewLink: s.cfg.BaseURL + "/l/" + token, NewLinkExp: exp.Unix(), NewLinkIsPath: s.cfg.BaseURL == ""}
+	d := &clientDetail{NewLink: s.cfg.BaseURL + "/l/" + link.Token, NewLinkExp: link.Expires.Unix(), NewLinkIsPath: s.cfg.BaseURL == "", NewLinkSetup: link.Setup}
 	s.clientDetailPage(w, r, c, http.StatusOK, &Page{Data: d})
 }
 

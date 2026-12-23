@@ -372,7 +372,7 @@ func TestMovedClientNeedsAccessAgain(t *testing.T) {
 	if err := e.svc.UpdateClient(ctx, fresh, in); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := e.svc.CreateOneTimeLink(ctx, stale, e.owner, ""); !errors.Is(err, store.ErrChanged) {
+	if _, err := e.svc.CreateOneTimeLink(ctx, stale, false, e.owner, ""); !errors.Is(err, store.ErrChanged) {
 		t.Fatalf("a link to a moved client: %v", err)
 	}
 	if _, err := e.svc.DeleteClients(ctx, []*store.Client{stale}, nil); !errors.Is(err, store.ErrChanged) {

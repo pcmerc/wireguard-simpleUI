@@ -140,7 +140,7 @@ func (s *Server) handleClientsImportPost(w http.ResponseWriter, r *http.Request)
 			row.Notes = append(row.Notes, tr("import.note_link_limit"))
 			continue
 		}
-		if _, err := s.svc.SendClientLink(ctx, c, rc.user, rc.ip, lang); err != nil {
+		if err := s.svc.SendClientLink(ctx, c, false, rc.user, rc.ip, lang); err != nil {
 			s.log.Warn("import: client link not sent", "client", c.ID, "err", err)
 			row.Notes = append(row.Notes, tr("import.note_link_failed"))
 			continue

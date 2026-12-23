@@ -280,6 +280,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /l/{token}", s.handleOTLPage)
 	mux.HandleFunc("POST /l/{token}/download", s.handleOTLDownload)
 	mux.HandleFunc("POST /l/{token}/qr", s.handleOTLQR)
+	mux.HandleFunc("POST /l/{token}/setup", s.handleOTLSetup)
 
 	// Dashboard.
 	mux.Handle("GET /{$}", s.perm(rbac.ClientsView, s.handleDashboard))
@@ -441,8 +442,23 @@ func (s *Server) forbidden(w http.ResponseWriter, r *http.Request) {
 	s.errorPage(w, r, http.StatusForbidden, "error.forbidden")
 }
 
+// logPath is the path of r for the log, without the secret token of a link:
+// one that was not used up still works.
+func logPath(r *http.Request) string {
+	for _, prefix := range []string{"/l/", "/account/"} {
+		if rest, ok := strings.CutPrefix(r.URL.Path, prefix); ok {
+			_, after, more := strings.Cut(rest, "/")
+			if more {
+				after = "/" + after
+			}
+			return prefix + "[token]" + after
+		}
+	}
+	return r.URL.Path
+}
+
 func (s *Server) serverError(w http.ResponseWriter, r *http.Request, err error) {
-	s.log.Error("request failed", "path", r.URL.Path, "err", err)
+	s.log.Error("request failed", "path", logPath(r), "err", err)
 	s.errorPage(w, r, http.StatusInternalServerError, "error.internal")
 }
 

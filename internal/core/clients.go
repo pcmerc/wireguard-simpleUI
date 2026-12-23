@@ -105,6 +105,7 @@ type ClientInput struct {
 
 	// Creation only
 	PublicKey    string // device-held key; empty generates a key pair
+	DeviceKey    bool   // without a PublicKey: the device makes its key later, through a setup link
 	PresharedKey bool
 	// OwnerLimit, when set, is the most clients OwnerID may own (negative:
 	// no limit). It is counted in the transaction that creates the client,
@@ -287,7 +288,12 @@ func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, crea
 			return nil, err
 		}
 		c.PublicKey = kp.Public
-		if c.PrivateKey, err = svc.Box.SealString(kp.Private, aadPrivate(c.ID)); err != nil {
+		// Until the device made its key, the client has one whose private
+		// half is forgotten here: nobody can connect with it.
+		c.KeyPending = in.DeviceKey || s.DeviceKeysOnly
+		if c.KeyPending {
+			kp.Private = ""
+		} else if c.PrivateKey, err = svc.Box.SealString(kp.Private, aadPrivate(c.ID)); err != nil {
 			return nil, err
 		}
 	}
@@ -508,6 +514,10 @@ func (svc *Service) DeleteClients(ctx context.Context, clients []*store.Client, 
 	return deleted, skipped
 }
 
+// ErrDeviceKeysOnly is returned when a private key would be stored while the
+// settings keep them off the server.
+var ErrDeviceKeysOnly = errors.New("private keys are made and kept on the devices")
+
 // RotateKeys generates a new managed key pair (or registers a new device
 // public key when newPublic is set). Existing one-time links are revoked
 // with the change.
@@ -522,6 +532,11 @@ func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic s
 		}
 		c.PublicKey, c.PrivateKey = newPublic, ""
 	} else {
+		if s, err := svc.Settings(ctx); err != nil {
+			return err
+		} else if s.DeviceKeysOnly {
+			return ErrDeviceKeysOnly
+		}
 		kp, err := wg.GenerateKeyPair()
 		if err != nil {
 			return err
@@ -539,7 +554,44 @@ func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic s
 		}
 		return saveErr(err)
 	}
+	c.KeyPending = false
 	return svc.Sync(ctx)
+}
+
+// SetupClient uses up the setup link with tokenHash to c and registers
+// public, whose private half stays on the device, as its key. It returns the
+// client's configurations at all its locations, with a placeholder for the
+// private key, and false when the link no longer works. Without any location
+// it returns no configuration, and the link keeps working.
+func (svc *Service) SetupClient(ctx context.Context, tokenHash string, c *store.Client, public, ip string) ([]LocationConfig, bool, error) {
+	if !wg.ValidKey(public) || public == mustServerPub(ctx, svc) {
+		return nil, false, &ValidationError{Errs: []string{"public key is not a valid WireGuard key"}}
+	}
+	after := *c
+	after.PublicKey, after.PrivateKey, after.KeyPending = public, "", false
+	// Before the link is used up: a configuration that cannot be made
+	// must not cost it. Whatever changes the preshared key meanwhile
+	// revokes the link.
+	configs, err := svc.ClientConfigs(ctx, &after)
+	if err != nil || len(configs) == 0 {
+		return nil, true, err
+	}
+	details := "the device made its own key"
+	if c.Managed() {
+		details += "; the private key stored here was deleted"
+	}
+	e := auditEntry(nil, ip, "otl.setup", c.Name, details)
+	done, err := svc.Store.SetupClient(ctx, tokenHash, time.Now().Unix(), c, public, e)
+	if err != nil {
+		return nil, false, saveErr(err)
+	}
+	if !done {
+		return nil, false, nil
+	}
+	svc.logAudit(e)
+	// The change is made whether or not it can be applied now.
+	_ = svc.Sync(ctx)
+	return configs, true, nil
 }
 
 // SetPresharedKey adds/rotates (enable=true) or removes the PSK. Existing
@@ -674,33 +726,53 @@ func ConfigFilenameAt(c *store.Client, li LocationInfo) string {
 	return name + "-" + loc + ".conf"
 }
 
-// CreateOneTimeLink creates a single-use download link for by and returns
-// the raw token (shown once). It is recorded as client.link_created in the
-// same step: a link that cannot be recorded is not created.
-func (svc *Service) CreateOneTimeLink(ctx context.Context, c *store.Client, by *store.User, ip string) (string, time.Time, error) {
-	return svc.createOneTimeLink(ctx, c, by, ip, "client.link_created", func(exp time.Time) string {
-		return "expires " + exp.UTC().Format(time.RFC3339)
-	})
+// NewLink is a one-time link that was just created.
+type NewLink struct {
+	Token   string // shown once
+	Setup   bool   // the device makes its own key with it
+	Expires time.Time
 }
 
-// createOneTimeLink creates a link recorded as action, with the details
-// details returns for its expiry.
-func (svc *Service) createOneTimeLink(ctx context.Context, c *store.Client, by *store.User, ip, action string, details func(time.Time) string) (string, time.Time, error) {
+// NeedsSetup reports whether a link for c has to let the device make its
+// key: it has none yet, or its private key is stored here and the settings
+// want that no longer.
+func (s *Settings) NeedsSetup(c *store.Client) bool {
+	return c.KeyPending || s.DeviceKeysOnly && c.Managed()
+}
+
+// CreateOneTimeLink creates a single-use link for by: with setup, or when c
+// needs one, a link through which the device makes its own key, otherwise
+// one that hands out the configuration. It is recorded as
+// client.link_created in the same step: a link that cannot be recorded is
+// not created.
+func (svc *Service) CreateOneTimeLink(ctx context.Context, c *store.Client, setup bool, by *store.User, ip string) (NewLink, error) {
+	return svc.createOneTimeLink(ctx, c, setup, by, ip, "client.link_created", "")
+}
+
+// createOneTimeLink creates a link recorded as action, with details before
+// its expiry.
+func (svc *Service) createOneTimeLink(ctx context.Context, c *store.Client, setup bool, by *store.User, ip, action, details string) (NewLink, error) {
 	s, err := svc.Settings(ctx)
 	if err != nil {
-		return "", time.Time{}, err
+		return NewLink{}, err
 	}
-	token := secure.RandomToken(32)
-	exp := time.Now().Add(time.Duration(s.OneTimeLinkHours) * time.Hour)
-	e := auditEntry(by, ip, action, c.Name, details(exp))
+	n := NewLink{Token: secure.RandomToken(32), Setup: setup || s.NeedsSetup(c),
+		Expires: time.Now().Add(time.Duration(s.OneTimeLinkHours) * time.Hour)}
+	kind := store.LinkConfig
+	details += "expires " + n.Expires.UTC().Format(time.RFC3339)
+	if n.Setup {
+		kind = store.LinkSetup
+		details += "; the device makes its own key"
+	}
+	e := auditEntry(by, ip, action, c.Name, details)
 	err = svc.Store.CreateOneTimeLink(ctx, &store.OneTimeLink{
-		TokenHash: secure.HashToken(token), CreatedBy: by.ID, ExpiresAt: exp.Unix(),
+		TokenHash: secure.HashToken(n.Token), Kind: kind, CreatedBy: by.ID, ExpiresAt: n.Expires.Unix(),
 	}, c, e)
 	if err != nil {
-		return "", time.Time{}, err
+		return NewLink{}, err
 	}
 	svc.logAudit(e)
-	return token, exp, nil
+	return n, nil
 }
 
 // ConsumeOneTimeLink uses up the link with tokenHash to c, recorded as

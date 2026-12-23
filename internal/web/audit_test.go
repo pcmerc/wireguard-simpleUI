@@ -285,10 +285,11 @@ func TestAuditForwarded(t *testing.T) {
 	}
 	admin := e.login("admin")
 	c := e.client("laptop", "", "")
-	token, _, err := e.svc.CreateOneTimeLink(context.Background(), c, e.users["admin"], "")
+	link, err := e.svc.CreateOneTimeLink(context.Background(), c, false, e.users["admin"], "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	token := link.Token
 	anon := e.anon()
 	anon.get("/l/" + token)
 	if res := anon.post("/l/"+token+"/download", nil); res.StatusCode != http.StatusOK {

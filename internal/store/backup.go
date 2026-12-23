@@ -188,6 +188,13 @@ var dumpUpgrades = map[int64]func(*Dump) error{
 		d.Tables["alert_channels"] = []map[string]any{}
 		return nil
 	},
+	// 11: keys made on the device. In a backup from before none is awaited.
+	11: func(d *Dump) error {
+		for _, c := range d.Tables["clients"] {
+			c["key_pending"] = false
+		}
+		return nil
+	},
 }
 
 // ExportLimits bound the audit log entries Export holds: once it has read

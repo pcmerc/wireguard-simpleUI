@@ -51,13 +51,15 @@ type Access struct {
 	Resources  map[string][]string  // group ID -> resource IDs
 	ByID       map[string]*Resource // every resource
 	Groups     map[string]bool      // the ID of every group
+	SignIn     map[string]int64     // group ID -> hours a sign-in lasts (not in it: none needed)
+	Unlocks    map[string]Unlock    // client ID -> unlock
 }
 
 // PolicyGroup returns the group whose access holds for the clients of the
 // group id: for a group that does not exist, that of the clients without
 // one, which is what they are.
 func (a *Access) PolicyGroup(id string) string {
-	if a.Groups[id] || a.Restricted[id] {
+	if a.Groups[id] || a.Restricted[id] || a.SignIn[id] > 0 {
 		return id
 	}
 	return ""
@@ -150,6 +152,12 @@ func (s *Store) readAccess(ctx context.Context, tx *sql.Tx) (*Access, error) {
 	if a.Restricted, err = set(`SELECT group_id FROM group_policies WHERE restricted = ?`, true); err != nil {
 		return nil, err
 	}
+	if a.SignIn, err = s.signInByGroup(ctx, tx); err != nil {
+		return nil, err
+	}
+	if a.Unlocks, err = s.unlocks(ctx, tx); err != nil {
+		return nil, err
+	}
 	if a.Resources, err = s.pairsIn(ctx, tx, groupResourcesQuery); err != nil {
 		return nil, err
 	}
@@ -161,6 +169,24 @@ func (s *Store) readAccess(ctx context.Context, tx *sql.Tx) (*Access, error) {
 		a.ByID[r.ID] = r
 	}
 	return a, nil
+}
+
+func (s *Store) signInByGroup(ctx context.Context, tx *sql.Tx) (map[string]int64, error) {
+	rows, err := s.query(ctx, tx, `SELECT group_id, sign_in_hours FROM group_policies WHERE sign_in_hours > 0`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var id string
+		var h int64
+		if err := rows.Scan(&id, &h); err != nil {
+			return nil, err
+		}
+		out[id] = h
+	}
+	return out, rows.Err()
 }
 
 // ResourceFields is what the resource form shows and edits.
@@ -349,6 +375,9 @@ func (s *Store) DeleteResource(ctx context.Context, id string) (was *Resource, g
 type GroupAccess struct {
 	Restricted bool     `json:"restricted"`
 	Resources  []string `json:"resources"`
+	// SignInHours, when not 0, is for how long clients work after their
+	// owner signed in and unlocked them.
+	SignInHours int64 `json:"sign_in_hours"`
 }
 
 // GroupAccess returns the access of the group id ("" for clients without a
@@ -359,7 +388,7 @@ func (s *Store) GroupAccess(ctx context.Context, id string) (GroupAccess, error)
 
 func (s *Store) groupAccess(ctx context.Context, q querier, id string) (GroupAccess, error) {
 	a := GroupAccess{}
-	err := s.queryRow(ctx, q, `SELECT restricted FROM group_policies WHERE group_id = ?`, id).Scan(&a.Restricted)
+	err := s.queryRow(ctx, q, `SELECT restricted, sign_in_hours FROM group_policies WHERE group_id = ?`, id).Scan(&a.Restricted, &a.SignInHours)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return a, err
 	}
@@ -386,17 +415,26 @@ func (s *Store) UpdateGroupAccess(ctx context.Context, id string, shown, want Gr
 }
 
 // updateGroupAccess merges the change from shown to want into the access
-// of the group id (call in a lockedTx). There is no conflict: a box that
-// two administrators changed, they changed to the same value.
+// of the group id (call in a lockedTx). A box that two administrators
+// changed, they changed to the same value; for hours that both changed it
+// returns a ChangedError.
 func (s *Store) updateGroupAccess(ctx context.Context, tx *sql.Tx, id string, shown, want GroupAccess) (before, after GroupAccess, err error) {
 	if before, err = s.groupAccess(ctx, tx, id); err != nil {
 		return before, after, err
 	}
-	if want.Restricted != shown.Restricted && want.Restricted != before.Restricted {
+	hours, ok := merge(shown.SignInHours, want.SignInHours, before.SignInHours)
+	if !ok {
+		return before, after, &ChangedError{Err: ErrGroupChanged, Fields: []string{"sign_in_hours"}}
+	}
+	restricted := before.Restricted
+	if want.Restricted != shown.Restricted {
+		restricted = want.Restricted
+	}
+	if restricted != before.Restricted || hours != before.SignInHours {
 		if _, err := s.exec(ctx, tx, `DELETE FROM group_policies WHERE group_id = ?`, id); err != nil {
 			return before, after, err
 		}
-		if _, err := s.exec(ctx, tx, `INSERT INTO group_policies (group_id, restricted) VALUES (?, ?)`, id, want.Restricted); err != nil {
+		if _, err := s.exec(ctx, tx, `INSERT INTO group_policies (group_id, restricted, sign_in_hours) VALUES (?, ?, ?)`, id, restricted, hours); err != nil {
 			return before, after, wrapErr(err)
 		}
 	}
@@ -432,15 +470,18 @@ func (s *Store) updateGroupAccess(ctx context.Context, tx *sql.Tx, id string, sh
 }
 
 // widensAccess reports whether the clients of the group id could reach more
-// as clients without a group.
+// as clients without a group, or would need fewer sign-ins.
 func (s *Store) widensAccess(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
 	group, err := s.groupAccess(ctx, tx, id)
-	if err != nil || !group.Restricted {
+	if err != nil {
 		return false, err
 	}
 	none, err := s.groupAccess(ctx, tx, "")
 	if err != nil {
 		return false, err
 	}
-	return !none.Restricted || slices.ContainsFunc(none.Resources, func(r string) bool { return !slices.Contains(group.Resources, r) }), nil
+	if group.SignInHours > 0 && (none.SignInHours == 0 || none.SignInHours > group.SignInHours) {
+		return true, nil
+	}
+	return group.Restricted && (!none.Restricted || slices.ContainsFunc(none.Resources, func(r string) bool { return !slices.Contains(group.Resources, r) })), nil
 }

@@ -186,11 +186,18 @@ func (s *Server) loadTemplates() error {
 			return map[string]any{"P": p, "Rows": rows, "Action": action}
 		},
 		"access": func(p *Page, a any) map[string]any { return map[string]any{"P": p, "A": a} },
+		"gated": func(p *Page, rows []clientRow) map[string]any {
+			return map[string]any{"P": p, "Rows": rows, "From": ""}
+		},
+		"some": someNames,
+		"unlock": func(p *Page, r clientRow, from string) map[string]any {
+			return map[string]any{"P": p, "R": r, "From": from}
+		},
 		"locBadge": func(p *Page, l locationRow) map[string]any {
 			return map[string]any{"P": p, "L": l}
 		},
 		"badge": func(p *Page, r clientRow) map[string]any {
-			return map[string]any{"P": p, "Connected": r.Connected, "Expired": r.Expired, "Enabled": r.Enabled}
+			return map[string]any{"P": p, "Connected": r.Connected, "Expired": r.Expired, "Enabled": r.Enabled, "Locked": r.Locked}
 		},
 		"seq": func(n int) []int {
 			out := make([]int, n)
@@ -231,6 +238,7 @@ func (s *Server) Handler() http.Handler {
 	h = s.securityHeaders(h)
 	h = s.requestContext(h)
 	h = s.recoverer(h)
+	h = s.lockWatch(h)
 	return h
 }
 
@@ -335,6 +343,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("POST /locations/{id}/delete", s.perm(rbac.LocationsManage, s.distributed(s.handleLocationDelete)))
 
 	// Own profile (any signed-in user; reachable while gated).
+	mux.Handle("GET /unlock", s.authed(s.handleUnlockPage))
+	mux.Handle("POST /unlock", s.authed(s.handleUnlock))
 	mux.Handle("GET /profile", s.authed(s.handleProfile))
 	mux.Handle("POST /profile", s.authed(s.handleProfileSave))
 	mux.Handle("GET /profile/password", s.authed(s.handlePasswordPage))

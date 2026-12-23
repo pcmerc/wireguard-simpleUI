@@ -66,6 +66,10 @@ type Service struct {
 	statusMu sync.RWMutex
 	wgErr    error
 	syncedAt time.Time
+	applied  *Snapshot // the main server's, applied last or tried to
+
+	unlockOnce  sync.Once
+	unlockCheck chan struct{}
 }
 
 const (
@@ -228,7 +232,12 @@ func (svc *Service) sync(ctx context.Context) error {
 		return err
 	}
 	svc.applier.Device, svc.applier.Firewall, svc.applier.Log = svc.Device, svc.Firewall, svc.Log
-	return svc.applier.Apply(ctx, plan, priv)
+	err = svc.applier.Apply(ctx, plan, priv)
+	snap.unlocked.failed = err != nil
+	svc.statusMu.Lock()
+	svc.applied = snap
+	svc.statusMu.Unlock()
+	return err
 }
 
 // safePeers returns the peers that are safe to keep while the firewall spec
@@ -291,6 +300,7 @@ const RulesInterval = 10 * time.Second
 // RunBackground starts periodic jobs until ctx is cancelled.
 func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.Collector.Run(ctx)
+	go svc.watchUnlocks(ctx)
 	if svc.Mailer != nil {
 		go svc.Mailer.Run(ctx)
 	}
@@ -383,6 +393,7 @@ func (svc *Service) purge(ctx context.Context) {
 	t := time.Now()
 	_ = svc.Store.PurgeSessions(ctx, t.Unix(), t.Add(-svc.Cfg.Session.IdleTimeout).Unix())
 	_ = svc.Store.PurgeOneTimeLinks(ctx, t.Add(-24*time.Hour).Unix())
+	_ = svc.Store.PurgeUnlocks(ctx, t.Unix())
 	_ = svc.Store.PurgeAccountTokens(ctx, t.Add(-24*time.Hour).Unix())
 	_ = svc.Store.PurgeNotifications(ctx, t.AddDate(0, 0, -180).Unix())
 	if s, err := svc.Settings(ctx); err == nil {

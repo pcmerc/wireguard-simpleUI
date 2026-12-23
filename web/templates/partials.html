@@ -11,6 +11,7 @@
 {{if .Connected}}<span class="badge badge-ok"><span class="dot"></span>{{.P.T "status.connected"}}</span>
 {{else if .Expired}}<span class="badge badge-warn">{{.P.T "status.expired"}}</span>
 {{else if not .Enabled}}<span class="badge badge-muted">{{.P.T "status.disabled"}}</span>
+{{else if .Locked}}<span class="badge badge-warn">{{.P.T "status.locked"}}</span>
 {{else}}<span class="badge badge-idle"><span class="dot"></span>{{.P.T "status.offline"}}</span>{{end}}
 {{end}}
 
@@ -47,4 +48,32 @@
   {{if $a.All}}<div class="check-grid">{{range $a.All}}<label class="check"><input type="checkbox" name="resources" value="{{.ID}}" {{if contains $a.Resources .ID}}checked{{end}}> <span>{{.Name}}{{if .Description}} <small class="muted">{{.Description}}</small>{{end}}</span></label>{{end}}</div>
   {{else}}<p class="hint">{{$p.T "access.no_resources"}}</p>{{end}}
   <small>{{$p.T "access.resources_hint"}}</small></fieldset>
+<label class="check"><input type="checkbox" name="sign_in" {{if $a.SignInHours}}checked{{end}}> {{$p.T "access.sign_in"}}</label>
+<label class="field field-narrow"><span>{{$p.T "access.sign_in_hours"}}</span><input type="number" name="sign_in_hours" min="1" max="2160" value="{{$a.Hours}}"></label>
+<p class="hint">{{$p.T "access.sign_in_hint" $a.UnlockURL}}</p>
+{{if $a.NoOwner}}<p class="hint text-warn">{{$p.T "access.sign_in_no_owner" (some $a.NoOwner)}}</p>{{end}}
+{{end}}
+
+{{define "unlock_form"}}{{$p := .P}}{{$r := .R}}
+<form method="post" action="/unlock" class="btn-row">{{template "csrf" $p}}
+  <input type="hidden" name="client" value="{{$r.ID}}"><input type="hidden" name="from" value="{{.From}}">
+  {{if $r.UnlockedUntil}}<button class="btn btn-sm" type="submit" name="action" value="lock">{{$p.T "unlock.lock"}}</button>
+  <button class="btn btn-sm" type="submit" name="action" value="unlock">{{$p.T "unlock.extend"}}</button>
+  {{else}}<button class="btn btn-sm btn-primary" type="submit" name="action" value="unlock">{{$p.T "unlock.unlock"}}</button>{{end}}
+</form>
+{{end}}
+
+{{define "unlock_state"}}{{$p := .P}}{{$r := .R}}
+{{if $r.UnlockedUntil}}<span class="badge badge-ok">{{$p.T "unlock.unlocked"}}</span> <small>{{$p.T "unlock.until"}} <time datetime="{{$p.ISO $r.UnlockedUntil}}" data-local>{{$p.When $r.UnlockedUntil}}</time></small>
+{{else}}<span class="badge badge-warn">{{$p.T "status.locked"}}</span>{{end}}
+{{end}}
+
+{{define "unlock_list"}}{{$p := .P}}{{$from := .From}}
+{{range .Rows}}
+<div class="passkey session">
+  <div class="passkey-head"><strong>{{.Name}}</strong></div>
+  <div>{{template "unlock_state" (unlock $p . $from)}}</div>
+  {{template "unlock_form" (unlock $p . $from)}}
+</div>
+{{end}}
 {{end}}

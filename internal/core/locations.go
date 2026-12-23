@@ -433,11 +433,12 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 			dns = ls.DNS
 		}
 	}
+	now := time.Now()
+	snap.unlocked = newUnlockState(clients, a.access, now)
 	if !snap.Enabled {
 		return snap, nil
 	}
 	nets := s.ServerNetworks()
-	now := time.Now()
 	for _, c := range clients {
 		if !svc.serves(a, c, li.ID, now) {
 			continue
@@ -450,7 +451,7 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 		routed, _ := wg.ParsePrefixes(c.RoutedIPs)
 		restricted, within := a.reach(c)
 		p := SnapshotPeer{
-			ID: c.ID, PublicKey: c.PublicKey, Filter: restricted, ExpiresAt: c.ExpiresAt,
+			ID: c.ID, PublicKey: c.PublicKey, Filter: restricted, ExpiresAt: servedUntil(a.access, c, now),
 			AllowedIPs: wg.Strings(append(addrs[:len(addrs):len(addrs)], routed...)),
 		}
 		if p.PresharedKey, err = svc.locationPSK(c, li.ID); err != nil {
@@ -476,7 +477,7 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 
 // serves reports whether a location serves a client at time now.
 func (svc *Service) serves(a *assignments, c *store.Client, loc string, now time.Time) bool {
-	return c.Enabled && !c.Expired(now) && (!svc.Distributed() || a.allows(c, loc))
+	return c.Enabled && !c.Expired(now) && !a.access.Locked(c, now) && (!svc.Distributed() || a.allows(c, loc))
 }
 
 // servedKeys returns the public keys of the clients a location serves.

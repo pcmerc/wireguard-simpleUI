@@ -61,7 +61,7 @@ func voidRow(table string, row map[string]any) {
 
 // wipeTables are emptied by a restore: every table of the schema.
 var wipeTables = []string{
-	"group_policies", "group_resources", "resources",
+	"client_unlocks", "group_policies", "group_resources", "resources",
 	"client_locations", "group_locations", "locations",
 	"sessions", "one_time_links", "account_tokens",
 	"audit_log", "notifications_sent", "clients", "passkeys", "recovery_codes",
@@ -166,6 +166,16 @@ var dumpUpgrades = map[int64]func(*Dump) error{
 	7: func(d *Dump) error {
 		for _, t := range []string{"resources", "group_resources", "group_policies"} {
 			d.Tables[t] = []map[string]any{}
+		}
+		return nil
+	},
+	// 8: sign-in hours. A backup from before has none.
+	8: func(d *Dump) error {
+		for _, p := range d.Tables["group_policies"] {
+			p["sign_in_hours"] = int64(0)
+		}
+		for _, c := range d.Tables["clients"] {
+			c["sign_in_exempt"] = false
 		}
 		return nil
 	},

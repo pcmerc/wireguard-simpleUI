@@ -41,6 +41,8 @@ type Snapshot struct {
 	Lists [][]string `json:"lists,omitempty"`
 
 	index map[string]int // of Lists, by content
+	// unlocked is set for the main server, which watches it.
+	unlocked unlockState
 }
 
 // SnapshotPeer is a client as one location's server sees it.
@@ -373,6 +375,14 @@ func commonRules(old, new *firewall.Spec) *firewall.Spec {
 		}
 	}
 	return &both
+}
+
+// KeepPeers removes the peers of the interface that keep does not have
+// with the same addresses, and changes nothing else.
+func (a *Applier) KeepPeers(ctx context.Context, keep []wg.ServerPeer) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.prune(ctx, keep)
 }
 
 // prune removes the peers of the interface that keep does not have with

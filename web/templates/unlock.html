@@ -1,0 +1,11 @@
+{{define "content"}}
+<section class="card">
+  {{if index .Data "Rows"}}
+  <p>{{.T "unlock.intro"}}</p>
+  {{template "unlock_list" (gated . (index .Data "Rows"))}}
+  <p class="hint">{{.T "unlock.tunnel_hint"}}</p>
+  {{else}}
+  <p class="muted">{{.T "unlock.none"}}</p>
+  {{end}}
+</section>
+{{end}}

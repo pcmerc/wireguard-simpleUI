@@ -1,0 +1,153 @@
+package core
+
+import (
+	"context"
+	"maps"
+	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+)
+
+// Clients of a group with sign-in hours are served only while they are
+// unlocked (see store.UnlockClient). A locked client is left out of every
+// snapshot, like a disabled one. One that is unlocked is in it with the end
+// of its unlock as its expiry, so that a worker drops it in time without
+// reaching the main server.
+
+const (
+	// unlockTick is how often the ends of unlocks are checked: a client
+	// stays connected at most this much longer.
+	unlockTick = 10 * time.Second
+	// unlockRetry is the wait after an attempt that failed.
+	unlockRetry = 30 * time.Second
+)
+
+// unlockState is what a snapshot was made from.
+type unlockState struct {
+	used    bool // there are clients that need a sign-in, or may be
+	unlocks map[string]store.Unlock
+	next    int64 // when the first of them ends; 0: none does
+	failed  bool  // applying the snapshot failed
+}
+
+func newUnlockState(clients []*store.Client, a *store.Access, now time.Time) unlockState {
+	st := unlockState{used: len(a.SignIn) > 0, unlocks: a.Unlocks}
+	for _, c := range clients {
+		if a.SignInHours(c) == 0 {
+			continue
+		}
+		if until := a.UnlockedUntil(c, now); until > 0 && (st.next == 0 || until < st.next) {
+			st.next = until
+		}
+	}
+	return st
+}
+
+// servedUntil returns when a client that is served at time now stops being
+// served, at its expiry or at the end of its unlock; 0: never.
+func servedUntil(a *store.Access, c *store.Client, now time.Time) int64 {
+	if a.SignInHours(c) == 0 {
+		return c.ExpiresAt
+	}
+	until := a.UnlockedUntil(c, now)
+	if until == 0 {
+		return now.Unix() // locked: not served
+	}
+	if c.ExpiresAt > 0 {
+		return min(until, c.ExpiresAt)
+	}
+	return until
+}
+
+// CheckUnlocks makes the running service look for clients that were locked,
+// soon and without waiting for it. Everything that ends a user's sessions
+// locks their clients.
+func (svc *Service) CheckUnlocks() {
+	select {
+	case svc.unlockSignal() <- struct{}{}:
+	default: // one is waiting already
+	}
+}
+
+func (svc *Service) unlockSignal() chan struct{} {
+	svc.unlockOnce.Do(func() { svc.unlockCheck = make(chan struct{}, 1) })
+	return svc.unlockCheck
+}
+
+// watchUnlocks locks clients when their unlock ends or was removed, also by
+// a command that runs beside the server.
+func (svc *Service) watchUnlocks(ctx context.Context) {
+	t := time.NewTicker(unlockTick)
+	defer t.Stop()
+	var retry time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		case <-svc.unlockSignal():
+		}
+		if time.Now().Before(retry) {
+			continue
+		}
+		if err := svc.applyLocks(ctx, time.Now()); err != nil {
+			retry = time.Now().Add(unlockRetry)
+		}
+	}
+}
+
+// applyLocks synchronises when an unlock that the applied configuration
+// was made from has ended, or changed, or when applying it failed. When
+// that fails too, for example because the database cannot be reached, it
+// still disconnects the clients whose time is up.
+func (svc *Service) applyLocks(ctx context.Context, now time.Time) error {
+	svc.statusMu.RLock()
+	snap := svc.applied
+	svc.statusMu.RUnlock()
+	if snap == nil || !snap.unlocked.used {
+		return nil
+	}
+	st := snap.unlocked
+	if !st.failed && (st.next == 0 || now.Unix() < st.next) {
+		cur, err := svc.Store.Unlocks(ctx)
+		if err != nil {
+			svc.Log.Error("checking for locked clients failed", "err", err)
+			return err
+		}
+		if maps.Equal(cur, st.unlocks) {
+			return nil
+		}
+	}
+	err := svc.Sync(ctx)
+	if err != nil {
+		if perr := svc.dropEnded(ctx, now); perr != nil {
+			svc.Log.Error("disconnecting the clients whose time is up failed", "err", perr)
+		}
+	}
+	return err
+}
+
+// dropEnded removes the clients of the applied snapshot that are no longer
+// served at time now from the interface, and changes nothing else.
+func (svc *Service) dropEnded(ctx context.Context, now time.Time) error {
+	svc.syncMu.Lock()
+	defer svc.syncMu.Unlock()
+	svc.statusMu.RLock()
+	snap := svc.applied
+	svc.statusMu.RUnlock()
+	plan, err := PlanFromSnapshot(snap, svc.Cfg.WireGuard.Implementation, now, svc.Log)
+	if err != nil {
+		return err
+	}
+	return svc.applier.KeepPeers(ctx, plan.Device.Peers)
+}
+
+// UnlockClient unlocks the client c for its owner, who just proved their
+// identity in session, and applies it (see store.UnlockClient).
+func (svc *Service) UnlockClient(ctx context.Context, c *store.Client, userID, session string) (until int64, err error) {
+	if until, err = svc.Store.UnlockClient(ctx, c, userID, session, time.Now()); err != nil {
+		return 0, err
+	}
+	_ = svc.Sync(ctx)
+	return until, nil
+}

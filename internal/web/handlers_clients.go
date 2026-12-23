@@ -37,6 +37,13 @@ type clientRow struct {
 	// Restricted: its own rules or those of its group limit what it can
 	// reach.
 	Restricted bool
+	// GroupHours is for how long a sign-in lasts in its group (0: none
+	// is needed), and SignInHours for the client itself: 0 also when it
+	// is exempt. Locked: its owner has to sign in; UnlockedUntil: did.
+	GroupHours    int64
+	SignInHours   int64
+	UnlockedUntil int64
+	Locked        bool
 }
 
 type clientList struct {
@@ -122,12 +129,16 @@ func (s *Server) nameMaps(r *http.Request) (map[string]string, map[string]string
 func (s *Server) rows(r *http.Request, clients []*store.Client) []clientRow {
 	gm, um, _ := s.nameMaps(r)
 	stats := s.svc.PeerStats()
-	restricted := s.restrictedGroups(r)
+	access := s.access(r)
 	now := time.Now()
 	out := make([]clientRow, 0, len(clients))
 	for _, c := range clients {
 		row := clientRow{Client: c, GroupName: gm[c.GroupID], OwnerName: um[c.OwnerID],
-			Restricted: c.FilterEnabled || restricted(c.GroupID)}
+			Restricted: c.FilterEnabled || restricts(access, c.GroupID)}
+		if access != nil {
+			row.GroupHours, row.SignInHours = access.SignIn[access.PolicyGroup(c.GroupID)], access.SignInHours(c)
+			row.UnlockedUntil, row.Locked = access.UnlockedUntil(c, now), access.Locked(c, now)
+		}
 		row.Stat, row.HasStat = stats[c.PublicKey]
 		row.Connected = row.HasStat && c.Enabled && wg.IsConnected(row.Stat, now)
 		row.Expired = c.Expired(now)
@@ -151,7 +162,7 @@ func (s *Server) buildClientList(r *http.Request) (*clientList, error) {
 	if len(l.Q) > 100 {
 		l.Q = l.Q[:100]
 	}
-	if !slices.Contains([]string{"enabled", "disabled", "connected", "offline", "expired", "expiring"}, l.Status) {
+	if !slices.Contains([]string{"enabled", "disabled", "connected", "offline", "locked", "expired", "expiring"}, l.Status) {
 		l.Status = ""
 	}
 	if !slices.Contains([]string{"name", "address", "status", "rx", "tx", "handshake", "created", "expires"}, l.Sort) {
@@ -215,6 +226,10 @@ func (s *Server) buildClientList(r *http.Request) (*clientList, error) {
 			}
 		case "offline":
 			if row.Connected {
+				continue
+			}
+		case "locked":
+			if !row.Locked || !row.Enabled || row.Expired {
 				continue
 			}
 		case "expired":
@@ -363,6 +378,8 @@ type clientDetail struct {
 	MailReady     bool
 	CanEmail      bool
 	Reach         *core.Reach
+	Mine          bool // the client is the user's own
+	UnlockURL     string
 	// Distributed lists the client's locations with its state at each.
 	Distributed bool
 	Locations   []clientLocationRow
@@ -415,6 +432,7 @@ func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *sto
 	d.CanSecrets = rc.subject.CanOnClient(rbac.ClientsSecrets, c)
 	d.CanState = rc.subject.CanOnClient(rbac.ClientsState, c)
 	d.CanNetwork = rc.subject.CanOnClient(rbac.ClientsNetwork, c)
+	d.Mine, d.UnlockURL = c.OwnerID != "" && c.OwnerID == rc.user.ID, s.unlockURL()
 	d.Settings = st
 	if d.Reach, err = s.svc.ClientReach(r.Context(), c); err != nil {
 		s.serverError(w, r, err)
@@ -468,6 +486,7 @@ type clientForm struct {
 	Users      []*store.User
 	CanState   bool
 	CanNetwork bool
+	CanExempt  bool // may serve the client without its owner's sign-in
 	Settings   core.Settings
 	Quota      int64
 	Used       int64
@@ -498,6 +517,7 @@ func (s *Server) formOptions(r *http.Request, f *clientForm) {
 	ctx := r.Context()
 	f.CanState = rc.subject.Can(rbac.ClientsState)
 	f.CanNetwork = rc.subject.Can(rbac.ClientsNetwork)
+	f.CanExempt = rc.subject.Can(rbac.ResourcesManage)
 	f.Settings, _ = s.svc.Settings(ctx)
 	if f.CanNetwork && s.svc.Distributed() {
 		f.Locations, _ = s.svc.Locations(ctx)
@@ -529,10 +549,10 @@ func (s *Server) formOptions(r *http.Request, f *clientForm) {
 		return
 	}
 	groups, _ := s.svc.Store.ListGroups(ctx)
-	restricted := s.restrictedGroups(r)
+	access := s.access(r)
 	for _, g := range groups {
 		if rc.subject.CanAssignGroup(g.ID) {
-			f.Groups = append(f.Groups, groupChoice{g.ID, g.Name, restricted(g.ID)})
+			f.Groups = append(f.Groups, groupChoice{g.ID, g.Name, restricts(access, g.ID)})
 		}
 	}
 	users, _ := s.svc.Store.ListUsers(ctx)
@@ -633,6 +653,9 @@ func (s *Server) applyForm(r *http.Request, in *core.ClientInput, errs *[]string
 		in.ExpiresAt = exp
 		in.GroupID = r.PostFormValue("group_id")
 		in.OwnerID = r.PostFormValue("owner_id")
+	}
+	if rc.subject.Can(rbac.ResourcesManage) {
+		in.SignInExempt = r.PostFormValue("sign_in_exempt") == "on"
 	}
 	if rc.subject.Can(rbac.ClientsNetwork) {
 		in.Addresses = splitList(r.PostFormValue("addresses"))

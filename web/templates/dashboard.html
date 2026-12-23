@@ -2,6 +2,13 @@
 {{$d := .Data}}
 {{if $d.SyncErr}}<div class="alert alert-error"><b>{{.T "dashboard.sync_error"}}</b> <code>{{$d.SyncErr}}</code></div>{{end}}
 {{if $d.FirewallErr}}<div class="alert alert-error"><b>{{.T "dashboard.firewall_error"}}</b> <code>{{$d.FirewallErr}}</code></div>{{end}}
+{{if $d.Gated}}
+<section class="card">
+  <h2>{{.T "unlock.title"}}</h2>
+  <p class="hint">{{.T "unlock.intro"}}</p>
+  {{template "unlock_list" (gated . $d.Gated)}}
+</section>
+{{end}}
 {{template "dashboard_live" .}}
 {{if .Can "settings:manage"}}
 <section class="card">

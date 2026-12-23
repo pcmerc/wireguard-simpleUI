@@ -34,6 +34,7 @@ type dashboard struct {
 	Endpoint                            string
 	ServerKey                           string
 	Locations                           []locationRow
+	Gated                               []clientRow // the user's own clients that need a sign-in
 }
 
 func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
@@ -90,6 +91,10 @@ func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	d, err := s.buildDashboard(r)
 	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	if d.Gated, err = s.ownGated(r); err != nil {
 		s.serverError(w, r, err)
 		return
 	}
@@ -324,7 +329,8 @@ var (
 		"username": "user.username", "email": "client.email", "display_name": "user.display_name", "role": "user.role",
 		"disabled": "user.disabled", "must_change": "user.must_change", "client_quota": "user.quota",
 	}
-	groupFieldLabels = map[string]string{"name": "group.name", "description": "group.description", "client_quota": "user.quota"}
+	groupFieldLabels = map[string]string{"name": "group.name", "description": "group.description", "client_quota": "user.quota",
+		"sign_in_hours": "access.sign_in_hours"}
 )
 
 // changedFields is the message key, translated with the labels of the
@@ -603,12 +609,16 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 		counts[c.GroupID]++
 	}
 	restricted := map[string]bool{}
-	is := s.restrictedGroups(r)
+	signIn := map[string]int64{}
+	access := s.access(r)
 	for _, g := range groups {
-		restricted[g.ID] = is(g.ID)
+		restricted[g.ID] = restricts(access, g.ID)
+		if access != nil {
+			signIn[g.ID] = access.SignIn[g.ID]
+		}
 	}
 	s.render(w, r, http.StatusOK, "groups", &Page{Title: "groups.title", Active: "groups",
-		Data: map[string]any{"Groups": groups, "ClientCounts": counts, "Restricted": restricted}})
+		Data: map[string]any{"Groups": groups, "ClientCounts": counts, "Restricted": restricted, "SignIn": signIn}})
 }
 
 type groupForm struct {
@@ -626,6 +636,14 @@ func (s *Server) groupFormPage(w http.ResponseWriter, r *http.Request, status in
 	f.Users, _ = s.svc.Store.ListUsers(r.Context())
 	var err error
 	if f.Access.All, err = s.svc.Store.ListResources(r.Context()); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	id := f.G.ID
+	if f.IsNew {
+		id = "new" // no client has it
+	}
+	if err := s.signInInfo(r, &f.Access, id); err != nil {
 		s.serverError(w, r, err)
 		return
 	}
@@ -754,9 +772,13 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 			errs = append(errs, s.changedFields(r, "group.err_changed_fields", groupFieldLabels, ce.Fields))
 			if cur, err := s.svc.Store.GetGroup(r.Context(), g.ID); err == nil {
 				now := store.GroupFormFields(cur, nil, nil)
+				if a, err := s.svc.Store.GroupAccess(r.Context(), g.ID); err == nil {
+					now.Access = &a
+				}
 				shown.Refresh(now, ce.Fields)
 				want.Refresh(now, ce.Fields)
 				g.Name, g.Description, g.ClientQuota = want.Name, want.Description, want.ClientQuota
+				access = *want.Access
 				sentShown = encodeShown(shown)
 			}
 		case errors.Is(err, store.ErrGroupChanged):

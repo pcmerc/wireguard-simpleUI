@@ -512,11 +512,15 @@ func (s *Server) handleOTLPage(w http.ResponseWriter, r *http.Request) {
 		s.errorPage(w, r, http.StatusNotFound, "otl.no_location")
 		return
 	}
+	unlock := "" // where to unlock the client, if that is needed
+	if a := s.access(r); a != nil && a.SignInHours(c) > 0 {
+		unlock = s.unlockURL()
+	}
 	// Viewing the page does not consume the link (link previews would
 	// otherwise burn it); only the POST actions do.
 	s.render(w, r, http.StatusOK, "otl", &Page{Title: "otl.title", Data: map[string]any{
 		"Name": c.Name, "Managed": c.Managed(), "Expires": l.ExpiresAt, "Token": r.PathValue("token"),
-		"Locations": otlLocations(configs),
+		"Locations": otlLocations(configs), "UnlockURL": unlock,
 	}})
 }
 

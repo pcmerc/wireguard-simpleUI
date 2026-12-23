@@ -1,5 +1,5 @@
 {{define "content"}}
-{{$counts := index .Data "ClientCounts"}}{{$restricted := index .Data "Restricted"}}
+{{$counts := index .Data "ClientCounts"}}{{$restricted := index .Data "Restricted"}}{{$signIn := index .Data "SignIn"}}
 <div class="toolbar">
   <p class="muted">{{.T "groups.intro"}}</p>
   <a class="btn btn-primary" href="/groups/new"><span class="ico ico-plus"></span>{{.T "group.new"}}</a>
@@ -16,7 +16,7 @@
     <td class="num">{{.MemberCount}}</td>
     <td class="num">{{index $counts .ID}}</td>
     <td class="num">{{if ge .ClientQuota 0}}{{.ClientQuota}}{{else}}—{{end}}</td>
-    <td>{{if index $restricted .ID}}<span class="tag">{{$.T "access.listed"}}</span>{{else}}<span class="muted">{{$.T "access.everything"}}</span>{{end}}</td>
+    <td>{{if index $restricted .ID}}<span class="tag">{{$.T "access.listed"}}</span>{{else}}<span class="muted">{{$.T "access.everything"}}</span>{{end}}{{with index $signIn .ID}} <span class="tag">{{$.T "access.sign_in_tag" .}}</span>{{end}}</td>
   </tr>
   {{end}}
   </tbody>

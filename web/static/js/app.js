@@ -87,6 +87,17 @@
   }
 
   // ---- confirmations ----
+  // The days of a filter begin and end by the browser's clock. The offset
+  // from UTC goes with each, as it may differ between them.
+  document.addEventListener("submit", function (e) {
+    e.target.querySelectorAll("[data-day-start], [data-day-end]").forEach(function (i) {
+      var end = i.getAttribute("data-day-end");
+      var day = e.target.elements[end || i.getAttribute("data-day-start")];
+      var d = /^(\d{4})-(\d\d)-(\d\d)$/.exec(day ? day.value : "");
+      i.value = d ? String(new Date(+d[1], d[2] - 1, +d[3] + (end ? 1 : 0)).getTimezoneOffset()) : "0";
+    });
+  }, true);
+
   document.addEventListener("submit", function (e) {
     var form = e.target;
     var submitter = e.submitter;

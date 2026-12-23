@@ -34,6 +34,9 @@ type clientRow struct {
 	Expiring  bool // within 7 days
 	GroupName string
 	OwnerName string
+	// Restricted: its own rules or those of its group limit what it can
+	// reach.
+	Restricted bool
 }
 
 type clientList struct {
@@ -119,10 +122,12 @@ func (s *Server) nameMaps(r *http.Request) (map[string]string, map[string]string
 func (s *Server) rows(r *http.Request, clients []*store.Client) []clientRow {
 	gm, um, _ := s.nameMaps(r)
 	stats := s.svc.PeerStats()
+	restricted := s.restrictedGroups(r)
 	now := time.Now()
 	out := make([]clientRow, 0, len(clients))
 	for _, c := range clients {
-		row := clientRow{Client: c, GroupName: gm[c.GroupID], OwnerName: um[c.OwnerID]}
+		row := clientRow{Client: c, GroupName: gm[c.GroupID], OwnerName: um[c.OwnerID],
+			Restricted: c.FilterEnabled || restricted(c.GroupID)}
 		row.Stat, row.HasStat = stats[c.PublicKey]
 		row.Connected = row.HasStat && c.Enabled && wg.IsConnected(row.Stat, now)
 		row.Expired = c.Expired(now)
@@ -357,6 +362,7 @@ type clientDetail struct {
 	Amnezia       bool
 	MailReady     bool
 	CanEmail      bool
+	Reach         *core.Reach
 	// Distributed lists the client's locations with its state at each.
 	Distributed bool
 	Locations   []clientLocationRow
@@ -410,6 +416,10 @@ func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *sto
 	d.CanState = rc.subject.CanOnClient(rbac.ClientsState, c)
 	d.CanNetwork = rc.subject.CanOnClient(rbac.ClientsNetwork, c)
 	d.Settings = st
+	if d.Reach, err = s.svc.ClientReach(r.Context(), c); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
 	d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
 	d.Amnezia = s.cfg.WireGuard.Implementation == "amneziawg"
 	d.MailReady = s.svc.MailReady(r.Context())
@@ -454,7 +464,7 @@ type clientForm struct {
 	KeyMode    string
 	PublicKey  string
 	PSK        bool
-	Groups     []*store.Group
+	Groups     []groupChoice
 	Users      []*store.User
 	CanState   bool
 	CanNetwork bool
@@ -519,9 +529,10 @@ func (s *Server) formOptions(r *http.Request, f *clientForm) {
 		return
 	}
 	groups, _ := s.svc.Store.ListGroups(ctx)
+	restricted := s.restrictedGroups(r)
 	for _, g := range groups {
 		if rc.subject.CanAssignGroup(g.ID) {
-			f.Groups = append(f.Groups, g)
+			f.Groups = append(f.Groups, groupChoice{g.ID, g.Name, restricted(g.ID)})
 		}
 	}
 	users, _ := s.svc.Store.ListUsers(ctx)

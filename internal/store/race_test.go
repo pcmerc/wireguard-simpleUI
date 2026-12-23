@@ -157,7 +157,7 @@ func TestRaceSaveClientWhileDeletingGroup(t *testing.T) {
 		version := ClientVersion(moved, nil)
 		moved.GroupID = g.ID
 		errs := together(
-			func() error { return s.DeleteGroup(ctx, g.ID) },
+			func() error { _, err := s.DeleteGroup(ctx, g.ID); return err },
 			func() error { return s.CreateClient(ctx, created) },
 			func() error { return s.UpdateClient(ctx, moved, version) },
 		)

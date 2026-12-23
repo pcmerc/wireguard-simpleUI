@@ -1,18 +1,33 @@
 {{define "content"}}
-{{$q := index .Data "Q"}}{{$page := index .Data "Page"}}{{$pages := index .Data "Pages"}}
+{{$v := .Data}}
 <div class="toolbar">
   <form class="filters" method="get" action="/audit">
-    <label class="search"><span class="ico ico-search"></span><input type="search" name="q" value="{{$q}}" placeholder="{{.T "audit.search"}}" maxlength="100" aria-label="{{.T "audit.search"}}"></label>
+    <label class="search"><span class="ico ico-search"></span><input type="search" name="q" value="{{$v.Q}}" placeholder="{{.T "audit.search"}}" maxlength="100" aria-label="{{.T "audit.search"}}"></label>
+    <select name="topic" aria-label="{{.T "audit.action"}}">
+      <option value="">{{.T "audit.topic_all"}}</option>
+      {{range $v.Topics}}<option value="{{.ID}}" {{if eq .ID $v.Topic}}selected{{end}}>{{$.T .Label}}</option>{{end}}
+    </select>
+    <label class="inline-label">{{.T "audit.from"}} <input type="date" name="from" value="{{$v.From}}"></label>
+    <label class="inline-label">{{.T "audit.to"}} <input type="date" name="to" value="{{$v.To}}"></label>
+    <input type="hidden" name="from_tz" value="{{$v.FromTZ}}" data-day-start="from"><input type="hidden" name="to_tz" value="{{$v.ToTZ}}" data-day-end="to">
     <button type="submit" class="btn">{{.T "action.filter"}}</button>
+    {{if $v.Query}}<a class="btn" href="/audit">{{.T "audit.clear"}}</a>{{end}}
   </form>
-  <span class="muted">{{.T "audit.total" (index .Data "Total")}}</span>
+  <form class="toolbar-actions" method="post" action="/audit/export">
+    {{template "csrf" .}}
+    <input type="hidden" name="q" value="{{$v.Q}}"><input type="hidden" name="topic" value="{{$v.Topic}}"><input type="hidden" name="from" value="{{$v.From}}"><input type="hidden" name="from_tz" value="{{$v.FromTZ}}"><input type="hidden" name="to" value="{{$v.To}}"><input type="hidden" name="to_tz" value="{{$v.ToTZ}}">
+    <button type="submit" class="btn" name="format" value="csv" title="{{.T "audit.export_hint"}}"><span class="ico ico-download"></span>CSV</button>
+    <button type="submit" class="btn" name="format" value="json" title="{{.T "audit.export_hint"}}"><span class="ico ico-download"></span>JSON</button>
+  </form>
 </div>
+{{with $v.Forward}}{{if .Err}}<div class="alert alert-error">{{$.T "audit.forward_failing" .Target ($.WhenT .Since)}} <code>{{.Err}}</code></div>{{else}}<p class="hint">{{$.T "audit.forwarded" .Target}}</p>{{end}}{{end}}
+<p class="hint">{{.T "audit.total" $v.Total}}</p>
 <div class="card card-flush">
 <div class="table-wrap">
 <table class="table audit-table">
   <thead><tr><th>{{.T "audit.time"}}</th><th>{{.T "audit.actor"}}</th><th>{{.T "audit.action"}}</th><th>{{.T "audit.target"}}</th><th>{{.T "audit.details"}}</th><th>IP</th></tr></thead>
   <tbody>
-  {{range index .Data "Entries"}}
+  {{range $v.Entries}}
   <tr>
     <td class="a-time"><time datetime="{{$.ISO .Time.Unix}}" data-local>{{$.When .Time.Unix}}</time></td>
     <td class="a-actor" data-label="{{$.T "audit.actor"}}">{{.Actor}}</td>
@@ -28,11 +43,11 @@
 </table>
 </div>
 </div>
-{{if gt $pages 1}}
+{{if gt $v.Pages 1}}
 <nav class="pager">
-  {{if gt $page 1}}<a href="/audit?q={{$q}}&amp;page={{sub $page 1}}">‹ {{.T "clients.prev"}}</a>{{end}}
-  <span class="current">{{$page}} / {{$pages}}</span>
-  {{if lt $page $pages}}<a href="/audit?q={{$q}}&amp;page={{add $page 1}}">{{.T "clients.next"}} ›</a>{{end}}
+  {{if gt $v.Page 1}}<a href="/audit?{{$v.Query}}&amp;page={{sub $v.Page 1}}">‹ {{.T "clients.prev"}}</a>{{end}}
+  <span class="current">{{$v.Page}} / {{$v.Pages}}</span>
+  {{if lt $v.Page $v.Pages}}<a href="/audit?{{$v.Query}}&amp;page={{add $v.Page 1}}">{{.T "clients.next"}} ›</a>{{end}}
 </nav>
 {{end}}
 {{end}}

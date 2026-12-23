@@ -191,7 +191,7 @@ func TestLocationAssignments(t *testing.T) {
 	if cl, _ := s.ClientLocations(ctx); len(cl) != 0 {
 		t.Fatalf("client assignments left: %v", cl)
 	}
-	if err := s.DeleteGroup(ctx, g.ID); err != nil {
+	if _, err := s.DeleteGroup(ctx, g.ID); err != nil {
 		t.Fatal(err)
 	}
 	if m, _ := s.LocationGroups(ctx); len(m[g.ID]) != 0 {

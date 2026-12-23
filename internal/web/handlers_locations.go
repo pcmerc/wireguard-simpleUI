@@ -83,6 +83,10 @@ func (s *Server) locationRows(r *http.Request) ([]locationRow, error) {
 				return nil, err
 			}
 			row.Current = row.HasStatus && row.Status.Applied == snap.Hash()
+			if row.HasStatus && !row.Current { // a worker before 0.9.0
+				flat, _ := snap.Flat()
+				row.Current = row.Status.Applied == flat.Hash()
+			}
 		}
 		row.Clients = len(snap.Peers)
 		stats := s.svc.LocationPeerStats(li.ID)

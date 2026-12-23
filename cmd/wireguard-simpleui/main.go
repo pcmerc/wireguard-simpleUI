@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/crypto/acme/autocert"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/auditfwd"
 	"github.com/pcmerc/wireguard-simpleui/internal/cluster"
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
@@ -148,6 +149,17 @@ func run(configPath string) error {
 		return err
 	}
 	svc.Mailer = mail.NewMailer(svc.MailConfig, mail.SMTP{}, log)
+	if svc.Forward, err = auditForwarder(cfg, log); err != nil {
+		return err
+	}
+	if svc.Forward != nil {
+		// Last of all: whatever still writes to the audit log is before it.
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			svc.Forward.Close(ctx)
+		}()
+	}
 	// Before Init reads the database: a restore refuses while the record is
 	// there, and one in progress finishes first.
 	stopRecord, err := svc.RecordRunning(ctx)
@@ -249,6 +261,26 @@ func run(configPath string) error {
 	return nil
 }
 
+// auditForwarder returns what audit.forward asks for, or nil.
+func auditForwarder(cfg *config.Config, log *slog.Logger) (*auditfwd.Forwarder, error) {
+	if cfg.Audit.Forward == "" {
+		return nil, nil
+	}
+	t, err := config.ParseAuditTarget(cfg.Audit.Forward)
+	if err != nil {
+		return nil, fmt.Errorf("audit.forward %w", err)
+	}
+	f, err := auditfwd.New(t, cfg.Audit.CAFile, log)
+	if err != nil {
+		return nil, fmt.Errorf("audit.ca_file: %w", err)
+	}
+	if t.Plain() {
+		log.Warn("the audit log is forwarded without encryption, with usernames and addresses: use tls:// unless the network to the log server is trusted", "target", t.String())
+	}
+	log.Info("the audit log is forwarded", "target", t.String())
+	return f, nil
+}
+
 // newRunner returns the command runner for firewall rules: a logging no-op
 // with the mock device. With a real device it also turns IP forwarding on
 // when configured.
@@ -277,7 +309,7 @@ func runWorker(ctx context.Context, cfg *config.Config, log *slog.Logger, box *s
 		DataDir:        cfg.DataDir,
 		Box:            box,
 		Device:         dev,
-		Applier:        &core.Applier{Device: dev, Firewall: firewall.NewManager(newRunner(cfg, log), log)},
+		Applier:        &core.Applier{Device: dev, Firewall: firewall.NewManager(newRunner(cfg, log), log), Log: log},
 		Implementation: cfg.WireGuard.Implementation,
 		Version:        version,
 		JoinToken:      cfg.Cluster.JoinToken,

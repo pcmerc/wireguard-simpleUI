@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/auditfwd"
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
@@ -42,6 +43,8 @@ type Service struct {
 	Mailer *mail.Mailer
 	// I18n translates emails.
 	I18n *i18n.Bundle
+	// Forward, when set, gets a copy of every audit log entry.
+	Forward *auditfwd.Forwarder
 	// Master is the master secret key, which backups hold.
 	Master []byte
 	// Version is the version of this program.
@@ -224,7 +227,7 @@ func (svc *Service) sync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	svc.applier.Device, svc.applier.Firewall = svc.Device, svc.Firewall
+	svc.applier.Device, svc.applier.Firewall, svc.applier.Log = svc.Device, svc.Firewall, svc.Log
 	return svc.applier.Apply(ctx, plan, priv)
 }
 
@@ -280,6 +283,11 @@ func maskAll(ps []netip.Prefix) []netip.Prefix {
 	return out
 }
 
+// RulesInterval is how often a server checks that its firewall rules are
+// still there: when the host's own firewall is loaded again, they may go
+// with it, and nothing restricts the clients that are connected.
+const RulesInterval = 10 * time.Second
+
 // RunBackground starts periodic jobs until ctx is cancelled.
 func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.Collector.Run(ctx)
@@ -290,6 +298,10 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	purge := time.NewTicker(time.Hour)
 	resync := time.NewTicker(5 * time.Minute)
 	backups := time.NewTicker(5 * time.Minute)
+	rules := time.NewTicker(RulesInterval)
+	defer rules.Stop()
+	retry := time.NewTicker(retryInterval)
+	defer retry.Stop()
 	defer expiry.Stop()
 	defer purge.Stop()
 	defer resync.Stop()
@@ -306,11 +318,48 @@ func (svc *Service) RunBackground(ctx context.Context) {
 			svc.purge(ctx)
 		case <-backups.C:
 			svc.scheduledBackup(ctx, time.Now())
+		case <-rules.C:
+			svc.restoreRules(ctx)
+		case <-retry.C:
+			svc.retrySync(ctx)
 		case <-resync.C:
 			// Periodically re-assert state in case something else changed
 			// the interface or firewall.
 			_ = svc.Sync(ctx)
 		}
+	}
+}
+
+// retryInterval is how long after a synchronisation that failed the next is
+// tried, as on workers.
+const retryInterval = 30 * time.Second
+
+// retrySync synchronises again when that failed: clients may be left out.
+func (svc *Service) retrySync(ctx context.Context) {
+	if _, err := svc.Status(); err != nil {
+		_ = svc.Sync(ctx)
+	}
+}
+
+// LogRestored logs what RestoreRules did.
+func LogRestored(log *slog.Logger, err error) {
+	if err != nil {
+		log.Error("something else on this host removed the firewall rules, and applying them again failed; clients they restrict are disconnected", "err", err)
+		return
+	}
+	log.Warn("something else on this host removed the firewall rules; they were applied again")
+}
+
+// restoreRules applies the firewall rules again if they are gone.
+func (svc *Service) restoreRules(ctx context.Context) {
+	svc.syncMu.Lock()
+	gone, err := svc.applier.RestoreRules(ctx)
+	svc.syncMu.Unlock()
+	if gone {
+		LogRestored(svc.Log, err)
+	}
+	if err != nil {
+		_ = svc.Sync(ctx)
 	}
 }
 
@@ -404,9 +453,12 @@ func auditEntry(actor *store.User, ip, action, target, details string) *store.Au
 	return e
 }
 
-// logAudit writes e to the log too.
+// logAudit writes e to the log too, and forwards it where that is set up.
 func (svc *Service) logAudit(e *store.AuditEntry) {
 	svc.Log.Info("audit", "actor", e.Actor, "action", e.Action, "target", e.Target, "ip", e.IP)
+	if svc.Forward != nil {
+		svc.Forward.Send(e)
+	}
 }
 
 // forwardingSysctls are the sysctls that must be 1 for clients to reach

@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-23
+
+Access by group, active sessions, and audit log export and forwarding. The database schema gains the tables `resources`, `group_resources` and `group_policies`, created automatically at start; a backup made by 0.9.0 can be restored only by 0.9.0 or later. Nothing is restricted until an administrator restricts a group.
+
+### Added
+- **Access by group**: name servers and networks behind the VPN on the new **Resources** page, and tick on a group's page which of them its clients can reach. The same can be set for clients without a group, which include those that users create themselves. A change applies to all their clients at once, on workers too. A client's own rules narrow what its group allows and never widen it. Each client's page shows what it can reach and why, and the lists mark restricted groups and clients.
+- **Active sessions**: **Profile** lists where you are signed in and ends one session or all others; administrators do the same for any account on its user page.
+- **Audit log**: filter by topic and date, and export what the filter shows as CSV or JSON. An export needs a recent sign-in and is recorded.
+- **Audit log forwarding**: `WGSUI_AUDIT_FORWARD` copies the entries as they are written to a syslog server (`tls://`, `tcp://` or `udp://`) or to `stdout`. The `backup` and `restore` commands forward what they record too.
+
+### Changed
+- **Firewall**: rules are checked for every packet a client sends on a connection it opened, instead of only when the connection is opened. Taking access away from a client, or turning client isolation on, now also cuts connections that are already open. Extra connections that a connection tracking helper expects, such as those of FTP, need a rule of their own.
+- **Firewall**: with iptables, the rules that restrict clients are in the `mangle` table, before the rules that Docker and others put in the `filter` table. The names of the chains still start with `WGSUI-`.
+- **Firewall**: a packet is compared with a few dozen rules to find its client, however many clients there are, and clients with the same allowed destinations share one list, so large setups need far fewer rules.
+- **Firewall**: when something else on the host removes the rules, for example a firewall that is loaded again, they are applied again within about 10 seconds instead of 5 minutes, on workers too. If they cannot be applied, the clients they restrict are disconnected until they can.
+- **Firewall**: rules of a firewall backend that is no longer used are removed also after a restart or a switch that failed halfway.
+- **Firewall**: ICMP errors from a client pass only when they are about one of its own connections, and SCTP associations can no longer be opened towards a restricted client.
+- When applying a change fails on the main server, it is tried again after 30 seconds instead of 5 minutes, as on workers.
+- The audit log records changes of a group's members, access and resources with what was added and removed.
+- A group that restricts its clients is not deleted while they would reach more without it; the page names them.
+
+### Fixed
+- After a change of `WGSUI_WG_INTERFACE`, the interface with the old name is removed at the next start, together with its clients. It used to stay up, without the rules that restrict them.
+- A client that is not restricted no longer gets the rules of another one because its address is inside a network routed to that client.
+
 ## [0.8.1] - 2026-12-22
 
 Security and reliability fixes for passkeys, single sign-on and distributed mode; upgrading is recommended. The `passkeys` table gains a column, added automatically at start; a backup made by 0.8.1 can be restored only by 0.8.1 or later. When several servers share a database, stop all of them before starting the first on the new version (see the upgrade notes in the README).

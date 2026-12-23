@@ -13,6 +13,7 @@ import (
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
@@ -229,7 +230,7 @@ func (e *env) rawPost(ip, path string, form url.Values) int {
 
 func (e *env) auditCount(action, target string) int {
 	e.t.Helper()
-	all, _, err := e.svc.Store.ListAudit(context.Background(), "", 1_000_000, 0)
+	all, _, err := e.svc.Store.ListAudit(context.Background(), store.AuditFilter{}, 1_000_000, 0)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -312,7 +313,7 @@ func TestRateLimitedCountedNotWritten(t *testing.T) {
 		t.Fatalf("summary: %d refused by the rate limit, %d against admin, %d against nobody", limited, admin, nobody)
 	}
 	e.srv.Close(context.Background())
-	all, _, err := e.svc.Store.ListAudit(context.Background(), "", 1000, 0)
+	all, _, err := e.svc.Store.ListAudit(context.Background(), store.AuditFilter{}, 1000, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +378,7 @@ func TestMalformedNamesRecorded(t *testing.T) {
 	got := map[string]bool{}
 	deadline := time.Now().Add(5 * time.Second) // the reset request is processed in the background
 	for len(got) < 5 && time.Now().Before(deadline) {
-		all, _, err := e.svc.Store.ListAudit(t.Context(), "", 1000, 0)
+		all, _, err := e.svc.Store.ListAudit(t.Context(), store.AuditFilter{}, 1000, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -457,7 +458,7 @@ func TestCloseOwnSummaryAfterTimerWait(t *testing.T) {
 			t.Errorf("deadline %v: Close took %v", left, took.Round(10*time.Millisecond))
 		}
 		n := 0
-		all, _, err := e.svc.Store.ListAudit(context.Background(), "audit.failures_dropped", 100, 0)
+		all, _, err := e.svc.Store.ListAudit(context.Background(), store.AuditFilter{Query: "audit.failures_dropped"}, 100, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -151,6 +151,7 @@ type userForm struct {
 	Locked         bool
 	QuotaInherited bool
 	MailReady      bool
+	Sessions       []sessionRow
 	Invite         bool // "send invitation" checked on the new-user form
 	// Shown is the account's fields as the form shows them (encodeShown of
 	// store.FormFields), sent back with the form.
@@ -165,6 +166,11 @@ func (s *Server) userFormPage(w http.ResponseWriter, r *http.Request, status int
 		f.Recovery, _ = s.svc.Store.CountRecoveryCodes(r.Context(), f.U.ID)
 		f.Self = f.U.ID == getRC(r).user.ID
 		f.Locked = f.U.LockedUntil > time.Now().Unix()
+		var err error
+		if f.Sessions, err = s.sessionRows(r, f.U.ID); err != nil {
+			s.serverError(w, r, err)
+			return
+		}
 	}
 	title := "user.edit"
 	if f.IsNew {
@@ -541,6 +547,15 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		}
 		s.audit(r, "user.sessions_revoked", u.Username, "")
 		redirect(w, r, "/users/"+u.ID+"?flash=flash.sessions_revoked")
+	case "end_session":
+		switch err := s.endSession(r, u, r.PostFormValue("session")); {
+		case errors.Is(err, store.ErrNotFound):
+			redirect(w, r, "/users/"+u.ID+"?flash=flash.err_session_gone")
+		case err != nil:
+			s.serverError(w, r, err)
+		default:
+			redirect(w, r, "/users/"+u.ID+"?flash=flash.session_ended")
+		}
 	case "unlink_sso":
 		// It ends the account's sessions, but this one on one's own.
 		if err := s.svc.Store.UnlinkSSOIdentities(ctx, u.ID, keep); err != nil {
@@ -587,8 +602,13 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 	for _, c := range clients {
 		counts[c.GroupID]++
 	}
+	restricted := map[string]bool{}
+	is := s.restrictedGroups(r)
+	for _, g := range groups {
+		restricted[g.ID] = is(g.ID)
+	}
 	s.render(w, r, http.StatusOK, "groups", &Page{Title: "groups.title", Active: "groups",
-		Data: map[string]any{"Groups": groups, "ClientCounts": counts}})
+		Data: map[string]any{"Groups": groups, "ClientCounts": counts, "Restricted": restricted}})
 }
 
 type groupForm struct {
@@ -596,6 +616,7 @@ type groupForm struct {
 	G       *store.Group
 	Members []string
 	Users   []*store.User
+	Access  accessForm
 	// Shown is the group's fields as the form shows them (encodeShown of
 	// store.GroupFormFields), sent back with the form.
 	Shown string
@@ -603,6 +624,11 @@ type groupForm struct {
 
 func (s *Server) groupFormPage(w http.ResponseWriter, r *http.Request, status int, f *groupForm, errs []string) {
 	f.Users, _ = s.svc.Store.ListUsers(r.Context())
+	var err error
+	if f.Access.All, err = s.svc.Store.ListResources(r.Context()); err != nil {
+		s.serverError(w, r, err)
+		return
+	}
 	title := "group.edit"
 	if f.IsNew {
 		title = "group.new"
@@ -647,19 +673,25 @@ func (s *Server) parseGroupForm(r *http.Request, g *store.Group) (members []stri
 func (s *Server) handleGroupCreate(w http.ResponseWriter, r *http.Request) {
 	g := &store.Group{}
 	members, errs := s.parseGroupForm(r, g)
+	access := parseAccess(r)
 	if len(errs) == 0 {
-		if err := s.svc.Store.CreateGroupWithMembers(r.Context(), g, members); errors.Is(err, store.ErrConflict) {
+		if err := s.svc.CreateGroup(r.Context(), g, members, access); errors.Is(err, store.ErrConflict) {
 			errs = append(errs, "a group with this name already exists")
+		} else if ve := validationErrs(err); ve != nil {
+			errs = append(errs, ve...)
 		} else if err != nil {
 			s.serverError(w, r, err)
 			return
 		}
 	}
 	if len(errs) > 0 {
-		s.groupFormPage(w, r, http.StatusUnprocessableEntity, &groupForm{IsNew: true, G: g, Members: members}, errs)
+		s.groupFormPage(w, r, http.StatusUnprocessableEntity, &groupForm{IsNew: true, G: g, Members: members, Access: accessForm{GroupAccess: access}}, errs)
 		return
 	}
-	s.audit(r, "group.created", g.Name, fmt.Sprintf("members=%d", len(members)))
+	d := &auditDetails{}
+	d.text(fmt.Sprintf("members=%d", len(members)))
+	s.accessDetail(r, d, access)
+	s.auditAll(r, "group.created", g.Name, d)
 	redirect(w, r, "/groups?flash=flash.group_saved")
 }
 
@@ -669,8 +701,26 @@ func (s *Server) handleGroupEdit(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
-	members, _ := s.svc.Store.GroupMemberIDs(r.Context(), g.ID)
-	s.groupFormPage(w, r, http.StatusOK, &groupForm{G: g, Members: members, Shown: encodeShown(store.GroupFormFields(g, members))}, nil)
+	f, err := s.storedGroupForm(r, g)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.groupFormPage(w, r, http.StatusOK, f, nil)
+}
+
+// storedGroupForm returns the form of g as it is stored.
+func (s *Server) storedGroupForm(r *http.Request, g *store.Group) (*groupForm, error) {
+	members, err := s.svc.Store.GroupMemberIDs(r.Context(), g.ID)
+	if err != nil {
+		return nil, err
+	}
+	access, err := s.svc.Store.GroupAccess(r.Context(), g.ID)
+	if err != nil {
+		return nil, err
+	}
+	return &groupForm{G: g, Members: members, Access: accessForm{GroupAccess: access},
+		Shown: encodeShown(store.GroupFormFields(g, members, &access))}, nil
 }
 
 func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
@@ -689,16 +739,21 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 		errs = append(errs, "group.err_changed")
 	}
 	sentShown := r.PostFormValue("shown")
+	access := parseAccess(r)
+	var saved *store.GroupSaved
 	if len(errs) == 0 {
-		want := store.GroupFormFields(g, members)
-		after, saved, err := s.svc.Store.UpdateGroupForm(r.Context(), g.ID, shown, want)
+		want := store.GroupFormFields(g, members, &access)
+		saved, err = s.svc.UpdateGroup(r.Context(), g.ID, shown, want)
+		ve := validationErrs(err)
 		var ce *store.ChangedError
 		switch {
+		case ve != nil:
+			errs = append(errs, ve...)
 		case errors.As(err, &ce):
 			// As on the user form.
 			errs = append(errs, s.changedFields(r, "group.err_changed_fields", groupFieldLabels, ce.Fields))
 			if cur, err := s.svc.Store.GetGroup(r.Context(), g.ID); err == nil {
-				now := store.GroupFormFields(cur, nil)
+				now := store.GroupFormFields(cur, nil, nil)
 				shown.Refresh(now, ce.Fields)
 				want.Refresh(now, ce.Fields)
 				g.Name, g.Description, g.ClientQuota = want.Name, want.Description, want.ClientQuota
@@ -714,15 +769,16 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 		case err != nil:
 			s.serverError(w, r, err)
 			return
-		default:
-			g, members = after, saved
 		}
 	}
 	if len(errs) > 0 {
-		s.groupFormPage(w, r, http.StatusUnprocessableEntity, &groupForm{G: g, Members: members, Shown: sentShown}, errs)
+		s.groupFormPage(w, r, http.StatusUnprocessableEntity, &groupForm{G: g, Members: members, Access: accessForm{GroupAccess: access}, Shown: sentShown}, errs)
 		return
 	}
-	s.audit(r, "group.updated", g.Name, fmt.Sprintf("members=%d quota=%d", len(members), g.ClientQuota))
+	d := &auditDetails{}
+	d.text(fmt.Sprintf("members=%d quota=%d", len(saved.Members), saved.ClientQuota))
+	s.accessDiff(r, d, saved.Before, saved.After)
+	s.auditAll(r, "group.updated", saved.Name, d)
 	redirect(w, r, "/groups?flash=flash.group_saved")
 }
 
@@ -733,16 +789,27 @@ func (s *Server) handleGroupDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var we *core.WidenError
-	if err := s.svc.DeleteGroup(r.Context(), g.ID); errors.As(err, &we) {
-		members, _ := s.svc.Store.GroupMemberIDs(r.Context(), g.ID)
-		msg := s.i18n.T(getRC(r).lang, "group.err_widen", strings.Join(we.Clients, ", "))
-		s.groupFormPage(w, r, http.StatusConflict, &groupForm{G: g, Members: members, Shown: encodeShown(store.GroupFormFields(g, members))}, []string{msg})
+	access, err := s.svc.DeleteGroup(r.Context(), g.ID)
+	if errors.As(err, &we) {
+		key := "group.err_widen"
+		if we.Access {
+			key = "group.err_widen_access"
+		}
+		msg := s.i18n.T(getRC(r).lang, key, strings.Join(we.Clients, ", "))
+		f, err := s.storedGroupForm(r, g)
+		if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		s.groupFormPage(w, r, http.StatusConflict, f, []string{msg})
 		return
 	} else if err != nil {
 		s.serverError(w, r, err)
 		return
 	}
-	s.audit(r, "group.deleted", g.Name, "")
+	d := &auditDetails{}
+	s.accessDetail(r, d, access)
+	s.auditAll(r, "group.deleted", g.Name, d)
 	redirect(w, r, "/groups?flash=flash.group_deleted")
 }
 
@@ -969,25 +1036,4 @@ func (s *Server) handleAmneziaRandomize(w http.ResponseWriter, r *http.Request) 
 	}
 	st.Amnezia = a
 	s.settingsPage(w, r, http.StatusOK, st, nil, "flash.amnezia_generated")
-}
-
-// ---- audit ----
-
-func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
-	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	if len(q) > 100 {
-		q = q[:100]
-	}
-	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-	page = max(page, 1)
-	const per = 50
-	entries, total, err := s.svc.Store.ListAudit(r.Context(), q, per, (page-1)*per)
-	if err != nil {
-		s.serverError(w, r, err)
-		return
-	}
-	pages := max(1, (total+per-1)/per)
-	s.render(w, r, http.StatusOK, "audit", &Page{Title: "audit.title", Active: "audit", Wide: true, Data: map[string]any{
-		"Entries": entries, "Q": q, "Page": page, "Pages": pages, "Total": total,
-	}})
 }

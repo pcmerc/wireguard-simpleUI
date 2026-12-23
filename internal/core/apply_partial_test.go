@@ -120,3 +120,148 @@ func TestPartialFirewallFailureForgetsActiveRules(t *testing.T) {
 		t.Fatalf("rules:\n%s\n%s", v4, v6)
 	}
 }
+
+// renamedDev is a device whose interface had another name in an earlier run.
+type renamedDev struct {
+	wg.Device
+	others []string // interfaces with the private key; what was done, in order
+	fail   bool
+	log    *[]string
+}
+
+func (d *renamedDev) RemoveOthers(context.Context, string) ([]string, error) {
+	*d.log = append(*d.log, "remove others")
+	if d.fail {
+		return nil, errors.New("wg show: failed")
+	}
+	others := d.others
+	d.others = nil
+	return others, nil
+}
+
+// After the interface got another name, the one that the last run left up
+// goes before the rules that restrict its clients do.
+func TestRenamedInterface(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	mock, err := wg.NewDevice("mock", "wg1", filepath.Join(t.TempDir(), "run"), false, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var did []string
+	dev := &renamedDev{Device: mock, others: []string{"wg0"}, fail: true, log: &did}
+	a := &Applier{Device: dev, Log: log, Firewall: firewall.NewManager(func(_ context.Context, stdin, name string, _ ...string) (string, error) {
+		if name == "nft" && stdin != "" {
+			did = append(did, "rules")
+		}
+		return "", nil
+	}, log)}
+	kp, _ := wg.GenerateKeyPair()
+	apply := func() error {
+		p, err := PlanFromSnapshot(&Snapshot{Location: "main", Enabled: true, ListenPort: 51820, Addresses: []string{"10.8.0.1/24"},
+			FirewallBackend: firewall.BackendNFTables, Peers: []SnapshotPeer{{ID: "bb", PublicKey: kp.Public, AllowedIPs: []string{"10.8.0.3/32"}}}}, "mock", time.Now(), log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.Apply(context.Background(), p, kp.Private)
+	}
+	peers := func() int { ps, _ := dev.Peers(context.Background()); return len(ps) }
+	if err := apply(); err == nil || peers() != 0 {
+		t.Fatalf("clients are served (%d) although the old interface may still be up (%v)", peers(), err)
+	}
+	dev.fail = false
+	for range 2 {
+		if err := apply(); err != nil || peers() != 1 {
+			t.Fatalf("%d peers, %v", peers(), err)
+		}
+	}
+	if want := []string{"remove others", "remove others", "rules", "rules"}; !slices.Equal(did, want) {
+		t.Errorf("did %v, want %v", did, want)
+	}
+}
+
+// When something else removes the rules, they come back.
+func TestRestoreRules(t *testing.T) {
+	ctx := context.Background()
+	svc := syncService(t, &atomic.Bool{})
+	there, loads := false, 0
+	svc.Firewall = firewall.NewManager(func(_ context.Context, stdin, name string, _ ...string) (string, error) {
+		if name == "nft" && stdin != "" {
+			there, loads = true, loads+1
+		}
+		if !there {
+			return "", errors.New("no such table")
+		}
+		return "", nil
+	}, svc.Log)
+	if err := svc.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	svc.restoreRules(ctx)
+	if loads != 1 {
+		t.Fatalf("loaded %d times although they are there", loads)
+	}
+	there = false // nft flush ruleset
+	svc.restoreRules(ctx)
+	if loads != 2 || !there {
+		t.Fatalf("loaded %d times after they were removed", loads)
+	}
+	// Also while the database does not answer.
+	if err := svc.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	there = false
+	svc.restoreRules(ctx)
+	if loads != 3 || !there {
+		t.Fatalf("loaded %d times without the database", loads)
+	}
+}
+
+// When the rules are gone and cannot be applied, the clients that they
+// restrict are disconnected, whoever notices first.
+func TestRulesGoneFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	for name, notice := range map[string]func(*Service){
+		"check":                      func(svc *Service) { svc.restoreRules(ctx) },
+		"sync":                       func(svc *Service) { _ = svc.Sync(ctx) },
+		"check without the database": func(svc *Service) { _ = svc.Store.Close(); svc.restoreRules(ctx) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc := syncService(t, &atomic.Bool{})
+			gone := false
+			svc.Firewall = firewall.NewManager(func(_ context.Context, _, name string, _ ...string) (string, error) {
+				if gone {
+					return "", errors.New(name + " failed")
+				}
+				return "", nil
+			}, svc.Log)
+			open := mkClient(t, svc, "open", "")
+			filtered, err := svc.CreateClient(ctx, ClientInput{Name: "filtered", Enabled: true, Keepalive: -1, FilterEnabled: true, FilterRules: []string{"192.168.1.10 tcp 443"}}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := livePeers(t, svc, open, filtered); !slices.Equal(got, []bool{true, true}) {
+				t.Fatalf("before: %v", got)
+			}
+			gone = true
+			notice(svc)
+			// Without the database it is not known who is not restricted.
+			if got := livePeers(t, svc, open, filtered); !slices.Equal(got, []bool{!strings.Contains(name, "without"), false}) {
+				t.Errorf("after: %v", got)
+			}
+			if name == "check without the database" {
+				return
+			}
+			if _, err := svc.Status(); err == nil {
+				t.Error("not reported")
+			}
+			gone = false
+			svc.retrySync(ctx)
+			if got := livePeers(t, svc, open, filtered); !slices.Equal(got, []bool{true, true}) {
+				t.Errorf("when it works again: %v", got)
+			}
+			if _, err := svc.Status(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}

@@ -74,6 +74,10 @@
     {{if $f.SSO}}<form method="post" action="/users/{{$u.ID}}/action" data-confirm="{{.T "user.unlink_confirm"}}">{{template "csrf" .}}<input type="hidden" name="action" value="unlink_sso"><button class="btn btn-sm" type="submit">{{.T "user.unlink_sso"}}</button></form>{{end}}
   </div>
 </section>
+<section class="card">
+  <h2>{{.T "session.title"}}</h2>
+  {{template "session_list" (sessions $ $f.Sessions (printf "/users/%s/action" $u.ID))}}
+</section>
 {{if not $f.Self}}
 <section class="card card-danger">
   <div class="card-head">

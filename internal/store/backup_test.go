@@ -111,6 +111,9 @@ func seedBackup(t *testing.T, s *Store, tag string) {
 	must(err)
 	must(s.SetLocationGroups(ctx, l.ID, []string{g.ID}))
 	must(s.SetClientLocations(ctx, c.ID, []string{l.ID}))
+	must(s.CreateResource(ctx, &Resource{Name: "NAS" + tag, Description: "Dateien ✓", Rules: []string{"192.168.1.10/32 tcp 443", "fd00::/8"}}, []string{g.ID, ""}))
+	_, _, err = s.UpdateGroupAccess(ctx, g.ID, GroupAccess{}, GroupAccess{Restricted: true})
+	must(err)
 	_, err = s.MarkNotified(ctx, "expiry", c.ID)
 	must(err)
 	must(s.AddAudit(ctx, &AuditEntry{ActorID: u.ID, Actor: u.Username, Action: "client.create", Target: c.Name, Details: "x", IP: "192.0.2.1"}))
@@ -311,6 +314,33 @@ func TestImportSchema5(t *testing.T) {
 	}
 }
 
+// A backup from schema 6 (0.8.1) has no resources, and restoring it leaves
+// none of the server's own behind.
+func TestImportSchema6(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	seedBackup(t, s, "1")
+	raw, _ := exportJSON(t, s)
+	d := reload(t, raw)
+	d.SchemaVersion = 6
+	for _, tbl := range []string{"resources", "group_resources", "group_policies"} {
+		if len(d.Tables[tbl]) == 0 {
+			t.Fatalf("the backup has no %s", tbl)
+		}
+		delete(d.Tables, tbl)
+	}
+	if err := s.Import(ctx, d, nil); err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.ReadAccess(ctx)
+	if err != nil || len(a.ByID)+len(a.Restricted)+len(a.Resources) != 0 {
+		t.Fatalf("%+v, %v", a, err)
+	}
+	if _, err := s.GetGroupByName(ctx, "staff1"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Values at the edges of their types survive a backup.
 func TestImportLimits(t *testing.T) {
 	ctx := context.Background()
@@ -325,7 +355,7 @@ func TestImportLimits(t *testing.T) {
 	if err := s.Import(ctx, d, nil); err != nil {
 		t.Fatal(err)
 	}
-	entries, _, err := s.ListAudit(ctx, "", 10, 0)
+	entries, _, err := s.ListAudit(ctx, AuditFilter{}, 10, 0)
 	if err != nil || len(entries) != 1 || entries[0].At != 9223372036854775807 {
 		t.Fatalf("audit: %v %v", entries, err)
 	}
@@ -590,7 +620,7 @@ func TestImportCleansText(t *testing.T) {
 	if err := s.Import(ctx, d, nil); err != nil {
 		t.Fatalf("a backup with a NUL in an audit entry was not restored: %v", err)
 	}
-	entries, _, err := s.ListAudit(ctx, "", 10, 0)
+	entries, _, err := s.ListAudit(ctx, AuditFilter{}, 10, 0)
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("audit: %v %v", entries, err)
 	}

@@ -2,7 +2,7 @@
 // for the WireGuard interface with iptables or nftables.
 //
 // Both backends own their objects exclusively (iptables: WGSUI-* chains plus
-// one jump rule per hook; nftables: the "inet wgsimpleui" table) and replace
+// jump rules; nftables: the "inet wgsimpleui" table) and replace
 // them atomically on every change, so they never edit rules they did not
 // create. Every value written into a rule set is a typed, validated value
 // (netip prefixes, validated interface names, integers); no free-form user
@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Backend names.
@@ -52,13 +53,6 @@ func (r Rule) String() string {
 		}
 	}
 	return s
-}
-
-func (r Rule) portSpec(sep string) string {
-	if r.PortTo > r.PortFrom {
-		return strconv.Itoa(r.PortFrom) + sep + strconv.Itoa(r.PortTo)
-	}
-	return strconv.Itoa(r.PortFrom)
 }
 
 // ParseRule parses "CIDR [tcp|udp|icmp] [port|from-to]".
@@ -132,8 +126,10 @@ func parsePrefix(s string) (netip.Prefix, error) {
 type Client struct {
 	ID      string         // hex identifier, used in rule comments
 	Sources []netip.Prefix // client tunnel addresses and routed networks
-	Filter  bool           // restrict to Allow
-	Allow   []Rule
+	Filter  bool           // restrict to Within
+	// Within are lists of destinations: a filtered client reaches what
+	// every one of them allows, and nothing when there is none.
+	Within [][]Rule
 	// HostDNS are server addresses the client uses as DNS resolvers; a
 	// filtered client may always reach them on port 53.
 	HostDNS []netip.Addr
@@ -142,7 +138,7 @@ type Client struct {
 // Equal reports whether c and o produce the same rules.
 func (c Client) Equal(o Client) bool {
 	return c.ID == o.ID && c.Filter == o.Filter && slices.Equal(c.Sources, o.Sources) &&
-		slices.Equal(c.Allow, o.Allow) && slices.Equal(c.HostDNS, o.HostDNS)
+		slices.EqualFunc(c.Within, o.Within, func(a, b []Rule) bool { return slices.Equal(a, b) }) && slices.Equal(c.HostDNS, o.HostDNS)
 }
 
 // Spec is the complete desired firewall state.
@@ -167,16 +163,11 @@ func (s *Spec) NeedsFiltering() bool {
 	return s.ClientIsolation || slices.ContainsFunc(s.Clients, func(c Client) bool { return c.Filter })
 }
 
-// hasFiltered reports whether any client is filtered.
-func (s *Spec) hasFiltered() bool {
-	return slices.ContainsFunc(s.Clients, func(c Client) bool { return c.Filter })
-}
-
-// dnsRules returns DNS (udp and tcp port 53) rules for the client's
-// resolvers on the server, for one address family.
-func (c Client) dnsRules(v6 bool) []Rule {
+// dnsRules returns DNS (udp and tcp port 53) rules for resolvers on the
+// server, for one address family.
+func dnsRules(resolvers []netip.Addr, v6 bool) []Rule {
 	var out []Rule
-	for _, a := range c.HostDNS {
+	for _, a := range resolvers {
 		if !a.IsValid() || a.Zone() != "" || a.Is6() != v6 {
 			continue
 		}
@@ -214,14 +205,16 @@ func (s *Spec) Validate() error {
 		if !idRe.MatchString(c.ID) {
 			return errors.New("firewall: invalid client id")
 		}
-		for _, r := range c.Allow {
-			switch r.Proto {
-			case "", "tcp", "udp", "icmp":
-			default:
-				return errors.New("firewall: invalid protocol")
-			}
-			if r.PortFrom < 0 || r.PortFrom > 65535 || r.PortTo < 0 || r.PortTo > 65535 {
-				return errors.New("firewall: invalid port")
+		for _, list := range c.Within {
+			for _, r := range list {
+				switch r.Proto {
+				case "", "tcp", "udp", "icmp":
+				default:
+					return errors.New("firewall: invalid protocol")
+				}
+				if r.PortFrom < 0 || r.PortFrom > 65535 || r.PortTo < 0 || r.PortTo > 65535 {
+					return errors.New("firewall: invalid port")
+				}
 			}
 		}
 	}
@@ -232,7 +225,13 @@ func (s *Spec) Validate() error {
 type Backend interface {
 	Name() string
 	Apply(ctx context.Context, s *Spec) error
-	Cleanup(ctx context.Context, iface string) error
+	// InPlace reports whether the rules for s, which were applied, are
+	// still there: something else on the host may have removed them.
+	InPlace(ctx context.Context, s *Spec) bool
+	// Present reports whether the host has any rules of this backend.
+	Present(ctx context.Context) bool
+	// Cleanup removes them.
+	Cleanup(ctx context.Context) error
 }
 
 // Runner executes a command with optional stdin. It is replaceable in tests.
@@ -255,7 +254,8 @@ func ExecRunner(ctx context.Context, stdin, name string, args ...string) (string
 // works, otherwise iptables when available, otherwise none.
 func Detect(ctx context.Context, run Runner) string {
 	if _, err := exec.LookPath("nft"); err == nil {
-		if _, err := run(ctx, "", "nft", "list", "tables"); err == nil {
+		// Checked, not done; listing something would read every rule.
+		if _, err := run(ctx, "", "nft", "-c", "add", "table", "inet", nftTable); err == nil {
 			return BackendNFTables
 		}
 	}
@@ -282,9 +282,11 @@ func New(name string, run Runner) (Backend, error) {
 
 type noneBackend struct{}
 
-func (noneBackend) Name() string                          { return BackendNone }
-func (noneBackend) Apply(context.Context, *Spec) error    { return nil }
-func (noneBackend) Cleanup(context.Context, string) error { return nil }
+func (noneBackend) Name() string                        { return BackendNone }
+func (noneBackend) Apply(context.Context, *Spec) error  { return nil }
+func (noneBackend) InPlace(context.Context, *Spec) bool { return true }
+func (noneBackend) Present(context.Context) bool        { return false }
+func (noneBackend) Cleanup(context.Context) error       { return nil }
 
 // Manager owns the active backend and allows switching at runtime.
 type Manager struct {
@@ -294,7 +296,9 @@ type Manager struct {
 	backend Backend
 	setting string // configured value (may be auto)
 	lastErr error
-	iface   string
+	spec    *Spec // applied last
+	// alone is whether the host has no rules of the other backends.
+	alone bool
 }
 
 // NewManager creates a manager using run to execute commands.
@@ -311,8 +315,9 @@ var ErrNoBackend = errors.New("firewall: client filtering or isolation is enable
 
 // Apply programs s using the backend named by setting (auto/iptables/
 // nftables/none). It fails closed: when the backend changes, the new one is
-// applied first and the previous one is cleaned up only after that
-// succeeded, so a failed switch leaves the previous rules in place.
+// applied first and the rules of the others, also those of an earlier run,
+// are removed only after that succeeded, so a failed switch leaves the
+// previous rules in place.
 func (m *Manager) Apply(ctx context.Context, setting string, s *Spec) error {
 	if err := s.Validate(); err != nil {
 		return err
@@ -337,19 +342,59 @@ func (m *Manager) Apply(ctx context.Context, setting string, s *Spec) error {
 		return m.lastErr
 	}
 	if err := b.Apply(ctx, s); err != nil {
-		m.lastErr = err
+		// It may have got as far as one address family.
+		m.lastErr, m.alone = err, false
 		return err
 	}
 	if m.backend == nil || m.backend.Name() != b.Name() {
-		if m.backend != nil {
-			if err := m.backend.Cleanup(ctx, m.iface); err != nil {
-				m.log.Warn("cleaning up previous firewall backend failed", "backend", m.backend.Name(), "err", err)
-			}
-		}
+		m.alone = false
 		m.log.Info("firewall backend selected", "setting", setting, "backend", name)
 	}
-	m.backend, m.setting, m.iface, m.lastErr = b, setting, s.Interface, nil
+	if !m.alone {
+		m.alone = m.removeOthers(ctx, name)
+	}
+	m.backend, m.setting, m.spec, m.lastErr = b, setting, s, nil
 	return nil
+}
+
+// removeOthers removes the rules of every backend but the one named, and
+// reports whether there are none left. Those that stay are no danger, but
+// they may keep clients from what they may reach.
+func (m *Manager) removeOthers(ctx context.Context, name string) bool {
+	clean := true
+	for _, other := range []Backend{&IPTables{run: m.run}, &NFTables{run: m.run}} {
+		if other.Name() == name || !other.Present(ctx) {
+			continue
+		}
+		if err := other.Cleanup(ctx); err != nil || other.Present(ctx) {
+			m.log.Warn("removing the rules of another firewall backend failed", "backend", other.Name(), "err", err)
+			clean = false
+			continue
+		}
+		m.log.Info("removed the rules of another firewall backend", "backend", other.Name())
+	}
+	return clean
+}
+
+// Gone reports whether something else on the host, such as a firewall that
+// was loaded again, has removed the rules that were applied last.
+func (m *Manager) Gone(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.backend != nil && !m.backend.InPlace(ctx, m.spec) && ctx.Err() == nil
+}
+
+// Restore applies the rules again that were applied last.
+func (m *Manager) Restore(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.backend == nil {
+		return nil
+	}
+	m.lastErr = m.backend.Apply(ctx, m.spec)
+	return m.lastErr
 }
 
 // Cleanup removes all rules created by the active backend.
@@ -359,7 +404,7 @@ func (m *Manager) Cleanup(ctx context.Context) error {
 	if m.backend == nil {
 		return nil
 	}
-	return m.backend.Cleanup(ctx, m.iface)
+	return m.backend.Cleanup(ctx)
 }
 
 // Status returns the active backend name and the last apply error.
@@ -381,14 +426,4 @@ func split(ps []netip.Prefix) (v4, v6 []netip.Prefix) {
 		}
 	}
 	return
-}
-
-func rulesFor(rs []Rule, v6 bool) []Rule {
-	var out []Rule
-	for _, r := range rs {
-		if r.Dest.Addr().Is6() == v6 {
-			out = append(out, r)
-		}
-	}
-	return out
 }

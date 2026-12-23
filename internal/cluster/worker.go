@@ -58,6 +58,9 @@ type Worker struct {
 	// resumeCheck is how often the watchdog looks for a resume from
 	// suspend.
 	resumeCheck time.Duration
+	// rulesCheck is how often it looks whether the firewall rules are
+	// still there.
+	rulesCheck time.Duration
 
 	mu       sync.Mutex
 	st       *workerState
@@ -399,6 +402,9 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 	}
 	if w.resumeCheck == 0 {
 		w.resumeCheck = time.Second
+	}
+	if w.rulesCheck == 0 {
+		w.rulesCheck = core.RulesInterval
 	}
 	if w.StatsInterval <= 0 {
 		w.StatsInterval = 10 * time.Second
@@ -932,7 +938,7 @@ func (w *Worker) configLoop(ctx context.Context) {
 		if fresh {
 			have = ""
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+pathConfig+"?have="+url.QueryEscape(have), nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+pathConfig+"?"+paramLists+"=1&have="+url.QueryEscape(have), nil)
 		if err != nil {
 			w.Log.Error("invalid main server address", "err", err)
 			return
@@ -1106,7 +1112,7 @@ func (w *Worker) report(ctx context.Context) {
 // ahead of the monotonic clock.
 func (w *Worker) watchdog(ctx context.Context) {
 	n := 0
-	var waited time.Duration
+	var waited, unchecked time.Duration
 	last := w.stampNow()
 	for {
 		step := min(w.tick-waited, w.resumeCheck)
@@ -1114,14 +1120,27 @@ func (w *Worker) watchdog(ctx context.Context) {
 			return
 		}
 		waited += step
+		unchecked += step
 		now := w.stampNow()
 		resumed := now.bootID != "" && now.bootID == last.bootID && (now.boot-last.boot)-(now.mono-last.mono) > time.Second
 		last = now
 		regular := waited >= w.tick
-		if !regular && !resumed {
+		unrestored := false
+		if unchecked >= w.rulesCheck {
+			unchecked = 0
+			gone, err := w.Applier.RestoreRules(ctx)
+			if gone {
+				core.LogRestored(w.Log, err)
+			}
+			unrestored = err != nil
+		}
+		if !regular && !resumed && !unrestored {
 			continue
 		}
 		how := applyRetry
+		if unrestored {
+			how = applyForce
+		}
 		if regular {
 			waited = 0
 			if n++; n%10 == 0 {

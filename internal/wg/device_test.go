@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -78,6 +79,44 @@ func TestClearPeersNoInterface(t *testing.T) {
 	d, _ := NewDevice("wireguard", "wg0", t.TempDir(), true, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err := d.ClearPeers(context.Background()); err != nil {
 		t.Fatalf("an interface that does not exist: %v", err)
+	}
+}
+
+// The interface that an earlier run left up under another name goes, and
+// no other does.
+func TestRemoveOthers(t *testing.T) {
+	own, foreign, peer := testPublicKey(t), testPublicKey(t), testPublicKey(t)
+	for _, manage := range []bool{true, false} {
+		calls := fakeTools(t, []string{peer}, false)
+		dir := filepath.Dir(calls)
+		script := "#!/bin/sh\necho \"wg $@\" >> " + calls + "\nif [ \"$2\" = all ]; then printf 'wg0\\t" + own + "\\nwg5\\t" + foreign + "\\nwg1\\t" + own + "\\nwg2\\t(none)\\n'; fi\n" +
+			"if [ \"$3\" = peers ]; then echo '" + peer + "'; fi\n"
+		for name, body := range map[string]string{"wg": script, "ip": "#!/bin/sh\necho \"ip $@\" >> " + calls + "\n"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d, err := NewDevice("wireguard", "wg1", t.TempDir(), manage, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		names, err := d.RemoveOthers(context.Background(), own)
+		if err != nil || !slices.Equal(names, []string{"wg0"}) {
+			t.Fatalf("removed %v, %v", names, err)
+		}
+		got, _ := os.ReadFile(calls)
+		want := "wg show all public-key\nip link del dev wg0\n"
+		if !manage {
+			want = "wg show all public-key\nwg show wg0 peers\nwg set wg0 peer " + peer + " remove\n"
+		}
+		if string(got) != want {
+			t.Errorf("managed %t, calls:\n%s", manage, got)
+		}
+	}
+	fakeTools(t, nil, true)
+	d, _ := NewDevice("wireguard", "wg1", t.TempDir(), true, slog.New(slog.DiscardHandler))
+	if _, err := d.RemoveOthers(context.Background(), own); err == nil {
+		t.Error("a failure to look is not reported")
 	}
 }
 

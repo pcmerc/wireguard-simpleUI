@@ -33,6 +33,12 @@ backup:
   keep: 7                  # newest backups kept
   interval: 24h            # at least 1h
 
+# Copies the audit log entries to another place as they are written: stdout,
+# or a syslog server (tls://, or the unencrypted tcp:// and udp://).
+# audit:
+#   forward: tls://logs.example.com:6514
+#   ca_file: /etc/ssl/logs-ca.pem   # only for a private certificate
+
 # Distributed mode (README, "Distributed mode"): a main server manages
 # WireGuard servers in other locations, which connect to it.
 # cluster:

@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -141,11 +142,31 @@ func runBackup(configPath, passFile, out string) error {
 		details += "; " + note
 		fmt.Fprintf(stderr, "Note: %s; shorten the audit log retention to keep them all.\n", note)
 	}
-	if err := st.AddAudit(ctx, &store.AuditEntry{Actor: "system", Action: "backup.created", Target: name, Details: details}); err != nil {
-		fmt.Fprintln(stderr, "warning: cannot write the audit log:", err)
-	}
+	recordCommand(ctx, cfg, st, &store.AuditEntry{Actor: "system", Action: "backup.created", Target: name, Details: details})
 	fmt.Fprintf(stderr, "Backup written to %s: %s.\nKeep the passphrase safe: the backup cannot be restored without it, and it\nholds every secret of this server.\n", out, summary(&c.Dump))
 	return nil
+}
+
+// recordCommand writes e to the audit log, and sends it to the log server
+// where the service does: that one must also learn when the audit log
+// itself was replaced. Forwarding to standard output is left out, which
+// here is not the service's and may be the backup.
+func recordCommand(ctx context.Context, cfg *config.Config, st *store.Store, e *store.AuditEntry) {
+	if err := st.AddAudit(ctx, e); err != nil {
+		fmt.Fprintln(stderr, "warning: cannot write the audit log:", err)
+	}
+	if cfg.Audit.Forward == "stdout" {
+		return
+	}
+	f, err := auditForwarder(cfg, slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	if err != nil {
+		fmt.Fprintln(stderr, "warning: cannot forward the audit log:", err)
+	} else if f != nil {
+		f.Send(e)
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		f.Close(ctx)
+	}
 }
 
 // restoreCommand runs `wireguard-simpleui restore [flags] FILE`.
@@ -396,9 +417,7 @@ func runRestore(o restoreOptions) error {
 	if o.rejoinWorkers {
 		details += "; workers must join again"
 	}
-	if err := st.AddAudit(ctx, &store.AuditEntry{Actor: "system", Action: "backup.restored", Target: filepath.Base(o.file), Details: details}); err != nil {
-		fmt.Fprintln(stderr, "warning: cannot write the audit log:", err)
-	}
+	recordCommand(ctx, cfg, st, &store.AuditEntry{Actor: "system", Action: "backup.restored", Target: filepath.Base(o.file), Details: details})
 	fmt.Fprintln(stderr, "Restored. Start the service.")
 	if configured && !sameKey {
 		fmt.Fprintf(stderr, "Before that, configure the secret key in %s (WGSUI_SECRET_KEY_FILE or secret_key_file).\n", o.keyOut)

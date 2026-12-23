@@ -13,6 +13,11 @@
       <div class="check-grid">{{range $f.Users}}<label class="check"><input type="checkbox" name="members" value="{{.ID}}" {{if contains $f.Members .ID}}checked{{end}}> <span>{{.Username}} <small class="muted">{{$.T (printf "role.%s" .Role)}}</small></span></label>{{end}}</div>
       <small>{{.T "group.members_hint"}}</small></fieldset>
   </section>
+  <section class="card">
+    <h2>{{.T "access.title"}}</h2>
+    <p class="hint">{{.T "access.group_hint"}} <a href="/resources#no-group">{{.T "location.no_group"}}</a></p>
+    {{template "access_fields" (access . $f.Access)}}
+  </section>
   <div class="form-actions">
     <a class="btn" href="/groups">{{.T "action.cancel"}}</a>
     <button type="submit" class="btn btn-primary">{{.T "action.save"}}</button>

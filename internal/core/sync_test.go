@@ -37,8 +37,9 @@ func syncService(t *testing.T, fail *atomic.Bool) *Service {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := func(_ context.Context, _, name string, _ ...string) (string, error) {
-		if fail.Load() {
+	// Loading rules fails; those loaded before stay.
+	run := func(_ context.Context, stdin, name string, _ ...string) (string, error) {
+		if fail.Load() && stdin != "" {
 			return "", errors.New(name + " failed")
 		}
 		return "", nil

@@ -48,6 +48,11 @@ type Device interface {
 	// nothing else. Unlike Sync it writes no file, so it still works when
 	// the run directory cannot be written.
 	RemovePeers(ctx context.Context, keys []string) error
+	// RemoveOthers removes the other interfaces that have the private key
+	// of this public key, and returns their names: one that an earlier run
+	// left up, under the name it had then. If interfaces are not managed
+	// here, only their peers are removed.
+	RemoveOthers(ctx context.Context, publicKey string) ([]string, error)
 }
 
 // NewDevice returns the device for implementation (wireguard, amneziawg or
@@ -250,6 +255,42 @@ func (d *cliDevice) RemovePeers(ctx context.Context, keys []string) error {
 	return nil
 }
 
+func (d *cliDevice) RemoveOthers(ctx context.Context, publicKey string) ([]string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !ValidKey(publicKey) {
+		return nil, errors.New("wg: invalid public key")
+	}
+	var removed []string
+	// The implementation may have changed together with the name.
+	for _, tool := range []string{"wg", "awg"} {
+		if _, err := exec.LookPath(tool); err != nil && tool != d.tool {
+			continue
+		}
+		out, err := run(ctx, tool, "show", "all", "public-key")
+		if err != nil {
+			if tool != d.tool {
+				continue
+			}
+			return removed, err
+		}
+		for line := range strings.Lines(string(out)) {
+			name, key, _ := strings.Cut(strings.TrimSpace(line), "\t")
+			if name == d.name || key != publicKey {
+				continue
+			}
+			old := &cliDevice{name: name, tool: tool, manage: d.manage}
+			if err := old.Down(ctx); err != nil || !d.manage {
+				if err := old.ClearPeers(ctx); err != nil {
+					return removed, err
+				}
+			}
+			removed = append(removed, name)
+		}
+	}
+	return removed, nil
+}
+
 func (d *cliDevice) Down(ctx context.Context) error {
 	if !d.manage {
 		return nil
@@ -282,6 +323,8 @@ func (m *mockDevice) ClearPeers(context.Context) error {
 	m.peers = map[string]*PeerStat{}
 	return nil
 }
+
+func (m *mockDevice) RemoveOthers(context.Context, string) ([]string, error) { return nil, nil }
 
 func (m *mockDevice) RemovePeers(_ context.Context, keys []string) error {
 	m.mu.Lock()

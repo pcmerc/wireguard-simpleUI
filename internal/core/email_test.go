@@ -169,7 +169,7 @@ func TestSendClientLinkFailureRevokesOnlyItsLink(t *testing.T) {
 	if n, err := svc.Store.CountActiveOneTimeLinks(ctx, c.ID, now); err != nil || n != 1 {
 		t.Errorf("%d links, want only the earlier one (%v)", n, err)
 	}
-	entries, _, err := svc.Store.ListAudit(ctx, "", 100, 0)
+	entries, _, err := svc.Store.ListAudit(ctx, store.AuditFilter{}, 100, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

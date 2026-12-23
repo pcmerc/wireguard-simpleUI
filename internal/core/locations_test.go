@@ -216,7 +216,7 @@ func TestLocationAssignments(t *testing.T) {
 
 	// Deleting a group moves its clients to the clients without a group,
 	// which may now use no location: the main server has only g2.
-	if err := svc.DeleteGroup(ctx, g1.ID); err != nil {
+	if _, err := svc.DeleteGroup(ctx, g1.ID); err != nil {
 		t.Fatal(err)
 	}
 	a, _ = svc.Store.GetClient(ctx, a.ID)
@@ -277,7 +277,7 @@ func TestDeleteKeepsLocations(t *testing.T) {
 
 	// Deleting a group whose clients may use no location is refused: as
 	// clients without a group they would gain all of its locations.
-	if err := svc.DeleteGroup(ctx, empty.ID); !errors.As(err, &we) || !slices.Equal(we.Clients, []string{"no-location"}) {
+	if _, err := svc.DeleteGroup(ctx, empty.ID); !errors.As(err, &we) || !slices.Equal(we.Clients, []string{"no-location"}) {
 		t.Fatalf("deleting a group without locations: %v", err)
 	}
 	if _, err := svc.Store.GetGroup(ctx, empty.ID); err != nil {
@@ -296,7 +296,7 @@ func TestDeleteKeepsLocations(t *testing.T) {
 	if !slices.Equal(before[all.ID], sorted(store.MainLocation, fra.ID)) {
 		t.Fatalf("locations of the group's clients: %v", before[all.ID])
 	}
-	if err := svc.DeleteGroup(ctx, g.ID); err != nil {
+	if _, err := svc.DeleteGroup(ctx, g.ID); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []*store.Client{only, both, all} {
@@ -450,7 +450,7 @@ func TestJoin(t *testing.T) {
 	if _, err := svc.WorkerByPin(ctx, ok.Pin); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("the replaced worker is still known: %v", err)
 	}
-	entries, _, _ := svc.Store.ListAudit(ctx, "location.joined", 10, 0)
+	entries, _, _ := svc.Store.ListAudit(ctx, store.AuditFilter{Query: "location.joined"}, 10, 0)
 	if len(entries) != 2 {
 		t.Fatalf("audit: %d entries", len(entries))
 	}
@@ -519,7 +519,7 @@ func TestPlanFromSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p.Device.Peers) != 2 || len(p.Spec.Clients) != 2 || len(p.Spec.Clients[0].Allow) != 1 || len(p.Spec.Clients[0].HostDNS) != 1 || p.Device.Amnezia != nil {
+	if len(p.Device.Peers) != 2 || len(p.Spec.Clients) != 2 || len(p.Spec.Clients[0].Within) != 1 || len(p.Spec.Clients[0].Within[0]) != 1 || len(p.Spec.Clients[0].HostDNS) != 1 || p.Device.Amnezia != nil {
 		t.Fatalf("plan %+v", p)
 	}
 	for name, mod := range map[string]func(*Snapshot){

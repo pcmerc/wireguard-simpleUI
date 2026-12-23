@@ -215,6 +215,29 @@ var migrations = [][]string{
 	{
 		`ALTER TABLE passkeys ADD COLUMN rp_id VARCHAR(255) NOT NULL DEFAULT ''`,
 	},
+	// 7: resources and what the clients of a group may reach. A group
+	// without a row in group_policies is not restricted; group_id '' is the
+	// clients without a group.
+	{
+		`CREATE TABLE resources (
+			id VARCHAR(64) NOT NULL PRIMARY KEY,
+			name VARCHAR(128) NOT NULL UNIQUE,
+			description TEXT NOT NULL,
+			rules TEXT NOT NULL,
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL
+		)`,
+		`CREATE TABLE group_resources (
+			group_id VARCHAR(64) NOT NULL,
+			resource_id VARCHAR(64) NOT NULL,
+			PRIMARY KEY (group_id, resource_id)
+		)`,
+		`CREATE INDEX idx_group_resources_resource ON group_resources (resource_id)`,
+		`CREATE TABLE group_policies (
+			group_id VARCHAR(64) NOT NULL PRIMARY KEY,
+			restricted BOOLEAN NOT NULL
+		)`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

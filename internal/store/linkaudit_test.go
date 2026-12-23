@@ -47,7 +47,7 @@ func TestOneTimeLinkWithAuditEntry(t *testing.T) {
 	if ok, err := s.ConsumeOneTimeLink(ctx, "b", now, taken()); ok || err != nil {
 		t.Fatalf("used link: %t %v", ok, err)
 	}
-	all, _, err := s.ListAudit(ctx, "", 100, 0)
+	all, _, err := s.ListAudit(ctx, AuditFilter{}, 100, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestAuditLongIP(t *testing.T) {
 	if err := s.AddAudit(ctx, &AuditEntry{Action: "login.failed", IP: "fe80::1%" + strings.Repeat("z", 200)}); err != nil {
 		t.Fatal(err)
 	}
-	all, _, err := s.ListAudit(ctx, "", 10, 0)
+	all, _, err := s.ListAudit(ctx, AuditFilter{}, 10, 0)
 	if err != nil || len(all) != 1 || len(all[0].IP) != 64 {
 		t.Fatalf("entries %v %v", all, err)
 	}
@@ -263,7 +263,7 @@ func TestAuditCleansText(t *testing.T) {
 	if err := s.CreateSession(ctx, &Session{IDHash: "h", UserID: u.ID, CreatedAt: 1, LastSeen: 1, ExpiresAt: 2, IP: "192.0.2.1", UserAgent: "agent\xc3"}, SessionFor{}); err != nil {
 		t.Fatalf("session refused: %v", err)
 	}
-	all, _, err := s.ListAudit(ctx, "", 10, 0)
+	all, _, err := s.ListAudit(ctx, AuditFilter{}, 10, 0)
 	if err != nil || len(all) != 1 {
 		t.Fatalf("%d entries (%v)", len(all), err)
 	}
@@ -273,7 +273,7 @@ func TestAuditCleansText(t *testing.T) {
 			t.Errorf("stored %q", v)
 		}
 	}
-	if got.Actor != "a\uFFFDb" || got.Details != "bad\uFFFD" || got.Target != strings.Repeat("x", 249) {
+	if got.Actor != "a\uFFFDb" || got.Details != "bad\uFFFD" || got.Target != strings.Repeat("x", 244)+" [cut]" {
 		t.Errorf("stored %q / %q / %q", got.Actor, got.Details, got.Target)
 	}
 }

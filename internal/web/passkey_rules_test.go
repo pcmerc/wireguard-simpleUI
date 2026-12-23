@@ -12,6 +12,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/auth/webauthntest"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
 )
 
 const appSecret = "JBSWY3DPEHPK3PXP"
@@ -392,7 +393,7 @@ func TestPasskeyOfDisabledAccount(t *testing.T) {
 			t.Errorf("%s: %d", name, r.StatusCode)
 		}
 	}
-	entries, _, err := e.svc.Store.ListAudit(context.Background(), "login.failed", 10, 0)
+	entries, _, err := e.svc.Store.ListAudit(context.Background(), store.AuditFilter{Query: "login.failed"}, 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

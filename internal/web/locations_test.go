@@ -161,7 +161,7 @@ func TestLocationsPages(t *testing.T) {
 		t.Fatalf("token without a recent sign-in: %d %s", r.StatusCode, r.Header.Get("Location"))
 	}
 	e.joinLocation(a, fra)
-	entries, _, _ := e.svc.Store.ListAudit(ctx, "", 100, 0)
+	entries, _, _ := e.svc.Store.ListAudit(ctx, store.AuditFilter{}, 100, 0)
 	logged := false
 	for _, en := range entries {
 		if en.Action == "location.token_created" {

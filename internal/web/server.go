@@ -69,6 +69,7 @@ type Server struct {
 	linkDaily   *auth.RateLimiter // client link emails per user, per day
 	linkGlobal  *auth.RateLimiter // client link emails of all users, per day
 	backupDL    *auth.RateLimiter // backup downloads per user, per hour
+	auditDL     *auth.RateLimiter // audit log exports per user, per hour
 
 	stepUp stepUps          // recent identity confirmations per session
 	now    func() time.Time // clock (replaced in tests)
@@ -113,6 +114,7 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 		linkDaily:   auth.NewRateLimiterPer(linkEmailsPerDay, 24*time.Hour),
 		linkGlobal:  auth.NewRateLimiterPer(linkEmailsPerDayAll, 24*time.Hour),
 		backupDL:    auth.NewRateLimiterPer(backupsPerHour, time.Hour),
+		auditDL:     auth.NewRateLimiterPer(auditExportsPerHour, time.Hour),
 		now:         time.Now,
 	}
 	s.reports, s.endReports = context.WithCancel(core.BoundAudit(context.Background()))
@@ -180,6 +182,10 @@ func (s *Server) loadTemplates() error {
 		"av": func(p *Page, email, name string) map[string]any {
 			return map[string]any{"P": p, "Email": email, "Name": name}
 		},
+		"sessions": func(p *Page, rows []sessionRow, action string) map[string]any {
+			return map[string]any{"P": p, "Rows": rows, "Action": action}
+		},
+		"access": func(p *Page, a any) map[string]any { return map[string]any{"P": p, "A": a} },
 		"locBadge": func(p *Page, l locationRow) map[string]any {
 			return map[string]any{"P": p, "L": l}
 		},
@@ -302,6 +308,13 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("GET /groups/{id}", s.perm(rbac.GroupsManage, s.handleGroupEdit))
 	mux.Handle("POST /groups/{id}", s.perm(rbac.GroupsManage, s.handleGroupUpdate))
 	mux.Handle("POST /groups/{id}/delete", s.perm(rbac.GroupsManage, s.handleGroupDelete))
+	mux.Handle("GET /resources", s.perm(rbac.ResourcesManage, s.handleResources))
+	mux.Handle("GET /resources/new", s.perm(rbac.ResourcesManage, s.handleResourceNew))
+	mux.Handle("POST /resources", s.perm(rbac.ResourcesManage, s.handleResourceCreate))
+	mux.Handle("POST /resources/no-group", s.perm(rbac.ResourcesManage, s.handleNoGroupAccess))
+	mux.Handle("GET /resources/{id}", s.perm(rbac.ResourcesManage, s.handleResourceEdit))
+	mux.Handle("POST /resources/{id}", s.perm(rbac.ResourcesManage, s.handleResourceUpdate))
+	mux.Handle("POST /resources/{id}/delete", s.perm(rbac.ResourcesManage, s.handleResourceDelete))
 
 	// Settings and audit (admin).
 	mux.Handle("GET /settings", s.perm(rbac.SettingsManage, s.handleSettings))
@@ -312,6 +325,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("GET /backup", s.perm(rbac.BackupDownload, s.handleBackupPage))
 	mux.Handle("POST /backup", s.perm(rbac.BackupDownload, s.handleBackupDownload))
 	mux.Handle("GET /audit", s.perm(rbac.AuditView, s.handleAudit))
+	mux.Handle("POST /audit/export", s.perm(rbac.AuditView, s.handleAuditExport))
 	mux.Handle("GET /locations", s.perm(rbac.LocationsManage, s.distributed(s.handleLocations)))
 	mux.Handle("GET /locations/new", s.perm(rbac.LocationsManage, s.distributed(s.handleLocationNew)))
 	mux.Handle("POST /locations", s.perm(rbac.LocationsManage, s.distributed(s.handleLocationCreate)))
@@ -333,6 +347,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("POST /profile/passkeys", s.authed(s.handlePasskeyAdd))
 	mux.Handle("POST /profile/passkeys/{id}/rename", s.authed(s.handlePasskeyRename))
 	mux.Handle("POST /profile/passkeys/{id}/delete", s.authed(s.handlePasskeyDelete))
+	mux.Handle("POST /profile/sessions", s.authed(s.handleSessionEnd))
 	mux.Handle("GET /reauth", s.authed(s.handleReauthPage))
 	mux.Handle("POST /reauth", s.authed(s.handleReauth))
 	mux.Handle("POST /reauth/passkey/begin", s.authed(s.handlePasskeyConfirmBegin))

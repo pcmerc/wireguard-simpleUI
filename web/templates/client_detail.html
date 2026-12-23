@@ -10,7 +10,7 @@
         {{if $c.GroupName}}<span class="tag">{{$c.GroupName}}</span>{{end}}
         {{if not $c.Managed}}<span class="tag tag-info">{{.T "client.device_key"}}</span>{{end}}
         {{if $c.HasPSK}}<span class="tag">PSK</span>{{end}}
-        {{if $c.FilterEnabled}}<span class="tag tag-warn">{{.T "client.filtered"}}</span>{{end}}
+        {{if $c.Restricted}}<span class="tag tag-warn">{{.T "client.filtered"}}</span>{{end}}
       </div>
     </div>
   </div>
@@ -63,7 +63,7 @@
       {{if $c.OwnerName}}<dt>{{.T "client.owner"}}</dt><dd>{{$c.OwnerName}}</dd>{{end}}
       <dt>{{.T "client.expires"}}</dt><dd>{{if $c.ExpiresAt}}<time class="{{if $c.Expired}}text-danger{{else if $c.Expiring}}text-warn{{end}}" datetime="{{.ISO $c.ExpiresAt}}" data-local>{{.When $c.ExpiresAt}}</time>{{else}}{{.T "client.never"}}{{end}}</dd>
       <dt>{{.T "client.created"}}</dt><dd><time datetime="{{.ISO $c.CreatedAt}}" data-local>{{.When $c.CreatedAt}}</time></dd>
-      {{if $c.FilterEnabled}}<dt>{{.T "client.filter_rules"}}</dt><dd>{{if $c.FilterRules}}<ul class="plain">{{range $c.FilterRules}}<li><code>{{.}}</code></li>{{end}}</ul>{{else}}<span class="text-warn">{{.T "client.filter_deny_all"}}</span>{{end}}</dd>{{end}}
+      <dt>{{.T "reach.title"}}</dt><dd>{{template "reach" .}}</dd>
       {{if $c.Notes}}<dt>{{.T "client.notes"}}</dt><dd class="pre">{{$c.Notes}}</dd>{{end}}
     </dl>
   </section>
@@ -176,4 +176,17 @@
   <pre id="config-text" class="code">{{index .Data "Config"}}</pre>
   <button type="button" class="btn btn-sm" data-copy-target="#config-text">{{.T "action.copy"}}</button>
 </div>
+{{end}}
+
+{{define "reach"}}
+{{$r := .Data.Reach}}{{$c := .Data.Row}}
+{{if not $r.Restricted}}{{.T "reach.everything"}}
+{{else if $r.Group}}
+<p>{{if $c.GroupName}}{{.T "reach.by_group" $c.GroupName}}{{else}}{{.T "reach.by_no_group"}}{{end}}{{if $r.Own}} {{.T "reach.by_both"}}{{end}}</p>
+{{if $r.Resources}}<ul class="plain">{{range $r.Resources}}<li><b>{{.Name}}</b>{{range .Rules}} <code>{{.}}</code>{{else}} <span class="text-warn">{{$.T "reach.blocked"}}</span>{{end}}</li>{{end}}</ul>
+{{else}}<span class="text-warn">{{.T "reach.nothing"}}</span>{{end}}
+{{else}}
+<p>{{.T "reach.by_own"}}</p>
+{{if $r.Rules}}<ul class="plain">{{range $r.Rules}}<li><code>{{.}}</code></li>{{end}}</ul>{{else}}<span class="text-warn">{{.T "client.filter_deny_all"}}</span>{{end}}
+{{end}}
 {{end}}

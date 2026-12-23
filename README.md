@@ -1302,8 +1302,10 @@ stay intact:
   connected.
 - **Put back when removed**: when something else on the host removes the
   rules, such as a firewall that is loaded again (`nft flush ruleset`,
-  `iptables -F`), they are applied again within about 10 seconds. Until then
-  clients can reach what the rest of the host's firewall allows.
+  `iptables -F`), they are applied again within about 10 seconds, also while the
+  database does not answer. Until then clients can reach what the rest of the
+  host's firewall allows. If the rules cannot be applied, the clients they
+  restrict are disconnected until they can.
 - Rules stay in place when the service stops, so filtering is still enforced
   while it restarts (the interface also stays up). To remove everything:
   `ip link del wg0`, then `nft delete table inet wgsimpleui`, or with

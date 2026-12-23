@@ -300,6 +300,8 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	backups := time.NewTicker(5 * time.Minute)
 	rules := time.NewTicker(RulesInterval)
 	defer rules.Stop()
+	retry := time.NewTicker(retryInterval)
+	defer retry.Stop()
 	defer expiry.Stop()
 	defer purge.Stop()
 	defer resync.Stop()
@@ -318,6 +320,8 @@ func (svc *Service) RunBackground(ctx context.Context) {
 			svc.scheduledBackup(ctx, time.Now())
 		case <-rules.C:
 			svc.restoreRules(ctx)
+		case <-retry.C:
+			svc.retrySync(ctx)
 		case <-resync.C:
 			// Periodically re-assert state in case something else changed
 			// the interface or firewall.
@@ -326,10 +330,35 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	}
 }
 
+// retryInterval is how long after a synchronisation that failed the next is
+// tried, as on workers.
+const retryInterval = 30 * time.Second
+
+// retrySync synchronises again when that failed: clients may be left out.
+func (svc *Service) retrySync(ctx context.Context) {
+	if _, err := svc.Status(); err != nil {
+		_ = svc.Sync(ctx)
+	}
+}
+
+// LogRestored logs what RestoreRules did.
+func LogRestored(log *slog.Logger, err error) {
+	if err != nil {
+		log.Error("something else on this host removed the firewall rules, and applying them again failed; clients they restrict are disconnected", "err", err)
+		return
+	}
+	log.Warn("something else on this host removed the firewall rules; they were applied again")
+}
+
 // restoreRules applies the firewall rules again if they are gone.
 func (svc *Service) restoreRules(ctx context.Context) {
-	if svc.Firewall.Gone(ctx) {
-		svc.Log.Warn("something else on this host removed the firewall rules; applying them again")
+	svc.syncMu.Lock()
+	gone, err := svc.applier.RestoreRules(ctx)
+	svc.syncMu.Unlock()
+	if gone {
+		LogRestored(svc.Log, err)
+	}
+	if err != nil {
 		_ = svc.Sync(ctx)
 	}
 }

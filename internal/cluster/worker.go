@@ -1125,18 +1125,20 @@ func (w *Worker) watchdog(ctx context.Context) {
 		resumed := now.bootID != "" && now.bootID == last.bootID && (now.boot-last.boot)-(now.mono-last.mono) > time.Second
 		last = now
 		regular := waited >= w.tick
-		gone := false
+		unrestored := false
 		if unchecked >= w.rulesCheck {
 			unchecked = 0
-			if gone = w.Applier.Firewall.Gone(ctx); gone {
-				w.Log.Warn("something else on this host removed the firewall rules; applying them again")
+			gone, err := w.Applier.RestoreRules(ctx)
+			if gone {
+				core.LogRestored(w.Log, err)
 			}
+			unrestored = err != nil
 		}
-		if !regular && !resumed && !gone {
+		if !regular && !resumed && !unrestored {
 			continue
 		}
 		how := applyRetry
-		if gone {
+		if unrestored {
 			how = applyForce
 		}
 		if regular {

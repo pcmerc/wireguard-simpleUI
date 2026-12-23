@@ -386,6 +386,17 @@ func (m *Manager) Gone(ctx context.Context) bool {
 	return m.backend != nil && !m.backend.InPlace(ctx, m.spec) && ctx.Err() == nil
 }
 
+// Restore applies the rules again that were applied last.
+func (m *Manager) Restore(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.backend == nil {
+		return nil
+	}
+	m.lastErr = m.backend.Apply(ctx, m.spec)
+	return m.lastErr
+}
+
 // Cleanup removes all rules created by the active backend.
 func (m *Manager) Cleanup(ctx context.Context) error {
 	m.mu.Lock()

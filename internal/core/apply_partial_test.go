@@ -205,4 +205,63 @@ func TestRestoreRules(t *testing.T) {
 	if loads != 2 || !there {
 		t.Fatalf("loaded %d times after they were removed", loads)
 	}
+	// Also while the database does not answer.
+	if err := svc.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	there = false
+	svc.restoreRules(ctx)
+	if loads != 3 || !there {
+		t.Fatalf("loaded %d times without the database", loads)
+	}
+}
+
+// When the rules are gone and cannot be applied, the clients that they
+// restrict are disconnected, whoever notices first.
+func TestRulesGoneFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	for name, notice := range map[string]func(*Service){
+		"check":                      func(svc *Service) { svc.restoreRules(ctx) },
+		"sync":                       func(svc *Service) { _ = svc.Sync(ctx) },
+		"check without the database": func(svc *Service) { _ = svc.Store.Close(); svc.restoreRules(ctx) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc := syncService(t, &atomic.Bool{})
+			gone := false
+			svc.Firewall = firewall.NewManager(func(_ context.Context, _, name string, _ ...string) (string, error) {
+				if gone {
+					return "", errors.New(name + " failed")
+				}
+				return "", nil
+			}, svc.Log)
+			open := mkClient(t, svc, "open", "")
+			filtered, err := svc.CreateClient(ctx, ClientInput{Name: "filtered", Enabled: true, Keepalive: -1, FilterEnabled: true, FilterRules: []string{"192.168.1.10 tcp 443"}}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := livePeers(t, svc, open, filtered); !slices.Equal(got, []bool{true, true}) {
+				t.Fatalf("before: %v", got)
+			}
+			gone = true
+			notice(svc)
+			// Without the database it is not known who is not restricted.
+			if got := livePeers(t, svc, open, filtered); !slices.Equal(got, []bool{!strings.Contains(name, "without"), false}) {
+				t.Errorf("after: %v", got)
+			}
+			if name == "check without the database" {
+				return
+			}
+			if _, err := svc.Status(); err == nil {
+				t.Error("not reported")
+			}
+			gone = false
+			svc.retrySync(ctx)
+			if got := livePeers(t, svc, open, filtered); !slices.Equal(got, []bool{true, true}) {
+				t.Errorf("when it works again: %v", got)
+			}
+			if _, err := svc.Status(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
 }

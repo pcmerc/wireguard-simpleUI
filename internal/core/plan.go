@@ -293,6 +293,9 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 	if fwErr == nil {
 		a.applied = &spec
 	} else {
+		if a.Firewall.Gone(ctx) {
+			a.applied = nil // something else removed them
+		}
 		// The peers kept have the same rules in the old and the new spec,
 		// so they are restricted whichever of the two holds. Which one
 		// holds now is not known (one address family may have taken the
@@ -315,6 +318,29 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 		return fmt.Errorf("apply firewall (clients whose rules are not active were disconnected): %w", fwErr)
 	}
 	return nil
+}
+
+// RestoreRules applies the firewall rules again if something else on the
+// host removed them, and reports whether it did. They are the ones applied
+// last, so it needs no new plan. If that fails and they restrict clients,
+// every client is disconnected; the next Apply adds those it can serve.
+func (a *Applier) RestoreRules(ctx context.Context) (gone bool, err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.Firewall.Gone(ctx) {
+		return false, nil
+	}
+	if err = a.Firewall.Restore(ctx); err == nil {
+		return true, nil
+	}
+	last := a.applied
+	a.applied = nil
+	if last != nil && last.NeedsFiltering() {
+		if cerr := a.clearPeers(ctx); cerr != nil {
+			return true, fmt.Errorf("%w; disconnecting the clients failed: %v", err, cerr)
+		}
+	}
+	return true, err
 }
 
 // removeOthers disconnects the clients of the interfaces that were this one

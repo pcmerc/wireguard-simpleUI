@@ -547,8 +547,9 @@ private keys, so the web UI is treated as a high-value target.
   Docker's, cannot let through what they drop.
 - Something on the host with the right to do so can remove the rules, for
   example a firewall that is loaded again. The service looks every 10 seconds
-  whether they are there and applies them again. Load other firewalls before
-  this service, and do not flush the whole ruleset while it runs.
+  whether they are there and applies them again. If it cannot, it disconnects
+  the clients that they restrict. Load other firewalls before this service,
+  and do not flush the whole ruleset while it runs.
 - When the interface gets another name, the one with the old name, which has
   the same private key, is removed before the rules are replaced (its clients
   are disconnected when the interface is not managed here), so none stays

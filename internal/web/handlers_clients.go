@@ -791,7 +791,11 @@ func (s *Server) handleClientCreate(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, http.StatusUnprocessableEntity, "client_form", &Page{Title: "client.new", Active: "clients", Data: f, Errors: errs})
 		return
 	}
-	s.audit(r, "client.created", c.Name, fmt.Sprintf("id=%s managed_key=%t psk=%t", c.ID, c.Managed(), c.HasPSK())+locationsDetail(in))
+	details := fmt.Sprintf("id=%s managed_key=%t psk=%t", c.ID, c.Managed(), c.HasPSK()) + locationsDetail(in)
+	if c.SignInExempt {
+		details += "; works without a sign-in"
+	}
+	s.audit(r, "client.created", c.Name, details)
 	redirect(w, r, "/clients/"+c.ID+"?flash=flash.client_created")
 }
 

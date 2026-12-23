@@ -206,6 +206,13 @@ func TestExemptFromSignIn(t *testing.T) {
 	if x := e.reload(c); !x.SignInExempt || e.locked(c) {
 		t.Fatal("not exempt")
 	}
+	if x := lastAudit(t, e, "client.updated"); !strings.Contains(x.Details, "SignInExempt=true") {
+		t.Errorf("audit %q", x.Details)
+	}
+	admin.post("/clients", form("new-server"))
+	if x := lastAudit(t, e, "client.created"); !strings.Contains(x.Details, "works without a sign-in") {
+		t.Errorf("audit %q", x.Details)
+	}
 	if !strings.Contains(admin.get("/clients/"+c.ID).Body, "exempt") {
 		t.Error("the page does not say so")
 	}

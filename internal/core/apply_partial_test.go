@@ -210,7 +210,9 @@ func TestRestoreRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	there = false
+	svc.syncMu.Lock() // held while it is waited for
 	svc.restoreRules(ctx)
+	svc.syncMu.Unlock()
 	if loads != 3 || !there {
 		t.Fatalf("loaded %d times without the database", loads)
 	}
@@ -221,7 +223,7 @@ func TestRestoreRules(t *testing.T) {
 func TestRulesGoneFailsClosed(t *testing.T) {
 	ctx := context.Background()
 	for name, notice := range map[string]func(*Service){
-		"check":                      func(svc *Service) { svc.restoreRules(ctx) },
+		"check":                      func(svc *Service) { svc.restoreRules(ctx); svc.retrySync(ctx) },
 		"sync":                       func(svc *Service) { _ = svc.Sync(ctx) },
 		"check without the database": func(svc *Service) { _ = svc.Store.Close(); svc.restoreRules(ctx) },
 	} {

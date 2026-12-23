@@ -249,7 +249,6 @@ func (svc *Service) sync(ctx context.Context) error {
 	}
 	svc.applier.Device, svc.applier.Firewall, svc.applier.Log = svc.Device, svc.Firewall, svc.Log
 	err = svc.applier.Apply(ctx, plan, priv)
-	snap.unlocked.failed = err != nil
 	svc.statusMu.Lock()
 	svc.applied = snap
 	svc.statusMu.Unlock()
@@ -317,7 +316,7 @@ const RulesInterval = 10 * time.Second
 func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.Collector.Run(ctx)
 	go svc.watchUnlocks(ctx)
-	go svc.watchEnds(ctx)
+	go svc.watchApplied(ctx)
 	if svc.Mailer != nil {
 		go svc.Mailer.Run(ctx)
 	}
@@ -325,8 +324,6 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	purge := time.NewTicker(time.Hour)
 	resync := time.NewTicker(5 * time.Minute)
 	backups := time.NewTicker(5 * time.Minute)
-	rules := time.NewTicker(RulesInterval)
-	defer rules.Stop()
 	retry := time.NewTicker(retryInterval)
 	defer retry.Stop()
 	defer expiry.Stop()
@@ -345,8 +342,6 @@ func (svc *Service) RunBackground(ctx context.Context) {
 			svc.purge(ctx)
 		case <-backups.C:
 			svc.scheduledBackup(ctx, time.Now())
-		case <-rules.C:
-			svc.restoreRules(ctx)
 		case <-retry.C:
 			svc.retrySync(ctx)
 		case <-resync.C:
@@ -377,16 +372,19 @@ func LogRestored(log *slog.Logger, err error) {
 	log.Warn("something else on this host removed the firewall rules; they were applied again")
 }
 
-// restoreRules applies the firewall rules again if they are gone.
+// restoreRules applies the firewall rules again if they are gone. If that
+// fails, retrySync connects the clients again that need none.
 func (svc *Service) restoreRules(ctx context.Context) {
-	svc.syncMu.Lock()
+	svc.applyMu.Lock()
 	gone, err := svc.applier.RestoreRules(ctx)
-	svc.syncMu.Unlock()
+	svc.applyMu.Unlock()
 	if gone {
 		LogRestored(svc.Log, err)
 	}
 	if err != nil {
-		_ = svc.Sync(ctx)
+		svc.statusMu.Lock()
+		svc.wgErr = err
+		svc.statusMu.Unlock()
 	}
 }
 

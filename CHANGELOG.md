@@ -18,7 +18,7 @@ VPN access that needs a regular sign-in. The database schema gains the table `cl
 ### Changed
 - Whatever ends a user's other sessions, such as a new password or an administrator's **Sign out everywhere**, also locks their devices.
 - A group whose clients need a sign-in is not deleted while they would need none without it, or less often.
-- **Expiry**: a client that expires is disconnected within about 10 seconds instead of 30, also while the database does not answer, and on a worker within about a second. A database that stops answering no longer holds up other changes for minutes, and a first synchronisation that fails at start is tried again after 30 seconds instead of 5 minutes.
+- **Expiry**: a client that expires is disconnected within about 10 seconds instead of 30, also while the database does not answer, and on a worker within about a second. A database that stops answering no longer holds up other changes for minutes.
 
 ## [0.9.0] - 2026-12-23
 

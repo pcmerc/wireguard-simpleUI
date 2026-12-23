@@ -28,7 +28,6 @@ type unlockState struct {
 	used    bool // there are clients that need a sign-in, or may be
 	unlocks map[string]store.Unlock
 	next    int64 // when the first of them ends; 0: none does
-	failed  bool  // applying the snapshot failed
 }
 
 func newUnlockState(clients []*store.Client, a *store.Access, now time.Time) unlockState {
@@ -98,23 +97,15 @@ func (svc *Service) watchUnlocks(ctx context.Context) {
 }
 
 // applyLocks synchronises when an unlock that the applied configuration
-// was made from has ended, or changed, or when applying it failed; also when
-// nothing could be applied since the start.
+// was made from has ended or changed.
 func (svc *Service) applyLocks(ctx context.Context, now time.Time) error {
 	svc.statusMu.RLock()
-	snap, failed := svc.applied, svc.wgErr != nil
+	snap := svc.applied
 	svc.statusMu.RUnlock()
-	if snap == nil {
-		if !failed {
-			return nil // the first synchronisation is still to come
-		}
-		return svc.Sync(ctx)
-	}
-	if !snap.unlocked.used {
+	if snap == nil || !snap.unlocked.used {
 		return nil
 	}
-	st := snap.unlocked
-	if !st.failed && (st.next == 0 || now.Unix() < st.next) {
+	if st := snap.unlocked; st.next == 0 || now.Unix() < st.next {
 		rctx, cancel := context.WithTimeout(ctx, readTimeout)
 		cur, err := svc.Store.Unlocks(rctx)
 		cancel()
@@ -129,15 +120,20 @@ func (svc *Service) applyLocks(ctx context.Context, now time.Time) error {
 	return svc.Sync(ctx)
 }
 
-// watchEnds disconnects the clients whose time is up, whether or not the
-// database answers: it needs only what was applied last.
-func (svc *Service) watchEnds(ctx context.Context) {
+// watchApplied disconnects the clients whose time is up and restores the
+// firewall rules when they are gone, whether or not the database answers:
+// it needs only what was applied last.
+func (svc *Service) watchApplied(ctx context.Context) {
 	t := time.NewTicker(unlockTick)
 	defer t.Stop()
+	rules := time.NewTicker(RulesInterval)
+	defer rules.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-rules.C:
+			svc.restoreRules(ctx)
 		case <-t.C:
 			if err := svc.dropEnded(ctx, time.Now()); err != nil {
 				svc.Log.Error("disconnecting the clients whose time is up failed", "err", err)

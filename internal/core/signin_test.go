@@ -166,7 +166,7 @@ func TestUnlockTimeIsUp(t *testing.T) {
 
 // Before anything was applied there is nothing to do; when the first
 // synchronisation fails, it is tried again.
-func TestApplyLocksRetriesTheFirstSync(t *testing.T) {
+func TestRetryFirstSync(t *testing.T) {
 	ctx := context.Background()
 	svc := mainService(t)
 	c := mkClient(t, svc, "laptop", "")
@@ -177,12 +177,15 @@ func TestApplyLocksRetriesTheFirstSync(t *testing.T) {
 	if err := svc.dropEnded(ctx, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.applyLocks(ctx, time.Now()); err != nil || connected(t, svc, c) {
-		t.Fatal("did not wait for the first synchronisation", err)
+	if err := svc.applyLocks(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if svc.retrySync(ctx); connected(t, svc, c) {
+		t.Fatal("did not wait for the first synchronisation")
 	}
 	svc.wgErr = errors.New("the database was not there")
-	if err := svc.applyLocks(ctx, time.Now()); err != nil || !connected(t, svc, c) {
-		t.Fatal("not tried again", err)
+	if svc.retrySync(ctx); !connected(t, svc, c) {
+		t.Fatal("not tried again")
 	}
 }
 

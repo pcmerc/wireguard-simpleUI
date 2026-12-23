@@ -7,17 +7,22 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/auditfwd"
+	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/i18n"
 	"github.com/pcmerc/wireguard-simpleui/internal/mail"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 	"github.com/pcmerc/wireguard-simpleui/internal/webhook"
 	assets "github.com/pcmerc/wireguard-simpleui/web"
 )
@@ -46,6 +51,7 @@ func (r *received) answer(status int) {
 func alertService(t *testing.T) (*Service, *received, *mail.Recorder) {
 	t.Helper()
 	svc := mainService(t)
+	svc.Cfg.Backup.Passphrase = "a passphrase for backups"
 	var err error
 	if svc.I18n, err = i18n.Load(assets.FS, "locales"); err != nil {
 		t.Fatal(err)
@@ -74,6 +80,23 @@ func alertService(t *testing.T) (*Service, *received, *mail.Recorder) {
 func (r *received) address() string {
 	return strings.Replace(r.URL, "127.0.0.1", "localhost", 1) + "/hook/s3cret-token"
 }
+
+// deliverAlerts sends what waits, and returns an error of the database.
+func (svc *Service) deliverAlerts(ctx context.Context) error {
+	if err := svc.startSending(ctx); err != nil {
+		return err
+	}
+	svc.sending.wg.Wait()
+	svc.sending.mu.Lock()
+	defer svc.sending.mu.Unlock()
+	var errs []error
+	for _, err := range svc.sending.failing {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func noWait(int64) int64 { return 0 }
 
 func mkChannel(t *testing.T, svc *Service, in ChannelInput) *store.AlertChannel {
 	t.Helper()
@@ -260,11 +283,11 @@ func TestAlertRetries(t *testing.T) {
 	if c := channel(); c.FailedAt == 0 || !strings.Contains(c.Error, "500") || strings.Contains(c.Error, "s3cret") {
 		t.Errorf("%+v", c)
 	}
-	if _, err := svc.Store.NextAlertMessage(ctx, c.ID, time.Now().Unix()); !errors.Is(err, store.ErrNotFound) {
+	if _, _, err := svc.Store.TakeAlertMessage(ctx, c.ID, time.Now().Unix(), noWait); !errors.Is(err, store.ErrNotFound) {
 		t.Error("tried again at once:", err)
 	}
-	m, err := svc.Store.NextAlertMessage(ctx, c.ID, time.Now().Add(time.Hour).Unix())
-	if err != nil || m.Alert.Name != "one" || m.Attempts != 1 {
+	_, m, err := svc.Store.TakeAlertMessage(ctx, c.ID, time.Now().Add(time.Hour).Unix(), noWait)
+	if err != nil || m.Alert.Name != "one" || m.Attempts != 2 {
 		t.Fatal(m, err)
 	}
 
@@ -274,7 +297,8 @@ func TestAlertRetries(t *testing.T) {
 	if err := svc.Store.ResolveAlert(ctx, a, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Store.UpdateAlertChannel(ctx, channel()); err != nil {
+	same := channel()
+	if err := svc.Store.UpdateAlertChannel(ctx, same, store.ChannelVersion(same)); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.deliverAlerts(ctx); err != nil {
@@ -305,23 +329,28 @@ func TestAlertRetries(t *testing.T) {
 	// Given up.
 	hook.answer(http.StatusNotFound)
 	raise("three")
-	if m, err = svc.Store.NextAlertMessage(ctx, c.ID, 1<<40); err != nil {
+	cur, m, err := svc.Store.TakeAlertMessage(ctx, c.ID, 1<<40, noWait)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Store.AlertMessageFailed(ctx, m, time.Now().Unix(), 0, "x"); err != nil {
+	if err := svc.Store.AlertMessageFailed(ctx, cur, m, time.Now().Unix(), 0, "x"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Store.NextAlertMessage(ctx, c.ID, 1<<40); !errors.Is(err, store.ErrNotFound) {
+	if _, _, err := svc.Store.TakeAlertMessage(ctx, c.ID, 1<<40, noWait); !errors.Is(err, store.ErrNotFound) {
 		t.Error("not given up:", err)
 	}
 	// Nothing waits for a channel that is off.
 	raise("four")
 	off := channel()
+	version := store.ChannelVersion(off)
 	off.Enabled = false
-	if err := svc.Store.UpdateAlertChannel(ctx, off); err != nil {
+	if err := svc.Store.UpdateAlertChannel(ctx, off, version); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Store.NextAlertMessage(ctx, c.ID, 1<<40); !errors.Is(err, store.ErrNotFound) {
+	if err := svc.Store.UpdateAlertChannel(ctx, off, version); !errors.Is(err, store.ErrChanged) {
+		t.Error("an old version saved:", err)
+	}
+	if _, _, err := svc.Store.TakeAlertMessage(ctx, c.ID, 1<<40, noWait); !errors.Is(err, store.ErrNotFound) {
 		t.Error("waits for a channel that is off:", err)
 	}
 }
@@ -339,12 +368,16 @@ func TestSaveAlertChannel(t *testing.T) {
 	if strings.Contains(c.Target, "s3cret") || strings.Contains(c.Secret, "whsec") || !strings.HasPrefix(c.Host, "localhost:") || !slices.Equal(c.Kinds, []string{AlertBackup}) {
 		t.Errorf("%+v", c)
 	}
-	in.Target, in.Name, in.Format = "", "renamed", webhook.FormatSlack
+	in.Target, in.Name, in.Format, in.Version = "", "renamed", webhook.FormatSlack, store.ChannelVersion(c)
 	c2, again, err := svc.SaveAlertChannel(ctx, c, in)
 	if err != nil || again != "" || c2.Target != c.Target || c2.Secret != c.Secret || c2.Format != webhook.FormatJSON || c2.Name != "renamed" {
 		t.Errorf("%+v %q %v", c2, again, err)
 	}
-	in.NewSecret = true
+	var stale *ValidationError
+	if _, _, err := svc.SaveAlertChannel(ctx, c, in); !errors.As(err, &stale) {
+		t.Error("a form opened before the last change was saved:", err)
+	}
+	in.NewSecret, in.Version = true, store.ChannelVersion(c2)
 	if _, again, err = svc.SaveAlertChannel(ctx, c2, in); err != nil || again == "" || again == secret {
 		t.Error(again, err)
 	}
@@ -387,4 +420,220 @@ func TestSaveAlertChannel(t *testing.T) {
 	if _, err := svc.Store.GetAlertChannel(ctx, c.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Error(err)
 	}
+}
+
+// While nothing can be written, nothing is sent: it would be sent again and
+// again.
+func TestAlertsUnrecorded(t *testing.T) {
+	if d := os.Getenv("WGSUI_TEST_DB_DRIVER"); d != "" && d != "sqlite" {
+		t.Skip("uses a trigger of SQLite")
+	}
+	ctx := context.Background()
+	svc, hook, _ := alertService(t)
+	mkChannel(t, svc, ChannelInput{Format: webhook.FormatSlack, Target: hook.address()})
+	if err := svc.Store.RaiseAlert(ctx, &store.Alert{Kind: AlertBackup, RaisedAt: time.Now().Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	storetest.Exec(t, svc.Store, `CREATE TRIGGER full BEFORE UPDATE ON alert_messages BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END`)
+	for range 5 {
+		if err := svc.deliverAlerts(ctx); err == nil {
+			t.Fatal("no error")
+		}
+	}
+	if got := hook.got(); len(got) != 0 {
+		t.Errorf("sent %d times", len(got))
+	}
+	// Only the outcome cannot be written: sent once, and later again.
+	storetest.Exec(t, svc.Store, `DROP TRIGGER full`)
+	storetest.Exec(t, svc.Store, `CREATE TRIGGER full BEFORE UPDATE ON alert_messages WHEN NEW.done_at > 0 BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END`)
+	for range 5 {
+		_ = svc.deliverAlerts(ctx)
+	}
+	if got := hook.got(); len(got) != 1 {
+		t.Errorf("sent %d times", len(got))
+	}
+	storetest.Exec(t, svc.Store, `DROP TRIGGER full`)
+	if err := svc.deliverAlerts(ctx); err != nil {
+		t.Error(err)
+	}
+}
+
+// What waits goes to the address that the channel has when it is sent, and
+// a failure at the old one says nothing about the new one.
+func TestAlertChannelChangedMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _ := alertService(t)
+	var (
+		mu    sync.Mutex
+		paths []string
+		c     *store.AlertChannel
+		base  string
+	)
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		paths = append(paths, r.URL.Path)
+		if r.URL.Path == "/old" {
+			if _, _, err := svc.SaveAlertChannel(ctx, c, ChannelInput{Name: "x", Target: base + "/new", Language: "en", Kinds: svc.AlertKinds(), Enabled: true, Version: store.ChannelVersion(c)}); err != nil {
+				t.Error(err)
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer ts.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(ts.Certificate())
+	svc.webhookSender = webhook.NewTestSender(&tls.Config{RootCAs: pool, ServerName: "example.com"})
+	base = strings.Replace(ts.URL, "127.0.0.1", "localhost", 1)
+	c = mkChannel(t, svc, ChannelInput{Format: webhook.FormatSlack, Target: base + "/old"})
+	for i := range 3 {
+		if err := svc.Store.RaiseAlert(ctx, &store.Alert{Kind: AlertBackup, RaisedAt: time.Now().Unix() + int64(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := svc.deliverAlerts(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(paths, []string{"/old", "/new", "/new", "/new"}) {
+		t.Error(paths)
+	}
+	if c, err := svc.Store.GetAlertChannel(ctx, c.ID); err != nil || c.FailedAt != 0 || c.Error != "" || c.SentAt == 0 {
+		t.Errorf("%+v %v", c, err)
+	}
+}
+
+// A channel that hangs does not hold up the others.
+func TestAlertChannelHangs(t *testing.T) {
+	ctx, stop := context.WithCancel(context.Background())
+	svc, hook, _ := alertService(t)
+	begun := make(chan struct{}, 1)
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		begun <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer ts.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(ts.Certificate())
+	pool.AddCert(hook.Certificate())
+	svc.webhookSender = webhook.NewTestSender(&tls.Config{RootCAs: pool, ServerName: "example.com"})
+	mkChannel(t, svc, ChannelInput{Name: "dead", Format: webhook.FormatSlack, Target: strings.Replace(ts.URL, "127.0.0.1", "localhost", 1)})
+	mkChannel(t, svc, ChannelInput{Name: "live", Format: webhook.FormatSlack, Target: hook.address()})
+	for i := range 3 {
+		if err := svc.Store.RaiseAlert(ctx, &store.Alert{Kind: AlertBackup, RaisedAt: time.Now().Unix()}); err != nil {
+			t.Fatal(err)
+		}
+		for n := 0; len(hook.got()) <= i; n++ {
+			if n > 200 {
+				t.Fatal("the live channel waits for the dead one")
+			}
+			if err := svc.startSending(ctx); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	<-begun
+	stop()
+	svc.sending.wg.Wait()
+	if len(begun) != 0 {
+		t.Error("sent to the dead channel again while it hangs")
+	}
+}
+
+// An alert about what is not watched any more is closed without telling
+// that it works again.
+func TestAlertUnwatched(t *testing.T) {
+	ctx := context.Background()
+	svc, hook, _ := alertService(t)
+	mkChannel(t, svc, ChannelInput{Format: webhook.FormatSlack, Target: hook.address()})
+	loc := join(t, svc, mkLocation(t, svc, "fra"), pinOf("ab"))
+	off := join(t, svc, mkLocation(t, svc, "ams"), pinOf("cd"))
+	start := time.Now()
+	step := func(d time.Duration, want ...string) {
+		t.Helper()
+		if err := svc.checkAlerts(ctx, start.Add(d)); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.deliverAlerts(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := openKinds(t, svc); !slices.Equal(got, want) {
+			t.Fatalf("after %s: %v, want %v", d, got, want)
+		}
+	}
+	step(0)
+	step(5*time.Minute, "worker_offline ams", "worker_offline fra")
+	if err := svc.Store.DeleteLocation(ctx, loc.ID); err != nil {
+		t.Fatal(err)
+	}
+	storetest.Exec(t, svc.Store, `UPDATE locations SET enabled = FALSE WHERE id = '`+off.ID+`'`)
+	step(6 * time.Minute)
+	if got := hook.got(); len(got) != 2 || strings.Contains(strings.Join(got, ""), "Solved") {
+		t.Error(got)
+	}
+}
+
+// After a restart it is not known whether the audit log can be forwarded
+// until there is something to forward.
+func TestAlertForwardRestart(t *testing.T) {
+	ctx := context.Background()
+	svc, hook, _ := alertService(t)
+	mkChannel(t, svc, ChannelInput{Format: webhook.FormatSlack, Target: hook.address()})
+	target, err := config.ParseAuditTarget("tcp://127.0.0.1:1") // nothing listens
+	if err != nil {
+		t.Fatal(err)
+	}
+	begin := func() {
+		if svc.Forward, err = auditfwd.New(target, "", slog.New(slog.DiscardHandler)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	end := func() {
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		svc.Forward.Close(cctx)
+	}
+	begin()
+	svc.Audit(ctx, nil, "", "x.y", "t", "d")
+	for i := 0; i < 250 && svc.Forward.Status().Err == ""; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	start := time.Now()
+	for _, d := range []time.Duration{0, 5 * time.Minute, 6 * time.Minute, 12 * time.Minute, 30 * time.Minute} {
+		if d == 6*time.Minute {
+			end()
+			begin()
+			svc.alerts = alertState{}
+		}
+		if err := svc.checkAlerts(ctx, start.Add(d)); err != nil {
+			t.Fatal(err)
+		}
+		if got := openKinds(t, svc); d > 0 && !slices.Equal(got, []string{"audit_forward_failed "}) {
+			t.Fatalf("after %s: %v", d, got)
+		}
+	}
+	end()
+}
+
+// Whoever wants every message also gets those that there can be only once
+// the server has other locations.
+func TestAlertKindsBeforeLocations(t *testing.T) {
+	ctx := context.Background()
+	svc, hook, _ := alertService(t)
+	mode := svc.Cfg.Cluster.Mode
+	svc.Cfg.Cluster.Mode = ""
+	all := mkChannel(t, svc, ChannelInput{Format: webhook.FormatSlack, Target: hook.address()})
+	some := mkChannel(t, svc, ChannelInput{Name: "some", Format: webhook.FormatSlack, Target: hook.address(), Kinds: []string{AlertBackup}})
+	if !slices.Contains(all.Kinds, AlertOffline) || slices.Contains(some.Kinds, AlertOffline) {
+		t.Error(all.Kinds, some.Kinds)
+	}
+	// Editing it in standalone mode, where the form does not show it, keeps it.
+	c, _, err := svc.SaveAlertChannel(ctx, all, ChannelInput{Name: "x", Language: "en", Kinds: []string{AlertBackup}, Enabled: true, Version: store.ChannelVersion(all)})
+	if err != nil || !slices.Equal(c.Kinds, []string{AlertBackup, AlertOffline}) {
+		t.Error(c, err)
+	}
+	svc.Cfg.Cluster.Mode = mode
 }

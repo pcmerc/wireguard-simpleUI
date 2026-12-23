@@ -76,7 +76,7 @@ func (s *Server) loadChannel(w http.ResponseWriter, r *http.Request) (*channelFo
 		return nil, false
 	}
 	f := &channelForm{Channel: c}
-	f.In = core.ChannelInput{Name: c.Name, Format: c.Format, Language: c.Language, Kinds: c.Kinds, Enabled: c.Enabled}
+	f.In = core.ChannelInput{Name: c.Name, Format: c.Format, Language: c.Language, Kinds: c.Kinds, Enabled: c.Enabled, Version: store.ChannelVersion(c)}
 	if c.Format == store.AlertEmail {
 		f.In.Target = c.Target
 	}
@@ -95,6 +95,7 @@ func parseChannel(r *http.Request) core.ChannelInput {
 		Name: r.PostFormValue("name"), Format: r.PostFormValue("format"), Target: r.PostFormValue("target"),
 		Language: r.PostFormValue("language"), Kinds: r.PostForm["kinds"],
 		Enabled: r.PostFormValue("enabled") == "on", NewSecret: r.PostFormValue("new_secret") == "on",
+		Version: r.PostFormValue("version"),
 	}
 }
 
@@ -142,7 +143,7 @@ func (s *Server) saveChannel(w http.ResponseWriter, r *http.Request, f *channelF
 		return
 	}
 	f.Channel, f.Secret = c, secret
-	f.In = core.ChannelInput{Name: c.Name, Format: c.Format, Language: c.Language, Kinds: c.Kinds, Enabled: c.Enabled}
+	f.In = core.ChannelInput{Name: c.Name, Format: c.Format, Language: c.Language, Kinds: c.Kinds, Enabled: c.Enabled, Version: store.ChannelVersion(c)}
 	s.channelPage(w, r, http.StatusOK, f, nil, "flash.channel_saved")
 }
 

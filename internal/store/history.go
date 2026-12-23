@@ -70,11 +70,14 @@ type HistoryBatch struct {
 	New, Connections []*Connection
 	Usage            []Usage // moved since, to be added
 	Activity         []Activity
+	// Mark tells this batch from the others; see HistoryMark.
+	Mark int64
 }
 
 // historyBegan is the client and location ID of the row of client_activity
-// whose last_seen is when the history began. It is there and not in the
-// settings because it ends with the history, also when a backup is restored.
+// whose last_seen is when the history began, and whose rx_bytes is the Mark
+// of the last batch. It is there and not in the settings because it ends
+// with the history, also when a backup is restored.
 const historyBegan = ""
 
 // HistoryBegan returns since when the history is kept, or 0.
@@ -82,6 +85,15 @@ func (s *Store) HistoryBegan(ctx context.Context) (int64, error) {
 	var at int64
 	err := s.queryRow(ctx, s.db, `SELECT COALESCE(MAX(last_seen), 0) FROM client_activity WHERE client_id = ?`, historyBegan).Scan(&at)
 	return at, err
+}
+
+// HistoryMark returns the Mark of the last batch that was saved, or 0. When
+// the connection to the database breaks, SaveHistory can fail although the
+// batch was saved: this tells.
+func (s *Store) HistoryMark(ctx context.Context) (int64, error) {
+	var mark int64
+	err := s.queryRow(ctx, s.db, `SELECT COALESCE(MAX(rx_bytes), 0) FROM client_activity WHERE client_id = ?`, historyBegan).Scan(&mark)
+	return mark, err
 }
 
 // BeginHistory records that the history is kept from at on, unless it is
@@ -116,6 +128,9 @@ func (s *Store) putRow(ctx context.Context, tx *sql.Tx, where string, key []any,
 // PurgeHistory removes and no query returns.
 func (s *Store) SaveHistory(ctx context.Context, b *HistoryBatch) error {
 	return s.retryTx(ctx, func(tx *sql.Tx) error {
+		if _, err := s.exec(ctx, tx, `UPDATE client_activity SET rx_bytes = ? WHERE client_id = ? AND location_id = ?`, b.Mark, historyBegan, historyBegan); err != nil {
+			return err
+		}
 		for _, c := range b.New {
 			if c.ID == "" {
 				c.ID = secure.RandomID()
@@ -223,6 +238,71 @@ func (s *Store) ClientActivity(ctx context.Context) ([]Activity, error) {
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// StartedConnections returns how many connections with an address, by client
+// and location, started at since or later.
+func (s *Store) StartedConnections(ctx context.Context, since int64) (map[[2]string]int, error) {
+	rows, err := s.query(ctx, s.db, `SELECT client_id, location_id, COUNT(*) FROM client_connections WHERE started_at >= ? GROUP BY client_id, location_id`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[[2]string]int{}
+	for rows.Next() {
+		var (
+			at [2]string
+			n  int
+		)
+		if err := rows.Scan(&at[0], &at[1], &n); err != nil {
+			return nil, err
+		}
+		out[at] = n
+	}
+	return out, rows.Err()
+}
+
+// LastSeen returns when each client in scope was last connected, as far as
+// the history knows. Of a client that is in it only as its owner's, that is
+// since the owner had it.
+func (s *Store) LastSeen(ctx context.Context, scope ClientScope) (map[string]int64, error) {
+	out := map[string]int64{}
+	add := func(q string, args ...any) error {
+		rows, err := s.query(ctx, s.db, q, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				id string
+				at int64
+			)
+			if err := rows.Scan(&id, &at); err != nil {
+				return err
+			}
+			out[id] = max(out[id], at)
+		}
+		return rows.Err()
+	}
+	if scope.All {
+		return out, add(`SELECT client_id, MAX(last_seen) FROM client_activity WHERE client_id <> ? GROUP BY client_id`, historyBegan)
+	}
+	if n := len(scope.GroupIDs); n > 0 {
+		var args []any
+		for _, g := range scope.GroupIDs {
+			args = append(args, g)
+		}
+		if err := add(`SELECT h.client_id, MAX(h.last_seen) FROM client_activity h JOIN clients c ON c.id = h.client_id WHERE c.group_id IN (`+placeholders(n)+`) GROUP BY h.client_id`, args...); err != nil {
+			return nil, err
+		}
+	}
+	if scope.OwnerID != "" {
+		if err := add(`SELECT h.client_id, MAX(h.last_seen) FROM client_connections h JOIN clients c ON c.id = h.client_id WHERE c.owner_id = ? AND h.owner_id = ? GROUP BY h.client_id`, scope.OwnerID, scope.OwnerID); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // HistoryFilter selects records of the history.

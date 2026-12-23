@@ -19,13 +19,14 @@ import (
 var clientImportColumns = []string{"name", "owner", "email", "group", "notes", "expires"}
 
 type clientImportForm struct {
-	MailReady bool
-	Link      bool
-	CSV       string
-	Columns   []string
-	MaxRows   int
-	Results   []*clientImportRow
-	Created   int
+	MailReady  bool
+	DeviceKeys bool // the settings keep private keys off the server
+	Link       bool
+	CSV        string
+	Columns    []string
+	MaxRows    int
+	Results    []*clientImportRow
+	Created    int
 }
 
 type clientImportRow struct {
@@ -40,6 +41,9 @@ type clientImportRow struct {
 
 func (s *Server) clientImportPage(w http.ResponseWriter, r *http.Request, status int, f *clientImportForm, errs []string) {
 	f.MailReady = s.svc.MailReady(r.Context())
+	if st, err := s.svc.Settings(r.Context()); err == nil {
+		f.DeviceKeys = st.DeviceKeysOnly
+	}
 	f.Columns = clientImportColumns
 	f.MaxRows = importMaxRows
 	s.render(w, r, status, "clients_import", &Page{Title: "clientimport.title", Active: "clients", Data: f, Errors: errs})

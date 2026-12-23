@@ -75,7 +75,9 @@ type Service struct {
 
 	history historian
 
+	setups        signal // devices were set up; see applySetups
 	alerts        alertState
+	sending       alertSending
 	webhookOnce   sync.Once
 	webhookSender *webhook.Sender
 }
@@ -324,6 +326,7 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.Collector.Run(ctx)
 	go svc.watchUnlocks(ctx)
 	go svc.watchApplied(ctx)
+	go svc.applySetups(ctx, setupGrace)
 	go svc.watchHistory(ctx)
 	go svc.watchAlerts(ctx)
 	if svc.Mailer != nil {

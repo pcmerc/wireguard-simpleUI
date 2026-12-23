@@ -7,6 +7,7 @@ import (
 	"net/mail"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -312,6 +313,17 @@ func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, crea
 		svc.syncMu.Unlock()
 		return nil, err
 	}
+	if c.PrivateKey != "" {
+		// Again: the setting can have been turned on while this waited,
+		// and it cannot change now.
+		if s, err = svc.Settings(ctx); err != nil {
+			svc.syncMu.Unlock()
+			return nil, err
+		}
+		if s.DeviceKeysOnly {
+			c.PrivateKey, c.KeyPending = "", true
+		}
+	}
 	apply(c, &in)
 	c.CreatedBy = createdBy
 	// The client and its locations are written in one transaction: never
@@ -523,6 +535,7 @@ var ErrDeviceKeysOnly = errors.New("private keys are made and kept on the device
 // with the change.
 func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic string) error {
 	newPublic = strings.TrimSpace(newPublic)
+	prev := *c
 	if newPublic != "" {
 		if !wg.ValidKey(newPublic) {
 			return &ValidationError{Errs: []string{"public key is not a valid WireGuard key"}}
@@ -532,11 +545,6 @@ func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic s
 		}
 		c.PublicKey, c.PrivateKey = newPublic, ""
 	} else {
-		if s, err := svc.Settings(ctx); err != nil {
-			return err
-		} else if s.DeviceKeysOnly {
-			return ErrDeviceKeysOnly
-		}
 		kp, err := wg.GenerateKeyPair()
 		if err != nil {
 			return err
@@ -547,8 +555,8 @@ func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic s
 		}
 		c.PublicKey, c.PrivateKey = kp.Public, sealed
 	}
-	// Only the keys: the rest of c may be older than what is stored.
-	if err := svc.Store.SetClientKeys(ctx, c, c.PublicKey, c.PrivateKey); err != nil {
+	if err := svc.storeKeys(ctx, c); err != nil {
+		*c = prev
 		if errors.Is(err, store.ErrChanged) {
 			return err
 		}
@@ -558,40 +566,117 @@ func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic s
 	return svc.Sync(ctx)
 }
 
-// SetupClient uses up the setup link with tokenHash to c and registers
-// public, whose private half stays on the device, as its key. It returns the
-// client's configurations at all its locations, with a placeholder for the
-// private key, and false when the link no longer works. Without any location
-// it returns no configuration, and the link keeps working.
-func (svc *Service) SetupClient(ctx context.Context, tokenHash string, c *store.Client, public, ip string) ([]LocationConfig, bool, error) {
-	if !wg.ValidKey(public) || public == mustServerPub(ctx, svc) {
+const (
+	// SetupAgain is for how long after a setup link was used the device
+	// that used it gets its configuration again: the answer can be lost,
+	// and only that device has the key.
+	SetupAgain = 15 * time.Minute
+	// setupGrace is how long the old key of a client keeps working once
+	// its device was set up. A device that is connected with it receives
+	// the answer through that connection.
+	setupGrace = 5 * time.Second
+)
+
+// SetupClient uses up the setup link l to c and registers public, whose
+// private half stays on the device, as its key. It returns the client's
+// configurations at all its locations, with a placeholder for the private
+// key, and false when the link no longer works. Asked again with the same
+// key within SetupAgain it returns them again. Without any location it
+// returns no configuration, and the link keeps working. The change is
+// applied setupGrace later, by applySetups.
+func (svc *Service) SetupClient(ctx context.Context, l *store.OneTimeLink, c *store.Client, public, ip string) ([]LocationConfig, bool, error) {
+	// Not a key that was made here either: others may know its private half.
+	if !wg.ValidKey(public) || public == mustServerPub(ctx, svc) || public == c.PublicKey && (c.Managed() || c.KeyPending) {
 		return nil, false, &ValidationError{Errs: []string{"public key is not a valid WireGuard key"}}
 	}
-	after := *c
-	after.PublicKey, after.PrivateKey, after.KeyPending = public, "", false
-	// Before the link is used up: a configuration that cannot be made
-	// must not cost it. Whatever changes the preshared key meanwhile
-	// revokes the link.
-	configs, err := svc.ClientConfigs(ctx, &after)
-	if err != nil || len(configs) == 0 {
-		return nil, true, err
-	}
-	details := "the device made its own key"
-	if c.Managed() {
-		details += "; the private key stored here was deleted"
-	}
-	e := auditEntry(nil, ip, "otl.setup", c.Name, details)
-	done, err := svc.Store.SetupClient(ctx, tokenHash, time.Now().Unix(), c, public, e)
-	if err != nil {
-		return nil, false, saveErr(err)
+	done := false
+	if l.UsedAt == 0 {
+		// A configuration that cannot be made must not cost the link.
+		configs, err := svc.ClientConfigs(ctx, c)
+		if err != nil || len(configs) == 0 {
+			return nil, true, err
+		}
+		details := "the device made its own key"
+		if c.Managed() {
+			details += "; the private key stored here was deleted"
+		}
+		e := auditEntry(nil, ip, "otl.setup", c.Name, details)
+		if done, err = svc.Store.SetupClient(ctx, l.TokenHash, time.Now().Unix(), c, public, e); err != nil {
+			return nil, false, saveErr(err)
+		}
+		if done {
+			svc.logAudit(e)
+			svc.setups.set()
+		}
 	}
 	if !done {
-		return nil, false, nil
+		now := time.Now()
+		e := auditEntry(nil, ip, "otl.setup", c.Name, "the device asked for its configuration again")
+		same, err := svc.Store.RepeatSetup(ctx, l.TokenHash, now.Unix(), now.Add(-SetupAgain).Unix(), c.ID, public, e)
+		if err != nil || !same {
+			return nil, false, err
+		}
+		svc.logAudit(e)
 	}
-	svc.logAudit(e)
-	// The change is made whether or not it can be applied now.
-	_ = svc.Sync(ctx)
-	return configs, true, nil
+	// As the client is now: it can have been changed since it was read.
+	cur, err := svc.Store.GetClient(ctx, c.ID)
+	if errors.Is(err, store.ErrNotFound) || err == nil && cur.PublicKey != public {
+		return nil, false, nil
+	} else if err != nil {
+		return nil, false, err
+	}
+	configs, err := svc.ClientConfigs(ctx, cur)
+	return configs, true, err
+}
+
+// signal tells one receiver that something is to be done.
+type signal struct {
+	once sync.Once
+	c    chan struct{}
+}
+
+func (s *signal) wait() chan struct{} {
+	s.once.Do(func() { s.c = make(chan struct{}, 1) })
+	return s.c
+}
+
+func (s *signal) set() {
+	select {
+	case s.wait() <- struct{}{}:
+	default: // the receiver has not seen the last one yet
+	}
+}
+
+// applySetups applies the changes of SetupClient, each after grace.
+func (svc *Service) applySetups(ctx context.Context, grace time.Duration) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-svc.setups.wait():
+		}
+		select {
+		case <-ctx.Done():
+			return // the next start applies it
+		case <-time.After(grace):
+		}
+		_ = svc.Sync(ctx)
+	}
+}
+
+// storeKeys stores the keys of c, and only them: the rest of c may be older
+// than what is stored.
+func (svc *Service) storeKeys(ctx context.Context, c *store.Client) error {
+	svc.syncMu.Lock() // the setting cannot change meanwhile
+	defer svc.syncMu.Unlock()
+	if c.PrivateKey != "" {
+		if s, err := svc.Settings(ctx); err != nil {
+			return err
+		} else if s.DeviceKeysOnly {
+			return ErrDeviceKeysOnly
+		}
+	}
+	return svc.Store.SetClientKeys(ctx, c, c.PublicKey, c.PrivateKey)
 }
 
 // SetPresharedKey adds/rotates (enable=true) or removes the PSK. Existing

@@ -45,7 +45,7 @@ lobby-kiosk,,,,Front desk,</pre>
       <li>{{.T "clientimport.col_group"}}</li>
       <li>{{.T "clientimport.col_expires"}}</li>
     </ul>
-    <p class="hint">{{.T "clientimport.keys"}}</p>
+    <p class="hint">{{if $f.DeviceKeys}}{{.T "clientimport.keys_device"}}{{else}}{{.T "clientimport.keys"}}{{end}}</p>
     <label class="field"><span>{{.T "import.upload"}}</span><input type="file" name="file" accept=".csv,text/csv,text/plain"></label>
     <label class="field"><span>{{.T "import.paste"}}</span><textarea name="csv" rows="8" class="mono" spellcheck="false">{{$f.CSV}}</textarea><small>{{.T "import.paste_hint"}}</small></label>
   </section>

@@ -45,11 +45,14 @@
   }
 
   // ---- the finished configurations ----
-  var saved = false;
+  var configs = null;  // each with saved: it was downloaded or shown
+  var maybe = false;   // the key may be registered, without an answer yet
+  function unsaved() {
+    return configs ? configs.some(function (c) { return !c.saved; }) : maybe;
+  }
   window.addEventListener("beforeunload", function (e) {
-    if (configs && !saved) { e.preventDefault(); e.returnValue = ""; }
+    if (unsaved()) { e.preventDefault(); e.returnValue = ""; }
   });
-  var configs = null;
 
   function download(file, text) {
     // Not text/plain: some phones would add ".txt" to the name.
@@ -63,10 +66,21 @@
     setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
   }
 
-  function drawQR(canvas, text) {
-    var qr = qrcode(0, "M");
-    qr.addData(text, "Byte");
-    qr.make();
+  // makeQR returns the QR code of text, or null when it is too large for one.
+  function makeQR(text) {
+    if (typeof qrcode !== "function") return null;
+    for (var level of ["M", "L"]) {
+      try {
+        var qr = qrcode(0, level);
+        qr.addData(text, "Byte");
+        qr.make();
+        return qr;
+      } catch (e) { /* too large: with less error correction it may fit */ }
+    }
+    return null;
+  }
+
+  function drawQR(canvas, qr) {
     var n = qr.getModuleCount(), quiet = 4, scale = Math.max(3, Math.floor(640 / (n + 2 * quiet)));
     canvas.width = canvas.height = (n + 2 * quiet) * scale;
     var g = canvas.getContext("2d");
@@ -89,22 +103,22 @@
       name.textContent = c.name;
       name.hidden = !c.name;
       var qrBox = el.querySelector("[data-qr]"), qrButton = el.querySelector("[data-show-qr]");
-      var text = el.querySelector("[data-text]");
+      var text = el.querySelector("[data-text]"), qr = makeQR(c.text);
       el.querySelector("[data-save]").addEventListener("click", function () {
-        saved = true;
         download(c.file, c.text);
+        c.saved = true;
       });
       qrButton.addEventListener("click", function () {
-        saved = true;
+        if (qrBox.hidden) drawQR(qrBox.querySelector("canvas"), qr);
         qrBox.hidden = !qrBox.hidden;
-        if (!qrBox.hidden) drawQR(qrBox.querySelector("canvas"), c.text);
+        c.saved = true;
       });
       // A configuration too large for a QR code can only be saved.
-      if (typeof qrcode !== "function") qrButton.hidden = true;
+      qrButton.hidden = !qr;
       el.querySelector("[data-show-text]").addEventListener("click", function () {
-        saved = true;
         text.textContent = c.text;
         text.hidden = !text.hidden;
+        c.saved = true;
       });
       done.appendChild(el);
     });
@@ -119,23 +133,45 @@
     return parts.join(key);
   }
 
-  function run() {
-    var token = form.querySelector('input[name="csrf_token"]').value, keys;
-    showError("");
-    button.disabled = true;
-    makeKeys().then(function (k) {
-      keys = k;
-      return fetch(form.getAttribute("action"), {
-        method: "POST", credentials: "same-origin", cache: "no-store",
-        headers: { "X-CSRF-Token": token, "Accept": "application/json" },
-        body: new URLSearchParams({ public_key: keys.pub })
-      });
+  // ask registers pub and resolves to the reply. An answer can get lost: the
+  // new key replaces the old one, through which this device may be
+  // connected. The same key may then be sent again. No answer is an error
+  // with lost set.
+  function ask(pub) {
+    var stop = new AbortController(), timer = setTimeout(function () { stop.abort(); }, 10000);
+    var before = maybe;
+    maybe = true;
+    return fetch(form.getAttribute("action"), {
+      method: "POST", credentials: "same-origin", cache: "no-store", signal: stop.signal,
+      headers: { "X-CSRF-Token": form.querySelector('input[name="csrf_token"]').value, "Accept": "application/json" },
+      body: new URLSearchParams({ public_key: pub })
     }).then(function (res) {
       if (res.ok) return res.json();
-      throw { shown: form.getAttribute(res.status === 404 || res.status === 410 ? "data-invalid" : res.status === 429 ? "data-limited" : "data-failed") };
-    }).then(function (reply) {
+      var gone = res.status === 404 || res.status === 410;
+      if (gone) maybe = false; // not with this key
+      else if (res.status < 500) maybe = before;
+      throw { shown: form.getAttribute(gone ? "data-invalid" : res.status === 429 ? "data-limited" : "data-failed") };
+    }).catch(function (err) {
+      throw err && err.shown ? err : { lost: true, shown: form.getAttribute("data-lost") };
+    }).finally(function () { clearTimeout(timer); });
+  }
+
+  // The one key pair of this page: it is kept until the page is closed.
+  var keys = null;
+
+  function run() {
+    var tries = 3;
+    showError("");
+    button.disabled = true;
+    function attempt() {
+      return ask(keys.pub).catch(function (err) {
+        if (!err.lost || --tries < 1) throw err;
+        return new Promise(function (again) { setTimeout(again, 1000); }).then(attempt);
+      });
+    }
+    attempt().then(function (reply) {
       configs = reply.configs.map(function (c) {
-        return { name: c.name, file: c.file, text: fill(c.text, keys.priv) };
+        return { name: c.name, file: c.file, text: fill(c.text, keys.priv), saved: false };
       });
       show(configs);
     }).catch(function (err) {
@@ -149,14 +185,14 @@
     if (!button.disabled) run();
   });
 
-  // Offered only where the browser can make such a key, tried out first:
+  // Offered only where the browser can make such a key, which it does first:
   // the link is still unused when it cannot.
   function unsupported() { form.querySelector("[data-setup-unsupported]").hidden = false; }
-  if (!subtle || !window.fetch || !window.URLSearchParams) {
+  if (!subtle || !window.fetch || !window.URLSearchParams || !window.AbortController) {
     unsupported();
   } else {
     try {
-      makeKeys().then(function () { button.hidden = false; }, unsupported);
+      makeKeys().then(function (k) { keys = k; button.hidden = false; }, unsupported);
     } catch (e) {
       unsupported();
     }

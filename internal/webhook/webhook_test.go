@@ -6,10 +6,14 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -27,6 +31,8 @@ func TestAllowed(t *testing.T) {
 		{"64:ff9b::a9fe:a9fe", false, false}, {"fd00:ec2::254", false, false}, {"fe80::1", false, false}, {"fe80::1%eth0", false, false}, {"1.1.1.1%x", false, false},
 		{"224.0.0.1", false, false}, {"ff02::1", false, false}, {"255.255.255.255", false, false}, {"2002:7f00:1::", false, false}, {"2001:0:1::", false, false},
 		{"198.18.0.1", false, false}, {"192.0.0.192", false, false}, {"fec0::1", false, false},
+		{"::127.0.0.1", false, false}, {"4000::1", false, false}, {"100::1", false, false}, {"64:ff9b:1::1", false, false}, {"5f00::1", false, false},
+		{"100.100.100.200", false, false}, {"168.63.129.16", false, false},
 	} {
 		a, err := netip.ParseAddr(x.addr)
 		if err != nil {
@@ -47,7 +53,7 @@ func TestParseURL(t *testing.T) {
 		"http://example.com/": false, "https://": false, "https:///x": false, "https:example.com": false, "ftp://example.com": false, "": false,
 		"https://user@example.com/": false, "https://u:p@example.com/": false, "https://example.com:0/": false, "https://example.com:99999/": false,
 		"https://127.0.0.1/": false, "https://[::1]/": false, "https://169.254.169.254/latest": false, "https://ex ample.com/": false, "https://example.com/" + strings.Repeat("a", MaxURL): false,
-		"https://secret.example/%zz": false,
+		"https://secret.example/%zz": false, "https://" + strings.Repeat("a.", 127) + "a/": true, "https://" + strings.Repeat("a.", 127) + "a:443/": false,
 	} {
 		u, err := ParseURL(raw, true)
 		if (err == nil) != ok {
@@ -177,6 +183,40 @@ func TestSendRefusesInternal(t *testing.T) {
 	}
 	err := NewSender(false).Send(context.Background(), "https://secret-token.invalid/x", FormatSlack, "", Message{Text: "x"})
 	if err == nil || strings.Contains(err.Error(), "secret-token") {
+		t.Error(err)
+	}
+}
+
+// What a service answers is not repeated, but for its status.
+func TestSendErrors(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, s := server(t, func(w http.ResponseWriter, _ *http.Request) {
+		c, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = c.Write([]byte("HTTP/1.1 secret=hunter2 x\r\n\r\n"))
+		_ = c.Close()
+	})
+	closed := "https://" + ln.Addr().String() + "/"
+	_ = ln.Close()
+	any := newSender(func(netip.Addr) bool { return true }, nil)
+	for _, x := range []struct {
+		s         *Sender
+		url, want string
+	}{
+		{s, on(ts, "/"), "did not answer as a web service"},
+		{any, on(ts, "/"), "certificate of the service is not valid"},
+	} {
+		if err := x.s.Send(context.Background(), x.url, FormatSlack, "", Message{Text: "x"}); err == nil || !strings.Contains(err.Error(), x.want) || strings.Contains(err.Error(), "hunter2") || strings.Contains(err.Error(), "example.com") {
+			t.Errorf("%v, want %s", err, x.want)
+		}
+	}
+	if err := reason(&url.Error{Op: "Post", URL: closed, Err: &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}}); err.Error() != "the service refused the connection" {
 		t.Error(err)
 	}
 }

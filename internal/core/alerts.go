@@ -83,57 +83,71 @@ type alertState struct {
 	clear map[alertKey]time.Time // since when an open alert's problem is gone
 }
 
-// problems returns what is wrong at time now.
-func (svc *Service) problems(ctx context.Context, now time.Time) (map[alertKey]problem, error) {
-	out := map[alertKey]problem{}
+// problems returns what is wrong at time now, and everything that it looked
+// at.
+func (svc *Service) problems(ctx context.Context, now time.Time) (wrong map[alertKey]problem, watched map[alertKey]bool, err error) {
+	wrong, watched = map[alertKey]problem{}, map[alertKey]bool{}
 	infos, err := svc.Locations(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, li := range infos {
 		p := problem{name: li.Name}
+		offline, notApplied := alertKey{AlertOffline, li.ID}, alertKey{AlertNotApplied, li.ID}
 		if li.Main {
+			watched[notApplied] = true
 			if _, err := svc.Status(); err != nil {
 				p.detail = err.Error()
-				out[alertKey{AlertNotApplied, li.ID}] = p
+				wrong[notApplied] = p
 			}
 			continue
 		}
 		if !li.Enabled || !li.Location.Joined() {
 			continue
 		}
+		watched[offline], watched[notApplied] = true, true
 		st, ok := svc.LocationStatusOf(li.ID)
 		if !ok || !st.Online(now) {
 			p.since = st.LastSeen
-			out[alertKey{AlertOffline, li.ID}] = p
-			out[alertKey{AlertNotApplied, li.ID}] = problem{unknown: true}
+			wrong[offline] = p
+			wrong[notApplied] = problem{unknown: true}
 		} else if st.Error != "" {
 			p.detail = st.Error
-			out[alertKey{AlertNotApplied, li.ID}] = p
+			wrong[notApplied] = p
 		}
 	}
-	svc.backups.mu.Lock()
-	if err := svc.backups.err; err != nil {
-		out[alertKey{AlertBackup, ""}] = problem{detail: err.Error()}
+	if svc.Cfg.Backup.Passphrase != "" {
+		k := alertKey{AlertBackup, ""}
+		watched[k] = true
+		svc.backups.mu.Lock()
+		if err := svc.backups.err; err != nil {
+			wrong[k] = problem{detail: err.Error()}
+		}
+		svc.backups.mu.Unlock()
 	}
-	svc.backups.mu.Unlock()
 	if svc.Forward != nil {
+		k := alertKey{AlertForward, ""}
+		watched[k] = true
 		if st := svc.Forward.Status(); st.Err != "" {
-			out[alertKey{AlertForward, ""}] = problem{detail: st.Target + ": " + st.Err, since: st.Since}
+			wrong[k] = problem{detail: st.Target + ": " + st.Err, since: st.Since}
+		} else if !st.Known {
+			wrong[k] = problem{unknown: true} // just started
 		}
 	}
 	names, n, err := svc.Store.LockedUsernames(ctx, now.Unix(), maxLockedNames)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	locked := alertKey{AlertLocked, ""}
+	watched[locked] = true
 	if n > 0 {
 		name := strings.Join(names, ", ")
 		if more := n - len(names); more > 0 {
 			name += fmt.Sprintf(" (+%d)", more)
 		}
-		out[alertKey{AlertLocked, ""}] = problem{name: name}
+		wrong[locked] = problem{name: name}
 	}
-	return out, nil
+	return wrong, watched, nil
 }
 
 // checkAlerts raises an alert for every problem that lasts, and resolves
@@ -141,7 +155,7 @@ func (svc *Service) problems(ctx context.Context, now time.Time) (map[alertKey]p
 func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
-	found, err := svc.problems(ctx, now)
+	found, watched, err := svc.problems(ctx, now)
 	if err != nil {
 		return err
 	}
@@ -175,12 +189,14 @@ func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
 		if a.Kind == AlertLocked {
 			wait = lockedClear
 		}
-		if now.Sub(st.clear[k]) < wait {
+		if watched[k] && now.Sub(st.clear[k]) < wait {
 			continue
 		}
 		a.ResolvedAt = st.clear[k].Unix()
-		// That nobody is locked any more needs no message.
-		if err := svc.Store.ResolveAlert(ctx, a, a.Kind != AlertLocked); err != nil {
+		// That nobody is locked any more needs no message. And what is not
+		// watched any more, such as a location that was turned off or
+		// deleted, does not work again.
+		if err := svc.Store.ResolveAlert(ctx, a, watched[k] && a.Kind != AlertLocked); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -236,6 +252,14 @@ func (svc *Service) watchAlerts(ctx context.Context) {
 	}
 }
 
+// alertSending is the state of sending the messages, by channel.
+type alertSending struct {
+	mu      sync.Mutex
+	busy    map[string]bool
+	failing map[string]error // of the database, not of the channel
+	wg      sync.WaitGroup
+}
+
 // sendAlerts sends the messages that wait.
 func (svc *Service) sendAlerts(ctx context.Context) {
 	t := time.NewTicker(alertTick)
@@ -247,7 +271,7 @@ func (svc *Service) sendAlerts(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		err := svc.deliverAlerts(ctx)
+		err := svc.startSending(ctx)
 		if err != nil && !failing && ctx.Err() == nil {
 			svc.Log.Error("sending alerts failed", "err", err)
 		}
@@ -255,28 +279,55 @@ func (svc *Service) sendAlerts(ctx context.Context) {
 	}
 }
 
-// deliverAlerts sends what waits for each channel, in its order, until one
-// fails. A channel that does not work holds up no other. The error is one
-// of the database; those of the channels are recorded with them.
-func (svc *Service) deliverAlerts(ctx context.Context) error {
+// startSending begins to send what waits for each channel, unless that goes
+// on already. A channel that does not answer holds up no other.
+func (svc *Service) startSending(ctx context.Context) error {
 	channels, err := svc.Store.ListAlertChannels(ctx)
 	if err != nil {
 		return err
 	}
-	errs := make([]error, len(channels))
-	var wg sync.WaitGroup
-	for i, c := range channels {
-		if c.Enabled {
-			wg.Go(func() { errs[i] = svc.deliverTo(ctx, c) })
-		}
+	st := &svc.sending
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.busy == nil {
+		st.busy, st.failing = map[string]bool{}, map[string]error{}
 	}
-	wg.Wait()
-	return errors.Join(errs...)
+	for _, c := range channels {
+		if !c.Enabled || st.busy[c.ID] {
+			continue
+		}
+		st.busy[c.ID] = true
+		st.wg.Go(func() {
+			err := svc.deliverTo(ctx, c.ID)
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			delete(st.busy, c.ID)
+			if err == nil {
+				delete(st.failing, c.ID)
+				return
+			}
+			if st.failing[c.ID] == nil && ctx.Err() == nil {
+				svc.Log.Error("sending alerts failed", "channel", c.Name, "err", err)
+			}
+			st.failing[c.ID] = err
+		})
+	}
+	return nil
 }
 
-func (svc *Service) deliverTo(ctx context.Context, c *store.AlertChannel) error {
+// alertRetry returns after how many seconds a message is tried again when
+// attempts were made.
+func alertRetry(attempts int64) int64 {
+	return int64(min(30*time.Second<<min(attempts-1, 10), time.Hour) / time.Second)
+}
+
+// deliverTo sends what waits for the channel id, in its order, until that
+// fails. The error is one of the database; that of the channel is recorded
+// with it.
+func (svc *Service) deliverTo(ctx context.Context, id string) error {
 	for ctx.Err() == nil {
-		m, err := svc.Store.NextAlertMessage(ctx, c.ID, time.Now().Unix())
+		// The channel is read each time: it can be changed at any time.
+		c, m, err := svc.Store.TakeAlertMessage(ctx, id, time.Now().Unix(), alertRetry)
 		if errors.Is(err, store.ErrNotFound) {
 			return nil
 		} else if err != nil {
@@ -290,14 +341,14 @@ func (svc *Service) deliverTo(ctx context.Context, c *store.AlertChannel) error 
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), readTimeout)
 		at := time.Now()
 		if serr == nil {
-			err = svc.Store.AlertMessageSent(rctx, m, at.Unix())
+			err = svc.Store.AlertMessageSent(rctx, c, m, at.Unix())
 		} else {
 			next := int64(0)
 			if at.Sub(time.Unix(m.CreatedAt, 0)) < alertGiveUp {
-				next = at.Add(min(30*time.Second<<min(m.Attempts, 10), time.Hour)).Unix()
+				next = at.Unix() + alertRetry(m.Attempts)
 			}
 			svc.Log.Warn("sending an alert failed", "channel", c.Name, "err", serr, "retry", next > 0)
-			err = svc.Store.AlertMessageFailed(rctx, m, at.Unix(), next, serr.Error())
+			err = svc.Store.AlertMessageFailed(rctx, c, m, at.Unix(), next, serr.Error())
 		}
 		cancel()
 		if err != nil || serr != nil {
@@ -414,6 +465,9 @@ type ChannelInput struct {
 	Enabled  bool
 	// NewSecret asks for a new signing secret for an existing channel.
 	NewSecret bool
+	// Version is store.ChannelVersion of the existing channel as the form
+	// showed it.
+	Version string
 }
 
 // AlertFormats are the formats of a channel.
@@ -448,6 +502,10 @@ func (svc *Service) SaveAlertChannel(ctx context.Context, c *store.AlertChannel,
 	}
 	if len(n.Kinds) == 0 {
 		errs = append(errs, "alert.err_kinds")
+	} else if !svc.Distributed() && (len(n.Kinds) == len(svc.AlertKinds()) || !isNew && slices.Contains(c.Kinds, AlertOffline)) {
+		// Whoever wants to know everything gets that too, should this
+		// server have other locations one day.
+		n.Kinds = append(n.Kinds, AlertOffline)
 	}
 	switch target := strings.TrimSpace(in.Target); {
 	case target == "" && !isNew:
@@ -482,13 +540,18 @@ func (svc *Service) SaveAlertChannel(ctx context.Context, c *store.AlertChannel,
 			return nil, "", err
 		}
 	}
-	save := svc.Store.UpdateAlertChannel
+	var err error
 	if isNew {
-		save = svc.Store.CreateAlertChannel
+		err = svc.Store.CreateAlertChannel(ctx, &n)
+	} else {
+		err = svc.Store.UpdateAlertChannel(ctx, &n, in.Version)
 	}
-	if err := save(ctx, &n); errors.Is(err, store.ErrTooManyChannels) {
+	switch {
+	case errors.Is(err, store.ErrTooManyChannels):
 		return nil, "", &ValidationError{Errs: []string{"alert.err_too_many"}}
-	} else if err != nil {
+	case errors.Is(err, store.ErrChanged):
+		return nil, "", &ValidationError{Errs: []string{"alert.err_changed"}}
+	case err != nil:
 		return nil, "", err
 	}
 	return &n, secret, nil

@@ -43,6 +43,7 @@ var Formats = []string{FormatJSON, FormatSlack, FormatTeams}
 const (
 	// MaxURL is the longest address accepted.
 	MaxURL       = 2048
+	maxHost      = 255 // with its port; more is no name of a host
 	secretPrefix = "whsec_"
 	secretBytes  = 32
 	timeout      = 15 * time.Second
@@ -76,7 +77,7 @@ func ParseURL(raw string, private bool) (*url.URL, error) {
 		return nil, ErrURL
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.Opaque != "" || u.User != nil {
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.Opaque != "" || u.User != nil || len(u.Host) > maxHost {
 		return nil, ErrURL
 	}
 	if p := u.Port(); p != "" {
@@ -137,12 +138,13 @@ func Body(format string, m Message) ([]byte, error) {
 
 // special are addresses that are neither public nor private networks.
 var special = prefixes("0.0.0.0/8", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4",
-	"100::/64", "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20", "5f00::/16", "64:ff9b:1::/48", "fec0::/10",
-	"fd00:ec2::/32") // the metadata service of AWS
+	"2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20",
+	"fd00:ec2::/32", "100.100.100.200/32", "168.63.129.16/32") // services for the machines of AWS, Alibaba Cloud and Azure
 
 var (
 	shared = prefixes("100.64.0.0/10")
 	nat64  = netip.MustParsePrefix("64:ff9b::/96")
+	global = netip.MustParsePrefix("2000::/3") // all public IPv6 addresses are in it
 )
 
 func prefixes(list ...string) []netip.Prefix {
@@ -163,7 +165,7 @@ func in(list []netip.Prefix, a netip.Addr) bool {
 }
 
 // Allowed reports whether a webhook may go to the address a: a public one,
-// or with private also one of a private network. This host itself, its link
+// or with private also one of a private network. Loopback, the link
 // (where clouds have their metadata service) and multicast are never.
 func Allowed(a netip.Addr, private bool) bool {
 	a = a.Unmap()
@@ -180,7 +182,7 @@ func Allowed(a netip.Addr, private bool) bool {
 	if a.IsPrivate() || in(shared, a) {
 		return private
 	}
-	return true
+	return a.Is4() || global.Contains(a)
 }
 
 // Sender sends webhooks.
@@ -267,23 +269,30 @@ func (s *Sender) Send(ctx context.Context, raw, format, secret string, m Message
 	return nil
 }
 
-// reason returns the cause of a failed request, without the address that
-// url.Error repeats.
+// reason returns why a request failed, in words of its own: the error can
+// repeat the address of the webhook, or what the service answered.
 func reason(err error) error {
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		err = ue.Err
-	}
-	var dns *net.DNSError
+	var (
+		dns  *net.DNSError
+		cert *tls.CertificateVerificationError
+	)
 	switch {
 	case errors.Is(err, ErrNotAllowed):
 		return ErrNotAllowed
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
 	case errors.Is(err, context.DeadlineExceeded) || isTimeout(err):
 		return errors.New("the service did not answer in time")
 	case errors.As(err, &dns):
 		return errors.New("the name of the service cannot be resolved")
+	case errors.As(err, &cert):
+		return errors.New("the certificate of the service is not valid")
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return errors.New("the service refused the connection")
+	case errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETUNREACH):
+		return errors.New("the service cannot be reached")
 	}
-	return err
+	return errors.New("the service did not answer as a web service does")
 }
 
 func isTimeout(err error) bool {

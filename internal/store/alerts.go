@@ -2,7 +2,10 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"slices"
 
@@ -62,7 +65,7 @@ type AlertMessage struct {
 	Alert     *Alert
 	Resolved  bool // tells that the problem ended
 	CreatedAt int64
-	Attempts  int64
+	Attempts  int64 // begun
 	NextAt    int64 // when to try next
 }
 
@@ -125,16 +128,27 @@ func (s *Store) CreateAlertChannel(ctx context.Context, c *AlertChannel) error {
 	})
 }
 
+// ChannelVersion identifies what the form of a channel shows and saves of
+// it, and what its messages are sent with.
+func ChannelVersion(c *AlertChannel) string {
+	b, _ := json.Marshal([]any{c.ID, c.Name, c.Target, c.Secret, c.Language, encodeList(c.Kinds), c.Enabled})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16])
+}
+
 // UpdateAlertChannel saves what a form changes of c: its name, target,
 // secret, language, kinds and whether it is enabled. What it failed with is
-// forgotten.
-func (s *Store) UpdateAlertChannel(ctx context.Context, c *AlertChannel) error {
+// forgotten. version is ChannelVersion of the channel as the form showed it;
+// when it is another by now, ErrChanged is returned.
+func (s *Store) UpdateAlertChannel(ctx context.Context, c *AlertChannel, version string) error {
 	c.UpdatedAt = now()
 	return s.retryTx(ctx, func(tx *sql.Tx) error {
-		// Read first: MySQL counts only the rows that an update changes.
-		var id string
-		if err := s.queryRow(ctx, tx, `SELECT id FROM alert_channels WHERE id = ?`+s.forUpdate(), c.ID).Scan(&id); err != nil {
-			return wrapErr(err)
+		cur, err := scanChannel(s.queryRow(ctx, tx, `SELECT `+channelColumns+` FROM alert_channels WHERE id = ?`+s.forUpdate(), c.ID))
+		if err != nil {
+			return err
+		}
+		if ChannelVersion(cur) != version {
+			return ErrChanged
 		}
 		if _, err := s.exec(ctx, tx, `UPDATE alert_channels SET name = ?, target = ?, host = ?, secret = ?, language = ?, kinds = ?, enabled = ?,
 			updated_at = ?, failed_at = 0, error = '' WHERE id = ?`,
@@ -144,7 +158,7 @@ func (s *Store) UpdateAlertChannel(ctx context.Context, c *AlertChannel) error {
 		if !c.Enabled {
 			return s.dropUnsent(ctx, tx, c.ID)
 		}
-		_, err := s.exec(ctx, tx, `UPDATE alert_messages SET next_at = 0 WHERE channel_id = ? AND done_at = 0`, c.ID)
+		_, err = s.exec(ctx, tx, `UPDATE alert_messages SET next_at = 0 WHERE channel_id = ? AND done_at = 0`, c.ID)
 		return err
 	})
 }
@@ -158,10 +172,11 @@ func (s *Store) dropUnsent(ctx context.Context, tx *sql.Tx, id string) error {
 // DeleteAlertChannel removes a channel and the messages that wait for it.
 func (s *Store) DeleteAlertChannel(ctx context.Context, id string) error {
 	return s.retryTx(ctx, func(tx *sql.Tx) error {
-		if _, err := s.exec(ctx, tx, `DELETE FROM alert_messages WHERE channel_id = ?`, id); err != nil {
+		// The channel first, as everywhere: sending locks it too.
+		if _, err := s.exec(ctx, tx, `DELETE FROM alert_channels WHERE id = ?`, id); err != nil {
 			return err
 		}
-		_, err := s.exec(ctx, tx, `DELETE FROM alert_channels WHERE id = ?`, id)
+		_, err := s.exec(ctx, tx, `DELETE FROM alert_messages WHERE channel_id = ?`, id)
 		return err
 	})
 }
@@ -260,12 +275,12 @@ func (s *Store) ResolveAlert(ctx context.Context, a *Alert, tell bool) error {
 	})
 }
 
-// NextAlertMessage returns the oldest message that waits for a channel. It
-// returns ErrNotFound when there is none, and when it is not its time yet:
-// messages are sent in their order.
-func (s *Store) NextAlertMessage(ctx context.Context, channel string, at int64) (*AlertMessage, error) {
+// nextMessage returns the oldest message that waits for a channel, or
+// ErrNotFound when there is none, and when it is not its time yet: messages
+// are sent in their order.
+func (s *Store) nextMessage(ctx context.Context, q querier, channel string, at int64) (*AlertMessage, error) {
 	m := &AlertMessage{Channel: channel, Alert: &Alert{}}
-	err := s.queryRow(ctx, s.db, `SELECT m.id, m.resolved, m.created_at, m.attempts, m.next_at, `+alertColumns+`
+	err := s.queryRow(ctx, q, `SELECT m.id, m.resolved, m.created_at, m.attempts, m.next_at, `+alertColumns+`
 		FROM alert_messages m JOIN alerts a ON a.id = m.alert_id WHERE m.channel_id = ? AND m.done_at = 0
 		ORDER BY m.created_at, a.raised_at, m.alert_id, m.resolved LIMIT 1`, channel).
 		Scan(append([]any{&m.ID, &m.Resolved, &m.CreatedAt, &m.Attempts, &m.NextAt}, alertFields(m.Alert)...)...)
@@ -278,28 +293,83 @@ func (s *Store) NextAlertMessage(ctx context.Context, channel string, at int64) 
 	return m, nil
 }
 
-// AlertMessageSent records that m was sent.
-func (s *Store) AlertMessageSent(ctx context.Context, m *AlertMessage, at int64) error {
-	return s.messageDone(ctx, m, `sent_at = ?, failed_at = 0, error = ''`, []any{at}, at, at)
+// TakeAlertMessage returns the next message for the channel id at the time
+// at, to be sent now, and the channel as it is now. It returns ErrNotFound
+// when there is nothing to send. The attempt is counted first, and the
+// message waits for as long as wait says for the attempts made: when its
+// outcome cannot be recorded it is not sent again and again.
+func (s *Store) TakeAlertMessage(ctx context.Context, id string, at int64, wait func(attempts int64) int64) (*AlertChannel, *AlertMessage, error) {
+	if _, err := s.nextMessage(ctx, s.db, id, at); err != nil {
+		return nil, nil, err // mostly: there is none
+	}
+	var (
+		c *AlertChannel
+		m *AlertMessage
+	)
+	err := s.retryTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if c, err = scanChannel(s.queryRow(ctx, tx, `SELECT `+channelColumns+` FROM alert_channels WHERE id = ?`+s.forUpdate(), id)); err != nil {
+			return err
+		}
+		if !c.Enabled {
+			return ErrNotFound
+		}
+		if m, err = s.nextMessage(ctx, tx, id, at); err != nil {
+			return err
+		}
+		m.Attempts++
+		m.NextAt = at + wait(m.Attempts)
+		_, err = s.exec(ctx, tx, `UPDATE alert_messages SET attempts = ?, next_at = ? WHERE id = ?`, m.Attempts, m.NextAt, m.ID)
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return c, m, nil
 }
 
-// AlertMessageFailed records why m could not be sent. It is tried again at
-// next; 0: not any more.
-func (s *Store) AlertMessageFailed(ctx context.Context, m *AlertMessage, at, next int64, reason string) error {
+// AlertMessageSent records that m was sent to the channel c.
+func (s *Store) AlertMessageSent(ctx context.Context, c *AlertChannel, m *AlertMessage, at int64) error {
+	return s.messageDone(ctx, c, func(tx *sql.Tx, same bool) error {
+		if _, err := s.exec(ctx, tx, `UPDATE alert_messages SET done_at = ? WHERE id = ?`, at, m.ID); err != nil || !same {
+			return err
+		}
+		_, err := s.exec(ctx, tx, `UPDATE alert_channels SET sent_at = ?, failed_at = 0, error = '' WHERE id = ?`, at, c.ID)
+		return err
+	})
+}
+
+// AlertMessageFailed records why m could not be sent to the channel c. It is
+// tried again at next; 0: not any more. When the channel was changed
+// meanwhile, that says nothing about it, and m is tried as the change says.
+func (s *Store) AlertMessageFailed(ctx context.Context, c *AlertChannel, m *AlertMessage, at, next int64, reason string) error {
 	done := int64(0)
 	if next == 0 {
 		done = at
 	}
-	return s.messageDone(ctx, m, `failed_at = CASE WHEN failed_at = 0 THEN ? ELSE failed_at END, error = ?`, []any{at, reason}, next, done)
-}
-
-func (s *Store) messageDone(ctx context.Context, m *AlertMessage, set string, args []any, next, done int64) error {
-	return s.retryTx(ctx, func(tx *sql.Tx) error {
-		if _, err := s.exec(ctx, tx, `UPDATE alert_messages SET attempts = attempts + 1, next_at = ?, done_at = ? WHERE id = ?`, next, done, m.ID); err != nil {
+	return s.messageDone(ctx, c, func(tx *sql.Tx, same bool) error {
+		if !same {
+			return nil
+		}
+		if _, err := s.exec(ctx, tx, `UPDATE alert_messages SET next_at = ?, done_at = ? WHERE id = ?`, next, done, m.ID); err != nil {
 			return err
 		}
-		_, err := s.exec(ctx, tx, `UPDATE alert_channels SET `+set+` WHERE id = ?`, append(args, m.Channel)...)
+		_, err := s.exec(ctx, tx, `UPDATE alert_channels SET failed_at = CASE WHEN failed_at = 0 THEN ? ELSE failed_at END, error = ? WHERE id = ?`, at, reason, c.ID)
 		return err
+	})
+}
+
+// messageDone runs fn, which records what became of a message to the channel
+// c, unless c was deleted. It tells fn whether c is still as it was then.
+func (s *Store) messageDone(ctx context.Context, c *AlertChannel, fn func(tx *sql.Tx, same bool) error) error {
+	return s.retryTx(ctx, func(tx *sql.Tx) error {
+		cur, err := scanChannel(s.queryRow(ctx, tx, `SELECT `+channelColumns+` FROM alert_channels WHERE id = ?`+s.forUpdate(), c.ID))
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		return fn(tx, cur.UpdatedAt == c.UpdatedAt && ChannelVersion(cur) == ChannelVersion(c))
 	})
 }
 

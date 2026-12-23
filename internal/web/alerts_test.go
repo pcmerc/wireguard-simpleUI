@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -140,11 +141,21 @@ func TestAlertChannelSecrets(t *testing.T) {
 	v := channelValues("ops", "slack", "https://example.com/other-s3cret")
 	v.Set("new_secret", "on")
 	v.Del("enabled")
+	stale := maps.Clone(v)
+	v.Set("version", versionRe.FindStringSubmatch(a.get(page).Body)[1])
 	if r = a.post(page, v); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, `value="whsec_`) {
 		t.Errorf("update: %d", r.StatusCode)
 	}
 	if got := e.channels()[0]; got.Format != "json" || got.Host != "example.com" || got.Enabled || got.Secret == c.Secret {
 		t.Errorf("%+v", got)
+	}
+	// A form that was opened before that change does not undo it.
+	stale.Set("enabled", "on")
+	for _, version := range []string{"", v.Get("version")} {
+		stale.Set("version", version)
+		if r = a.post(page, stale); r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "was changed while you were editing it") || e.channels()[0].Enabled {
+			t.Errorf("stale form (%q): %d", version, r.StatusCode)
+		}
 	}
 	if r = a.post(page+"/delete", nil); r.StatusCode != http.StatusSeeOther || len(e.channels()) != 0 {
 		t.Error("delete:", r.StatusCode)

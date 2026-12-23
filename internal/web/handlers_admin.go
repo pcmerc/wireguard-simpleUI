@@ -1,9 +1,11 @@
 package web
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -1033,9 +1035,62 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, errs, "")
 		return
 	}
-	s.audit(r, "settings.updated", "server", fmt.Sprintf("endpoint=%s port=%d firewall=%s nat=%t isolation=%t",
+	var d auditDetails
+	d.text(fmt.Sprintf("endpoint=%s port=%d firewall=%s nat=%t isolation=%t",
 		st.Endpoint, st.ListenPort, st.FirewallBackend, st.NAT, st.ClientIsolation))
+	for _, c := range changedSettings(&had, &st) {
+		d.text(c)
+	}
+	for _, details := range d.entries() {
+		s.audit(r, "settings.updated", "server", details)
+	}
 	redirect(w, r, "/settings?flash=flash.settings_saved")
+}
+
+// changedSettings describes each setting that differs between before and
+// after, for the audit log: under its name there, with both values. The
+// credentials of the mail server are only named: with some providers the
+// username is as secret as the password.
+func changedSettings(before, after *core.Settings) []string {
+	var out []string
+	var walk func(name string, a, b reflect.Value)
+	walk = func(name string, a, b reflect.Value) {
+		if a.Kind() == reflect.Struct {
+			if name != "" {
+				name += "."
+			}
+			for i := range a.NumField() {
+				f := a.Type().Field(i)
+				walk(name+cmp.Or(f.Tag.Get("json"), strings.ToLower(f.Name)), a.Field(i), b.Field(i))
+			}
+			return
+		}
+		x, y := auditValue(a), auditValue(b)
+		switch {
+		case x == y:
+		case name == "smtp.password" || name == "smtp.username":
+			out = append(out, name+" changed")
+		default:
+			out = append(out, fmt.Sprintf("%s: %s -> %s", name, x, y))
+		}
+	}
+	walk("", reflect.ValueOf(*before), reflect.ValueOf(*after))
+	return out
+}
+
+// auditValue is a setting as changedSettings writes it.
+func auditValue(v reflect.Value) string {
+	if v.Kind() == reflect.Slice {
+		var items []string
+		for i := range v.Len() {
+			items = append(items, fmt.Sprint(v.Index(i)))
+		}
+		return "[" + strings.Join(items, ", ") + "]"
+	}
+	if s := fmt.Sprint(v); s != "" {
+		return s
+	}
+	return `""`
 }
 
 func (s *Server) handleAmneziaRandomize(w http.ResponseWriter, r *http.Request) {

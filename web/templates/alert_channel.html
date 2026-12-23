@@ -11,6 +11,7 @@
 {{end}}
 <form method="post" action="{{if $c}}/alerts/channels/{{$c.ID}}{{else}}/alerts/channels{{end}}" class="form form-wide" autocomplete="off">
   {{template "csrf" .}}
+  {{if $c}}<input type="hidden" name="version" value="{{$in.Version}}">{{end}}
   <section class="card">
     <div class="grid-2">
       <label class="field"><span>{{.T "alerts.name"}} *</span><input type="text" name="name" value="{{$in.Name}}" required maxlength="128"></label>

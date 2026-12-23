@@ -4,14 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
@@ -23,7 +28,7 @@ func (b *browser) newLink(c *store.Client, form url.Values) string {
 	r := b.post("/clients/"+c.ID+"/otl", form)
 	path := linkRe.FindString(r.Body)
 	if r.StatusCode != http.StatusOK || path == "" {
-		b.e.t.Fatalf("no link: %d", r.StatusCode)
+		b.e.t.Fatalf("no link: %d %s", r.StatusCode, r.Body)
 	}
 	return path
 }
@@ -110,14 +115,146 @@ func TestSetupLink(t *testing.T) {
 	if now := e.reload(c); now.PublicKey != kp.Public || now.KeyPending || now.Managed() {
 		t.Errorf("%+v", now)
 	}
-	if r := a.post(path+"/setup", url.Values{"public_key": {kp.Public}}); r.StatusCode != http.StatusNotFound || strings.Contains(r.Body, "[Interface]") {
+	// The answer can get lost: the same key gets it again, for a while.
+	if again := a.post(path+"/setup", url.Values{"public_key": {kp.Public}}); again.StatusCode != http.StatusOK || again.Body != r.Body {
+		t.Errorf("again: %d", again.StatusCode)
+	}
+	thief, _ := wg.GenerateKeyPair()
+	if r := a.post(path+"/setup", url.Values{"public_key": {thief.Public}}); r.StatusCode != http.StatusGone || strings.Contains(r.Body, "[Interface]") {
 		t.Errorf("used twice: %d", r.StatusCode)
 	}
-	if n := e.auditCount("otl.setup", "phone"); n != 1 {
+	if r := a.get(path); r.StatusCode != http.StatusNotFound {
+		t.Errorf("the page of a used link: %d", r.StatusCode)
+	}
+	storetest.Exec(t, e.svc.Store, fmt.Sprintf("UPDATE one_time_links SET used_at = %d WHERE used_at > 0", time.Now().Add(-core.SetupAgain).Unix()-1))
+	if r := a.post(path+"/setup", url.Values{"public_key": {kp.Public}}); r.StatusCode != http.StatusNotFound || strings.Contains(r.Body, "[Interface]") {
+		t.Errorf("much later: %d", r.StatusCode)
+	}
+	if now := e.reload(c); now.PublicKey != kp.Public {
+		t.Error("another key took the place")
+	}
+	if n := e.auditCount("otl.setup", "phone"); n != 2 {
 		t.Errorf("%d entries", n)
 	}
 	if page := admin.get("/clients/" + c.ID).Body; strings.Contains(page, "Key pending") || !strings.Contains(page, "/config") {
 		t.Error("the page still waits for a key")
+	}
+}
+
+// A link does not outlast the access of the account that made it.
+func TestLinkCreatorLostAccess(t *testing.T) {
+	ctx := context.Background()
+	for _, kind := range []url.Values{nil, {"setup": {"on"}}} {
+		e := newEnv(t)
+		admin := e.login("admin")
+		g := e.group("it")
+		op := e.user("olga", "operator", "it")
+		c := e.client("laptop", g.ID, "")
+		path := e.login("olga").newLink(c, maps.Clone(kind))
+		works := func(want int, when string) {
+			t.Helper()
+			if r := e.anon().get(path); r.StatusCode != want {
+				t.Errorf("%s: %d", when, r.StatusCode)
+			}
+		}
+		works(http.StatusOK, "new")
+		set := func(change func(*store.User)) {
+			t.Helper()
+			u, err := e.svc.Store.GetUser(ctx, op.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			change(u)
+			if err := e.svc.Store.UpdateUser(ctx, u); err != nil {
+				t.Fatal(err)
+			}
+		}
+		set(func(u *store.User) { u.Disabled = true })
+		works(http.StatusNotFound, "disabled")
+		kp, _ := wg.GenerateKeyPair()
+		b := e.anon()
+		b.get("/login")
+		for _, p := range []string{"/setup", "/download", "/qr"} {
+			if r := b.post(path+p, url.Values{"public_key": {kp.Public}}); r.StatusCode != http.StatusNotFound {
+				t.Errorf("%s: %d", p, r.StatusCode)
+			}
+		}
+		set(func(u *store.User) { u.Disabled = false })
+		works(http.StatusOK, "enabled again")
+		set(func(u *store.User) { u.Role = "viewer" })
+		works(http.StatusNotFound, "may only look")
+		set(func(u *store.User) { u.Role = "operator" })
+		if err := e.svc.Store.SetUserGroups(ctx, op.ID, nil); err != nil {
+			t.Fatal(err)
+		}
+		works(http.StatusNotFound, "not in the group any more")
+		if err := e.svc.Store.DeleteUser(ctx, op.ID); err != nil {
+			t.Fatal(err)
+		}
+		works(http.StatusNotFound, "deleted")
+		if got := e.reload(c); got.PublicKey != c.PublicKey {
+			t.Error("the key changed")
+		}
+
+		// Nor does it follow the client to its next owner.
+		path = admin.newLink(c, maps.Clone(kind))
+		works(http.StatusOK, "made by the administrator")
+		carol := e.user("carol", "user")
+		if r := admin.saveClient(c.ID, url.Values{"name": {"laptop"}, "enabled": {"on"}, "group_id": {g.ID}, "owner_id": {carol.ID}}); r.StatusCode != http.StatusSeeOther {
+			t.Fatalf("move: %d", r.StatusCode)
+		}
+		works(http.StatusNotFound, "another owner")
+	}
+}
+
+// Everything that a save of the settings changed is in the audit log,
+// without the credentials of the mail server.
+func TestSettingsAudit(t *testing.T) {
+	e := newEnv(t)
+	s, err := e.svc.Settings(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := s
+	after.DeviceKeysOnly, after.HistoryDays, after.DNS = true, 0, []string{"9.9.9.9"}
+	after.SMTP.Host, after.SMTP.Username, after.SMTP.Password = "mail.example.com", "t0ken", "sealed"
+	after.Amnezia.Jc = 4
+	got := strings.Join(changedSettings(&s, &after), "; ")
+	want := `dns: [1.1.1.1, 2606:4700:4700::1111] -> [9.9.9.9]; amnezia.jc: 0 -> 4; device_keys_only: false -> true; history_days: 90 -> 0; ` +
+		`smtp.host: "" -> mail.example.com; smtp.username changed; smtp.password changed`
+	if got != want {
+		t.Errorf("%s", got)
+	}
+	if c := changedSettings(&s, &s); len(c) != 0 {
+		t.Error(c)
+	}
+
+	admin := e.login("admin")
+	if r := admin.post("/settings", url.Values{"endpoint": {"vpn.example.com"}, "listen_port": {"51820"}, "addresses": {"10.8.0.1/24"}, "mtu": {"1420"},
+		"one_time_link_hours": {"24"}, "audit_retention_days": {"365"}, "firewall_backend": {"none"}, "device_keys_only": {"on"}, "history_days": {"30"},
+		"invite_link_hours": {"72"}, "worker_offline_hours": {"24"}}); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("%d", r.StatusCode)
+	}
+	if d := lastAudit(t, e, "settings.updated").Details; !strings.Contains(d, "device_keys_only: false -> true") || !strings.Contains(d, "history_days: 90 -> 30") {
+		t.Error(d)
+	}
+}
+
+// The token of a link is not in the log, however the path is written.
+func TestLogPath(t *testing.T) {
+	token := strings.Repeat("t", 43)
+	for p, want := range map[string]string{
+		"/l/" + token:             "/l/[token]",
+		"/l/" + token + "/setup":  "/l/[token]/setup",
+		"//l/" + token + "/setup": "/l/[token]/setup",
+		"/./l/" + token:           "/l/[token]",
+		"/x/../l//" + token + "/": "/l/[token]",
+		"//account/" + token:      "/account/[token]",
+		"/clients/abc":            "/clients/abc",
+	} {
+		if got := logPath(&http.Request{URL: &url.URL{Path: p}}); got != want {
+			t.Errorf("%q: %q", p, got)
+		}
 	}
 }
 

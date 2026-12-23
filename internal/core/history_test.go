@@ -143,7 +143,7 @@ func TestHistory(t *testing.T) {
 		t.Errorf("%d from new networks", len(cs))
 	}
 
-	last, began, err := svc.LastConnected(context.Background())
+	last, began, err := svc.LastConnected(context.Background(), storeAll)
 	if err != nil || began != start.Unix() || last[c.ID] < start.Add(30*time.Minute).Unix() {
 		t.Error(last, began, err)
 	}
@@ -257,7 +257,7 @@ func TestHistorySettings(t *testing.T) {
 	if n := len(tr.connections(store.HistoryFilter{})); n != 0 {
 		t.Errorf("%d connections after it was turned off", n)
 	}
-	if last, began, err := svc.LastConnected(ctx); err != nil || began != 0 || len(last) != 0 {
+	if last, began, err := svc.LastConnected(ctx, storeAll); err != nil || began != 0 || len(last) != 0 {
 		t.Error(last, began, err)
 	}
 	if UnusedSince(c, nil, 0) != 0 {
@@ -304,5 +304,92 @@ func TestEndpointAddress(t *testing.T) {
 		if a, n := endpointAddress(in); a != want[0] || n != want[1] {
 			t.Errorf("%s: %s %s", in, a, n)
 		}
+	}
+}
+
+// When the answer to a commit is lost, what was saved is not saved again,
+// and the history goes on.
+func TestHistoryUnsureSave(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	c := mkClient(t, svc, "laptop", "")
+	tr := newTracker(t, svc)
+	h := &svc.history
+	tr.at(c, "192.0.2.10:1000", 0, 0)
+	tr.step(10 * time.Second)
+	for i, saved := range []bool{true, false, true} {
+		tr.at(c, "192.0.2.10:1000", int64(i)*1000+500, 0)
+		tr.step(10 * time.Second)
+		if saved {
+			// Save it as saveHistory does, and lose the answer.
+			before := h.historyState
+			before.usage = map[usageKey]*store.Usage{}
+			for k, u := range h.usage {
+				was := *u
+				before.usage[k] = &was
+			}
+			before.changed, before.open = map[place]bool{}, map[connKey]*openConn{}
+			for k := range h.changed {
+				before.changed[k] = true
+			}
+			for k, o := range h.open {
+				was := *o
+				before.open[k] = &was
+			}
+			if err := svc.saveHistory(ctx, h, tr.now); err != nil {
+				t.Fatal(err)
+			}
+			before.clients, before.mark = h.clients, h.mark
+			h.historyState = before
+		} else {
+			h.mark++ // it did not get there
+		}
+		h.unsure = true
+		tr.at(c, "192.0.2.10:1000", int64(i)*1000+1000, 0)
+		for range 8 {
+			tr.step(10 * time.Second)
+		}
+		if h.unsure {
+			t.Error("still unsure")
+		}
+	}
+	if rx, _ := tr.used(c); rx != 3000 {
+		t.Error("moved", rx)
+	}
+	if cs := tr.connections(store.HistoryFilter{}); len(cs) != 1 || cs[0].RxBytes != 3000 {
+		t.Errorf("%d connections, %+v", len(cs), cs[0])
+	}
+}
+
+// How many connections of a day are kept apart does not start anew with the
+// service, and one worker does not use up those of the others.
+func TestHistoryLimitPerPlace(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	g := mkGroup(t, svc, "g")
+	loc := join(t, svc, mkLocation(t, svc, "fra", g.ID), pinOf("ab"))
+	c := mkClient(t, svc, "laptop", g.ID)
+	tr := newTracker(t, svc)
+	for i := range maxNewConnections + 20 {
+		p := wg.PeerStat{PublicKey: c.PublicKey, Endpoint: fmt.Sprintf("198.51.100.%d:1", i), LatestHandshake: tr.now}
+		if err := svc.LocationReport(ctx, loc, Report{Version: "1.0.0", Implementation: "wireguard", Peers: []wg.PeerStat{p}}); err != nil {
+			t.Fatal(err)
+		}
+		tr.step(time.Second)
+		if i == maxNewConnections/2 {
+			tr.restart(true)
+		}
+	}
+	tr.at(c, "203.0.113.7:1000", 10, 10)
+	tr.step(time.Second)
+	n := map[string]int{}
+	for _, x := range tr.connections(store.HistoryFilter{}) {
+		n[x.LocationID]++
+		if x.LocationID == store.MainLocation && x.Address != "203.0.113.7" {
+			t.Errorf("main server: address %q", x.Address)
+		}
+	}
+	if n[loc.ID] > maxNewConnections+1 || n[store.MainLocation] != 1 {
+		t.Error(n)
 	}
 }

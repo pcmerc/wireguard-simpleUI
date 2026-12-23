@@ -208,6 +208,9 @@ tables and two columns, created automatically at start.
   before the upgrade is in it.
 - Nobody gets an alert until an administrator adds a channel, and keys are
   made as before unless you choose otherwise.
+- A one-time link now ends when its client gets another owner or group, and
+  when the account that made it is disabled, deleted or may no longer make
+  links for that client. Create a new one where that applies.
 - If several servers share a MySQL or PostgreSQL database, stop all of them
   before you start the first one on the new version.
 - To go back to 0.10.0, restore a backup made before the upgrade: 0.10.0 does
@@ -756,11 +759,15 @@ device. On the page behind it:
   The server never receives the private key.
 - Do this on the device itself. When a phone scans the QR code from a
   computer's screen, the key has been on that computer too.
-- The configuration cannot be shown again. When it is lost, create a new
-  link; the device then gets a new key.
+- The configuration cannot be shown again once the page is closed. When it is
+  lost, create a new link; the device then gets a new key.
 - An existing client keeps its key until the link is used. Then the old key
-  stops working, a private key that the server kept is deleted, and so are
-  the client's other links. A client with a [regular
+  stops working within seconds, a private key that the server kept is
+  deleted, and so are the client's other links. On a device that is connected
+  with the old key the VPN stops with it: turn it off, import the new
+  configuration and connect again. If the page says that there was no answer,
+  turn the VPN off and try again without closing it; for 15 minutes the same
+  page gets the same configuration. A client with a [regular
   sign-in](#regular-sign-in) is locked until its owner unlocks it.
 - The page needs HTTPS and a browser from 2025 or later (Chrome and Edge from
   133, Firefox from 130, Safari from 17). An older one says so and leaves the
@@ -937,12 +944,18 @@ its new owner sees only what happened since.
 - A client that is back at the same address within 15 minutes continues its
   connection. WireGuard has no sign-off, so the end is when the client was
   last seen, to within about 3 minutes.
+- Beyond 100 new connections a day of a client at a location, the rest count
+  as one without an address.
+- When a client was last connected is kept until the client is deleted or the
+  history is turned off, however long ago it was: that is how the page knows
+  the clients nobody uses.
 - The history does not say where in the network a client went, and the
   server does not record it anywhere else.
 - Deleting a client deletes its history. No backup holds the history.
 - Days and months are counted in UTC. In distributed mode the workers report
   what they see; while one has no contact, its connections are missing, but
-  the data is counted once it is back.
+  the data is counted once it is back, unless the worker was restarted
+  meanwhile.
 
 ### Alerts
 
@@ -951,14 +964,16 @@ something stops working, and another one when it works again:
 
 | Problem | A message is sent |
 |---|---|
-| Location without contact | after 5 minutes (distributed mode) |
+| Location without contact (distributed mode) | about 7 minutes after the last contact |
 | Settings not applied: the VPN or firewall settings of a server failed | after 1 minute |
 | Scheduled backup failed | at once |
 | Audit log not forwarded | after 5 minutes |
 | Accounts locked after wrong passwords | at once, then no more until it was quiet for an hour |
 
 A problem is over when it is gone for 5 minutes, so one that comes and goes
-is told once. This server cannot tell you that it is down itself: watch
+is told once. When a location is turned off or deleted, or backups or the
+forwarding of the audit log are turned off, their problems end without a
+message. This server cannot tell you that it is down itself: watch
 `/healthz` from elsewhere for that.
 
 A channel is an email address (this needs [email](#email)), a Slack incoming
@@ -993,9 +1008,9 @@ refuse old timestamps. The same `webhook-id` means the same message.
 
 Webhooks need `https://` with a valid certificate and go only to public
 addresses; redirects are not followed. For a receiver in your own network,
-set `WGSUI_ALERTS_ALLOW_PRIVATE_WEBHOOKS=true`. This server itself and
-link-local addresses, where clouds keep their credentials, are refused also
-then.
+set `WGSUI_ALERTS_ALLOW_PRIVATE_WEBHOOKS=true`. Loopback and link-local
+addresses and the metadata services of cloud providers, which hand out
+credentials, are refused also then.
 
 ## Two-factor authentication and passkeys
 

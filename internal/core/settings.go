@@ -340,7 +340,10 @@ func (svc *Service) SaveSettings(ctx context.Context, s Settings) error {
 	if err != nil {
 		return err
 	}
-	if err := svc.Store.SetSetting(ctx, settingsKey, b); err != nil {
+	svc.syncMu.Lock() // whoever stores a key decides by them; see storeKeys
+	err = svc.Store.SetSetting(ctx, settingsKey, b)
+	svc.syncMu.Unlock()
+	if err != nil {
 		return err
 	}
 	return svc.Sync(ctx)

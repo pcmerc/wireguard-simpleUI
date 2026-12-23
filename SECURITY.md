@@ -285,8 +285,14 @@ private keys, so the web UI is treated as a high-value target.
   cannot be written, no link is created or sent, and using one fails and
   leaves it working. A link whose email cannot be queued is deleted. New
   keys or a new preshared key revoke the client's links in the same
-  transaction, and a revocation that fails is reported as an error, never
-  as done.
+  transaction, and so does another owner or group, also when the old one is
+  deleted. A revocation that fails is reported as an error, never as done.
+  A link works only while the account that made it is enabled and may make
+  links for that client.
+- A link through which a device registers its own key is used up by the first
+  key. For 15 minutes that same key, and no other, gets the configuration
+  again, in case the answer was lost, unless the client changed its keys,
+  was disabled or moved since. Each time is audited.
 - Devices can keep their own private key; the server then never sees it.
   Either its public key is registered by hand, or a setup link lets the
   browser on the device make the pair (X25519 from the Web Crypto API) and
@@ -650,14 +656,18 @@ off rather than ended as if it were complete.
 - The history follows the access to its client, checked on every request, and
   its owner sees nothing from before the client was theirs.
 - Whoever has a client's key can change its address with every packet. New
-  connections of a client are kept apart up to 100 a day; beyond that they
-  count as one without an address, so nobody can fill the database.
+  connections of a client at a location are kept apart up to 100 a day;
+  beyond that they count as one without an address, so nobody can fill the
+  database.
+- When a client was last connected, and its last traffic counters, stay until
+  the client is deleted or the history is turned off.
 - Counters reported by a worker are bounded, and a worker can only report
   about its own location. The history is not in backups.
 
 ### Alerts and webhooks
 - Only administrators manage channels, after a recent sign-in, and every
-  change is audited without the address or secret.
+  change is audited: the address of an email channel, and of a webhook only
+  the host, never its path or secret.
 - Webhooks are requests from inside the server's network to an address that
   someone typed in. They go only to public addresses, checked when the
   connection is made, so a name that resolves elsewhere later does not help;
@@ -665,11 +675,12 @@ off rather than ended as if it were complete.
   are refused always, private networks unless
   `alerts.allow_private_webhooks` is set in the configuration, not in the
   UI. They need HTTPS with a valid certificate, follow no redirects, use no
-  proxy, and nothing of the answer but its status is shown.
+  proxy, and nothing of the answer but its status is shown; when there is
+  none, only the kind of failure.
 - Messages contain the kind of problem, the location or account names and
   the time, never error texts, addresses or keys. Names are escaped for
-  Slack and sent as plain text to Teams, so they cannot become links or
-  mentions.
+  Slack and sent as plain text to Teams, so they cannot mention anybody or
+  hide where a link goes.
 - Webhooks other than those of Slack and Teams are signed (Standard Webhooks, HMAC-SHA256) with a random
   256-bit secret per channel.
 

@@ -1,6 +1,6 @@
 {{define "content"}}
 <h1 class="auth-title">{{.T "setup.heading"}}</h1>
-<form method="post" action="/l/{{index .Data "Token"}}/setup" data-setup data-placeholder="{{index .Data "Placeholder"}}" data-failed="{{.T "setup.failed"}}" data-invalid="{{.T "otl.invalid"}}" data-limited="{{.T "error.rate_limited"}}">
+<form method="post" action="/l/{{index .Data "Token"}}/setup" data-setup data-placeholder="{{index .Data "Placeholder"}}" data-failed="{{.T "setup.failed"}}" data-lost="{{.T "setup.lost"}}" data-invalid="{{.T "otl.invalid"}}" data-limited="{{.T "error.rate_limited"}}">
   {{template "csrf" .}}
   <p>{{.T "otl.intro"}} <strong>{{index .Data "Name"}}</strong></p>
   <p class="hint">{{.T "setup.intro"}}</p>

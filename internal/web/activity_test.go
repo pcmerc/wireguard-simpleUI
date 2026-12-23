@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +31,33 @@ func (e *env) connection(c *store.Client, address string, ago time.Duration, rx 
 	}
 	if err := e.svc.Store.SaveHistory(context.Background(), b); err != nil {
 		e.t.Fatal(err)
+	}
+}
+
+// When a client was last connected for the owner before is not shown to the
+// one it has now.
+func TestLastConnectedOwner(t *testing.T) {
+	e := newEnv(t)
+	alice, bob := e.user("alice", "user"), e.user("bob", "user")
+	c := e.client("phone", "", bob.ID)
+	was := *c
+	was.OwnerID = alice.ID
+	e.connection(&was, "192.0.2.3", 40*24*time.Hour, 4000)
+	storetest.Exec(t, e.svc.Store, "UPDATE clients SET created_at = 1")
+	last := regexp.MustCompile(`(?s)Last connected</span><b>(.*?)</b>`)
+	shown := func(who string) string {
+		t.Helper()
+		m := last.FindStringSubmatch(e.login(who).get("/clients/" + c.ID).Body)
+		if m == nil {
+			t.Fatal("not on the page")
+		}
+		return m[1]
+	}
+	if got := shown("bob"); got != "Never" && got != "never" {
+		t.Errorf("the new owner sees %q", got)
+	}
+	if got := shown("admin"); !strings.Contains(got, "40") {
+		t.Errorf("the administrator sees %q", got)
 	}
 }
 

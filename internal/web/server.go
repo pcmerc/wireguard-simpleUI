@@ -445,8 +445,10 @@ func (s *Server) forbidden(w http.ResponseWriter, r *http.Request) {
 // logPath is the path of r for the log, without the secret token of a link:
 // one that was not used up still works.
 func logPath(r *http.Request) string {
+	// The router redirects "//l/…" to the cleaned path, token and all.
+	p := path.Clean("/" + r.URL.Path)
 	for _, prefix := range []string{"/l/", "/account/"} {
-		if rest, ok := strings.CutPrefix(r.URL.Path, prefix); ok {
+		if rest, ok := strings.CutPrefix(p, prefix); ok {
 			_, after, more := strings.Cut(rest, "/")
 			if more {
 				after = "/" + after

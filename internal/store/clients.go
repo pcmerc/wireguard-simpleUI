@@ -172,6 +172,12 @@ func (s *Store) updateClient(ctx context.Context, c *Client, version string, set
 				return err
 			}
 		}
+		if c.OwnerID != cur.OwnerID || c.GroupID != cur.GroupID {
+			// Whoever has a link to it got it from its people before.
+			if _, err := s.exec(ctx, tx, `DELETE FROM one_time_links WHERE client_id = ?`, c.ID); err != nil {
+				return err
+			}
+		}
 		if c.GroupID != cur.GroupID {
 			hours, err := s.signInHours(ctx, tx, c.GroupID)
 			if err != nil {
@@ -262,6 +268,34 @@ func (s *Store) SetupClient(ctx context.Context, tokenHash string, at int64, c *
 		return false, err
 	}
 	return done, nil
+}
+
+// RepeatSetup reports whether the client id was set up with public through
+// the setup link with tokenHash at since or later, and is as it was then:
+// its configuration may be given to the device again. e is written in the
+// same transaction.
+func (s *Store) RepeatSetup(ctx context.Context, tokenHash string, at, since int64, id, public string, e *AuditEntry) (bool, error) {
+	same := false
+	err := s.retryTx(ctx, func(tx *sql.Tx) error {
+		same = false
+		c, err := scanClient(s.queryRow(ctx, tx, `SELECT `+clientColumns+` FROM clients WHERE id = ?`+s.forUpdate(), id))
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if c.PublicKey != public || c.PrivateKey != "" || c.KeyPending || !c.Enabled || c.ExpiresAt > 0 && c.ExpiresAt <= at {
+			return nil
+		}
+		var n int
+		if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM one_time_links WHERE token_hash = ? AND client_id = ? AND kind = ? AND used_at > 0 AND used_at >= ?`,
+			tokenHash, id, LinkSetup, since).Scan(&n); err != nil || n == 0 {
+			return err
+		}
+		same = true
+		return s.addAudit(ctx, tx, e)
+	})
+	return same && err == nil, err
 }
 
 // SetClientPresharedKey replaces the preshared key of the client c ("" for

@@ -145,6 +145,89 @@ func TestSetupClientOnce(t *testing.T) {
 	}
 }
 
+// A link to a client ends when the client gets another owner or group:
+// whoever has it got it from its people before.
+func TestLinksEndWithMove(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	bob, carol := &User{Username: "bob", Role: "user"}, &User{Username: "carol", Role: "user"}
+	for _, u := range []*User{bob, carol} {
+		if err := s.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	it, sales := &Group{Name: "it", ClientQuota: -1}, &Group{Name: "sales", ClientQuota: -1}
+	for _, g := range []*Group{it, sales} {
+		if err := s.CreateGroup(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := &Client{Name: "laptop", PublicKey: "k", Enabled: true, OwnerID: bob.ID, GroupID: it.ID}
+	other := &Client{Name: "other", PublicKey: "o", Enabled: true}
+	for _, c := range []*Client{c, other} {
+		if err := s.CreateClient(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := func(hash string, of *Client) {
+		t.Helper()
+		if err := s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: hash, Kind: LinkSetup, ExpiresAt: time.Now().Unix() + 60}, of, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	works := func(hash string) bool {
+		t.Helper()
+		_, err := s.GetOneTimeLink(ctx, hash, time.Now().Unix())
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+	link("other", other)
+	for i, step := range []struct {
+		name string
+		do   func() error
+		want bool
+	}{
+		{"renamed", func() error {
+			c.Name = "renamed"
+			return s.UpdateClient(ctx, c, ClientVersion(reloadClient(t, s, c), nil))
+		}, true},
+		{"another owner", func() error {
+			c.OwnerID = carol.ID
+			return s.UpdateClient(ctx, c, ClientVersion(reloadClient(t, s, c), nil))
+		}, false},
+		{"another group", func() error {
+			c.GroupID = sales.ID
+			return s.UpdateClient(ctx, c, ClientVersion(reloadClient(t, s, c), nil))
+		}, false},
+		{"the group is gone", func() error { _, err := s.DeleteGroup(ctx, sales.ID); return err }, false},
+		{"the owner is gone", func() error { return s.DeleteUser(ctx, carol.ID) }, false},
+	} {
+		c = reloadClient(t, s, c)
+		hash := fmt.Sprint("l", i)
+		link(hash, c)
+		if err := step.do(); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		if works(hash) != step.want {
+			t.Errorf("%s: works=%v", step.name, !step.want)
+		}
+	}
+	if !works("other") {
+		t.Error("the link to another client ended too")
+	}
+}
+
+func reloadClient(t *testing.T, s *Store, c *Client) *Client {
+	t.Helper()
+	got, err := s.GetClient(context.Background(), c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
 // A setup that cannot be recorded changes nothing.
 func TestSetupClientUnrecorded(t *testing.T) {
 	ctx := context.Background()

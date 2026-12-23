@@ -3,22 +3,30 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
-func setupLink(t *testing.T, svc *Service, c *store.Client) string {
+func setupLink(t *testing.T, svc *Service, c *store.Client) *store.OneTimeLink {
 	t.Helper()
 	by := &store.User{ID: "u", Username: "admin"}
 	l, err := svc.CreateOneTimeLink(context.Background(), c, true, by, "")
 	if err != nil || !l.Setup {
 		t.Fatal(l, err)
 	}
-	return secure.HashToken(l.Token)
+	link, err := svc.Store.GetSetupLink(context.Background(), secure.HashToken(l.Token), time.Now().Unix(), time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return link
 }
 
 // The server never has the private key of a device that makes its own.
@@ -33,26 +41,26 @@ func TestSetupClient(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 	before := c.PublicKey
-	hash := setupLink(t, svc, c)
+	link := setupLink(t, svc, c)
 	server, err := svc.ServerPublicKey(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var ve *ValidationError
-	for _, bad := range []string{"", "x", server, " " + server} {
-		if _, ok, err := svc.SetupClient(ctx, hash, c, bad, ""); ok || !errors.As(err, &ve) {
+	for _, bad := range []string{"", "x", server, " " + server, c.PublicKey} {
+		if _, ok, err := svc.SetupClient(ctx, link, c, bad, ""); ok || !errors.As(err, &ve) {
 			t.Errorf("%q: %v %v", bad, ok, err)
 		}
 	}
 	taken := mkClient(t, svc, "laptop", "")
-	if _, ok, err := svc.SetupClient(ctx, hash, c, taken.PublicKey, ""); ok || !errors.As(err, &ve) {
+	if _, ok, err := svc.SetupClient(ctx, link, c, taken.PublicKey, ""); ok || !errors.As(err, &ve) {
 		t.Errorf("a key in use: %v %v", ok, err)
 	}
 	kp, err := wg.GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
-	configs, ok, err := svc.SetupClient(ctx, hash, c, kp.Public, "192.0.2.1")
+	configs, ok, err := svc.SetupClient(ctx, link, c, kp.Public, "192.0.2.1")
 	if err != nil || !ok || len(configs) != 1 {
 		t.Fatal(configs, ok, err)
 	}
@@ -64,11 +72,131 @@ func TestSetupClient(t *testing.T) {
 	if err != nil || got.PublicKey != kp.Public || got.KeyPending || got.Managed() {
 		t.Fatalf("%+v %v", got, err)
 	}
-	if !connected(t, svc, got) || connected(t, svc, &store.Client{PublicKey: before}) {
-		t.Error("the new key is not the one that is served")
+	// The old key works for another moment: the answer may come that way.
+	if connected(t, svc, got) || !connected(t, svc, &store.Client{PublicKey: before}) {
+		t.Error("applied before the device has its answer")
 	}
-	if _, ok, err := svc.SetupClient(ctx, hash, got, kp.Public, ""); ok || err != nil {
-		t.Errorf("used twice: %v %v", ok, err)
+	run, stop := context.WithCancel(ctx)
+	defer stop()
+	go svc.applySetups(run, 0)
+	for end := time.Now().Add(10 * time.Second); !connected(t, svc, got) || connected(t, svc, &store.Client{PublicKey: before}); {
+		if time.Now().After(end) {
+			t.Fatal("the new key is not the one that is served")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A device that lost the answer gets it again with the same key, for a while
+// and as long as nothing else changed the client.
+func TestSetupClientAgain(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	kp, _ := wg.GenerateKeyPair()
+	other, _ := wg.GenerateKeyPair()
+	setup := func(c *store.Client) *store.OneTimeLink {
+		t.Helper()
+		l := setupLink(t, svc, c)
+		if _, ok, err := svc.SetupClient(ctx, l, c, kp.Public, ""); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		return l
+	}
+	again := func(l *store.OneTimeLink, c *store.Client, key string, want bool) string {
+		t.Helper()
+		// As it was read before the first request was done, and after.
+		var text string
+		for _, used := range []int64{0, time.Now().Unix()} {
+			l := *l
+			l.UsedAt = used
+			configs, ok, err := svc.SetupClient(ctx, &l, c, key, "")
+			if err != nil || ok != want || ok != (len(configs) == 1) {
+				t.Fatalf("used=%d: %v %v %v", used, configs, ok, err)
+			}
+			if ok {
+				text = configs[0].Text
+			}
+		}
+		return text
+	}
+	c := mkClient(t, svc, "laptop", "")
+	stale := *c
+	l := setup(c)
+	if text := again(l, c, kp.Public, true); strings.Count(text, wg.PrivateKeyPlaceholder) != 1 {
+		t.Error(text)
+	}
+	again(l, c, other.Public, false) // whoever else has the link
+	// What changed since is in it.
+	in := InputFromClient(&stale)
+	in.Name, in.Addresses = "renamed", []string{"10.8.0.77/32"}
+	cur, err := svc.Store.GetClient(ctx, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Version = store.ClientVersion(cur, nil)
+	if err := svc.UpdateClient(ctx, cur, in); err != nil {
+		t.Fatal(err)
+	}
+	if text := again(l, &stale, kp.Public, true); !strings.Contains(text, "10.8.0.77/32") {
+		t.Error(text)
+	}
+	if _, n, err := svc.Store.ListAudit(ctx, store.AuditFilter{Actions: []string{"otl.setup"}}, 1, 0); err != nil || n != 5 {
+		t.Errorf("%d entries (%v)", n, err)
+	}
+	// Not any more once it was a while ago, the client is off, or its
+	// secrets were replaced.
+	storetest.Exec(t, svc.Store, fmt.Sprintf("UPDATE one_time_links SET used_at = %d WHERE used_at > 0", time.Now().Add(-SetupAgain).Unix()-1))
+	again(l, c, kp.Public, false)
+	storetest.Exec(t, svc.Store, fmt.Sprintf("UPDATE one_time_links SET used_at = %d WHERE used_at > 0", time.Now().Unix()))
+	again(l, c, kp.Public, true)
+	if err := svc.Store.SetClientEnabled(ctx, cur, false); err != nil {
+		t.Fatal(err)
+	}
+	again(l, c, kp.Public, false)
+	if err := svc.Store.SetClientEnabled(ctx, cur, true); err != nil {
+		t.Fatal(err)
+	}
+	again(l, c, kp.Public, true)
+	if err := svc.SetPresharedKey(ctx, cur, true); err != nil {
+		t.Fatal(err)
+	}
+	again(l, c, kp.Public, false)
+}
+
+// The setting that keeps private keys off the server counts as it is when a
+// key is stored, not as it was when that began.
+func TestDeviceKeysOnlyMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	c := mkClient(t, svc, "old", "")
+	svc.syncMu.Lock()
+	var wait sync.WaitGroup
+	var made *store.Client
+	var createErr, rotateErr error
+	wait.Go(func() {
+		made, createErr = svc.CreateClientNoSync(ctx, ClientInput{Name: "new", Enabled: true, Keepalive: -1}, "")
+	})
+	wait.Go(func() { rotateErr = svc.RotateKeys(ctx, c, "") })
+	time.Sleep(200 * time.Millisecond) // both wait for the lock
+	s, err := svc.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.DeviceKeysOnly = true
+	b, err := encodeSettings(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Store.SetSetting(ctx, settingsKey, b); err != nil {
+		t.Fatal(err)
+	}
+	svc.syncMu.Unlock()
+	wait.Wait()
+	if createErr != nil || made.Managed() || !made.KeyPending {
+		t.Errorf("%+v %v", made, createErr)
+	}
+	if !errors.Is(rotateErr, ErrDeviceKeysOnly) {
+		t.Error(rotateErr)
 	}
 }
 
@@ -84,9 +212,9 @@ func TestSetupManagedClient(t *testing.T) {
 	if err != nil || l.Setup {
 		t.Fatal(l, err)
 	}
-	hash := setupLink(t, svc, c)
+	link := setupLink(t, svc, c)
 	kp, _ := wg.GenerateKeyPair()
-	configs, ok, err := svc.SetupClient(ctx, hash, c, kp.Public, "")
+	configs, ok, err := svc.SetupClient(ctx, link, c, kp.Public, "")
 	if err != nil || !ok || len(configs) != 1 || !strings.Contains(configs[0].Text, wg.PrivateKeyPlaceholder) {
 		t.Fatal(configs, ok, err)
 	}

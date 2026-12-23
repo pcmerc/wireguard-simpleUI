@@ -225,7 +225,7 @@ func (s *Server) activityUsage(r *http.Request, v *activityView, f store.History
 	if err != nil {
 		return err
 	}
-	seen, _, err := s.svc.LastConnected(ctx)
+	seen, _, err := s.svc.LastConnected(ctx, getRC(r).subject.Scope())
 	if err != nil {
 		return err
 	}
@@ -259,7 +259,7 @@ func (s *Server) activityUnused(r *http.Request, v *activityView, now time.Time)
 	if err != nil {
 		return err
 	}
-	seen, began, err := s.svc.LastConnected(ctx)
+	seen, began, err := s.svc.LastConnected(ctx, getRC(r).subject.Scope())
 	if err != nil {
 		return err
 	}
@@ -313,7 +313,7 @@ func (s *Server) historyOf(r *http.Request, c *store.Client, days int) (*clientH
 	for _, u := range usage {
 		h.Rx, h.Tx = u.RxBytes, u.TxBytes
 	}
-	seen, began, err := s.svc.LastConnected(ctx)
+	seen, began, err := s.svc.LastConnected(ctx, getRC(r).subject.Scope())
 	if err != nil {
 		return nil, err
 	}

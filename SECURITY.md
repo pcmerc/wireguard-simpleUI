@@ -218,9 +218,11 @@ private keys, so the web UI is treated as a high-value target.
   the sessions are ended, the account is disabled or the client changes
   hands unlocks nothing. Everything that ends a user's other sessions
   removes their unlocks in the same transaction. An unlock dated in the
-  future, made while the clock was wrong, does not count. Backups contain
-  no unlocks. Workers are sent the end of each unlock and enforce it without
-  the main server; the main server does without the database. Only
+  future, made while the clock was wrong, does not count and is removed.
+  Backups contain no unlocks. Workers are sent the end of each unlock and
+  enforce it without the main server; the main server does without the
+  database, also while one that hangs holds up everything else. Neither
+  does while the service is stopped: the interface then stays as it was. Only
   administrators exempt a client or change the hours, and the audit log
   records both.
 - A client whose group does not exist counts as one without a group.

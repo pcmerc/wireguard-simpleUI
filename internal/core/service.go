@@ -62,6 +62,7 @@ type Service struct {
 	caErr  error
 
 	syncMu   sync.Mutex
+	applyMu  sync.Mutex // held while a plan is applied, not while the database is read
 	applier  Applier
 	statusMu sync.RWMutex
 	wgErr    error
@@ -210,23 +211,38 @@ func (svc *Service) Status() (time.Time, error) {
 	return svc.syncedAt, svc.wgErr
 }
 
-func (svc *Service) sync(ctx context.Context) error {
+// readTimeout bounds reading what to serve from the database. One that does
+// not answer, such as on a host that is gone, would otherwise hold up every
+// change until the connection fails, which can take many minutes.
+const readTimeout = 30 * time.Second
+
+// ownSnapshot returns what the main server has to serve, and its key.
+func (svc *Service) ownSnapshot(ctx context.Context) (*Snapshot, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
 	s, err := svc.Settings(ctx)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	priv, err := svc.serverPrivateKey(ctx)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	groups, err := svc.Store.LocationGroups(ctx)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	snap, err := svc.buildSnapshot(ctx, s, svc.mainInfo(s, groups))
+	return snap, priv, err
+}
+
+func (svc *Service) sync(ctx context.Context) error {
+	snap, priv, err := svc.ownSnapshot(ctx)
 	if err != nil {
 		return err
 	}
+	svc.applyMu.Lock()
+	defer svc.applyMu.Unlock()
 	plan, err := PlanFromSnapshot(snap, svc.Cfg.WireGuard.Implementation, time.Now(), svc.Log)
 	if err != nil {
 		return err
@@ -301,6 +317,7 @@ const RulesInterval = 10 * time.Second
 func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.Collector.Run(ctx)
 	go svc.watchUnlocks(ctx)
+	go svc.watchEnds(ctx)
 	if svc.Mailer != nil {
 		go svc.Mailer.Run(ctx)
 	}
@@ -393,7 +410,7 @@ func (svc *Service) purge(ctx context.Context) {
 	t := time.Now()
 	_ = svc.Store.PurgeSessions(ctx, t.Unix(), t.Add(-svc.Cfg.Session.IdleTimeout).Unix())
 	_ = svc.Store.PurgeOneTimeLinks(ctx, t.Add(-24*time.Hour).Unix())
-	_ = svc.Store.PurgeUnlocks(ctx, t.Unix())
+	_ = svc.Store.PurgeUnlocks(ctx, t)
 	_ = svc.Store.PurgeAccountTokens(ctx, t.Add(-24*time.Hour).Unix())
 	_ = svc.Store.PurgeNotifications(ctx, t.AddDate(0, 0, -180).Unix())
 	if s, err := svc.Settings(ctx); err == nil {

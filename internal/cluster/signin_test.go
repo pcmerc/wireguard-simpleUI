@@ -82,3 +82,26 @@ func TestWorkerServesUnlockedClients(t *testing.T) {
 	}
 	serves("both again", always, c)
 }
+
+// A worker without its main server disconnects a client when its unlock
+// ends, not at the next regular check.
+func TestOfflineWorkerEndsUnlocks(t *testing.T) {
+	ctx := context.Background()
+	m := newMain(t)
+	l := m.location(t, "fra")
+	always := m.client(t, "always")
+	until := time.Now().Add(3 * time.Second).Unix()
+	c, err := m.svc.CreateClient(ctx, core.ClientInput{Name: "laptop", Enabled: true, Keepalive: -1, GroupID: m.group.ID, ExpiresAt: until}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := newWorker(t, t.TempDir(), newBox(t), m.token(t, l))
+	w.tick = time.Hour
+	start(t, w)
+	eventually(t, "both are served", func() bool { return slices.Equal(peersOf(t, w.Device), keys(always, c)) })
+	m.svc.Store.Close()
+	eventually(t, "the client whose time is up is dropped", func() bool { return slices.Equal(peersOf(t, w.Device), keys(always)) })
+	if early := time.Until(time.Unix(until, 0)); early > 0 {
+		t.Error("dropped early by", early)
+	}
+}

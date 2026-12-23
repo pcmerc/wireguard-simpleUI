@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -140,17 +141,48 @@ func TestUnlockTimeIsUp(t *testing.T) {
 	if err := svc.applyLocks(ctx, time.Now().Add(59*time.Minute)); err != nil || !connected(t, svc, c) {
 		t.Fatal("disconnected early", err)
 	}
+	if err := svc.dropEnded(ctx, time.Now().Add(59*time.Minute)); err != nil || !connected(t, svc, c) {
+		t.Fatal("disconnected early", err)
+	}
 	if err := svc.Store.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.applyLocks(ctx, time.Now().Add(time.Hour)); err == nil {
 		t.Error("no error without a database")
 	}
+	// One that waits for the database does not hold it up.
+	svc.syncMu.Lock()
+	defer svc.syncMu.Unlock()
+	if err := svc.dropEnded(ctx, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 	if connected(t, svc, c) {
 		t.Error("still connected")
 	}
 	if !connected(t, svc, other) {
 		t.Error("a client without sign-ins was disconnected")
+	}
+}
+
+// Before anything was applied there is nothing to do; when the first
+// synchronisation fails, it is tried again.
+func TestApplyLocksRetriesTheFirstSync(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	c := mkClient(t, svc, "laptop", "")
+	if err := svc.Device.ClearPeers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	svc.applied, svc.wgErr = nil, nil
+	if err := svc.dropEnded(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.applyLocks(ctx, time.Now()); err != nil || connected(t, svc, c) {
+		t.Fatal("did not wait for the first synchronisation", err)
+	}
+	svc.wgErr = errors.New("the database was not there")
+	if err := svc.applyLocks(ctx, time.Now()); err != nil || !connected(t, svc, c) {
+		t.Fatal("not tried again", err)
 	}
 }
 

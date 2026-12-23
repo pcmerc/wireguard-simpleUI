@@ -438,6 +438,11 @@ func (s *Store) updateGroupAccess(ctx context.Context, tx *sql.Tx, id string, sh
 			return before, after, wrapErr(err)
 		}
 	}
+	if hours != before.SignInHours {
+		if err := s.capUnlocks(ctx, tx, hours, `group_id = ?`, id); err != nil {
+			return before, after, err
+		}
+	}
 	has := lookup(before.Resources)
 	added, removed := setChanges(shown.Resources, want.Resources)
 	for _, r := range removed {

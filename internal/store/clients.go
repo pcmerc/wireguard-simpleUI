@@ -172,6 +172,15 @@ func (s *Store) updateClient(ctx context.Context, c *Client, version string, set
 				return err
 			}
 		}
+		if c.GroupID != cur.GroupID {
+			hours, err := s.signInHours(ctx, tx, c.GroupID)
+			if err != nil {
+				return err
+			}
+			if err := s.capUnlocks(ctx, tx, hours, `id = ?`, c.ID); err != nil {
+				return err
+			}
+		}
 		// The keys are whatever is stored now, not what was loaded.
 		c.PublicKey, c.PrivateKey, c.PresharedKey = cur.PublicKey, cur.PrivateKey, cur.PresharedKey
 		if !setLocations {

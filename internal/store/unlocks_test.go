@@ -234,7 +234,12 @@ func TestRaceUnlockWhileSessionsEnd(t *testing.T) {
 		name := fmt.Sprint("r", i)
 		_, u, c := gated(t, s, name)
 		end := func() error { return s.DeleteUserSessions(ctx, u.ID, "") }
-		switch i % 3 {
+		switch i % 4 {
+		case 3:
+			if err := s.LinkSSOIdentity(ctx, &SSOIdentity{UserID: u.ID, Provider: "oidc", Subject: name}); err != nil {
+				t.Fatal(err)
+			}
+			end = func() error { return s.UnlinkSSOIdentities(ctx, u.ID, "") }
 		case 1:
 			end = func() error { return s.SetPassword(ctx, u.ID, "new", false, "") }
 		case 2:
@@ -304,6 +309,91 @@ func TestSignInHours(t *testing.T) {
 	none(6)
 	if _, err := s.DeleteGroup(ctx, g.ID); err != nil {
 		t.Fatalf("as many hours without a group: %v", err)
+	}
+}
+
+// Fewer hours end an unlock for good, however the client got them: with
+// more hours again, a client that was locked stays locked.
+func TestFewerHoursEndUnlocks(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	at := time.Now()
+	later := at.Add(10 * time.Hour)
+	hours := func(id string, h int64) {
+		t.Helper()
+		cur, err := s.GroupAccess(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := cur
+		want.SignInHours = h
+		if _, _, err := s.UpdateGroupAccess(ctx, id, cur, want); err != nil {
+			t.Fatal(err)
+		}
+	}
+	move := func(c *Client, group string) {
+		t.Helper()
+		cur, err := s.GetClient(ctx, c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := ClientVersion(cur, nil)
+		cur.GroupID = group
+		if err := s.UpdateClient(ctx, cur, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	short, _, _ := gated(t, s, "short")
+	hours(short.ID, 8)
+	hours("", 8)
+	for _, x := range []struct {
+		what   string
+		change func(g *Group, c *Client)
+	}{
+		{"the group's hours", func(g *Group, _ *Client) { hours(g.ID, 8); hours(g.ID, 24) }},
+		{"another group and back", func(g *Group, c *Client) { move(c, short.ID); move(c, g.ID) }},
+		{"no group and back", func(g *Group, c *Client) { move(c, ""); move(c, g.ID) }},
+		{"the group deleted", func(g *Group, c *Client) {
+			if _, err := s.DeleteGroup(ctx, g.ID); err != nil {
+				t.Fatal(err)
+			}
+			hours("", 24)
+		}},
+	} {
+		g, u, c := gated(t, s, x.what)
+		if _, err := s.UnlockClient(ctx, c, u.ID, x.what, at); err != nil {
+			t.Fatal(err)
+		}
+		if locked(t, s, c.ID, later) {
+			t.Fatal("locked early")
+		}
+		x.change(g, c)
+		if locked(t, s, c.ID, at.Add(7*time.Hour)) || !locked(t, s, c.ID, later) {
+			t.Errorf("%s: not locked after 8 hours", x.what)
+		}
+	}
+}
+
+// An unlock made while the clock was wrong is removed, before the clock
+// gets there.
+func TestPurgeUnlocks(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	at := time.Now()
+	ids := map[string]string{}
+	for name, made := range map[string]time.Time{"now": at, "ended": at.Add(-12 * time.Hour), "ahead": at.Add(30 * 24 * time.Hour), "skewed": at.Add(4 * time.Minute)} {
+		_, u, c := gated(t, s, name)
+		if _, err := s.UnlockClient(ctx, c, u.ID, name, made); err != nil {
+			t.Fatal(err)
+		}
+		ids[name] = c.ID
+	}
+	if err := s.PurgeUnlocks(ctx, at); err != nil {
+		t.Fatal(err)
+	}
+	all, err := s.Unlocks(ctx)
+	if err != nil || len(all) != 2 || all[ids["now"]].At == 0 || all[ids["skewed"]].At == 0 {
+		t.Fatal(all, err)
 	}
 }
 

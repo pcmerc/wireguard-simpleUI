@@ -210,7 +210,7 @@ func (s *Store) queryRow(ctx context.Context, q querier, query string, args ...a
 
 // tx runs fn inside a transaction.
 func (s *Store) tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(ctx, s.txOptions())
 	if err != nil {
 		return err
 	}
@@ -219,6 +219,16 @@ func (s *Store) tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// txOptions returns the isolation of the transactions that write: READ
+// COMMITTED on PostgreSQL whatever the server's default is, so that each
+// statement after one that waited for a lock sees what the holder committed.
+func (s *Store) txOptions() *sql.TxOptions {
+	if s.d == dialectPostgres {
+		return &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	return nil
 }
 
 // strictMySQL parses a MySQL DSN and makes each session refuse a value that
@@ -312,9 +322,7 @@ func isTransient(err error) bool {
 // using the database (MarkRunning, Import). Their checks read rows the
 // others write, which MySQL and PostgreSQL let interleave at their default
 // isolation, so these transactions first lock one row that every database
-// has, the first row of schema_migrations. On PostgreSQL they run at READ
-// COMMITTED, so each statement after the lock sees what the previous one
-// committed whatever the server's default isolation. SQLite needs no lock:
+// has, the first row of schema_migrations (see also txOptions). SQLite needs no lock:
 // every transaction takes the write lock when it begins (_txlock=immediate).
 //
 // A transaction that the database aborts as a deadlock or a serialization
@@ -325,11 +333,7 @@ func (s *Store) lockedTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 }
 
 func (s *Store) lockedTxOnce(ctx context.Context, fn func(tx *sql.Tx) error) error {
-	var opts *sql.TxOptions
-	if s.d == dialectPostgres {
-		opts = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
-	}
-	tx, err := s.db.BeginTx(ctx, opts)
+	tx, err := s.db.BeginTx(ctx, s.txOptions())
 	if err != nil {
 		return err
 	}

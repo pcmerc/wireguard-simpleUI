@@ -133,6 +133,7 @@ type Plan struct {
 	Device   wg.DeviceConfig // without the private key
 	PeerIDs  []string        // client ID of each Device.Peers entry
 	Spec     *firewall.Spec  // without the interface
+	Ends     int64           // when the first of the peers expires; 0: none does
 }
 
 var firewallBackends = []string{firewall.BackendAuto, firewall.BackendIPTables, firewall.BackendNFTables, firewall.BackendNone}
@@ -207,6 +208,9 @@ func PlanFromSnapshot(s *Snapshot, implementation string, now time.Time, log *sl
 		seen[c.PublicKey] = true
 		p.Device.Peers = append(p.Device.Peers, wg.ServerPeer{PublicKey: c.PublicKey, PresharedKey: c.PresharedKey, AllowedIPs: allowed})
 		p.PeerIDs = append(p.PeerIDs, c.ID)
+		if c.ExpiresAt > 0 && (p.Ends == 0 || c.ExpiresAt < p.Ends) {
+			p.Ends = c.ExpiresAt
+		}
 		fc := firewall.Client{ID: c.ID, Sources: allowed, Filter: c.Filter}
 		if c.Filter {
 			for _, d := range c.HostDNS {

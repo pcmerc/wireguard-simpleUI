@@ -184,9 +184,23 @@ func (s *Store) lockClient(ctx context.Context, tx *sql.Tx, clientID string) err
 	return err
 }
 
-// PurgeUnlocks removes the unlocks that ended before at.
-func (s *Store) PurgeUnlocks(ctx context.Context, at int64) error {
-	_, err := s.exec(ctx, s.db, `DELETE FROM client_unlocks WHERE unlocked_until <= ?`, at)
+// capUnlocks shortens the unlocks of the clients that where selects to hours
+// from when they were made, for good: when the clients get more hours again,
+// one that was locked stays locked.
+func (s *Store) capUnlocks(ctx context.Context, tx *sql.Tx, hours int64, where string, args ...any) error {
+	if hours <= 0 {
+		return nil
+	}
+	_, err := s.exec(ctx, tx, `UPDATE client_unlocks SET unlocked_until = unlocked_at + ? WHERE unlocked_until > unlocked_at + ?
+		AND client_id IN (SELECT id FROM clients WHERE `+where+`)`, append([]any{hours * 3600, hours * 3600}, args...)...)
+	return err
+}
+
+// PurgeUnlocks removes the unlocks that ended before at, and those dated
+// after it: they were made while the clock was wrong, and would begin to
+// count once it gets there.
+func (s *Store) PurgeUnlocks(ctx context.Context, at time.Time) error {
+	_, err := s.exec(ctx, s.db, `DELETE FROM client_unlocks WHERE unlocked_until <= ? OR unlocked_at > ?`, at.Unix(), at.Add(unlockSkew).Unix())
 	return err
 }
 

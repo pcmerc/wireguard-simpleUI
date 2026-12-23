@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -97,19 +98,26 @@ func (svc *Service) watchUnlocks(ctx context.Context) {
 }
 
 // applyLocks synchronises when an unlock that the applied configuration
-// was made from has ended, or changed, or when applying it failed. When
-// that fails too, for example because the database cannot be reached, it
-// still disconnects the clients whose time is up.
+// was made from has ended, or changed, or when applying it failed; also when
+// nothing could be applied since the start.
 func (svc *Service) applyLocks(ctx context.Context, now time.Time) error {
 	svc.statusMu.RLock()
-	snap := svc.applied
+	snap, failed := svc.applied, svc.wgErr != nil
 	svc.statusMu.RUnlock()
-	if snap == nil || !snap.unlocked.used {
+	if snap == nil {
+		if !failed {
+			return nil // the first synchronisation is still to come
+		}
+		return svc.Sync(ctx)
+	}
+	if !snap.unlocked.used {
 		return nil
 	}
 	st := snap.unlocked
 	if !st.failed && (st.next == 0 || now.Unix() < st.next) {
-		cur, err := svc.Store.Unlocks(ctx)
+		rctx, cancel := context.WithTimeout(ctx, readTimeout)
+		cur, err := svc.Store.Unlocks(rctx)
+		cancel()
 		if err != nil {
 			svc.Log.Error("checking for locked clients failed", "err", err)
 			return err
@@ -118,23 +126,37 @@ func (svc *Service) applyLocks(ctx context.Context, now time.Time) error {
 			return nil
 		}
 	}
-	err := svc.Sync(ctx)
-	if err != nil {
-		if perr := svc.dropEnded(ctx, now); perr != nil {
-			svc.Log.Error("disconnecting the clients whose time is up failed", "err", perr)
+	return svc.Sync(ctx)
+}
+
+// watchEnds disconnects the clients whose time is up, whether or not the
+// database answers: it needs only what was applied last.
+func (svc *Service) watchEnds(ctx context.Context) {
+	t := time.NewTicker(unlockTick)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if err := svc.dropEnded(ctx, time.Now()); err != nil {
+				svc.Log.Error("disconnecting the clients whose time is up failed", "err", err)
+			}
 		}
 	}
-	return err
 }
 
 // dropEnded removes the clients of the applied snapshot that are no longer
 // served at time now from the interface, and changes nothing else.
 func (svc *Service) dropEnded(ctx context.Context, now time.Time) error {
-	svc.syncMu.Lock()
-	defer svc.syncMu.Unlock()
+	svc.applyMu.Lock()
+	defer svc.applyMu.Unlock()
 	svc.statusMu.RLock()
 	snap := svc.applied
 	svc.statusMu.RUnlock()
+	if snap == nil || !slices.ContainsFunc(snap.Peers, func(p SnapshotPeer) bool { return p.ExpiresAt > 0 && p.ExpiresAt <= now.Unix() }) {
+		return nil
+	}
 	plan, err := PlanFromSnapshot(snap, svc.Cfg.WireGuard.Implementation, now, svc.Log)
 	if err != nil {
 		return err

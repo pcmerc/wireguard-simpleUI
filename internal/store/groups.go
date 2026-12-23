@@ -167,6 +167,13 @@ func (s *Store) DeleteGroup(ctx context.Context, id string) (GroupAccess, error)
 		if _, err := s.exec(ctx, tx, `DELETE FROM group_locations WHERE group_id = ?`, id); err != nil {
 			return err
 		}
+		hours, err := s.signInHours(ctx, tx, "")
+		if err != nil {
+			return err
+		}
+		if err := s.capUnlocks(ctx, tx, hours, `group_id = ?`, id); err != nil {
+			return err
+		}
 		if _, err := s.exec(ctx, tx, `UPDATE clients SET group_id = '' WHERE group_id = ?`, id); err != nil {
 			return err
 		}

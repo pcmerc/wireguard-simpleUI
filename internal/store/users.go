@@ -799,6 +799,11 @@ func (s *Store) ListSSOIdentities(ctx context.Context, userID string) ([]*SSOIde
 // not outlive the unlink.
 func (s *Store) UnlinkSSOIdentities(ctx context.Context, userID, keep string) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		// As in every write that ends sessions: it locks the account, so
+		// that no client is unlocked at the same time (see UnlockClient).
+		if _, err := s.selectUser(ctx, tx, `WHERE id = ?`+s.forUpdate(), userID); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
 		res, err := s.exec(ctx, tx, `DELETE FROM sso_identities WHERE user_id = ?`, userID)
 		if err != nil {
 			return err

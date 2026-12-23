@@ -774,7 +774,9 @@ they use it, and unlocks the devices in use, one by one. A device that
 nobody unlocks, such as a lost laptop, stays blocked. When the time is up,
 the client is disconnected within about 10 seconds, also on workers and also
 while the database or the main server cannot be reached, until its owner
-unlocks it again. Unlocking it earlier starts the time again.
+unlocks it again. Unlocking it earlier starts the time again. While the
+service itself does not run, the interface stays as it was and nobody is
+disconnected.
 
 Before you turn it on:
 
@@ -796,12 +798,13 @@ A few things to know:
   10 minutes of proving who they are; otherwise the page asks again.
 - Whatever ends a user's other sessions also locks their devices: *Sign out
   everywhere else*, a changed or reset password, a changed second factor,
-  another role, and an administrator's *Sign out everywhere*, *Disable* or
-  *Unlink SSO*. Ending a single session, signing out and an idle session do
+  and an administrator's *Sign out everywhere*, *Disable*, *Unlink SSO* or
+  change of the role. Ending a single session, signing out and an idle session do
   not.
 - A new key pair or another owner locks the client. A new preshared key does
   not.
-- Fewer hours count at once, more from the next unlock on.
+- Fewer hours count at once, also for a client that moves to a group with
+  fewer; more hours count from the next unlock on.
 - A group with sign-in hours that still has clients is deleted only when
   clients without a group need a sign-in at least as often.
 - Unlocking and locking are recorded in the audit log.

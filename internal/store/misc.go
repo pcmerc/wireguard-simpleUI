@@ -212,8 +212,14 @@ func (s *Store) PurgeSessions(ctx context.Context, at int64, idleBefore int64) e
 
 // ---- one-time links ----
 
+// MaxActiveLinks is how many one-time links to a client can work at a time.
+const MaxActiveLinks = 20
+
+// ErrTooManyLinks is returned when a client already has MaxActiveLinks.
+var ErrTooManyLinks = errors.New("store: the client has as many one-time links as it can have")
+
 // CreateOneTimeLink stores a link to the client c, with the errors of
-// SetClientKeys, and writes e (when not nil) in the same transaction: a
+// SetClientKeys and ErrTooManyLinks, and writes e (when not nil) in the same transaction: a
 // link whose creation cannot be recorded is not created. Like every
 // change to one-time links, it is run again after a deadlock.
 func (s *Store) CreateOneTimeLink(ctx context.Context, l *OneTimeLink, c *Client, e *AuditEntry) error {
@@ -221,6 +227,13 @@ func (s *Store) CreateOneTimeLink(ctx context.Context, l *OneTimeLink, c *Client
 	return s.retryTx(ctx, func(tx *sql.Tx) error {
 		if err := s.checkClientScope(ctx, tx, c); err != nil {
 			return err
+		}
+		var n int
+		if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM one_time_links WHERE client_id = ? AND used_at = 0 AND expires_at > ?`, c.ID, l.CreatedAt).Scan(&n); err != nil {
+			return err
+		}
+		if n >= MaxActiveLinks {
+			return ErrTooManyLinks
 		}
 		_, err := s.exec(ctx, tx, `INSERT INTO one_time_links (token_hash, client_id, kind, created_by, created_at, expires_at, used_at)
 		VALUES (?, ?, ?, ?, ?, ?, 0)`, l.TokenHash, l.ClientID, l.Kind, l.CreatedBy, l.CreatedAt, l.ExpiresAt)
@@ -546,6 +559,27 @@ func (s *Store) GetSetting(ctx context.Context, name string) (string, bool, erro
 // SetSetting creates or replaces a setting.
 func (s *Store) SetSetting(ctx context.Context, name, val string) error {
 	return s.tx(ctx, func(tx *sql.Tx) error { return s.setSetting(ctx, tx, name, val) })
+}
+
+// ReplaceSetting sets a setting to val if it still is what the caller read:
+// old, or not there (had is false). Otherwise it returns ErrChanged. With
+// mainGroups it also replaces the groups that may use the main server's
+// location (see SetLocationGroups), in the same transaction.
+func (s *Store) ReplaceSetting(ctx context.Context, name, old string, had bool, val string, mainGroups *[]string) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		var cur string
+		err := s.queryRow(ctx, tx, `SELECT val FROM app_settings WHERE name = ?`, name).Scan(&cur)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if (err == nil) != had || cur != old && had {
+			return ErrChanged
+		}
+		if err := s.setSetting(ctx, tx, name, val); err != nil || mainGroups == nil {
+			return err
+		}
+		return s.setLocationGroups(ctx, tx, MainLocation, *mainGroups)
+	})
 }
 
 func (s *Store) setSetting(ctx context.Context, tx *sql.Tx, name, val string) error {

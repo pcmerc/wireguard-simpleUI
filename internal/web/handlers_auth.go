@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,6 +56,10 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	s.loginPage(w, r, http.StatusOK, "", errKey)
 }
 
+// signInWait is how long a sign-in waits for others with the same name. The
+// rate limits let few of them wait at a time, each for the check of a password.
+const signInWait = 20 * time.Second
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	rc := getRC(r)
@@ -78,14 +83,34 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.loginPage(w, r, http.StatusTooManyRequests, username, "login.err_rate_limited")
 		return
 	}
+	// One password at a time for a name: of guesses sent at the same moment,
+	// each would otherwise find the account as it was before the first of
+	// them locked it. For names without an account too, so that the time an
+	// answer takes does not tell which exist.
+	wait, cancel := context.WithTimeout(ctx, signInWait)
+	defer cancel()
+	release, ok := s.signIns.Lock(wait, username)
+	if !ok {
+		s.loginPage(w, r, http.StatusServiceUnavailable, username, "login.err_rate_limited")
+		return
+	}
+	defer release()
+	// Not held while the answer is sent, which can take as long as the
+	// client likes.
+	invalid := func() {
+		release()
+		// One generic message: never reveal whether the user exists, is
+		// disabled or locked.
+		s.loginPage(w, r, http.StatusUnauthorized, username, "login.err_invalid")
+	}
 	u, err := s.svc.Store.GetUserByUsername(ctx, username)
 	if err != nil {
 		auth.VerifyDummy(ctx, password)
 		s.auditFailure(r, "login.failed", username, "unknown user")
-		s.loginPage(w, r, http.StatusUnauthorized, username, "login.err_invalid")
+		invalid()
 		return
 	}
-	ok := auth.VerifyPassword(ctx, u.PasswordHash, password)
+	ok = auth.VerifyPassword(ctx, u.PasswordHash, password)
 	locked := u.LockedUntil > time.Now().Unix()
 	if !ok || locked || u.Disabled {
 		reason := "bad password"
@@ -106,14 +131,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			if until > 0 {
 				// At most one lockout email per account and hour.
 				if first, _ := s.svc.Store.MarkNotified(ctx, "lockout", fmt.Sprintf("%s:%d", u.ID, time.Now().Unix()/3600)); first {
-					s.svc.NotifySecurity(ctx, u, "", core.NoticeLocked, rc.ip)
+					s.svc.NotifySecurity(ctx, u, core.NoticeLocked, rc.ip)
 				}
 			}
 		}
 		s.auditAccountFailure(r, u, "login.failed", reason)
-		// One generic message: never reveal whether the user exists, is
-		// disabled or locked.
-		s.loginPage(w, r, http.StatusUnauthorized, username, "login.err_invalid")
+		invalid()
 		return
 	}
 	// Only if the password is still the one checked, and the account
@@ -122,13 +145,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	switch err := s.startSession(w, r, u, u.Has2FA(), store.SessionFor{PasswordHash: u.PasswordHash}); {
 	case errors.Is(err, store.ErrUserChanged), errors.Is(err, store.ErrNotFound):
 		s.auditAccountFailure(r, u, "login.failed", "account changed during sign-in")
-		s.loginPage(w, r, http.StatusUnauthorized, username, "login.err_invalid")
+		invalid()
 		return
 	case err != nil:
+		release()
 		s.serverError(w, r, err)
 		return
 	}
 	_ = s.svc.Store.RecordLoginSuccess(ctx, u.ID)
+	release()
 	next := safeNext(r.PostFormValue("next"))
 	if u.Has2FA() {
 		s.audit(r, "login.password_ok", username, "awaiting second factor")
@@ -177,7 +202,7 @@ func (s *Server) handleMFA(w http.ResponseWriter, r *http.Request) {
 	fail := func(status int, key string) { s.mfaPage(w, r, status, key) }
 	// Per session, per network and per account: an attacker who knows the
 	// password cannot spread code guesses over many sessions or addresses.
-	if !s.mfa.Allow(rc.session.IDHash) || !s.mfa.Allow("ip:"+ipKey(rc.ip)) || !s.mfaUser.Allow(u.ID) {
+	if !s.mfa.Allow(rc.session.IDHash) || !s.mfa.Allow("ip:"+ipKey(rc.ip)) || !s.mfaSignIn.Allow(u.ID) {
 		// Too many attempts: kill the half-authenticated session.
 		_ = s.svc.Store.DeleteSession(ctx, rc.session.IDHash)
 		s.clearSessionCookie(w)
@@ -504,7 +529,7 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 		}
 		switch {
 		case len(matches) == 1 && !matches[0].EmailVerified:
-			return nil, &ssoAccountError{matches[0], "account " + matches[0].Username + " has an unconfirmed email address; an administrator must confirm it before single sign-on can be linked"}
+			return nil, &ssoAccountError{matches[0], "account " + matches[0].Username + " has this email address, but nobody confirmed that it is theirs; an administrator must confirm it if the account is this person's, and otherwise remove it from that account"}
 		case len(matches) == 1 && matches[0].Disabled:
 			return nil, ssoDisabled(matches[0])
 		case len(matches) == 1:
@@ -526,7 +551,7 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 				return nil, err
 			}
 			s.audit(r, "user.sso_linked", u.Username, fmt.Sprintf("sso %s, subject %s", p.Cfg.ID, id.Subject))
-			s.svc.NotifySecurity(ctx, u, "", core.NoticeSSOLinked, getRC(r).ip, p.Cfg.DisplayName)
+			s.svc.NotifySecurity(ctx, u, core.NoticeSSOLinked, getRC(r).ip, p.Cfg.DisplayName)
 		case len(matches) > 1:
 			return nil, errors.New("several accounts share this email address")
 		case p.Cfg.AutoCreate:

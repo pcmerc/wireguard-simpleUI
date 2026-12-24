@@ -256,3 +256,21 @@ func TestOwn(t *testing.T) {
 		}
 	}
 }
+
+// This host's own address is refused in each of its forms.
+func TestOwnAddressForms(t *testing.T) {
+	own := func(a netip.Addr) bool { return a.Unmap() == netip.MustParseAddr("9.9.9.9") }
+	for _, s := range []string{"9.9.9.9", "::ffff:9.9.9.9", "64:ff9b::9.9.9.9"} {
+		if mayGo(netip.MustParseAddr(s), false, own) {
+			t.Errorf("%s is allowed", s)
+		}
+		if !mayGo(netip.MustParseAddr(s), true, own) {
+			t.Errorf("%s is refused although private addresses are allowed", s)
+		}
+	}
+	for _, s := range []string{"9.9.9.10", "::ffff:9.9.9.10", "64:ff9b::9.9.9.10"} {
+		if !mayGo(netip.MustParseAddr(s), false, own) {
+			t.Errorf("%s is refused", s)
+		}
+	}
+}

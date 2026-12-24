@@ -12,7 +12,9 @@ name: Release and publish images
 #
 # Image tags: every green push to main publishes `main` and `sha-<short>`; a
 # release also publishes `X.Y.Z`, `X.Y` and `latest`. The AmneziaWG image gets
-# the same tags with an `-amneziawg` suffix.
+# the same tags with an `-amneziawg` suffix. The tags that move only move
+# forward: a run for an older commit or release, also one that is started
+# again, leaves them alone.
 #
 # Release assets: wireguard-simpleui_X.Y.Z_linux_{amd64,arm64}.tar.gz (static
 # binary, systemd unit and tmpfiles snippet, example config, docs) and
@@ -22,8 +24,9 @@ name: Release and publish images
 # Go toolchain as the images.
 #
 # Images are only published from commits that passed CI on main: a tag pushed
-# by hand does not trigger this workflow. To retry a failed publish, re-run
-# the failed jobs of the workflow run.
+# by hand does not trigger this workflow, and a run started by hand publishes
+# only the `sha-` image of a commit that passed CI. To retry a failed publish,
+# re-run the failed jobs of the workflow run.
 
 on:
   workflow_run:
@@ -53,10 +56,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the tag and the release
+      actions: read # look up the CI run of a commit
     outputs:
       sha: ${{ steps.release.outputs.sha }}
       version: ${{ steps.release.outputs.version }}
-      main: ${{ steps.release.outputs.main }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,9 +76,14 @@ jobs:
           set -euo pipefail
           echo "sha=$SHA" >>"$GITHUB_OUTPUT"
           if [[ $EVENT == workflow_dispatch ]]; then
-            exit 0 # rebuild main's sha- image only; releases come from CI runs
+            # Rebuild main's sha- image only; releases come from CI runs.
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&branch=main&event=push&status=success" --jq .total_count)
+            if [[ ! $passed =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::$SHA has not passed CI on main."
+              exit 1
+            fi
+            exit 0
           fi
-          echo "main=true" >>"$GITHUB_OUTPUT"
 
           v=$(.github/scripts/changelog-release.sh "$RUNNER_TEMP/notes.md")
           tag="v$v"
@@ -140,6 +148,18 @@ jobs:
           SHA: ${{ needs.release.outputs.sha }}
         run: echo "sha=${SHA:0:7}" >>"$GITHUB_OUTPUT"
 
+      # Decided here and not by the release job: this job can be started again
+      # on its own, when there is a newer version.
+      - name: Tags that move
+        id: move
+        env:
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ needs.release.outputs.sha }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          .github/scripts/moving-tags.sh "$EVENT" "$SHA" "$VERSION" | tee -a "$GITHUB_OUTPUT"
+
       - name: Image metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -150,9 +170,9 @@ jobs:
             suffix=${{ matrix.suffix }},onlatest=true
           tags: |
             type=semver,pattern={{version}},value=v${{ needs.release.outputs.version }},enable=${{ needs.release.outputs.version != '' }}
-            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.release.outputs.version }},enable=${{ needs.release.outputs.version != '' }}
-            type=raw,value=latest,enable=${{ needs.release.outputs.version != '' }}
-            type=raw,value=main,enable=${{ needs.release.outputs.main == 'true' }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.release.outputs.version }},enable=${{ steps.move.outputs.minor == 'true' }}
+            type=raw,value=latest,enable=${{ steps.move.outputs.latest == 'true' }}
+            type=raw,value=main,enable=${{ steps.move.outputs.main == 'true' }}
             type=raw,value=sha-${{ steps.short.outputs.sha }}
           labels: |
             org.opencontainers.image.title=wireguard-simpleUI${{ matrix.suffix }}

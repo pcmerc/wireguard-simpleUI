@@ -275,11 +275,12 @@ type Backend interface {
 	Name() string
 	Apply(ctx context.Context, s *Spec) error
 	// InPlace reports whether the rules for s, which were applied, are
-	// still there: something else on the host may have removed them, or
-	// loaded a copy of earlier ones.
-	InPlace(ctx context.Context, s *Spec) bool
-	// Present reports whether the host has any rules of this backend.
-	Present(ctx context.Context) bool
+	// still there, for IPv4 and for IPv6: something else on the host may
+	// have removed them, or loaded a copy of earlier ones.
+	InPlace(ctx context.Context, s *Spec) (v4, v6 bool)
+	// Present reports whether the host has any rules of this backend, or an
+	// error when that cannot be told.
+	Present(ctx context.Context) (bool, error)
 	// Cleanup removes them.
 	Cleanup(ctx context.Context) error
 }
@@ -292,10 +293,26 @@ type Runner func(ctx context.Context, stdin string, name string, args ...string)
 // of clients whose time is over: the change fails instead.
 const commandTimeout = 30 * time.Second
 
+// tidyTimeout is how long removing rules that are not used any more may take
+// in all, or more after many were loaded (see timeLimit).
+const tidyTimeout = 10 * time.Second
+
 // ExecRunner runs commands directly (never through a shell).
 func ExecRunner(ctx context.Context, stdin, name string, args ...string) (string, error) {
-	return runFor(ctx, commandTimeout, stdin, name, args...)
+	return runFor(ctx, timeLimit(len(stdin)), stdin, name, args...)
 }
+
+// timeLimit is how long a command with size bytes of input may take: the
+// rules of a thousand clients can take more than a minute to load, and would
+// never be if they had the time of any other command. Changes that come
+// meanwhile wait for it, so there is an end.
+func timeLimit(size int) time.Duration {
+	const perKiB, most = 30 * time.Second / 1024, 2 * time.Minute
+	return min(commandTimeout+time.Duration(size>>10)*perKiB, most)
+}
+
+// maxSaid is how much of what a tool prints is in the error of a command.
+const maxSaid = 4 << 10
 
 func runFor(ctx context.Context, limit time.Duration, stdin, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, limit)
@@ -310,7 +327,13 @@ func runFor(ctx context.Context, limit time.Duration, stdin, name string, args .
 		return string(out), fmt.Errorf("%s did not finish: %w", name, ctx.Err())
 	}
 	if err != nil {
-		return string(out), fmt.Errorf("%s: %w: %s", name, err, strings.TrimSpace(string(out)))
+		// A tool can repeat much of its input, and the error is logged and
+		// sent to the main server.
+		said := strings.TrimSpace(string(out))
+		if len(said) > maxSaid {
+			said = strings.ToValidUTF8(said[:maxSaid], "") + " …"
+		}
+		return string(out), fmt.Errorf("%s: %w: %s", name, err, said)
 	}
 	return string(out), nil
 }
@@ -347,11 +370,11 @@ func New(name string, run Runner) (Backend, error) {
 
 type noneBackend struct{}
 
-func (noneBackend) Name() string                        { return BackendNone }
-func (noneBackend) Apply(context.Context, *Spec) error  { return nil }
-func (noneBackend) InPlace(context.Context, *Spec) bool { return true }
-func (noneBackend) Present(context.Context) bool        { return false }
-func (noneBackend) Cleanup(context.Context) error       { return nil }
+func (noneBackend) Name() string                                 { return BackendNone }
+func (noneBackend) Apply(context.Context, *Spec) error           { return nil }
+func (noneBackend) InPlace(context.Context, *Spec) (v4, v6 bool) { return true, true }
+func (noneBackend) Present(context.Context) (bool, error)        { return false, nil }
+func (noneBackend) Cleanup(context.Context) error                { return nil }
 
 // Manager owns the active backend and allows switching at runtime.
 type Manager struct {
@@ -360,9 +383,14 @@ type Manager struct {
 	log     *slog.Logger
 	backend Backend
 	setting string // configured value (may be auto)
-	spec    *Spec  // applied last
-	// alone is whether the host has no rules of the other backends.
-	alone bool
+	spec    *Spec  // applied last, for IPv4 at least (see noIPv6)
+	// noIPv6 is whether no rules for IPv6 are in force that anyone relies
+	// on: those of spec could not be applied, and those of before are gone.
+	noIPv6 bool
+	// alone is whether the host has no rules of the other backends. If they
+	// could not be removed in time, it is not tried again before tidyAt.
+	alone  bool
+	tidyAt time.Time
 	// shown is what Status returns, without waiting for a command.
 	shown atomic.Pointer[status]
 }
@@ -419,34 +447,82 @@ func (m *Manager) Apply(ctx context.Context, setting string, s *Spec) error {
 	if b.Name() == BackendNone && s.NeedsFiltering() {
 		return m.result(ErrNoBackend)
 	}
-	if err := b.Apply(ctx, s); err != nil {
+	return m.apply(ctx, b, setting, s)
+}
+
+// apply applies s with b (m.mu held). The rules that are in force after it
+// are recorded also when those for IPv6 failed: those for IPv4 are the new
+// ones then, and it is them that have to stay in place.
+func (m *Manager) apply(ctx context.Context, b Backend, setting string, s *Spec) error {
+	changed := m.backend == nil || m.backend.Name() != b.Name()
+	err := b.Apply(ctx, s)
+	if err != nil {
 		// It may have got as far as one address family.
 		m.alone = false
-		return m.result(err)
+		if !errors.Is(err, ErrIPv6) {
+			return m.result(err)
+		}
 	}
-	if m.backend == nil || m.backend.Name() != b.Name() {
-		m.alone = false
-		m.log.Info("firewall backend selected", "setting", setting, "backend", name)
-	}
-	if !m.alone {
-		m.alone = m.removeOthers(ctx, name)
+	if changed {
+		m.alone, m.tidyAt = false, time.Time{}
+		m.log.Info("firewall backend selected", "setting", setting, "backend", b.Name())
 	}
 	m.backend, m.setting, m.spec = b, setting, s
+	if err != nil {
+		check, cancel := context.WithTimeout(ctx, checkTimeout)
+		defer cancel()
+		_, v6 := b.InPlace(check, s)
+		m.noIPv6 = !v6
+		// Those of another backend stay for now: they still restrict IPv6.
+		return m.result(err)
+	}
+	m.noIPv6 = false
+	if !m.alone && !time.Now().Before(m.tidyAt) {
+		m.alone = m.removeOthers(ctx, b.Name())
+	}
 	return m.result(nil)
 }
+
+// tidyInterval is how long after the rules of another backend could not be
+// looked for, or removed in time, it is tried again: every change waits for
+// it.
+const tidyInterval = 5 * time.Minute
 
 // removeOthers removes the rules of every backend but the one named, and
 // reports whether there are none left. Those that stay are no danger, but
 // they may keep clients from what they may reach.
 func (m *Manager) removeOthers(ctx context.Context, name string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 2*commandTimeout)
+	defer cancel()
 	clean := true
 	for _, other := range []Backend{&IPTables{run: m.run}, &NFTables{run: m.run}} {
-		if other.Name() == name || !other.Present(ctx) {
+		if other.Name() == name {
 			continue
 		}
-		if err := other.Cleanup(ctx); err != nil || other.Present(ctx) {
+		there, err := other.Present(ctx)
+		if err != nil {
+			// Its tools may not work on this host at all: that is said once.
+			level := slog.LevelWarn
+			if !m.tidyAt.IsZero() {
+				level = slog.LevelDebug
+			}
+			m.log.Log(ctx, level, "cannot tell whether there are rules of another firewall backend", "backend", other.Name(), "err", err)
+			clean, m.tidyAt = false, time.Now().Add(tidyInterval)
+			continue
+		}
+		if !there {
+			continue
+		}
+		err = other.Cleanup(ctx)
+		if err == nil {
+			there, err = other.Present(ctx)
+		}
+		if err != nil || there {
 			m.log.Warn("removing the rules of another firewall backend failed", "backend", other.Name(), "err", err)
 			clean = false
+			if errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+				m.tidyAt = time.Now().Add(tidyInterval)
+			}
 			continue
 		}
 		m.log.Info("removed the rules of another firewall backend", "backend", other.Name())
@@ -454,15 +530,34 @@ func (m *Manager) removeOthers(ctx context.Context, name string) bool {
 	return clean
 }
 
+// checkTimeout is how long looking for the rules may take.
+const checkTimeout = 10 * time.Second
+
 // Gone reports whether something else on the host, such as a firewall that
 // was loaded again, has removed the rules that were applied last or put
-// earlier ones, which it had saved, in their place.
-func (m *Manager) Gone(ctx context.Context) bool {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+// earlier ones, which it had saved, in their place, for IPv4 and for IPv6.
+// Rules for IPv6 that could not be applied are not gone: see NoIPv6.
+func (m *Manager) Gone(ctx context.Context) (v4, v6 bool) {
+	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.backend != nil && !m.backend.InPlace(ctx, m.spec) && ctx.Err() == nil
+	if m.backend == nil {
+		return false, false
+	}
+	in4, in6 := m.backend.InPlace(ctx, m.spec)
+	if ctx.Err() != nil {
+		return false, false // not known
+	}
+	return !in4, !in6 && !m.noIPv6
+}
+
+// NoIPv6 reports whether the rules for IPv6 could not be applied and those
+// of before are not there either.
+func (m *Manager) NoIPv6() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.noIPv6
 }
 
 // Restore applies the rules again that were applied last.
@@ -472,7 +567,7 @@ func (m *Manager) Restore(ctx context.Context) error {
 	if m.backend == nil {
 		return nil
 	}
-	return m.result(m.backend.Apply(ctx, m.spec))
+	return m.apply(ctx, m.backend, m.setting, m.spec)
 }
 
 // Cleanup removes all rules created by the active backend.

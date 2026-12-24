@@ -58,6 +58,8 @@ type peerStat struct {
 	Tx        int64  `json:"tx"`
 }
 
+// statusRequest is what a worker reports. This server reads it with
+// readStatus, which knows its fields.
 type statusRequest struct {
 	Version        string     `json:"version"`
 	Implementation string     `json:"implementation"`
@@ -82,6 +84,9 @@ type errorResponse struct {
 const (
 	maxJoinBody   = 4 << 10
 	maxStatusBody = 16 << 20
+	// maxStatusValue bounds one value of a report, which is read into
+	// memory at once: a client's statistics, or an error message.
+	maxStatusValue = 1 << 20
 	// longPoll is how long a config request waits for a change.
 	longPoll = 50 * time.Second
 	// maxRequests bounds a worker's concurrent requests.
@@ -529,16 +534,18 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request, l *store.L
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, l *store.Location) {
-	var req statusRequest
-	if !decodeBody(w, r, maxStatusBody, &req) {
+	body := http.MaxBytesReader(w, r.Body, maxStatusBody)
+	req, err := readStatus(body, core.MaxReportPeers)
+	if err == nil {
+		_, err = io.Copy(io.Discard, body)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{"invalid request"})
 		return
 	}
 	rep := core.Report{Version: req.Version, Implementation: req.Implementation, Applied: req.Applied, Error: req.Error}
 	now := time.Now()
 	for _, p := range req.Peers {
-		if !wg.ValidKey(p.PublicKey) || p.Rx < 0 || p.Tx < 0 {
-			continue
-		}
 		st := wg.PeerStat{PublicKey: p.PublicKey, RxBytes: p.Rx, TxBytes: p.Tx}
 		// A client's address as the worker sees it: no zone, which only
 		// a link-local address on the worker's own network would have.
@@ -558,7 +565,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, l *store.L
 	}
 	// A worker replaced or removed while its report was read is not the
 	// location's worker any more: its report is not recorded.
-	err := s.Svc.LocationReport(r.Context(), l, rep)
+	err = s.Svc.LocationReport(r.Context(), l, rep)
 	if errors.Is(err, core.ErrWorkerReplaced) {
 		closeConn(w)
 		writeJSON(w, http.StatusUnauthorized, errNotPart)

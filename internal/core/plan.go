@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -232,7 +233,100 @@ func PlanFromSnapshot(s *Snapshot, implementation string, now time.Time, log *sl
 		}
 		p.Spec.Clients = append(p.Spec.Clients, fc)
 	}
+	p.separate(log)
 	return p, nil
+}
+
+// maxPieces bounds the networks that one is cut into: more would make the
+// rules too long.
+const maxPieces = 1024
+
+// separate leaves each address to one client: as in WireGuard, to the one
+// with the smallest network that has it. A network that is routed to a client
+// can have the addresses of others when the server's networks were made
+// larger, and the rules go by address: while such a client is not connected,
+// but its rules are in force, the one with the network could use them. So
+// that network is cut around the others' addresses, which it gets back when
+// they leave. As its addresses change then, it is disconnected until the
+// rules are new (see Apply).
+func (p *Plan) separate(log *slog.Logger) {
+	type part struct {
+		net    netip.Prefix
+		client int
+	}
+	var all []part
+	for i, peer := range p.Device.Peers {
+		for _, n := range peer.AllowedIPs {
+			all = append(all, part{n.Masked(), i})
+		}
+	}
+	// A network comes before those in it, and equal ones by client.
+	slices.SortFunc(all, func(a, b part) int {
+		return cmp.Or(a.net.Addr().Compare(b.net.Addr()), a.net.Bits()-b.net.Bits(), a.client-b.client)
+	})
+	taken := func(n netip.Prefix, client int) (by []netip.Prefix) {
+		k, _ := slices.BinarySearchFunc(all, n, func(a part, n netip.Prefix) int {
+			return cmp.Or(a.net.Addr().Compare(n.Addr()), a.net.Bits()-n.Bits())
+		})
+		for ; k < len(all) && n.Contains(all[k].net.Addr()); k++ {
+			if o := all[k]; o.client != client && (o.net != n || o.client < client) {
+				by = append(by, o.net)
+			}
+		}
+		return by
+	}
+	peers, ids, clients := p.Device.Peers, p.PeerIDs, p.Spec.Clients
+	p.Device.Peers, p.PeerIDs, p.Spec.Clients = nil, nil, nil
+	for i, peer := range peers {
+		var nets []netip.Prefix
+		for _, n := range peer.AllowedIPs {
+			by := taken(n.Masked(), i)
+			if len(by) == 0 {
+				nets = append(nets, n)
+				continue
+			}
+			pieces := cutOut(n.Masked(), by)
+			if len(pieces) > maxPieces {
+				log.Warn("a network routed to a client has the addresses of too many others and is left out", "client", ids[i], "network", n)
+				continue
+			}
+			nets = append(nets, pieces...)
+		}
+		if len(nets) == 0 {
+			log.Warn("skipping a client whose addresses others have", "client", ids[i])
+			continue
+		}
+		peer.AllowedIPs = nets
+		c := clients[i]
+		c.Sources = nets
+		p.Device.Peers, p.PeerIDs, p.Spec.Clients = append(p.Device.Peers, peer), append(p.PeerIDs, ids[i]), append(p.Spec.Clients, c)
+	}
+}
+
+// cutOut returns the networks that make up n without those of out, which
+// all have addresses of n.
+func cutOut(n netip.Prefix, out []netip.Prefix) []netip.Prefix {
+	if len(out) == 0 {
+		return []netip.Prefix{n}
+	}
+	if slices.ContainsFunc(out, func(o netip.Prefix) bool { return o.Bits() <= n.Bits() }) {
+		return nil
+	}
+	low := netip.PrefixFrom(n.Addr(), n.Bits()+1)
+	b := n.Addr().AsSlice()
+	b[n.Bits()/8] |= 0x80 >> (n.Bits() % 8)
+	addr, _ := netip.AddrFromSlice(b)
+	var rest []netip.Prefix
+	for _, half := range []netip.Prefix{low, netip.PrefixFrom(addr, n.Bits()+1)} {
+		var in []netip.Prefix
+		for _, o := range out {
+			if half.Overlaps(o) {
+				in = append(in, o)
+			}
+		}
+		rest = append(rest, cutOut(half, in)...)
+	}
+	return rest
 }
 
 // Applier applies plans to a WireGuard device and the firewall.
@@ -248,6 +342,13 @@ type Applier struct {
 	// applied holds the firewall rules known to be in force: the last spec
 	// applied successfully, less what a failed apply may have changed.
 	applied *firewall.Spec
+	// planned is what the last plan has: the peers, whose they are, and the
+	// rules they need.
+	planned struct {
+		peers []wg.ServerPeer
+		ids   []string
+		spec  *firewall.Spec
+	}
 }
 
 // Apply brings the interface up, then the firewall, then the peers, and
@@ -272,6 +373,7 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 	defer a.mu.Unlock()
 	spec := *p.Spec
 	spec.Interface = a.Device.Name()
+	a.planned.peers, a.planned.ids, a.planned.spec = p.Device.Peers, p.PeerIDs, &spec
 	upKey := fmt.Sprint(p.Networks, p.MTU)
 	if upKey != a.lastUp {
 		if err := a.Device.Up(ctx, p.Networks, p.MTU); err != nil {
@@ -348,8 +450,9 @@ func (a *Applier) applyRules(ctx context.Context, backend string, want *firewall
 		a.applied = want
 		return nil
 	}
-	gone := a.Firewall.Gone(ctx)
-	if gone {
+	gone4, gone6 := a.Firewall.Gone(ctx)
+	only6 := errors.Is(err, firewall.ErrIPv6)
+	if gone4 || gone6 || only6 && a.Firewall.NoIPv6() {
 		a.applied = nil // something else removed them
 	}
 	// Whether the old or the new rules hold now is not known (one address
@@ -357,7 +460,7 @@ func (a *Applier) applyRules(ctx context.Context, backend string, want *firewall
 	// the two have in common counts as active until a change succeeds. The
 	// clients whose rules are the same in both are restricted either way.
 	a.applied = commonRules(a.applied, want)
-	if errors.Is(err, firewall.ErrIPv6) && !gone {
+	if only6 && !gone4 {
 		a.applied = withIPv4(a.applied, want)
 	}
 	return err
@@ -403,11 +506,16 @@ func withoutIPv6(s, applied *firewall.Spec) (*firewall.Spec, map[string]bool) {
 // RestoreRules applies the firewall rules again if something else on the
 // host removed them, and reports whether it did. They are the ones applied
 // last, so it needs no new plan. If that fails and they restrict clients,
-// every client is disconnected; the next Apply adds those it can serve.
+// every client is disconnected, or those that need rules for IPv6 when only
+// these fail; the next Apply adds those it can serve.
 func (a *Applier) RestoreRules(ctx context.Context) (gone bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !a.Firewall.Gone(ctx) {
+	if a.Firewall == nil {
+		return false, nil // nothing was applied yet
+	}
+	gone4, gone6 := a.Firewall.Gone(ctx)
+	if !gone4 && !gone6 {
 		return false, nil
 	}
 	if err = a.Firewall.Restore(ctx); err == nil {
@@ -415,6 +523,20 @@ func (a *Applier) RestoreRules(ctx context.Context) (gone bool, err error) {
 	}
 	last := a.applied
 	a.applied = nil
+	if last != nil && errors.Is(err, firewall.ErrIPv6) {
+		if gone4, _ = a.Firewall.Gone(ctx); !gone4 {
+			var v6 *firewall.Spec
+			if !gone6 && !a.Firewall.NoIPv6() {
+				v6 = last // those of before still hold
+			}
+			a.applied = withIPv4(v6, last)
+			pl := a.planned
+			if perr := a.prune(ctx, safePeers(pl.peers, pl.ids, pl.spec, a.applied)); perr != nil {
+				return true, fmt.Errorf("%w; disconnecting the clients failed: %v", err, perr)
+			}
+			return true, err
+		}
+	}
 	if last != nil && last.NeedsFiltering() {
 		if cerr := a.clearPeers(ctx); cerr != nil {
 			return true, fmt.Errorf("%w; disconnecting the clients failed: %v", err, cerr)
@@ -444,7 +566,9 @@ func active(applied, want *firewall.Spec, c firewall.Client) bool {
 
 // commonRules returns the rules that hold whether old or new is in force,
 // or some of each: the clients whose rules are the same in both, and
-// client isolation if both have it. It is nil if old is.
+// client isolation if both have it. It is nil if old is. The rules of the
+// other clients may be loaded as well. They are for addresses that those in
+// common do not have: see separate.
 func commonRules(old, new *firewall.Spec) *firewall.Spec {
 	if old == nil {
 		return nil

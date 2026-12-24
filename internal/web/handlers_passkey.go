@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
@@ -230,7 +231,7 @@ func (s *Server) handlePasskeySecond(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The limits of the code step: per session, network and account.
-	if !s.mfa.Allow(rc.session.IDHash) || !s.mfa.Allow("ip:"+ipKey(rc.ip)) || !s.mfaUser.Allow(u.ID) {
+	if !s.mfa.Allow(rc.session.IDHash) || !s.mfa.Allow("ip:"+ipKey(rc.ip)) || !s.mfaSignIn.Allow(u.ID) {
 		_ = s.svc.Store.DeleteSession(ctx, rc.session.IDHash)
 		s.clearSessionCookie(w)
 		s.audit(r, "login.mfa_rate_limited", u.Username, "")
@@ -410,7 +411,7 @@ func (s *Server) handlePasskeyAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "passkey.added", u.Username, passkeyDetails(k))
-	s.svc.NotifySecurity(ctx, u, "", core.NoticePasskeyAdded, rc.ip)
+	s.svc.NotifySecurity(ctx, u, core.NoticePasskeyAdded, rc.ip)
 	if first {
 		// The account's first second factor: its recovery codes, shown
 		// once, as when the authenticator app is enabled first.
@@ -425,7 +426,7 @@ func (s *Server) handlePasskeyAdd(w http.ResponseWriter, r *http.Request) {
 func passkeyDetails(k *store.Passkey) string {
 	d := "passkey"
 	if k.Name != "" {
-		d += " " + auditText(k.Name)
+		d += " " + strconv.Quote(k.Name) // quoted always: more follows it
 	}
 	if k.BackupEligible {
 		d += " (synced)"
@@ -449,7 +450,7 @@ func (s *Server) handlePasskeyRename(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	s.audit(r, "passkey.renamed", rc.user.Username, "passkey "+auditText(name))
+	s.audit(r, "passkey.renamed", rc.user.Username, "passkey "+strconv.Quote(name))
 	redirect(w, r, "/profile/2fa?flash=flash.passkey_renamed")
 }
 
@@ -496,6 +497,6 @@ func (s *Server) handlePasskeyDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "passkey.removed", u.Username, passkeyDetails(k))
-	s.svc.NotifySecurity(ctx, u, "", core.NoticePasskeyRemoved, rc.ip)
+	s.svc.NotifySecurity(ctx, u, core.NoticePasskeyRemoved, rc.ip)
 	redirect(w, r, "/profile/2fa?flash=flash.passkey_removed")
 }

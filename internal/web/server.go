@@ -55,7 +55,9 @@ type Server struct {
 	reports    context.Context
 	endReports context.CancelFunc
 	mfa        *auth.RateLimiter
-	mfaUser    *auth.RateLimiter // second-factor and re-authentication attempts per account
+	mfaSignIn  *auth.RateLimiter // second-factor attempts per account, at sign-in
+	mfaUser    *auth.RateLimiter // attempts of a signed-in account to confirm its identity
+	signIns    auth.KeyLock      // the password being checked, per name
 	otl        *auth.RateLimiter
 
 	resetIP    *auth.RateLimiter // forgot-password requests per IP
@@ -70,6 +72,10 @@ type Server struct {
 	linkGlobal  *auth.RateLimiter // client link emails of all users, per day
 	backupDL    *auth.RateLimiter // backup downloads per user, per hour
 	auditDL     *auth.RateLimiter // audit log exports per user, per hour
+	writes      *auth.RateLimiter // changes per user who is no administrator, per hour
+	ownWrites   *auth.RateLimiter // the same for changes of one's own account, per session
+	secrets     *auth.RateLimiter // configurations shown to a user who is no administrator, per hour
+	addresses   *auth.RateLimiter // changes of one's own email address, per day
 
 	stepUp stepUps          // recent identity confirmations per session
 	now    func() time.Time // clock (replaced in tests)
@@ -102,6 +108,7 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 		loginIP:   auth.NewRateLimiter(svc.Cfg.Auth.LoginRateLimit),
 		loginUser: auth.NewRateLimiter(svc.Cfg.Auth.LoginRateLimit),
 		mfa:       auth.NewRateLimiter(6),
+		mfaSignIn: auth.NewRateLimiterPer(mfaAttemptsPerHour, time.Hour),
 		mfaUser:   auth.NewRateLimiterPer(mfaAttemptsPerHour, time.Hour),
 		otl:       auth.NewRateLimiter(20),
 
@@ -115,6 +122,10 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 		linkGlobal:  auth.NewRateLimiterPer(linkEmailsPerDayAll, 24*time.Hour),
 		backupDL:    auth.NewRateLimiterPer(backupsPerHour, time.Hour),
 		auditDL:     auth.NewRateLimiterPer(auditExportsPerHour, time.Hour),
+		writes:      auth.NewRateLimiterPer(writesPerHour, time.Hour),
+		ownWrites:   auth.NewRateLimiterPer(ownWritesPerHour, time.Hour),
+		secrets:     auth.NewRateLimiterPer(secretsPerHour, time.Hour),
+		addresses:   auth.NewRateLimiterPer(addressChangesPerDay, 24*time.Hour),
 		now:         time.Now,
 	}
 	s.reports, s.endReports = context.WithCancel(core.BoundAudit(context.Background()))

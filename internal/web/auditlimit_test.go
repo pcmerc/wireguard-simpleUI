@@ -217,15 +217,20 @@ func TestRateLimitedAttributedToAccount(t *testing.T) {
 // with a valid double-submit CSRF token.
 func (e *env) rawPost(ip, path string, form url.Values) int {
 	e.t.Helper()
+	req, w := e.rawRequest(ip, path, form)
+	e.srv.Handler().ServeHTTP(w, req)
+	return w.Code
+}
+
+// rawRequest is the request of rawPost, and what its answer goes to.
+func (e *env) rawRequest(ip, path string, form url.Values) (*http.Request, *httptest.ResponseRecorder) {
 	tok := secure.RandomToken(32)
 	form.Set("csrf_token", tok)
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: e.srv.cookieName("wgsui_csrf"), Value: tok})
 	req.RemoteAddr = ip
-	w := httptest.NewRecorder()
-	e.srv.Handler().ServeHTTP(w, req)
-	return w.Code
+	return req, httptest.NewRecorder()
 }
 
 func (e *env) auditCount(action, target string) int {

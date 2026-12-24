@@ -3,7 +3,6 @@ package web
 import (
 	"cmp"
 	"html/template"
-	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -14,6 +13,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
 // The activity page shows the history (see store/history.go) of the clients
@@ -192,14 +192,6 @@ func monthDays(t time.Time) (first, last int64) {
 	return t.Unix() / 86400, t.AddDate(0, 1, 0).Unix()/86400 - 1
 }
 
-// addBytes adds up traffic, stopping at the largest number.
-func addBytes(a, b int64) int64 {
-	if a > math.MaxInt64-b {
-		return math.MaxInt64
-	}
-	return a + b
-}
-
 func (s *Server) activityUsage(r *http.Request, v *activityView, f store.HistoryFilter, now time.Time) error {
 	ctx := r.Context()
 	now = now.UTC()
@@ -240,8 +232,8 @@ func (s *Server) activityUsage(r *http.Request, v *activityView, f store.History
 			continue // created or moved between the queries
 		}
 		v.Usage = append(v.Usage, usageRow{ID: c.ID, Name: c.Name, OwnerName: owners[c.OwnerID],
-			Rx: u.RxBytes, Tx: u.TxBytes, Total: addBytes(u.RxBytes, u.TxBytes), Last: seen[c.ID]})
-		v.SumRx, v.SumTx = addBytes(v.SumRx, u.RxBytes), addBytes(v.SumTx, u.TxBytes)
+			Rx: u.RxBytes, Tx: u.TxBytes, Total: wg.AddBytes(u.RxBytes, u.TxBytes), Last: seen[c.ID]})
+		v.SumRx, v.SumTx = wg.AddBytes(v.SumRx, u.RxBytes), wg.AddBytes(v.SumTx, u.TxBytes)
 	}
 	slices.SortFunc(v.Usage, func(a, b usageRow) int {
 		return cmp.Or(cmp.Compare(b.Total, a.Total), strings.Compare(a.Name, b.Name), strings.Compare(a.ID, b.ID))

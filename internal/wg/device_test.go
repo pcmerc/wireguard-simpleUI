@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -127,4 +128,13 @@ func testPublicKey(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return kp.Public
+}
+
+func TestAddBytes(t *testing.T) {
+	const most = math.MaxInt64
+	for _, x := range [][3]int64{{1, 2, 3}, {0, 0, 0}, {most, 1, most}, {1, most, most}, {most, most, most}, {most - 1, 1, most}, {-5, 3, 3}, {3, -5, 3}, {math.MinInt64, math.MinInt64, 0}} {
+		if got := AddBytes(x[0], x[1]); got != x[2] {
+			t.Errorf("AddBytes(%d, %d) = %d, want %d", x[0], x[1], got, x[2])
+		}
+	}
 }

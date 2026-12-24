@@ -851,3 +851,51 @@ func TestAlertTexts(t *testing.T) {
 		})
 	}
 }
+
+// Of two servers that ran next to each other, the one that stays does not say
+// that the problem of the one that stopped is solved: it cannot tell.
+func TestAlertOfServerBeside(t *testing.T) {
+	ctx := context.Background()
+	a, b, hook, at := twoServers(t, 0)
+	a.backups.err = errors.New("disk full")
+	a.Cfg.Backup.Passphrase = "x"
+	minutes(t, at, 0, 10, []string{"a: disk full"}, a, b)
+	a.markStopped(ctx) // a stops; b, on another host, has no problem
+	var open []string
+	for d := 10 * time.Minute; d < 40*time.Minute; d += 30 * time.Second {
+		open = at(d, b)
+	}
+	if len(open) != 0 {
+		t.Errorf("still open: %q", open)
+	}
+	if err := b.deliverAlerts(ctx); err != nil { // of the problem alone
+		t.Fatal(err)
+	}
+	if got := hook.got(); len(got) != 1 {
+		t.Errorf("%d messages: %q", len(got), got)
+	}
+}
+
+// The same when b ran next to a only for a moment: too short to record more
+// than once that it runs.
+func TestAlertOfServerBesideBriefly(t *testing.T) {
+	ctx := context.Background()
+	a, b, hook, at := twoServers(t, 0)
+	b.backups.err = errors.New("disk full")
+	a.Cfg.Backup.Passphrase = "x"
+	at(0, a)
+	if got := at(20*time.Second, a, b); !slices.Equal(got, []string{"b: disk full"}) {
+		t.Fatalf("open: %q", got)
+	}
+	at(40*time.Second, a)
+	b.markStopped(ctx)
+	for d := time.Minute; d < 40*time.Minute; d += 30 * time.Second {
+		at(d, a)
+	}
+	if err := a.deliverAlerts(ctx); err != nil { // of the problem alone
+		t.Fatal(err)
+	}
+	if got := hook.got(); len(got) != 1 {
+		t.Errorf("%d messages: %q", len(got), got)
+	}
+}

@@ -6,6 +6,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-24
+
+Security and reliability fixes; upgrading is recommended. The database schema stays as it is, and backups can be exchanged with 0.11.1. **A server whose metrics token is the sample of `.env.example` no longer starts**, and with SQLite the first start rewrites the database file once, for which it needs free space of about twice its size (see the upgrade notes in the README).
+
+### Changed
+- Creating, changing and deleting a **location** needs a recent sign-in, and the audit log names what a change did to it.
+- An **operator** who owns a client in a group that is not one of theirs, or in none, can do with it what a user can, and no longer enable it, move it or change its networks and rules.
+- Users, viewers and operators can make up to 300 changes and see client configurations up to 300 times an hour, everyone can change their own email address up to five times a day, and a client can have up to 20 one-time links that work. What secures an account has limits of its own.
+- The server's networks cannot be changed to ones that overlap a network routed to a client.
+- **Restore**: the database of an earlier version is upgraded only after you confirmed, and after it was checked that its data can be saved; one of a later version is refused. A database that cannot be read is no longer taken for one that is not there.
+- The sample values for the metrics token and the administrator's password in earlier versions of the documentation are refused as such, and the documented commands for secrets make files that only root can read and the container can use.
+- The images of a release are published again without moving `latest`, `X.Y` or `main` when there is a newer one.
+
+### Security
+- **Firewall**: when only the rules for IPv6 cannot be applied, those for IPv4 count as the current ones: they are looked for and put back like others when something else on the host removes them.
+- **Firewall**: a network that is routed to a client and has the addresses of other clients is cut around them, for WireGuard and for the rules. The client with the network could use the rules of one of those while it was not connected and the rules could not be changed. It is disconnected for a moment when one of those clients comes or goes.
+- **Workers**: a report of a worker takes no more memory than its size.
+- **Accounts**: passwords for one name are checked one after the other, so the lockout holds for sign-ins at the same moment, and second-factor attempts at sign-in no longer count for the sessions that are signed in.
+- **Email**: notices about an account are limited, and those to an address nobody confirmed have neither the display name nor the new address.
+- Errors about networks that overlap name only those of clients you can see, and asking whether an email address is in use is limited and recorded.
+- **History**: who is given a client also does not see what a second server, or one that restarted, still had of the owner before.
+- With SQLite, data that versions before 0.11.1 left in the database file after it was deleted is removed at the first start.
+- **Audit log**: names of alert channels and passkeys that look like other details are quoted.
+- **Webhooks**: an address of the server itself counts as a private one also in its NAT64 form.
+
+### Fixed
+- The rules of about a thousand clients with many networks and rules each can be loaded with iptables: the time limit grows with their number, up to two minutes.
+- **Firewall**: while another program holds the lock of iptables, a change waits for it once and not for each chain, and the rules of another backend are not tried to be removed with every change. Those that could not be looked for at the moment of a change of the backend are no longer taken for removed.
+- **Workers**: an error message of a worker is shown also when it is long or has several lines.
+- A client that is saved while the server's networks change is checked with the new ones.
+- The service no longer ends when neither its settings nor the database can be read at start.
+- A one-time link is not used up when the configuration is too large for a QR code; the page says so, and so does the client's page.
+- **Alerts**: with several servers, one whose problem is over no longer ends the alert of another, and a key that was seen before a restart does not count as new.
+- Settings that two servers save at the same time no longer undo each other, and a location is saved together with its groups or not at all.
+- **Audit log forwarding**: entries that were left out are counted correctly when the message about them is lost too.
+- Totals of traffic cannot overflow.
+
 ## [0.11.1] - 2026-12-24
 
 Security and reliability fixes; upgrading is recommended, above all for servers that use the iptables backend. The database schema gains the columns `clients.handed_at`, `alerts.server` and `alerts.host` and an index, added automatically at start; a backup made by 0.11.1 can be restored only by 0.11.1 or later. When several servers share a database, stop all of them before starting the first on the new version. **On a host whose own iptables rules block connections from VPN clients to the server, restricted clients now need a rule there for what they use on it, such as DNS** (see the upgrade notes in the README).

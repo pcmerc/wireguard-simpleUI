@@ -80,7 +80,10 @@ volumes:
 
 # secrets:
 #   wgsui_secret_key:
-#     file: ./secrets/secret.key   # `openssl rand -base64 32 > secrets/secret.key`
+#     # mkdir -p secrets && openssl rand -base64 32 | sudo install -m 0600 /dev/stdin secrets/secret.key
+#     file: ./secrets/secret.key
+#   # The others in the same way: owned by root, whom the container runs as,
+#   # and readable for nobody else.
 #   wgsui_backup_passphrase:
 #     file: ./secrets/backup_passphrase   # one line, 12 to 1024 characters
 #   wgsui_oidc_secret:

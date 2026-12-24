@@ -129,6 +129,11 @@ func run(configPath string) error {
 		return err
 	}
 	defer st.Close()
+	if did, err := st.Overwrite(ctx); err != nil {
+		log.Warn("the database file may still hold what was deleted by versions before 0.11.1; it is rewritten at the next start", "err", err)
+	} else if did {
+		log.Info("the database file was rewritten, without what versions before 0.11.1 left of deleted data")
+	}
 
 	dev, err := wg.NewDevice(cfg.WireGuard.Implementation, cfg.WireGuard.Interface, filepath.Join(cfg.DataDir, "run"), cfg.WireGuard.ManageInterface, log)
 	if err != nil {

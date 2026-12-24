@@ -553,3 +553,205 @@ func TestHistoryLimitPerPlace(t *testing.T) {
 		t.Error(n)
 	}
 }
+
+// handedClient returns a client of alice, and bob, whom tests give it to.
+func handedClient(t *testing.T, svc *Service) (alice, bob *store.User, c *store.Client) {
+	t.Helper()
+	ctx := context.Background()
+	alice, bob = &store.User{Username: "alice", Role: "user", PasswordHash: "x"}, &store.User{Username: "bob", Role: "user", PasswordHash: "x"}
+	for _, u := range []*store.User{alice, bob} {
+		if err := svc.Store.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := svc.CreateClient(ctx, ClientInput{Name: "laptop", Enabled: true, Keepalive: -1, OwnerID: alice.ID}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return alice, bob, c
+}
+
+// give makes the user to the owner of c.
+func give(t *testing.T, svc *Service, c *store.Client, to string) {
+	t.Helper()
+	in := InputFromClient(c)
+	in.Version, in.OwnerID = store.ClientVersion(c, nil), to
+	if err := svc.UpdateClient(context.Background(), c, in); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The statistics are read less often than the history looks at them: what
+// alice's device did until the handover is still in a reading after the first
+// one, and is not of bob's.
+func TestHistoryReadingsOfLastOwner(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	_, bob, c := handedClient(t, svc)
+	t0 := time.Now().Add(-40 * time.Second)
+	hs := t0.Add(-20 * time.Second)
+	read := func(at time.Time, rx int64) {
+		svc.Collector.Ingest([]wg.PeerStat{{PublicKey: c.PublicKey, Endpoint: "192.0.2.10:1", LatestHandshake: hs, RxBytes: rx, TxBytes: 5}}, at)
+	}
+	tick := func(at time.Time) {
+		if err := svc.recordHistory(ctx, at, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read(t0, 1000)
+	tick(t0.Add(time.Second))
+	read(t0.Add(30*time.Second), 2000)
+	tick(t0.Add(31 * time.Second))
+	// Alice's device sends until just before the handover (now), then it is
+	// switched off for good.
+	give(t, svc, c, bob.ID)
+	handed := time.Unix(c.HandedAt, 0)
+	tick(handed.Add(time.Second)) // sees the reading from before the handover
+	read(handed.Add(2*time.Second), 3000)
+	tick(handed.Add(11 * time.Second))
+	if err := svc.recordHistory(ctx, handed.Add(12*time.Second), true); err != nil {
+		t.Fatal(err)
+	}
+	// Then bob's device connects.
+	hs = handed.Add(20 * time.Second)
+	read(handed.Add(30*time.Second), 3500)
+	tick(handed.Add(31 * time.Second))
+	read(handed.Add(40*time.Second), 4000)
+	if err := svc.recordHistory(ctx, handed.Add(41*time.Second), true); err != nil {
+		t.Fatal(err)
+	}
+	cs, _, err := svc.Store.ListConnections(ctx, store.HistoryFilter{Scope: store.ClientScope{OwnerID: bob.ID}}, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cs) != 1 || cs[0].StartedAt < hs.Unix() || cs[0].RxBytes > 1000 {
+		t.Errorf("bob's connections: %d", len(cs))
+		for _, x := range cs {
+			t.Errorf("%+v, handed over at %d", x, c.HandedAt)
+		}
+	}
+}
+
+// Two servers with one database: a gives alice's client to bob, and b, whose
+// interface bob's device connects to, learns of it.
+func TestHistoryHandoverByOtherServer(t *testing.T) {
+	ctx := context.Background()
+	a := mainService(t)
+	b := &Service{Cfg: a.Cfg, Store: a.Store, Box: a.Box, Device: a.Device, Firewall: a.Firewall, Log: a.Log}
+	b.Collector = wg.NewCollector(nil, 10*time.Second, time.Hour, a.Log)
+	alice, bob, c := handedClient(t, a)
+	hs := time.Now()
+	see := func(at time.Time, ep string, rx int64, save bool) {
+		b.Collector.Ingest([]wg.PeerStat{{PublicKey: c.PublicKey, Endpoint: ep, LatestHandshake: hs, RxBytes: rx, TxBytes: 5}}, at)
+		if err := b.recordHistory(ctx, at, save); err != nil {
+			t.Fatal(err)
+		}
+	}
+	see(hs, "192.0.2.10:1", 1000, true)
+	give(t, a, c, bob.ID)
+	at := time.Unix(c.HandedAt, 0)
+	hs = at.Add(5 * time.Second)
+	see(at.Add(10*time.Second), "198.51.100.7:1", 100, false)
+	see(at.Add(20*time.Second), "198.51.100.7:1", 200, false)
+	see(at.Add(70*time.Second), "198.51.100.7:1", 300, true)
+	cs, _, err := a.Store.ListConnections(ctx, store.HistoryFilter{Scope: store.ClientScope{All: true}}, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobs := 0
+	for _, x := range cs {
+		if x.OwnerID == bob.ID {
+			bobs++
+		}
+		if x.OwnerID == alice.ID && x.Address == "198.51.100.7" {
+			t.Errorf("the address of bob's device is in alice's history: %d to %d, handed over at %d", x.StartedAt, x.LastSeen, c.HandedAt)
+		}
+	}
+	if bobs != 1 {
+		t.Errorf("%d connections of bob, want 1", bobs)
+	}
+}
+
+// A new owner who sets another key and then the last one again has no new
+// key, also when the worker that knows it did not report since a restart.
+func TestKeyIsNotNewAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	for _, restart := range []bool{false, true} {
+		svc := mainService(t)
+		alice, bob := &store.User{Username: "alice", Role: "user"}, &store.User{Username: "bob", Role: "user"}
+		for _, u := range []*store.User{alice, bob} {
+			if err := svc.Store.CreateUser(ctx, u); err != nil {
+				t.Fatal(err)
+			}
+		}
+		g := mkGroup(t, svc, "g")
+		loc := join(t, svc, mkLocation(t, svc, "fra", g.ID), pinOf("ab"))
+		c, err := svc.CreateClient(ctx, ClientInput{Name: "laptop", Enabled: true, Keepalive: -1, GroupID: g.ID, OwnerID: alice.ID}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-90 * time.Second)
+		report := func() {
+			if err := svc.LocationReport(ctx, loc, Report{Version: "1.0.0", Implementation: "wireguard",
+				Peers: []wg.PeerStat{{PublicKey: c.PublicKey, Endpoint: "192.0.2.10:1", LatestHandshake: old, RxBytes: 5000, TxBytes: 5}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		svc.Collector.Ingest(nil, time.Now())
+		report()
+		give(t, svc, c, bob.ID)
+		if c.HandedAt == 0 {
+			t.Fatal("not handed over")
+		}
+		if restart { // the worker, which is not reached at the moment, has not reported since
+			svc.statsMu.Lock()
+			clear(svc.remote)
+			clear(svc.locStatus)
+			svc.statsMu.Unlock()
+		}
+		key := c.PublicKey
+		kp, _ := wg.GenerateKeyPair()
+		for _, k := range []string{kp.Public, key} {
+			if err := svc.RotateKeys(ctx, c, k); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The worker comes back. It never had the other key, so its interface
+		// still has the peer as it was.
+		report()
+		st, ok := svc.PeerStat(key)
+		if !ok || c.HandedAt == 0 {
+			t.Errorf("restart %t: the key counts as new (statistics %t %s)", restart, ok, st.Endpoint)
+		}
+	}
+}
+
+// With a location whose worker never reported, no key counts as new; with one
+// that nobody joined, they do.
+func TestKeyIsNewWithoutWorkers(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	svc.Collector.Ingest(nil, time.Now())
+	loc := mkLocation(t, svc, "fra")
+	if svc.keySeen(ctx, "k", "") {
+		t.Error("a location without a worker counts")
+	}
+	loc = join(t, svc, loc, pinOf("ab"))
+	if svc.keySeen(ctx, "k", "") {
+		t.Error("a worker that serves other clients counts")
+	}
+	set := func(enabled bool, groups ...string) {
+		t.Helper()
+		if err := svc.UpdateLocation(ctx, loc, loc.Name, enabled, mustSettings(t, loc), groups); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(true, "")
+	if !svc.keySeen(ctx, "k", "") {
+		t.Error("a worker that did not report yet does not count")
+	}
+	set(false, "")
+	if svc.keySeen(ctx, "k", "") {
+		t.Error("a location that is turned off counts")
+	}
+}

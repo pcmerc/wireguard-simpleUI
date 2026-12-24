@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"regexp"
 	"slices"
@@ -15,6 +14,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
@@ -612,14 +612,8 @@ func (svc *Service) CreateLocation(ctx context.Context, name string, enabled boo
 		return nil, err
 	}
 	l := &store.Location{Name: name, Enabled: enabled, Settings: string(b)}
-	if err := svc.Store.CreateLocation(ctx, l); err != nil {
-		if errors.Is(err, store.ErrConflict) {
-			return nil, &ValidationError{Errs: []string{"another location has this name"}}
-		}
-		return nil, err
-	}
-	if err := svc.Store.SetLocationGroups(ctx, l.ID, groups); err != nil {
-		return nil, saveErr(err)
+	if err := svc.Store.CreateLocation(ctx, l, groups...); err != nil {
+		return nil, locationErr(err)
 	}
 	return l, svc.apply(ctx)
 }
@@ -641,16 +635,18 @@ func (svc *Service) UpdateLocation(ctx context.Context, l *store.Location, name 
 		return err
 	}
 	l.Name, l.Enabled, l.Settings = name, enabled, string(b)
-	if err := svc.Store.UpdateLocation(ctx, l); err != nil {
-		if errors.Is(err, store.ErrConflict) {
-			return &ValidationError{Errs: []string{"another location has this name"}}
-		}
-		return err
-	}
-	if err := svc.Store.SetLocationGroups(ctx, l.ID, groups); err != nil {
-		return saveErr(err)
+	if err := svc.Store.UpdateLocation(ctx, l, groups); err != nil {
+		return locationErr(err)
 	}
 	return svc.apply(ctx)
+}
+
+// locationErr is saveErr for a location.
+func locationErr(err error) error {
+	if errors.Is(err, store.ErrConflict) {
+		return &ValidationError{Errs: []string{"another location has this name"}}
+	}
+	return saveErr(err)
 }
 
 // SaveMainLocation changes the main server's location: its name, whether
@@ -667,14 +663,14 @@ func (svc *Service) SaveMainLocation(ctx context.Context, name string, enabled b
 	if err != nil {
 		return err
 	}
-	if _, _, err := svc.UpdateSettings(ctx, func(s *Settings) error {
+	if _, _, err := svc.saveSettings(ctx, func(s *Settings) error {
 		s.LocationName, s.MainLocationOff, s.WorkerOfflineHours = name, !enabled, offlineHours
 		return nil
-	}); err != nil {
+	}, &groups); err != nil {
+		if errors.Is(err, store.ErrNoGroup) {
+			return saveErr(err)
+		}
 		return err
-	}
-	if err := svc.Store.SetLocationGroups(ctx, store.MainLocation, groups); err != nil {
-		return saveErr(err)
 	}
 	return svc.apply(ctx)
 }
@@ -881,8 +877,8 @@ func (st LocationStatus) Online(now time.Time) bool {
 	return !st.LastSeen.IsZero() && now.Sub(st.LastSeen) < 2*time.Minute
 }
 
-// maxReportPeers bounds the statistics a worker can send.
-const maxReportPeers = 1 << 16
+// MaxReportPeers bounds the clients whose statistics a worker can send.
+const MaxReportPeers = 1 << 16
 
 // remoteStale is when a worker's statistics are dropped.
 const remoteStale = 10 * time.Minute
@@ -890,6 +886,29 @@ const remoteStale = 10 * time.Minute
 // ErrWorkerReplaced is returned for a report of a worker that is no
 // longer its location's: it was replaced, or the location was deleted.
 var ErrWorkerReplaced = errors.New("core: the location has another worker")
+
+// maxReportedError is how much of a worker's error is kept, in characters.
+const maxReportedError = 500
+
+// reportedError makes one line of what a worker reports as its error: that of
+// a tool can have several, and be long.
+func reportedError(s string) string {
+	// Format characters (such as bidirectional overrides) could make the
+	// message read differently than it is.
+	s = strings.Join(strings.Fields(strings.Map(func(c rune) rune {
+		switch {
+		case unicode.IsControl(c):
+			return ' '
+		case unicode.Is(unicode.Cf, c), c == utf8.RuneError:
+			return -1
+		}
+		return c
+	}, s)), " ")
+	if r := []rune(s); len(r) > maxReportedError {
+		s = string(r[:maxReportedError-1]) + "…"
+	}
+	return s
+}
 
 // LocationReport records a report of the worker of l, whose key pin is
 // l.TLSPin, and its clients' statistics. It returns ErrWorkerReplaced, and
@@ -905,20 +924,9 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 	if len(r.Applied) != 64 || !idRe.MatchString(r.Applied) {
 		r.Applied = ""
 	}
-	if e, ok := CleanText(r.Error, 500); ok {
-		// Format characters (such as bidirectional overrides) could make
-		// the message read differently than it is.
-		r.Error = strings.Map(func(c rune) rune {
-			if unicode.Is(unicode.Cf, c) {
-				return -1
-			}
-			return c
-		}, e)
-	} else {
-		r.Error = "invalid error message"
-	}
-	if len(r.Peers) > maxReportPeers {
-		r.Peers = r.Peers[:maxReportPeers]
+	r.Error = reportedError(r.Error)
+	if len(r.Peers) > MaxReportPeers {
+		r.Peers = r.Peers[:MaxReportPeers]
 	}
 	// A worker's statistics count only for the clients it serves, so a
 	// worker cannot make a client of another location look connected.
@@ -1009,9 +1017,19 @@ func (svc *Service) collectors() map[string]*wg.Collector {
 
 // keySeen reports whether the statistics know the key public at any location,
 // also of a worker that has not reported for a while, or whether they were
-// not read yet.
-func (svc *Service) keySeen(public string) bool {
+// not read yet: those of this server, or of a worker for the clients of
+// group, which may still have a client with the key. The statistics of other
+// workers do not count for a client in this group.
+func (svc *Service) keySeen(ctx context.Context, public, group string) bool {
 	if at, _ := svc.Collector.Healthy(); at.IsZero() {
+		return true
+	}
+	workers, err := svc.Store.ListLocations(ctx)
+	if err != nil {
+		return true
+	}
+	groups, err := svc.Store.LocationGroups(ctx)
+	if err != nil {
 		return true
 	}
 	if _, ok := svc.Collector.Stat(public); ok {
@@ -1019,6 +1037,11 @@ func (svc *Service) keySeen(public string) bool {
 	}
 	svc.statsMu.Lock()
 	defer svc.statsMu.Unlock()
+	for _, l := range workers {
+		if l.Joined() && l.Enabled && svc.remote[l.ID] == nil && slices.Contains(groups[group], l.ID) {
+			return true
+		}
+	}
 	for _, c := range svc.remote {
 		if _, ok := c.Stat(public); ok {
 			return true
@@ -1034,8 +1057,8 @@ func (svc *Service) PeerStats() map[string]wg.PeerStat {
 	for _, c := range svc.collectors() {
 		for k, st := range c.All() {
 			if cur, ok := out[k]; ok {
-				st.RxBytes = addBytes(st.RxBytes, cur.RxBytes)
-				st.TxBytes = addBytes(st.TxBytes, cur.TxBytes)
+				st.RxBytes = wg.AddBytes(st.RxBytes, cur.RxBytes)
+				st.TxBytes = wg.AddBytes(st.TxBytes, cur.TxBytes)
 				if cur.LatestHandshake.After(st.LatestHandshake) {
 					st.LatestHandshake, st.Endpoint = cur.LatestHandshake, cur.Endpoint
 				}
@@ -1057,26 +1080,11 @@ func (svc *Service) PeerStat(pub string) (wg.PeerStat, bool) {
 			out.LatestHandshake, out.Endpoint = st.Stat.LatestHandshake, st.Stat.Endpoint
 		}
 		out.PublicKey = pub
-		out.RxBytes = addBytes(out.RxBytes, st.Stat.RxBytes)
-		out.TxBytes = addBytes(out.TxBytes, st.Stat.TxBytes)
+		out.RxBytes = wg.AddBytes(out.RxBytes, st.Stat.RxBytes)
+		out.TxBytes = wg.AddBytes(out.TxBytes, st.Stat.TxBytes)
 		has = true
 	}
 	return out, has
-}
-
-// addBytes adds traffic counters, stopping at the largest int64: a worker
-// reports its own counters, which must not make a sum wrap around.
-func addBytes(a, b int64) int64 {
-	if a < 0 {
-		a = 0
-	}
-	if b < 0 {
-		b = 0
-	}
-	if a > math.MaxInt64-b {
-		return math.MaxInt64
-	}
-	return a + b
 }
 
 // PeerStatsAt returns a peer's statistics at each location that has them.

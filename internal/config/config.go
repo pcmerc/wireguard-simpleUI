@@ -706,6 +706,9 @@ func (c *Config) Validate() error {
 	if c.Metrics.Token != "" && len(c.Metrics.Token) < 16 {
 		add("metrics.token must be at least 16 characters")
 	}
+	if c.Metrics.Token == "generate-with-openssl-rand-hex-24" { // of .env.example before 0.11.2
+		add("metrics.token is the text of an example, which anyone can read: generate one with `openssl rand -hex 24`")
+	}
 	c.SMTP.Host = strings.TrimSpace(c.SMTP.Host)
 	c.SMTP.From = strings.TrimSpace(c.SMTP.From)
 	switch c.SMTP.Security {

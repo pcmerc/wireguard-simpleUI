@@ -2,9 +2,14 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"log/slog"
+	"math/rand/v2"
+	"net/netip"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -407,4 +412,262 @@ func TestSavedRulesLoadedAgain(t *testing.T) {
 			t.Errorf("%s: the old access stays:\n%s", backend, rules())
 		}
 	}
+}
+
+// The first synchronisation fails before there is a plan: looking for the
+// rules finds nothing to do.
+func TestRestoreRulesBeforeFirstPlan(t *testing.T) {
+	ctx := context.Background()
+	svc := syncService(t, &atomic.Bool{})
+	svc.applier = Applier{} // as in a new process
+	if err := svc.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Sync(ctx); err == nil {
+		t.Fatal("synchronised without a database")
+	}
+	svc.restoreRules(ctx)
+	if _, err := svc.Status(); err == nil {
+		t.Error("the failure is forgotten")
+	}
+}
+
+// A restricted client whose rules for IPv4 could be applied while those for
+// IPv6 failed stays connected, and has these rules again when something else
+// on the host removes them: not those of before, and not none.
+func TestRestoreRulesWithoutIPv6(t *testing.T) {
+	ctx := context.Background()
+	log := slog.New(slog.DiscardHandler)
+	for _, before := range []bool{true, false} {
+		dev, err := wg.NewDevice("mock", "wg0", filepath.Join(t.TempDir(), "run"), false, log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fw := &fakeIPTables{}
+		a := &Applier{Device: dev, Firewall: firewall.NewManager(fw.run, log)}
+		server, _ := wg.GenerateKeyPair()
+		bob, _ := wg.GenerateKeyPair()
+		six, _ := wg.GenerateKeyPair()
+		apply := func(filter bool) error {
+			s := &Snapshot{Location: "main", Enabled: true, ListenPort: 51820, Addresses: []string{"10.8.0.1/24", "fd00::1/64"}, FirewallBackend: firewall.BackendIPTables,
+				Peers: []SnapshotPeer{
+					{ID: "bb", PublicKey: bob.Public, AllowedIPs: []string{"10.8.0.2/32"}, Filter: filter, Allow: []string{"192.168.1.10/32 tcp 443"}},
+					{ID: "cc", PublicKey: six.Public, AllowedIPs: []string{"10.8.0.3/32", "fd00::3/128"}, Filter: true, Allow: []string{"192.168.1.10/32 tcp 443"}},
+				}}
+			p, err := PlanFromSnapshot(s, "mock", time.Now(), log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return a.Apply(ctx, p, server.Private)
+		}
+		connected := func(key string) bool {
+			ps, err := dev.Peers(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return slices.ContainsFunc(ps, func(p wg.PeerStat) bool { return p.PublicKey == key })
+		}
+		if before {
+			if err := apply(false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fw.failV6.Store(true)
+		if err := apply(true); !errors.Is(err, firewall.ErrIPv6) {
+			t.Fatal(err)
+		}
+		want, _ := fw.rules()
+		if !connected(bob.Public) || !strings.Contains(want, "wgsui-bb") {
+			t.Fatalf("before %t: bob is not served with rules:\n%s", before, want)
+		}
+		if connected(six.Public) != before { // its rules are those of before
+			t.Errorf("before %t: the client with IPv6: connected %t", before, connected(six.Public))
+		}
+		fw.v4, fw.v6 = "", "" // the host's firewall is loaded again
+		if gone, err := a.RestoreRules(ctx); !gone || !errors.Is(err, firewall.ErrIPv6) {
+			t.Errorf("before %t: gone %t, %v", before, gone, err)
+		}
+		if now, _ := fw.rules(); now != want {
+			t.Errorf("before %t: other rules were put back:\n%s\nwant\n%s", before, now, want)
+		}
+		if !connected(bob.Public) || connected(six.Public) {
+			t.Errorf("before %t: connected: bob %t, the one with IPv6 %t", before, connected(bob.Public), connected(six.Public))
+		}
+		// Once is enough: that IPv6 fails is known.
+		if gone, err := a.RestoreRules(ctx); gone || err != nil {
+			t.Errorf("before %t: again: gone %t, %v", before, gone, err)
+		}
+		fw.failV6.Store(false)
+		if err := apply(true); err != nil || !connected(bob.Public) || !connected(six.Public) {
+			t.Errorf("before %t: when it works again: %v", before, err)
+		}
+	}
+}
+
+// Each address is one client's in a plan, the one's to whom WireGuard gives
+// what is sent to it.
+func TestSeparate(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	plan := func(clients ...[]string) *Plan {
+		t.Helper()
+		s := &Snapshot{Location: "main", Enabled: true, ListenPort: 51820, Addresses: []string{"10.8.0.1/16"}, FirewallBackend: firewall.BackendNone}
+		for i, nets := range clients {
+			key := make([]byte, 32)
+			key[0], key[1], key[2] = byte(i), byte(i>>8), 1
+			s.Peers = append(s.Peers, SnapshotPeer{ID: fmt.Sprintf("%06x", i), PublicKey: base64.StdEncoding.EncodeToString(key), AllowedIPs: nets})
+		}
+		p, err := PlanFromSnapshot(s, "mock", time.Now(), log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, peer := range p.Device.Peers {
+			if c := p.Spec.Clients[i]; c.ID != p.PeerIDs[i] || !slices.Equal(c.Sources, peer.AllowedIPs) {
+				t.Fatalf("client %d: %+v, peer %s %+v", i, c, p.PeerIDs[i], peer)
+			}
+		}
+		return p
+	}
+	for name, tc := range map[string]struct{ in, want [][]string }{
+		"nothing in common": {[][]string{{"10.8.0.2/32", "192.168.1.1/24"}, {"10.8.0.3/32"}}, [][]string{{"10.8.0.2/32", "192.168.1.1/24"}, {"10.8.0.3/32"}}},
+		"an address": {[][]string{{"10.8.0.2/32", "10.8.0.8/29"}, {"10.8.0.9/32"}, {"10.8.0.15/32"}},
+			[][]string{{"10.8.0.2/32", "10.8.0.8/32", "10.8.0.10/31", "10.8.0.12/31", "10.8.0.14/32"}, {"10.8.0.9/32"}, {"10.8.0.15/32"}}},
+		"one in one in another": {[][]string{{"10.8.4.0/22"}, {"10.8.4.0/23"}, {"10.8.4.0/32"}},
+			[][]string{{"10.8.6.0/23"}, {"10.8.4.1/32", "10.8.4.2/31", "10.8.4.4/30", "10.8.4.8/29", "10.8.4.16/28", "10.8.4.32/27", "10.8.4.64/26", "10.8.4.128/25", "10.8.5.0/24"}, {"10.8.4.0/32"}}},
+		"its own address":      {[][]string{{"10.8.0.2/32", "10.8.0.0/30"}, {"10.8.0.1/32"}}, [][]string{{"10.8.0.2/32", "10.8.0.0/32", "10.8.0.2/31"}, {"10.8.0.1/32"}}},
+		"the same twice":       {[][]string{{"10.8.0.2/32"}, {"10.8.0.2/32", "10.8.0.3/32"}, {"10.8.0.2/32"}}, [][]string{{"10.8.0.2/32"}, {"10.8.0.3/32"}}},
+		"IPv6":                 {[][]string{{"fd00::/126"}, {"fd00::3/128", "10.8.0.0/16"}}, [][]string{{"fd00::/127", "fd00::2/128"}, {"fd00::3/128", "10.8.0.0/16"}}},
+		"all of the addresses": {[][]string{{"0.0.0.0/0"}, {"0.0.0.0/1"}, {"128.0.0.0/1"}}, [][]string{{"0.0.0.0/1"}, {"128.0.0.0/1"}}},
+	} {
+		var got [][]string
+		for _, p := range plan(tc.in...).Device.Peers {
+			got = append(got, wg.Strings(p.AllowedIPs))
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
+	}
+
+	r := rand.New(rand.NewPCG(1, 2))
+	for range 300 {
+		var in [][]string
+		for range 1 + r.IntN(6) {
+			var nets []string
+			for range 1 + r.IntN(3) {
+				nets = append(nets, fmt.Sprintf("10.8.0.%d/%d", r.IntN(64), 26+r.IntN(7)))
+			}
+			in = append(in, nets)
+		}
+		p := plan(in...)
+		for n := range 64 {
+			x := netip.AddrFrom4([4]byte{10, 8, 0, byte(n)})
+			owner, bits := "", -1
+			for i, nets := range in {
+				for _, s := range nets {
+					if n := netip.MustParsePrefix(s); n.Contains(x) && n.Bits() > bits {
+						owner, bits = fmt.Sprintf("%06x", i), n.Bits()
+					}
+				}
+			}
+			var have []string
+			for i, peer := range p.Device.Peers {
+				if slices.ContainsFunc(peer.AllowedIPs, func(n netip.Prefix) bool { return n.Contains(x) }) {
+					have = append(have, p.PeerIDs[i])
+				}
+			}
+			if owner == "" && len(have) > 0 || owner != "" && !slices.Equal(have, []string{owner}) {
+				t.Fatalf("%q: %s is of %q, want %q", in, x, have, owner)
+			}
+		}
+	}
+
+	// Too many pieces: the network is left out.
+	many := [][]string{{"10.8.0.2/32", "10.9.0.0/16"}}
+	for i := range 2 * maxPieces {
+		many = append(many, []string{fmt.Sprintf("10.9.%d.%d/32", i>>6, i&63<<2)})
+	}
+	if got := wg.Strings(plan(many...).Device.Peers[0].AllowedIPs); !slices.Equal(got, []string{"10.8.0.2/32"}) {
+		t.Errorf("%d networks", len(got))
+	}
+}
+
+// A client with a network that has the address of another one could use what
+// that one was allowed once it is gone, as long as its rules are in force.
+func TestBorrowedRules(t *testing.T) {
+	ctx := context.Background()
+	log := slog.New(slog.DiscardHandler)
+	dev, err := wg.NewDevice("mock", "wg0", filepath.Join(t.TempDir(), "run"), false, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw := &fakeIPTables{}
+	a := &Applier{Device: dev, Firewall: firewall.NewManager(fw.run, log)}
+	server, _ := wg.GenerateKeyPair()
+	var keys []string
+	for range 4 {
+		kp, _ := wg.GenerateKeyPair()
+		keys = append(keys, kp.Public)
+	}
+	plan := func(n int, bb ...string) *Plan {
+		s := &Snapshot{Location: "main", Enabled: true, ListenPort: 51820, Addresses: []string{"10.8.0.1/24"}, FirewallBackend: firewall.BackendIPTables,
+			Peers: []SnapshotPeer{
+				{ID: "aa", PublicKey: keys[0], AllowedIPs: []string{"10.8.0.2/32", "10.8.0.4/30"}, Filter: true, Allow: []string{"192.168.1.10/32 tcp 443"}},
+				{ID: "cc", PublicKey: keys[1], AllowedIPs: []string{"10.8.0.3/32"}, Filter: true, Allow: []string{"192.168.1.10/32 tcp 443"}},
+				{ID: "dd", PublicKey: keys[2], AllowedIPs: []string{"10.8.0.9/32", "10.8.0.4/29"}},
+				{ID: "bb", PublicKey: keys[3], AllowedIPs: []string{"10.8.0.5/32"}, Filter: len(bb) > 0, Allow: bb},
+			}[:n]}
+		p, err := PlanFromSnapshot(s, "mock", time.Now(), log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	check := func(when string, want ...bool) {
+		t.Helper()
+		ps, err := dev.Peers(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make([]bool, len(keys))
+		for i, k := range keys {
+			got[i] = slices.ContainsFunc(ps, func(p wg.PeerStat) bool { return p.PublicKey == k })
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: %v, want %v", when, got, want)
+		}
+	}
+	all := func() {
+		t.Helper()
+		fw.failV4.Store(false)
+		if err := a.Apply(ctx, plan(4), server.Private); err != nil {
+			t.Fatal(err)
+		}
+		check("all", true, true, true, true)
+	}
+	all()
+	if err := a.KeepPeers(ctx, plan(3).Device.Peers); err != nil {
+		t.Fatal(err)
+	}
+	check("the time of one ended", false, true, true, false)
+	fw.failV4.Store(true)
+	if err := a.Apply(ctx, plan(3), server.Private); err == nil {
+		t.Fatal("applied")
+	}
+	check("and the rules cannot be changed", false, true, true, false)
+	fw.failV4.Store(false)
+	if err := a.Apply(ctx, plan(3), server.Private); err != nil {
+		t.Fatal(err)
+	}
+	check("with new rules", true, true, true, false)
+	all()
+	fw.failV4.Store(true)
+	if err := a.Apply(ctx, plan(4, "192.168.1.11/32"), server.Private); err == nil {
+		t.Fatal("applied")
+	}
+	check("one is restricted, and its rules cannot be changed", true, true, true, false)
+	all()
+	// Nobody goes.
+	if err := a.KeepPeers(ctx, plan(4).Device.Peers); err != nil {
+		t.Fatal(err)
+	}
+	check("nobody goes", true, true, true, true)
 }

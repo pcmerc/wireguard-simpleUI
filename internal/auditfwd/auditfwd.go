@@ -235,7 +235,7 @@ func (f *Forwarder) run(ctx context.Context) {
 	c := &conn{f: f, wait: minBackoff}
 	defer c.close()
 	left := func(n int) {
-		if n += len(c.again) + len(f.queue) + f.takeDropped(); n > 0 {
+		if n += count(c.again) + len(f.queue) + f.takeDropped(); n > 0 {
 			f.log.Error("audit entries were not forwarded before the stop; the audit log has them", "target", f.target.String(), "entries", n)
 		}
 	}
@@ -263,12 +263,16 @@ func (f *Forwarder) run(ctx context.Context) {
 			f.log.Error("audit entries were not forwarded: the queue was full", "target", f.target.String(), "entries", n)
 			gap, _ := json.Marshal(Entry{Time: time.Now().UTC().Format(time.RFC3339Nano), Actor: "system", Action: "audit.forward_dropped",
 				Details: fmt.Sprintf("%d entries were not forwarded while this log server could not be reached; the audit log has them", n)})
-			if !f.deliver(ctx, c, gap) {
+			if !f.deliver(ctx, c, &message{gap, n}) {
 				left(n + waiting)
 				return
 			}
 		}
-		if !f.deliver(ctx, c, b) {
+		var m *message
+		if b != nil {
+			m = &message{b, 1}
+		}
+		if !f.deliver(ctx, c, m) {
 			left(waiting)
 			return
 		}
@@ -298,9 +302,9 @@ func (f *Forwarder) takeDropped() int {
 
 // deliver sends one entry (none when nil) after those to send again, trying
 // again until it succeeds; it reports false when ctx ended first.
-func (f *Forwarder) deliver(ctx context.Context, c *conn, b []byte) bool {
+func (f *Forwarder) deliver(ctx context.Context, c *conn, m *message) bool {
 	for {
-		err := c.write(ctx, b)
+		err := c.write(ctx, m)
 		if err == nil {
 			return true
 		}
@@ -343,8 +347,8 @@ func (f *Forwarder) works() bool {
 	return f.known && f.err == nil
 }
 
-// message returns b as a syslog message (RFC 5424).
-func (f *Forwarder) message(b []byte, at time.Time) []byte {
+// syslog returns b as a syslog message (RFC 5424).
+func (f *Forwarder) syslog(b []byte, at time.Time) []byte {
 	return append(fmt.Appendf(nil, "<%d>1 %s %s %s %d audit - ", priority, at.UTC().Format("2006-01-02T15:04:05.000000Z"), f.host, appName, os.Getpid()), b...)
 }
 
@@ -357,15 +361,31 @@ type conn struct {
 	// over are those that sent has no room for, oldest first.
 	over []uncertain
 	// again are the entries to send again, before any other.
-	again [][]byte
+	again []message
 	wait  time.Duration // before the next attempt, when one fails
 	// stands fires when l has stood for long enough to say that forwarding
 	// works; nil when that is known.
 	stands <-chan time.Time
 }
 
+// message is an entry to send. One that says that n others were left out
+// counts as those: whoever loses it knows of none of them.
+type message struct {
+	b []byte
+	n int
+}
+
+// count returns how many entries ms are or stand for.
+func count(ms []message) int {
+	n := 0
+	for _, m := range ms {
+		n += m.n
+	}
+	return n
+}
+
 type written struct {
-	b  []byte
+	message
 	at time.Time
 }
 
@@ -416,15 +436,16 @@ func (c *conn) lost() {
 		end = c.l.at
 	default:
 	}
-	var again [][]byte
+	var again []message
 	for _, w := range c.sent {
 		if end.Sub(w.at) < c.f.confirm {
-			again = append(again, w.b)
+			again = append(again, w.message)
 		}
 	}
 	again = append(again, c.again...)
-	n := max(0, len(again)-queueSize)
-	again = again[n:]
+	more := max(0, len(again)-queueSize)
+	n := count(again[:more])
+	again = again[more:]
 	for _, o := range c.over {
 		if end.Sub(o.to) < c.f.confirm {
 			n += o.n
@@ -437,13 +458,13 @@ func (c *conn) lost() {
 	c.again = again
 }
 
-func (c *conn) write(ctx context.Context, b []byte) error {
+func (c *conn) write(ctx context.Context, m *message) error {
 	f := c.f
 	if f.target.Scheme == "stdout" {
-		if b == nil {
+		if m == nil {
 			return nil
 		}
-		_, err := f.out.Write(fmt.Appendf(nil, "{\"audit\":%s}\n", b))
+		_, err := f.out.Write(fmt.Appendf(nil, "{\"audit\":%s}\n", m.b))
 		if err == nil {
 			c.wait = minBackoff
 			f.result(nil)
@@ -461,7 +482,7 @@ func (c *conn) write(ctx context.Context, b []byte) error {
 		default:
 		}
 	}
-	if b == nil && len(c.again) == 0 {
+	if m == nil && len(c.again) == 0 {
 		return nil
 	}
 	if c.l == nil {
@@ -475,15 +496,15 @@ func (c *conn) write(ctx context.Context, b []byte) error {
 		}
 		c.again = c.again[1:]
 	}
-	if b == nil {
+	if m == nil {
 		return nil
 	}
-	return c.send(ctx, b)
+	return c.send(ctx, *m)
 }
 
-func (c *conn) send(ctx context.Context, b []byte) error {
+func (c *conn) send(ctx context.Context, m message) error {
 	f, udp := c.f, c.f.target.Scheme == "udp"
-	msg := f.message(b, time.Now())
+	msg := f.syslog(m.b, time.Now())
 	if !udp {
 		// Octet counting (RFC 6587, RFC 5425).
 		msg = append(fmt.Appendf(nil, "%d ", len(msg)), msg...)
@@ -507,26 +528,26 @@ func (c *conn) send(ctx context.Context, b []byte) error {
 		n++
 	}
 	for ; len(c.sent)-n >= queueSize; n++ {
-		c.forget(c.sent[n].at)
+		c.forget(c.sent[n].n, c.sent[n].at)
 	}
-	c.sent = append(slices.Delete(c.sent, 0, n), written{b, now})
+	c.sent = append(slices.Delete(c.sent, 0, n), written{m, now})
 	return nil
 }
 
-// forget counts an entry written at the given time, which cannot be sent
-// again if it turns out to be lost.
-func (c *conn) forget(at time.Time) {
-	n := 0
-	for n < len(c.over) && at.Sub(c.over[n].to) >= c.f.confirm {
-		n++
+// forget counts a message for n entries, written at the given time, which
+// cannot be sent again if it turns out to be lost.
+func (c *conn) forget(n int, at time.Time) {
+	old := 0
+	for old < len(c.over) && at.Sub(c.over[old].to) >= c.f.confirm {
+		old++
 	}
-	c.over = slices.Delete(c.over, 0, n)
+	c.over = slices.Delete(c.over, 0, old)
 	// A few counts are enough to tell the recent ones.
 	if last := len(c.over) - 1; last >= 0 && at.Sub(c.over[last].from) < c.f.confirm/16 {
-		c.over[last].n, c.over[last].to = c.over[last].n+1, at
+		c.over[last].n, c.over[last].to = c.over[last].n+n, at
 		return
 	}
-	c.over = append(c.over, uncertain{1, at, at})
+	c.over = append(c.over, uncertain{n, at, at})
 }
 
 func (c *conn) dial(ctx context.Context) error {

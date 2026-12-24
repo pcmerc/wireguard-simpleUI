@@ -3,6 +3,7 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
@@ -200,13 +202,16 @@ type failClear struct {
 	wg.Device
 	mu   sync.Mutex
 	fail bool
+	err  error // os.ErrPermission if nil
 }
 
 func (d *failClear) ClearPeers(ctx context.Context) error {
 	d.mu.Lock()
-	fail := d.fail
+	fail, err := d.fail, d.err
 	d.mu.Unlock()
-	if fail {
+	if fail && err != nil {
+		return err
+	} else if fail {
 		return os.ErrPermission
 	}
 	return d.Device.ClearPeers(ctx)
@@ -234,6 +239,20 @@ func TestUnconfiguredDropFailureRetried(t *testing.T) {
 	dev.mu.Unlock()
 	eventually(t, "removed once the device works", func() bool { return len(peersOf(t, dev)) == 0 })
 	eventually(t, "healthy again", func() bool { return w.Health() == nil })
+}
+
+// The main server learns of an error also when its text is very long.
+func TestLongErrorReported(t *testing.T) {
+	f := newFakeMain(t)
+	f.phase.Store(phaseNoConfig)
+	dev := &failClear{Device: mockDevice(t, "wgr"), fail: true, err: errors.New("it failed: " + strings.Repeat("ü\n", maxStatusValue))}
+	w := sharedDev(t, t.TempDir(), newBox(t), dev)(f.token(t))
+	stalePeer(t, dev)
+	start(t, w)
+	eventually(t, "reported", func() bool {
+		r := f.reported.Load()
+		return r != nil && strings.Contains(r.Error, "it failed: ü") && len(r.Error) <= maxReportError && !strings.ContainsRune(r.Error, utf8.RuneError)
+	})
 }
 
 // A host without a boot clock is named in the log at start: the time a

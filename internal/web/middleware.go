@@ -273,12 +273,30 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.U
 	return nil
 }
 
-// clientIP returns the client address, honouring X-Forwarded-For only from
-// configured trusted proxies.
 // mfaAttemptsPerHour bounds second-factor guesses per account: with a
 // 6-digit code and a window of three codes, this keeps the chance of
-// guessing below 0.1% per day.
+// guessing below 0.1% per day. Whoever knows only the password can use up
+// the attempts at sign-in, so those of the sessions that are signed in, to
+// confirm an identity or change the password, are counted on their own.
 const mfaAttemptsPerHour = 10
+
+// writesPerHour bounds what a user who is no administrator can change. Each
+// change is recorded, and most are applied to the interface and the firewall,
+// one after the other for everyone.
+const writesPerHour = 300
+
+// ownWritesPerHour is the limit for each of a user's sessions to change their
+// own account (see ownAccount), and secretsPerHour the one for each user to
+// see or download client configurations. Each of these is recorded too.
+const (
+	ownWritesPerHour = 100
+	secretsPerHour   = 300
+)
+
+// addressChangesPerDay bounds how often a user can change the email address
+// of their own account: each change writes to the address before, and tells
+// whether another account has the new one.
+const addressChangesPerDay = 5
 
 // ipKey is the rate-limiting key for a client address: IPv6 clients are
 // limited per /64, since one host commonly holds a whole /64.
@@ -291,6 +309,8 @@ func ipKey(ip string) string {
 	return p.String()
 }
 
+// clientIP returns the client address, honouring X-Forwarded-For only from
+// configured trusted proxies.
 func (s *Server) clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -485,8 +505,25 @@ func (s *Server) authed(h http.HandlerFunc) http.Handler {
 				return
 			}
 		}
+		if rc.user.Role != rbac.RoleAdmin && changes(r) {
+			limit, key := s.writes, rc.user.ID
+			if ownAccount(r.URL.Path) {
+				limit, key = s.ownWrites, rc.session.IDHash
+			}
+			if !limit.Allow(key) {
+				s.errorPage(w, r, http.StatusTooManyRequests, "error.rate_limited")
+				return
+			}
+		}
 		h(w, r)
 	})
+}
+
+// ownAccount reports whether a change at path is one of the user's own
+// account. These secure it, so they are counted by session: they must work
+// also when someone else who is signed in to the account used up its limit.
+func ownAccount(path string) bool {
+	return containsStr(gatePaths, path) || path == "/profile" || strings.HasPrefix(path, "/profile/")
 }
 
 // perm requires the role permission p (object scoping happens in handlers).
@@ -543,10 +580,15 @@ func (s *Server) audit(r *http.Request, action, target, details string) {
 }
 
 // auditSecret records that a secret is about to be shown or sent, and
-// reports whether it may be: when the entry cannot be written, the secret
-// is not sent and the request fails.
+// reports whether it may be: when the entry cannot be written, or a user who
+// is no administrator asked too often, the secret is not sent and the
+// request fails.
 func (s *Server) auditSecret(w http.ResponseWriter, r *http.Request, action, target, details string) bool {
 	rc := getRC(r)
+	if rc.user != nil && rc.user.Role != rbac.RoleAdmin && !s.secrets.Allow(rc.user.ID) {
+		s.errorPage(w, r, http.StatusTooManyRequests, "error.rate_limited")
+		return false
+	}
 	if err := s.svc.AuditErr(r.Context(), rc.user, rc.ip, action, target, details); err != nil {
 		s.serverError(w, r, err)
 		return false

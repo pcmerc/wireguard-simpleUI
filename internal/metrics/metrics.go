@@ -69,8 +69,8 @@ func (s *Source) Build(ctx context.Context) (*Snapshot, error) {
 		if m.Connected {
 			snap.ClientsConnected++
 		}
-		snap.RxBytesTotal += m.RxBytes
-		snap.TxBytesTotal += m.TxBytes
+		snap.RxBytesTotal = wg.AddBytes(snap.RxBytesTotal, m.RxBytes)
+		snap.TxBytesTotal = wg.AddBytes(snap.TxBytesTotal, m.TxBytes)
 		snap.Clients = append(snap.Clients, m)
 	}
 	return snap, nil

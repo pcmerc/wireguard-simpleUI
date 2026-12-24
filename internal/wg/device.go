@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"net/netip"
 	"os"
@@ -25,6 +26,16 @@ type PeerStat struct {
 	LatestHandshake time.Time
 	RxBytes         int64 // bytes received from the peer
 	TxBytes         int64 // bytes sent to the peer
+}
+
+// AddBytes adds traffic counters, stopping at the largest int64: a worker
+// reports its own counters, which must not make a sum wrap around.
+func AddBytes(a, b int64) int64 {
+	a, b = max(a, 0), max(b, 0)
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }
 
 // Device controls a WireGuard-compatible network interface.

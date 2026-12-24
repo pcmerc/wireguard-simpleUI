@@ -50,7 +50,11 @@
       var box = document.querySelector(el.getAttribute("data-toggle-target"));
       if (box) {
         var img = box.querySelector("img");
-        if (img && !img.getAttribute("src") && box.dataset.qrSrc) img.src = box.dataset.qrSrc;
+        if (img && !img.getAttribute("src") && box.dataset.qrSrc) {
+          // The answer without an image says why there is none.
+          img.addEventListener("error", function () { window.location.assign(box.dataset.qrSrc); }, { once: true });
+          img.src = box.dataset.qrSrc;
+        }
         box.hidden = !box.hidden;
       }
     }

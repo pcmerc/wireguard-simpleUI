@@ -58,29 +58,17 @@ func Open(ctx context.Context, driver, dsn, dataDir string) (*Store, error) {
 	return open(ctx, driver, dsn, dataDir, true)
 }
 
-// ErrNoDatabase is returned by OpenExisting when there is no database yet.
+// ErrNoDatabase is returned by OpenExisting and OpenAsIs when there is no
+// database yet.
 var ErrNoDatabase = errors.New("store: no database found")
 
 // OpenExisting connects to a database that already has the current schema,
 // without creating or changing anything: for reading it next to a running
 // server, which may be an older version.
 func OpenExisting(ctx context.Context, driver, dsn, dataDir string) (*Store, error) {
-	if (driver == "sqlite" || driver == "") && dsn == "" {
-		if _, err := os.Stat(filepath.Join(dataDir, "wireguard-simpleui.db")); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, ErrNoDatabase
-			}
-			return nil, err
-		}
-	}
-	s, err := open(ctx, driver, dsn, dataDir, false)
+	s, v, err := OpenAsIs(ctx, driver, dsn, dataDir)
 	if err != nil {
 		return nil, err
-	}
-	var v int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&v); err != nil {
-		s.Close()
-		return nil, ErrNoDatabase
 	}
 	if v != SchemaVersion() {
 		s.Close()
@@ -88,6 +76,36 @@ func OpenExisting(ctx context.Context, driver, dsn, dataDir string) (*Store, err
 	}
 	return s, nil
 }
+
+// OpenAsIs connects to an existing database without creating or changing
+// anything, and returns the version of its schema: with an older one, only
+// Instances, CountUsers, GetSetting and Upgrade can be used.
+func OpenAsIs(ctx context.Context, driver, dsn, dataDir string) (*Store, int64, error) {
+	if (driver == "sqlite" || driver == "") && dsn == "" {
+		if _, err := os.Stat(filepath.Join(dataDir, "wireguard-simpleui.db")); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, 0, ErrNoDatabase
+			}
+			return nil, 0, err
+		}
+	}
+	s, err := open(ctx, driver, dsn, dataDir, false)
+	if err != nil {
+		return nil, 0, err
+	}
+	var v int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&v); err != nil && !isNoTable(err) {
+		s.Close()
+		return nil, 0, fmt.Errorf("store: read the version of the database schema: %w", err)
+	} else if v == 0 {
+		s.Close()
+		return nil, 0, ErrNoDatabase
+	}
+	return s, v, nil
+}
+
+// Upgrade brings the schema of a database opened with OpenAsIs up to date.
+func (s *Store) Upgrade(ctx context.Context) error { return s.migrate(ctx) }
 
 func open(ctx context.Context, driver, dsn, dataDir string, migrate bool) (*Store, error) {
 	var (
@@ -372,6 +390,13 @@ func isUniqueViolation(err error) bool {
 		strings.Contains(msg, "sqlstate 23505")
 }
 
+func isNoTable(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such table") || // sqlite
+		strings.Contains(msg, "error 1146") || // mysql
+		strings.Contains(msg, "sqlstate 42p01") // postgres
+}
+
 func wrapErr(err error) error {
 	switch {
 	case err == nil:
@@ -385,3 +410,57 @@ func wrapErr(err error) error {
 }
 
 func now() int64 { return time.Now().Unix() }
+
+// overwritten is the user_version of a SQLite file that holds nothing of
+// what was deleted from it: deletions overwrite what they delete (see open),
+// but versions before 0.11.1 left it in the file.
+const overwritten = 1
+
+// Overwrite rewrites the file of a SQLite database once, without what earlier
+// versions deleted. It needs free space for two copies of the database, next
+// to its file: a temporary one, and the pages of the write-ahead log. It
+// reports whether it did; when it fails, nothing is lost, and it can be tried
+// again.
+func (s *Store) Overwrite(ctx context.Context) (bool, error) {
+	if s.d != dialectSQLite {
+		return false, nil
+	}
+	c, err := s.db.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer c.Close()
+	var v int
+	if err := c.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&v); err != nil || v >= overwritten {
+		return false, err
+	}
+	var file string
+	if err := c.QueryRowContext(ctx, `SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&file); err != nil {
+		return false, err
+	}
+	if file == "" { // in memory
+		return false, nil
+	}
+	// The copy is made next to the database: a folder for temporary files can
+	// be small, and is not where its content belongs. The file has no name.
+	dir := strings.ReplaceAll(filepath.Dir(file), "'", "''")
+	if _, err := c.ExecContext(ctx, `PRAGMA temp_store_directory = '`+dir+`'`); err != nil { //nolint:gosec // quoted
+		return false, err
+	}
+	defer func() { _, _ = c.ExecContext(context.WithoutCancel(ctx), `PRAGMA temp_store_directory = ''`) }()
+	if _, err := c.ExecContext(ctx, `VACUUM`); err != nil {
+		// Give back the space that the write-ahead log took.
+		_, _ = c.ExecContext(context.WithoutCancel(ctx), `PRAGMA wal_checkpoint(TRUNCATE)`)
+		return false, err
+	}
+	// The write-ahead log can still have pages of before.
+	var busy, frames, done int
+	if err := c.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &frames, &done); err != nil {
+		return false, err
+	}
+	if busy != 0 {
+		return false, errors.New("store: the database is in use")
+	}
+	_, err = c.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, overwritten))
+	return err == nil, err
+}

@@ -47,6 +47,7 @@ func TestPasswordPolicy(t *testing.T) {
 		{"correct horse battery staple", "", nil}, // long passphrase
 		{"aaaaaaaaaaaaaaaaaaaaaaaa", "", ErrPasswordWeak},
 		{strings.Repeat("Ab1!", 100), "", ErrPasswordTooLong},
+		{"Change-me-to-a-long-password", "", ErrPasswordWeak}, // of the documentation
 	}
 	for _, c := range cases {
 		if got := CheckPasswordPolicy(c.pw, c.user); !errors.Is(got, c.want) {

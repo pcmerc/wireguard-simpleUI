@@ -46,28 +46,40 @@ func scanLocation(r scanner) (*Location, error) {
 	return l, nil
 }
 
-// CreateLocation inserts l. A new location is assigned to no group.
-func (s *Store) CreateLocation(ctx context.Context, l *Location) error {
+// CreateLocation inserts l for the clients of the given groups, as
+// SetLocationGroups does. On an error it stored nothing.
+func (s *Store) CreateLocation(ctx context.Context, l *Location, groupIDs ...string) error {
 	if l.ID == "" {
 		l.ID = secure.RandomID()
 	}
 	t := now()
 	l.CreatedAt, l.UpdatedAt = t, t
-	_, err := s.exec(ctx, s.db, `INSERT INTO locations (`+locationColumns+`) VALUES (`+placeholders(14)+`)`,
-		l.ID, l.Name, l.Enabled, l.Settings, l.PublicKey, l.TLSPin, l.JoinHash, l.JoinExpires,
-		l.Implementation, l.AppVersion, l.JoinedAt, l.LastSeen, l.CreatedAt, l.UpdatedAt)
-	return wrapErr(err)
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		if _, err := s.exec(ctx, tx, `INSERT INTO locations (`+locationColumns+`) VALUES (`+placeholders(14)+`)`,
+			l.ID, l.Name, l.Enabled, l.Settings, l.PublicKey, l.TLSPin, l.JoinHash, l.JoinExpires,
+			l.Implementation, l.AppVersion, l.JoinedAt, l.LastSeen, l.CreatedAt, l.UpdatedAt); err != nil {
+			return wrapErr(err)
+		}
+		return s.setLocationGroups(ctx, tx, l.ID, groupIDs)
+	})
 }
 
-// UpdateLocation writes the name, the enabled state and the settings.
-func (s *Store) UpdateLocation(ctx context.Context, l *Location) error {
+// UpdateLocation writes the name, the enabled state and the settings, and
+// replaces the groups that may use the location, as SetLocationGroups does.
+// On an error it stored nothing.
+func (s *Store) UpdateLocation(ctx context.Context, l *Location, groupIDs []string) error {
 	l.UpdatedAt = now()
-	res, err := s.exec(ctx, s.db, `UPDATE locations SET name = ?, enabled = ?, settings = ?, updated_at = ? WHERE id = ?`,
-		l.Name, l.Enabled, l.Settings, l.UpdatedAt, l.ID)
-	if err != nil {
-		return wrapErr(err)
-	}
-	return s.updated(ctx, res, l.ID)
+	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		var one int
+		if err := s.queryRow(ctx, tx, `SELECT 1 FROM locations WHERE id = ?`, l.ID).Scan(&one); err != nil {
+			return wrapErr(err)
+		}
+		if _, err := s.exec(ctx, tx, `UPDATE locations SET name = ?, enabled = ?, settings = ?, updated_at = ? WHERE id = ?`,
+			l.Name, l.Enabled, l.Settings, l.UpdatedAt, l.ID); err != nil {
+			return wrapErr(err)
+		}
+		return s.setLocationGroups(ctx, tx, l.ID, groupIDs)
+	})
 }
 
 // updated returns ErrNotFound if an update of location id found no row.
@@ -332,23 +344,25 @@ func (s *Store) pairsIn(ctx context.Context, db querier, q string, args ...any) 
 // "" stands for the clients without a group. It returns ErrNoGroup or
 // ErrNoLocation when one of them does not exist.
 func (s *Store) SetLocationGroups(ctx context.Context, locationID string, groupIDs []string) error {
-	return s.lockedTx(ctx, func(tx *sql.Tx) error {
-		if err := s.checkLocation(ctx, tx, locationID); err != nil {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error { return s.setLocationGroups(ctx, tx, locationID, groupIDs) })
+}
+
+func (s *Store) setLocationGroups(ctx context.Context, tx *sql.Tx, locationID string, groupIDs []string) error {
+	if err := s.checkLocation(ctx, tx, locationID); err != nil {
+		return err
+	}
+	if _, err := s.exec(ctx, tx, `DELETE FROM group_locations WHERE location_id = ?`, locationID); err != nil {
+		return err
+	}
+	for _, g := range groupIDs {
+		if err := s.checkGroup(ctx, tx, g); err != nil {
 			return err
 		}
-		if _, err := s.exec(ctx, tx, `DELETE FROM group_locations WHERE location_id = ?`, locationID); err != nil {
-			return err
+		if _, err := s.exec(ctx, tx, `INSERT INTO group_locations (group_id, location_id) VALUES (?, ?)`, g, locationID); err != nil {
+			return wrapErr(err)
 		}
-		for _, g := range groupIDs {
-			if err := s.checkGroup(ctx, tx, g); err != nil {
-				return err
-			}
-			if _, err := s.exec(ctx, tx, `INSERT INTO group_locations (group_id, location_id) VALUES (?, ?)`, g, locationID); err != nil {
-				return wrapErr(err)
-			}
-		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // SetClientLocations narrows a client to the given locations; none means

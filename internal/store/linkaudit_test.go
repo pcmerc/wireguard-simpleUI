@@ -217,12 +217,6 @@ func TestPurgeOneTimeLinks(t *testing.T) {
 		add(h, now+3600)
 		use(h, before-10)
 	}
-	var active []string
-	for i := range 20 {
-		h := fmt.Sprintf("active%02d", i)
-		active = append(active, h)
-		add(h, now+3600)
-	}
 	for i := range 10 {
 		h := fmt.Sprintf("usednew%02d", i)
 		add(h, now+3600)
@@ -230,6 +224,15 @@ func TestPurgeOneTimeLinks(t *testing.T) {
 	}
 	for i := range 5 {
 		add(fmt.Sprintf("expirednew%d", i), now-10) // expired after the purge time
+	}
+	var active []string
+	for i := range MaxActiveLinks {
+		h := fmt.Sprintf("active%02d", i)
+		active = append(active, h)
+		add(h, now+3600)
+	}
+	if err := s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: "more", ExpiresAt: now + 3600}, c, nil); !errors.Is(err, ErrTooManyLinks) {
+		t.Fatalf("one more than MaxActiveLinks: %v", err)
 	}
 	if err := s.PurgeOneTimeLinks(ctx, before); err != nil {
 		t.Fatal(err)

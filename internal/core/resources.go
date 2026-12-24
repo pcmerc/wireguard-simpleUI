@@ -169,11 +169,14 @@ func resourceErr(err error) error {
 }
 
 // checkAccess validates the access part of a form.
-func checkAccess(a *store.GroupAccess) error {
-	if a != nil && (a.SignInHours < 0 || a.SignInHours > store.MaxSignInHours) {
+func (svc *Service) checkAccess(ctx context.Context, a *store.GroupAccess) error {
+	if a == nil {
+		return nil
+	}
+	if a.SignInHours < 0 || a.SignInHours > store.MaxSignInHours {
 		return &ValidationError{Errs: []string{"signin.err_hours"}}
 	}
-	return nil
+	return svc.checkBandwidth(ctx, a.ClientBandwidth, a.MemberBandwidth)
 }
 
 func accessErr(err error) error {
@@ -236,7 +239,7 @@ func (svc *Service) DeleteResource(ctx context.Context, id string) (*store.Resou
 
 // CreateGroup creates a group with members and access.
 func (svc *Service) CreateGroup(ctx context.Context, g *store.Group, members []string, access store.GroupAccess) error {
-	if err := checkAccess(&access); err != nil {
+	if err := svc.checkAccess(ctx, &access); err != nil {
 		return err
 	}
 	// A new group has no clients: there is nothing to apply.
@@ -246,7 +249,7 @@ func (svc *Service) CreateGroup(ctx context.Context, g *store.Group, members []s
 // UpdateGroup saves the group form (see store.UpdateGroupForm), and
 // applies the access of the group's clients.
 func (svc *Service) UpdateGroup(ctx context.Context, id string, shown, want store.GroupFields) (*store.GroupSaved, error) {
-	if err := checkAccess(want.Access); err != nil {
+	if err := svc.checkAccess(ctx, want.Access); err != nil {
 		return nil, err
 	}
 	saved, err := svc.Store.UpdateGroupForm(ctx, id, shown, want)
@@ -260,7 +263,7 @@ func (svc *Service) UpdateGroup(ctx context.Context, id string, shown, want stor
 // UpdateNoGroupAccess saves the access of the clients without a group (see
 // store.UpdateGroupAccess), and applies it.
 func (svc *Service) UpdateNoGroupAccess(ctx context.Context, shown, want store.GroupAccess) (before, after store.GroupAccess, err error) {
-	if err := checkAccess(&want); err != nil {
+	if err := svc.checkAccess(ctx, &want); err != nil {
 		return before, after, err
 	}
 	before, after, err = svc.Store.UpdateGroupAccess(ctx, "", shown, want)

@@ -40,6 +40,9 @@ type channelForm struct {
 	In      core.ChannelInput
 	Formats []string
 	Kinds   []string
+	// NoUpdates: nobody looks for new versions, so there are no messages
+	// about them.
+	NoUpdates bool
 	// Secret is the signing secret, shown once.
 	Secret string
 }
@@ -52,6 +55,12 @@ func (f *channelForm) Signed() bool { return f.Channel != nil && f.Channel.Secre
 
 func (s *Server) channelPage(w http.ResponseWriter, r *http.Request, status int, f *channelForm, errs []string, flash string) {
 	f.Formats, f.Kinds = core.AlertFormats, s.svc.AlertKinds()
+	if up, err := s.svc.Update(r.Context()); err != nil {
+		s.serverError(w, r, err)
+		return
+	} else if !up.On {
+		f.NoUpdates = true
+	}
 	title := "alerts.edit"
 	if f.Channel == nil {
 		title = "alerts.new"

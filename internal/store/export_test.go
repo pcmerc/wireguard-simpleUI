@@ -1,6 +1,9 @@
 package store
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Test hooks for package store_test.
 
@@ -53,4 +56,9 @@ func (s *Store) ImportAccountToken(ctx context.Context, t *AccountToken) error {
 	_, err := s.exec(ctx, s.db, `INSERT INTO account_tokens (token_hash, user_id, purpose, created_by, created_at, expires_at, used_at)
 		VALUES (?, ?, ?, ?, ?, ?, 0)`, t.TokenHash, t.UserID, t.Purpose, t.CreatedBy, t.CreatedAt, t.ExpiresAt)
 	return wrapErr(err)
+}
+
+// MovedAt is what every client and user moved in the periods at time at.
+func (s *Store) MovedAt(ctx context.Context, at time.Time) (map[string]Moved, error) {
+	return s.moved(ctx, s.db, at.Unix()/86400, ``)
 }

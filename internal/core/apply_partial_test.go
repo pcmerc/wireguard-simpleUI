@@ -29,7 +29,17 @@ type fakeIPTables struct {
 	failV4, failV6 atomic.Bool
 }
 
+// forLimits reports whether a command is about the speed limits, which are
+// apart from the rules that restrict clients.
+func forLimits(stdin string, args []string) bool {
+	s := stdin + strings.Join(args, " ")
+	return strings.Contains(s, "wgsimpleui_limits") || strings.Contains(s, "WGSUILIMIT")
+}
+
 func (f *fakeIPTables) run(_ context.Context, stdin, name string, args ...string) (string, error) {
+	if forLimits(stdin, args) {
+		return "", errors.New("no speed limits")
+	}
 	switch name {
 	case "iptables-restore":
 		if f.failV4.Load() {
@@ -158,8 +168,8 @@ func TestRenamedInterface(t *testing.T) {
 	}
 	var did []string
 	dev := &renamedDev{Device: mock, others: []string{"wg0"}, fail: true, log: &did}
-	a := &Applier{Device: dev, Log: log, Firewall: firewall.NewManager(func(_ context.Context, stdin, name string, _ ...string) (string, error) {
-		if name == "nft" && stdin != "" {
+	a := &Applier{Device: dev, Log: log, Firewall: firewall.NewManager(func(_ context.Context, stdin, name string, args ...string) (string, error) {
+		if name == "nft" && stdin != "" && !forLimits(stdin, args) {
 			did = append(did, "rules")
 		}
 		return "", nil
@@ -195,7 +205,7 @@ func TestRestoreRules(t *testing.T) {
 	there, loads := false, 0
 	mem := firewall.NewMemoryRunner()
 	svc.Firewall = firewall.NewManager(func(ctx context.Context, stdin, name string, args ...string) (string, error) {
-		if name == "nft" && stdin != "" {
+		if name == "nft" && stdin != "" && !forLimits(stdin, args) {
 			there, loads = true, loads+1
 		}
 		if !there {

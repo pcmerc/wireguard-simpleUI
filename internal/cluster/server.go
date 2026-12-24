@@ -31,6 +31,8 @@ const (
 	// paramLists is in the configuration request of a worker that reads
 	// the lists of a snapshot; others get it without (see core.Snapshot).
 	paramLists = "lists"
+	// paramLimits is there when it takes Snapshot.Limits.
+	paramLimits = "limits"
 )
 
 type joinRequest struct {
@@ -65,6 +67,7 @@ type statusRequest struct {
 	Implementation string     `json:"implementation"`
 	Applied        string     `json:"applied"`
 	Error          string     `json:"error,omitempty"`
+	LimitsError    string     `json:"limits_error,omitempty"`
 	Peers          []peerStat `json:"peers"`
 	// Time is when Peers was read, by the worker's clock, as its handshakes
 	// are; 0 from versions before 0.11.1.
@@ -500,6 +503,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request, l *store.L
 		if !r.URL.Query().Has(paramLists) {
 			snap, cut = snap.Flat()
 		}
+		if !r.URL.Query().Has(paramLimits) {
+			snap = snap.WithoutLimits()
+		}
 		if h := snap.Hash(); h != have {
 			if len(cut) > 0 {
 				s.Log.Warn("an earlier version runs on a worker and does not take all firewall rules of some clients: they reach less than they may there; update the worker", "location", l.ID, "clients", len(cut), "such_as", cut[:min(len(cut), 5)])
@@ -543,7 +549,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, l *store.L
 		writeJSON(w, http.StatusBadRequest, errorResponse{"invalid request"})
 		return
 	}
-	rep := core.Report{Version: req.Version, Implementation: req.Implementation, Applied: req.Applied, Error: req.Error}
+	rep := core.Report{Version: req.Version, Implementation: req.Implementation, Applied: req.Applied, Error: req.Error, LimitsError: req.LimitsError}
 	now := time.Now()
 	for _, p := range req.Peers {
 		st := wg.PeerStat{PublicKey: p.PublicKey, RxBytes: p.Rx, TxBytes: p.Tx}

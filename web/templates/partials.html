@@ -12,6 +12,7 @@
 {{else if .Expired}}<span class="badge badge-warn">{{.P.T "status.expired"}}</span>
 {{else if not .Enabled}}<span class="badge badge-muted">{{.P.T "status.disabled"}}</span>
 {{else if .OwnerOff}}<span class="badge badge-warn">{{.P.T "status.owner_off"}}</span>
+{{else if .NoData}}<span class="badge badge-warn">{{.P.T "status.data_used"}}</span>
 {{else if .Locked}}<span class="badge badge-warn">{{.P.T "status.locked"}}</span>
 {{else}}<span class="badge badge-idle"><span class="dot"></span>{{.P.T "status.offline"}}</span>{{end}}
 {{end}}
@@ -29,6 +30,7 @@
 {{else if .SyncErr}}<span class="badge badge-warn" title="{{.SyncErr}}">{{$p.T "location.error"}}</span>
 {{else if not .Online}}<span class="badge badge-idle"><span class="dot"></span>{{$p.T "status.offline"}}</span>
 {{else if .Status.Error}}<span class="badge badge-warn" title="{{.Status.Error}}">{{$p.T "location.error"}}</span>
+{{else if .LimitsErr}}<span class="badge badge-warn" title="{{.LimitsErr}}">{{$p.T "location.no_limits"}}</span>
 {{else if not .Current}}<span class="badge badge-warn">{{$p.T "location.updating"}}</span>
 {{else}}<span class="badge badge-ok"><span class="dot"></span>{{$p.T "location.online"}}</span>{{end}}
 {{end}}{{end}}
@@ -47,6 +49,42 @@
 {{else}}
 <p class="muted">{{$p.T "session.none"}}</p>
 {{end}}
+{{end}}
+
+{{define "bandwidth_fields"}}{{$f := .}}{{$p := .P}}
+<div class="grid-3">
+  <label class="field"><span>{{$p.T "bandwidth.data"}}</span><input type="number" name="{{$f.Name "data"}}" min="0" step="any" value="{{$f.GiB $f.Bytes}}" placeholder="{{$p.T "bandwidth.none"}}"></label>
+  <label class="field"><span>{{$p.T "bandwidth.period"}}</span><select name="{{$f.Name "period"}}">{{range $f.Periods}}<option value="{{.}}" {{if eq . $f.Period}}selected{{end}}>{{$p.T (printf "bandwidth.period_%s" .)}}</option>{{end}}</select></label>
+  <label class="field"><span>{{$p.T "bandwidth.action"}}</span><select name="{{$f.Name "action"}}">{{range $f.Actions}}<option value="{{.}}" {{if eq . $f.Action}}selected{{end}}>{{$p.T (printf "bandwidth.action_%s" .)}}</option>{{end}}</select></label>
+  <label class="field"><span>{{$p.T "bandwidth.slow"}}</span><input type="number" name="{{$f.Name "slow"}}" min="0" step="any" value="{{$f.Mbit $f.Slow}}"></label>
+  <label class="field"><span>{{$p.T "bandwidth.down"}}</span><input type="number" name="{{$f.Name "down"}}" min="0" step="any" value="{{$f.Mbit $f.Down}}" placeholder="{{$p.T "bandwidth.none"}}"></label>
+  <label class="field"><span>{{$p.T "bandwidth.up"}}</span><input type="number" name="{{$f.Name "up"}}" min="0" step="any" value="{{$f.Mbit $f.Up}}" placeholder="{{$p.T "bandwidth.none"}}"></label>
+</div>
+{{end}}
+
+{{define "bandwidth_own"}}{{$p := .P}}
+<label class="check"><input type="checkbox" name="bandwidth_own" {{if .Own.Set}}checked{{end}}> {{$p.T "bandwidth.own"}}</label>
+{{template "bandwidth_fields" (bandwidth $p "bandwidth" .Own.Bandwidth)}}
+<p class="hint">{{$p.T "bandwidth.own_hint"}} {{$p.T "bandwidth.hint"}}</p>
+{{end}}
+
+{{define "bandwidth_group"}}{{$p := .P}}{{$a := .A}}
+<h3>{{$p.T "bandwidth.title"}}</h3>
+<fieldset class="field"><legend>{{$p.T "bandwidth.each_client"}}</legend>{{template "bandwidth_fields" (bandwidth $p "client" $a.ClientBandwidth)}}</fieldset>
+<fieldset class="field"><legend>{{$p.T "bandwidth.each_user"}}</legend>{{template "bandwidth_fields" (bandwidth $p "member" $a.MemberBandwidth)}}</fieldset>
+<p class="hint">{{$p.T "bandwidth.hint"}} {{$p.T "bandwidth.group_hint"}}</p>
+{{end}}
+
+{{define "bandwidth_use"}}{{$b := .}}{{$p := .P}}
+<div class="use">
+  <div class="use-head"><b>{{$b.Title}}</b>{{if $b.Cut}} <span class="badge badge-warn">{{$p.T "status.data_used"}}</span>{{else if $b.Slowed}} <span class="badge badge-warn">{{$p.T "bandwidth.slowed"}}</span>{{end}}</div>
+  {{if $b.Bytes}}
+  {{if not $b.Before}}<progress max="100" value="{{$b.Percent}}" aria-label="{{$b.Title}}"{{if $b.Over}} class="over"{{end}}></progress>{{end}}
+  <p>{{if $b.Before}}{{$p.T "bandwidth.before" (bytes $b.Bytes)}}{{else}}{{$p.T "bandwidth.used" (bytes $b.Moved) (bytes $b.Bytes)}}{{end}} <span class="muted">{{$p.T (printf "bandwidth.per_%s" $b.Period)}} · {{$p.T "bandwidth.anew"}} <time datetime="{{$p.ISO $b.Ends}}" data-local>{{$p.When $b.Ends}}</time> · {{if eq $b.Action "slow"}}{{$p.T "bandwidth.then_slow" ($b.SpeedText $b.Slow)}}{{else}}{{$p.T (printf "bandwidth.then_%s" $b.Action)}}{{end}}</span></p>
+  {{end}}
+  {{if or $b.DownNow $b.UpNow}}<p class="muted">{{if $b.DownNow}}{{$p.T "bandwidth.down_now" $b.DownNow}}{{end}}{{if and $b.DownNow $b.UpNow}} · {{end}}{{if $b.UpNow}}{{$p.T "bandwidth.up_now" $b.UpNow}}{{end}}</p>{{end}}
+  {{if and $b.Reset $b.Bytes $b.Moved}}<form method="post" action="{{$b.Reset}}" data-confirm="{{$p.T "bandwidth.reset_confirm" $b.Title}}">{{template "csrf" $p}}<input type="hidden" name="action" value="reset_data"><button class="btn btn-sm" type="submit">{{$p.T "bandwidth.reset"}}</button></form>{{end}}
+</div>
 {{end}}
 
 {{define "access_fields"}}

@@ -34,6 +34,12 @@
 </section>
 </div>
 
+{{with $d.Bandwidth}}
+<section class="card">
+  <h2>{{$.T "bandwidth.title"}}</h2>
+  {{range .}}{{template "bandwidth_use" .}}{{end}}
+</section>
+{{end}}
 <section class="card">
   <h2>{{.T "session.title"}}</h2>
   <p class="hint">{{.T "session.intro"}}</p>

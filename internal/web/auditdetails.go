@@ -86,6 +86,12 @@ const maxListDiff = 1000
 func (d *auditDetails) fields(before, after any) {
 	var walk func(name string, a, b reflect.Value)
 	walk = func(name string, a, b reflect.Value) {
+		if x, ok := a.Interface().(fmt.Stringer); ok && a.Kind() == reflect.Struct {
+			if x, y := x.String(), b.Interface().(fmt.Stringer).String(); x != y {
+				d.text(fmt.Sprintf("%s: %s -> %s", name, x, y))
+			}
+			return
+		}
 		if a.Kind() == reflect.Struct {
 			if name != "" {
 				name += "."

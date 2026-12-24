@@ -31,6 +31,7 @@ type dashboard struct {
 	Live                                []clientRow
 	SyncedAt                            time.Time
 	SyncErr                             string
+	LimitsErr                           string
 	FirewallBackend                     string
 	FirewallErr                         string
 	Device                              string
@@ -40,6 +41,7 @@ type dashboard struct {
 	Locations                           []locationRow
 	Gated                               []clientRow // the user's own clients that need a sign-in
 	Alerts                              int         // problems that last
+	Update                              core.Update
 }
 
 func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
@@ -76,6 +78,9 @@ func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
 		if syncErr != nil {
 			d.SyncErr = syncErr.Error()
 		}
+		if err := s.svc.LimitsErr(); err != nil {
+			d.LimitsErr = err.Error()
+		}
 		var fwErr error
 		d.FirewallBackend, fwErr = s.svc.Firewall.Status()
 		if fwErr != nil {
@@ -91,7 +96,14 @@ func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
 		if err != nil {
 			return nil, err
 		}
-		d.Alerts = len(open)
+		for _, a := range open {
+			if a.Kind != core.AlertUpdate { // shown by itself
+				d.Alerts++
+			}
+		}
+		if d.Update, err = s.svc.Update(r.Context()); err != nil {
+			return nil, err
+		}
 	}
 	if s.svc.Distributed() && rc.subject.Can(rbac.LocationsManage) {
 		if d.Locations, err = s.locationRows(r); err != nil {
@@ -173,6 +185,8 @@ type userForm struct {
 	Invite         bool // "send invitation" checked on the new-user form
 	// Clients are those the account owns: disabling it cuts them off.
 	Clients []clientRow
+	// Bandwidth is what limits all of them together.
+	Bandwidth []bandwidthRow
 	// Shown is the account's fields as the form shows them (encodeShown of
 	// store.FormFields), sent back with the form.
 	Shown string
@@ -204,6 +218,11 @@ func (s *Server) userFormPage(w http.ResponseWriter, r *http.Request, status int
 		title = "user.new"
 	}
 	p := &Page{Title: title, Active: "users", Data: f, Errors: errs}
+	if a := s.access(r); a != nil && !f.IsNew {
+		if b := s.userBandwidth(r, p, a, f.U.ID, f.U.Username); b.Shown() {
+			f.Bandwidth = []bandwidthRow{b}
+		}
+	}
 	if flash != "" {
 		p.Flash, p.FlashKind = flash, "success"
 	}
@@ -249,6 +268,14 @@ func (s *Server) parseUserForm(r *http.Request, u *store.User) (groups []string,
 			errs = append(errs, "quota must be empty (inherit) or 0-10000")
 		}
 		u.ClientQuota = n
+	}
+	u.Bandwidth = parseOwnBandwidth(r)
+	if err := s.svc.CheckUserBandwidth(r.Context(), u.Bandwidth); err != nil {
+		ve := validationErrs(err)
+		if ve == nil {
+			ve = []string{"error.internal"}
+		}
+		errs = append(errs, ve...)
 	}
 	all, _ := s.svc.Store.ListGroups(r.Context())
 	known := make(map[string]bool, len(all))
@@ -323,7 +350,11 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 		s.userFormPage(w, r, http.StatusUnprocessableEntity, &userForm{IsNew: true, Invite: invite, U: u, GroupIDs: groups}, errs, "")
 		return
 	}
-	s.audit(r, "user.created", u.Username, fmt.Sprintf("role=%s groups=%d", u.Role, len(groups)))
+	details := fmt.Sprintf("role=%s groups=%d", u.Role, len(groups))
+	if u.Bandwidth.Set {
+		details += "; their own bandwidth: " + u.Bandwidth.String()
+	}
+	s.audit(r, "user.created", u.Username, details)
 	f := &userForm{U: u, GroupIDs: groups, Shown: encodeShown(store.FormFields(u, groups))}
 	if generated {
 		f.NewPassword = password // shown once
@@ -349,10 +380,10 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 var (
 	userFieldLabels = map[string]string{
 		"username": "user.username", "email": "client.email", "display_name": "user.display_name", "role": "user.role",
-		"disabled": "user.disabled", "must_change": "user.must_change", "client_quota": "user.quota",
+		"disabled": "user.disabled", "must_change": "user.must_change", "client_quota": "user.quota", "bandwidth": "bandwidth.title",
 	}
 	groupFieldLabels = map[string]string{"name": "group.name", "description": "group.description", "client_quota": "user.quota",
-		"sign_in_hours": "access.sign_in_hours"}
+		"sign_in_hours": "access.sign_in_hours", "client_bandwidth": "bandwidth.each_client", "member_bandwidth": "bandwidth.each_user"}
 )
 
 // changedFields is the message key, translated with the labels of the
@@ -369,7 +400,7 @@ func (s *Server) changedFields(r *http.Request, key string, labels map[string]st
 // setUserFields writes the user form's fields f, except the groups, into u.
 func setUserFields(u *store.User, f store.UserFields) {
 	u.Username, u.Email, u.EmailVerified, u.DisplayName = f.Username, f.Email, f.EmailVerified, f.DisplayName
-	u.Role, u.Disabled, u.MustChangePassword, u.ClientQuota = f.Role, f.Disabled, f.MustChange, f.ClientQuota
+	u.Role, u.Disabled, u.MustChangePassword, u.ClientQuota, u.Bandwidth = f.Role, f.Disabled, f.MustChange, f.ClientQuota, f.Bandwidth
 }
 
 func (s *Server) loadUser(w http.ResponseWriter, r *http.Request) (*store.User, bool) {
@@ -609,6 +640,14 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		_ = s.svc.Store.UnlockUser(ctx, u.ID)
 		s.audit(r, "user.unlocked", u.Username, "")
 		redirect(w, r, "/users/"+u.ID+"?flash=flash.user_unlocked")
+	case "reset_data":
+		was, err := s.svc.ResetBandwidth(ctx, store.UserSubject(u.ID))
+		if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		s.audit(r, "user.data_reset", u.Username, movedText(was))
+		redirect(w, r, "/users/"+u.ID+"?flash=flash.data_reset")
 	case "revoke_sessions":
 		if err := s.svc.Store.DeleteUserSessions(ctx, u.ID, keep); err != nil {
 			s.serverError(w, r, err)
@@ -969,6 +1008,8 @@ type settingsData struct {
 	// Unused is how many clients are about to be disabled for not being
 	// used (-1: unknown, or none is).
 	Unused int
+	// Update is what is known about newer versions.
+	Update core.Update
 	// AdminNetworks are where administrators may work from; AdminLocked:
 	// by the configuration. Address is the sender's as the server sees it.
 	AdminNetworks []string
@@ -1013,6 +1054,11 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request, status int
 	d.AdminNetworks, d.AdminLocked, d.Address = st.AdminNetworks, len(s.cfg.AdminNetworks) > 0, getRC(r).ip
 	if d.AdminLocked {
 		d.AdminNetworks = s.cfg.AdminNetworks
+	}
+	var err error
+	if d.Update, err = s.svc.Update(r.Context()); err != nil {
+		s.serverError(w, r, err)
+		return
 	}
 	d.Unused = -1
 	if unused, err := s.svc.UnusedClients(r.Context(), &stored, time.Now()); err == nil && unused != nil {
@@ -1095,12 +1141,14 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		atoi("default_user_quota", &quota)
 		st.DefaultUserQuota = int64(quota)
 		st.Gravatar = r.PostFormValue("gravatar") == "on"
+		st.UpdateCheck = r.PostFormValue("update_check") == "on"
 		atoi("audit_retention_days", &st.AuditRetentionDays)
 		if atoi("history_days", &st.HistoryDays); strings.TrimSpace(r.PostFormValue("history_days")) == "" {
 			errs = append(errs, "history_days must be a number") // 0 deletes the history
 		}
 		atoi("unused_days", &st.UnusedDays)
 		atoi("unused_warn_days", &st.UnusedWarnDays)
+		atoi("bandwidth_warn_percent", &st.BandwidthWarnPercent)
 		if len(s.cfg.AdminNetworks) == 0 {
 			st.AdminNetworks = splitList(r.PostFormValue("admin_networks"))
 		}

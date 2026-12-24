@@ -81,6 +81,7 @@ type Service struct {
 	notices       noticeLimits
 	webhookOnce   sync.Once
 	webhookSender *webhook.Sender
+	updates       updateState
 }
 
 const (
@@ -239,6 +240,10 @@ func (svc *Service) Status() (time.Time, error) {
 	return svc.syncedAt, svc.wgErr
 }
 
+// LimitsErr returns why the speed limits do not hold on this server, or nil.
+// Everything else does then, and no client is left out.
+func (svc *Service) LimitsErr() error { return svc.Firewall.LimitsErr() }
+
 // readTimeout bounds reading what to serve from the database. One that does
 // not answer, such as on a host that is gone, would otherwise hold up every
 // change until the connection fails, which can take many minutes.
@@ -348,6 +353,7 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.applySetups(ctx, setupGrace)
 	go svc.watchHistory(ctx)
 	go svc.watchAlerts(ctx)
+	go svc.watchUpdate(ctx)
 	if svc.Mailer != nil {
 		go svc.Mailer.Run(ctx)
 	}
@@ -407,6 +413,14 @@ func LogRestored(log *slog.Logger, err error) {
 	log.Warn("something else on this host removed the firewall rules; they were applied again")
 }
 
+// LogLimitsRestored logs what RestoreLimits did. That it failed is logged by
+// the firewall.
+func LogLimitsRestored(log *slog.Logger, err error) {
+	if err == nil {
+		log.Warn("something else on this host removed the speed limits; they were applied again")
+	}
+}
+
 // restoreRules applies the firewall rules again if they are gone. If that
 // fails, retrySync connects the clients again that need none.
 func (svc *Service) restoreRules(ctx context.Context) {
@@ -420,6 +434,13 @@ func (svc *Service) restoreRules(ctx context.Context) {
 		svc.statusMu.Lock()
 		svc.wgErr = err
 		svc.statusMu.Unlock()
+		return
+	}
+	svc.applyMu.Lock()
+	gone, err = svc.applier.RestoreLimits(ctx)
+	svc.applyMu.Unlock()
+	if gone {
+		LogLimitsRestored(svc.Log, err)
 	}
 }
 

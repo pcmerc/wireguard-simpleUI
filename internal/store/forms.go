@@ -104,22 +104,23 @@ func setChanges(shown, want []string) (added, removed []string) {
 
 // UserFields is what the user form shows and edits of an account.
 type UserFields struct {
-	Username      string   `json:"username"`
-	Email         string   `json:"email"`
-	EmailVerified bool     `json:"email_verified"`
-	DisplayName   string   `json:"display_name"`
-	Role          string   `json:"role"`
-	Disabled      bool     `json:"disabled"`
-	MustChange    bool     `json:"must_change"`
-	ClientQuota   int64    `json:"client_quota"`
-	Groups        []string `json:"groups"`
+	Username      string       `json:"username"`
+	Email         string       `json:"email"`
+	EmailVerified bool         `json:"email_verified"`
+	DisplayName   string       `json:"display_name"`
+	Role          string       `json:"role"`
+	Disabled      bool         `json:"disabled"`
+	MustChange    bool         `json:"must_change"`
+	ClientQuota   int64        `json:"client_quota"`
+	Bandwidth     OwnBandwidth `json:"bandwidth"`
+	Groups        []string     `json:"groups"`
 }
 
 // FormFields returns the user form's fields of u, a member of the groups
 // groupIDs.
 func FormFields(u *User, groupIDs []string) UserFields {
 	return UserFields{Username: u.Username, Email: u.Email, EmailVerified: u.EmailVerified, DisplayName: u.DisplayName,
-		Role: u.Role, Disabled: u.Disabled, MustChange: u.MustChangePassword, ClientQuota: u.ClientQuota,
+		Role: u.Role, Disabled: u.Disabled, MustChange: u.MustChangePassword, ClientQuota: u.ClientQuota, Bandwidth: u.Bandwidth,
 		Groups: idSet(groupIDs)}
 }
 
@@ -143,6 +144,8 @@ func (f *UserFields) Refresh(cur UserFields, fields []string) {
 			f.MustChange = cur.MustChange
 		case "client_quota":
 			f.ClientQuota = cur.ClientQuota
+		case "bandwidth":
+			f.Bandwidth = cur.Bandwidth
 		}
 	}
 }
@@ -203,6 +206,8 @@ func (s *Store) UpdateUserForm(ctx context.Context, id string, shown, want UserF
 		c.check("must_change", ok)
 		u.ClientQuota, ok = merge(shown.ClientQuota, want.ClientQuota, cur.ClientQuota)
 		c.check("client_quota", ok)
+		u.Bandwidth, ok = merge(shown.Bandwidth, want.Bandwidth, cur.Bandwidth)
+		c.check("bandwidth", ok)
 		if err := c.err(ErrUserChanged); err != nil {
 			return err
 		}
@@ -242,9 +247,9 @@ func (s *Store) UpdateUserForm(ctx context.Context, id string, shown, want UserF
 		}
 		u.UpdatedAt = t
 		if _, err := s.exec(ctx, tx, `UPDATE app_users SET username = ?, email = ?, email_verified = ?, display_name = ?,
-			role = ?, disabled = ?, must_change_password = ?, client_quota = ?, updated_at = ? WHERE id = ?`,
+			role = ?, disabled = ?, must_change_password = ?, client_quota = ?, bandwidth = ?, updated_at = ? WHERE id = ?`,
 			u.Username, u.Email, u.EmailVerified, u.DisplayName, u.Role, u.Disabled, u.MustChangePassword,
-			u.ClientQuota, u.UpdatedAt, id); err != nil {
+			u.ClientQuota, u.Bandwidth.encode(), u.UpdatedAt, id); err != nil {
 			return wrapErr(err)
 		}
 		added, removed := setChanges(shown.Groups, want.Groups)
@@ -335,10 +340,17 @@ func (f *GroupFields) Refresh(cur GroupFields, fields []string) {
 			f.Description = cur.Description
 		case "client_quota":
 			f.ClientQuota = cur.ClientQuota
-		case "sign_in_hours":
+		case "sign_in_hours", "client_bandwidth", "member_bandwidth":
 			if f.Access != nil && cur.Access != nil {
 				access := *f.Access
-				access.SignInHours = cur.Access.SignInHours
+				switch name {
+				case "sign_in_hours":
+					access.SignInHours = cur.Access.SignInHours
+				case "client_bandwidth":
+					access.ClientBandwidth = cur.Access.ClientBandwidth
+				default:
+					access.MemberBandwidth = cur.Access.MemberBandwidth
+				}
 				f.Access = &access
 			}
 		}

@@ -417,7 +417,8 @@ func TestHistorySettings(t *testing.T) {
 	if n := len(tr.connections(store.HistoryFilter{})); n != 2 {
 		t.Errorf("%d connections of the last 25 days", n)
 	}
-	if rx, _ := tr.used(c); rx != 200 {
+	// What it moved between two readings counts for the day of the first.
+	if rx, _ := tr.used(c); rx != 100 {
 		t.Errorf("moved %d", rx)
 	}
 	set(0)

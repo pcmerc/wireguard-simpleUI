@@ -470,6 +470,7 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 				p.Within = append(p.Within, snap.addList(l))
 			}
 		}
+		snap.addLimits(&p, a.access, c)
 		snap.Peers = append(snap.Peers, p)
 	}
 	return snap, nil
@@ -477,7 +478,7 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 
 // serves reports whether a location serves a client at time now.
 func (svc *Service) serves(a *assignments, c *store.Client, loc string, now time.Time) bool {
-	return c.Enabled && !c.Expired(now) && !a.access.OwnerOff(c) && !a.access.Locked(c, now) && (!svc.Distributed() || a.allows(c, loc))
+	return c.Enabled && !c.Expired(now) && !a.access.OwnerOff(c) && !a.access.Locked(c, now) && !a.access.OutOfData(c) && (!svc.Distributed() || a.allows(c, loc))
 }
 
 // servedKeys returns the public keys of the clients a location serves.
@@ -860,6 +861,7 @@ type Report struct {
 	Implementation string
 	Applied        string // hash of the snapshot it runs
 	Error          string // its last error applying it
+	LimitsError    string // why the speed limits do not hold there
 	Peers          []wg.PeerStat
 }
 
@@ -870,6 +872,7 @@ type LocationStatus struct {
 	Implementation string
 	Applied        string
 	Error          string
+	LimitsError    string
 	// Complete is whether the last report had no error, and clients if the
 	// location serves any: its worker does what it should and can tell who
 	// is connected.
@@ -928,7 +931,7 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 	if len(r.Applied) != 64 || !idRe.MatchString(r.Applied) {
 		r.Applied = ""
 	}
-	r.Error = reportedError(r.Error)
+	r.Error, r.LimitsError = reportedError(r.Error), reportedError(r.LimitsError)
 	if len(r.Peers) > MaxReportPeers {
 		r.Peers = r.Peers[:MaxReportPeers]
 	}
@@ -971,7 +974,7 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 		svc.remote = map[string]*wg.Collector{}
 	}
 	prev := svc.locStatus[l.ID]
-	svc.locStatus[l.ID] = &LocationStatus{LastSeen: now, Version: r.Version, Implementation: r.Implementation, Applied: r.Applied, Error: r.Error, Complete: complete}
+	svc.locStatus[l.ID] = &LocationStatus{LastSeen: now, Version: r.Version, Implementation: r.Implementation, Applied: r.Applied, Error: r.Error, LimitsError: r.LimitsError, Complete: complete}
 	c := svc.remote[l.ID]
 	if c == nil {
 		c = wg.NewCollector(nil, svc.Cfg.WireGuard.StatsInterval, time.Hour, svc.Log)

@@ -63,6 +63,12 @@
     <p class="hint">{{.T "client.without_owner_sign_in"}}</p>
     <label class="check"><input type="checkbox" name="keep_unused" {{if $f.In.KeepUnused}}checked{{end}}> {{.T "client.keep_unused"}}</label>{{end}}
   </section>
+  {{if $f.CanExempt}}
+  <section class="card">
+    <h2>{{.T "bandwidth.title"}}</h2>
+    {{template "bandwidth_own" (own . $f.In.Bandwidth)}}
+  </section>
+  {{end}}
   {{end}}
 
   {{if $f.Locations}}

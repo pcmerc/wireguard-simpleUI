@@ -2,7 +2,9 @@
 {{$d := .Data}}
 {{if $d.SyncErr}}<div class="alert alert-error"><b>{{.T "dashboard.sync_error"}}</b> <code>{{$d.SyncErr}}</code></div>{{end}}
 {{if $d.FirewallErr}}<div class="alert alert-error"><b>{{.T "dashboard.firewall_error"}}</b> <code>{{$d.FirewallErr}}</code></div>{{end}}
+{{if $d.LimitsErr}}<div class="alert alert-error"><b>{{.T "dashboard.limits_error"}}</b> <code>{{$d.LimitsErr}}</code></div>{{end}}
 {{if $d.Alerts}}<div class="alert alert-warn"><a href="/alerts">{{.T "alerts.open_count" $d.Alerts}}</a></div>{{end}}
+{{if $d.Update.Newer}}<div class="alert alert-info">{{.T "update.newer" $d.Update.Latest $d.Update.Current}} <a href="{{$d.Update.URL}}" rel="noopener noreferrer" target="_blank">{{.T "update.notes"}}</a></div>{{end}}
 {{if $d.Gated}}
 <section class="card">
   <h2>{{.T "unlock.title"}}</h2>

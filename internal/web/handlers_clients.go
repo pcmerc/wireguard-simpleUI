@@ -48,6 +48,14 @@ type clientRow struct {
 	Locked        bool
 	// OwnerOff: it is cut off, as its owner's account is disabled.
 	OwnerOff bool
+	// CutUntil and SlowUntil are until when it is cut off or slowed down
+	// because its data or its owner's is used up; 0: it is not.
+	CutUntil, SlowUntil int64
+}
+
+// NoData reports whether the client would work but for its data.
+func (r clientRow) NoData() bool {
+	return r.CutUntil > 0 && r.Enabled && !r.Expired && !r.OwnerOff
 }
 
 // CutOff reports whether the client would work but for its owner's account.
@@ -169,6 +177,7 @@ func (s *Server) rows(r *http.Request, clients []*store.Client) []clientRow {
 			row.GroupHours, row.SignInHours = access.SignIn[access.PolicyGroup(c.GroupID)], access.SignInHours(c)
 			row.UnlockedUntil, row.Locked = access.UnlockedUntil(c, now), access.Locked(c, now)
 			row.OwnerOff = access.OwnerOff(c)
+			row.CutUntil, row.SlowUntil = dataUntil(access, c)
 		}
 		row.Stat, row.HasStat = stats[c.PublicKey]
 		row.Stat, row.NoTotals = statSince(row.Stat, shownFrom(r, c))
@@ -195,7 +204,7 @@ func (s *Server) buildClientList(r *http.Request) (*clientList, error) {
 	if len(l.Q) > 100 {
 		l.Q = l.Q[:100]
 	}
-	if !slices.Contains([]string{"enabled", "disabled", "connected", "offline", "locked", "owner_off", "expired", "expiring"}, l.Status) {
+	if !slices.Contains([]string{"enabled", "disabled", "connected", "offline", "locked", "owner_off", "data_used", "expired", "expiring"}, l.Status) {
 		l.Status = ""
 	}
 	if !slices.Contains([]string{"name", "address", "status", "rx", "tx", "handshake", "created", "expires"}, l.Sort) {
@@ -267,6 +276,10 @@ func (s *Server) buildClientList(r *http.Request) (*clientList, error) {
 			}
 		case "owner_off":
 			if !row.CutOff() {
+				continue
+			}
+		case "data_used":
+			if !row.NoData() && !(row.SlowUntil > 0 && row.Enabled && !row.Expired) {
 				continue
 			}
 		case "expired":
@@ -356,7 +369,7 @@ func statusRank(r clientRow) int {
 	switch {
 	case r.Connected:
 		return 0
-	case r.Enabled && !r.Expired && !r.OwnerOff:
+	case r.Enabled && !r.Expired && !r.OwnerOff && r.CutUntil == 0:
 		return 1
 	case r.Expired:
 		return 2
@@ -432,6 +445,7 @@ type clientDetail struct {
 	// disabled (0: never), and Unused how close it is (nil: unknown).
 	UnusedAfter int
 	Unused      *core.Unused
+	Bandwidth   []bandwidthRow
 }
 
 // UnusedSoon reports whether the client is about to be disabled.
@@ -481,6 +495,7 @@ func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *sto
 		d = &clientDetail{}
 	}
 	d.Row = s.rows(r, []*store.Client{c})[0]
+	d.Bandwidth = s.clientBandwidth(r, p, s.access(r), d.Row)
 	d.OTLCount, _ = s.svc.Store.CountActiveOneTimeLinks(r.Context(), c.ID, time.Now().Unix())
 	d.CanEdit = rc.subject.CanOnClient(rbac.ClientsEdit, c)
 	d.CanDelete = rc.subject.CanOnClient(rbac.ClientsDelete, c)
@@ -747,6 +762,7 @@ func (s *Server) applyForm(r *http.Request, in *core.ClientInput, can func(rbac.
 		in.SignInExempt = r.PostFormValue("sign_in_exempt") == "on"
 		in.KeepWithoutOwner = r.PostFormValue("keep_without_owner") == "on"
 		in.KeepUnused = r.PostFormValue("keep_unused") == "on"
+		in.Bandwidth = parseOwnBandwidth(r)
 	} else if in.GroupID != group || in.OwnerID != owner {
 		// They were allowed for the owner and the group of before.
 		in.SignInExempt, in.KeepWithoutOwner, in.KeepUnused = false, false, false
@@ -900,6 +916,9 @@ func (s *Server) handleClientCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if c.KeepUnused {
 		details += "; is not disabled for not being used"
+	}
+	if c.Bandwidth.Set {
+		details += "; its own bandwidth: " + c.Bandwidth.String()
 	}
 	s.audit(r, "client.created", c.Name, details)
 	redirect(w, r, "/clients/"+c.ID+"?flash=flash.client_created")

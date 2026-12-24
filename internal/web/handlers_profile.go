@@ -33,6 +33,8 @@ type profileData struct {
 	Groups   []string
 	Required bool
 	Sessions []sessionRow
+	// Bandwidth is what limits all clients of the user together.
+	Bandwidth []bandwidthRow
 }
 
 func (s *Server) profilePage(w http.ResponseWriter, r *http.Request, status int, errs []string) {
@@ -50,7 +52,15 @@ func (s *Server) profilePage(w http.ResponseWriter, r *http.Request, status int,
 		s.serverError(w, r, err)
 		return
 	}
-	s.render(w, r, status, "profile", &Page{Title: "profile.title", Active: "profile", Data: d, Errors: errs})
+	p := &Page{Title: "profile.title", Active: "profile", Errors: errs}
+	if a := s.access(r); a != nil {
+		if b := s.userBandwidth(r, p, a, rc.user.ID, rc.user.Username); b.Shown() {
+			b.Reset = "" // on the page of the account
+			d.Bandwidth = []bandwidthRow{b}
+		}
+	}
+	p.Data = d
+	s.render(w, r, status, "profile", p)
 }
 
 func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {

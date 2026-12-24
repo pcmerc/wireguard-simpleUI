@@ -61,6 +61,12 @@ type Settings struct {
 	UnusedDays     int   `json:"unused_days"`
 	UnusedWarnDays int   `json:"unused_warn_days"`
 	UnusedFrom     int64 `json:"unused_from"`
+	// BandwidthWarnPercent is how much of a limit of data has to be used
+	// for the user to be told, before it is used up; 0: they are not.
+	BandwidthWarnPercent int `json:"bandwidth_warn_percent"`
+	// UpdateCheck lets the server ask once a day which release is the latest
+	// (see checkUpdate).
+	UpdateCheck bool `json:"update_check"`
 	// AdminNetworks are the networks administrators may work from (none:
 	// all), and with AdminNetworksOperators operators too. Elsewhere they
 	// only see and unlock their own clients.
@@ -99,23 +105,24 @@ const settingsKey = "settings"
 // DefaultSettings returns first-run settings.
 func DefaultSettings(cfg *config.Config) Settings {
 	return Settings{
-		Endpoint:            cfg.Bootstrap.Endpoint,
-		ListenPort:          51820,
-		Addresses:           []string{"10.8.0.1/24", "fd42:42:42::1/64"},
-		DNS:                 []string{"1.1.1.1", "2606:4700:4700::1111"},
-		MTU:                 1420,
-		PersistentKeepalive: 25,
-		AllowedIPs:          []string{"0.0.0.0/0", "::/0"},
-		FirewallBackend:     cfg.Firewall.Backend,
-		WANInterface:        cfg.Firewall.WANInterface,
-		NAT:                 true,
-		OneTimeLinkHours:    24,
-		DefaultUserQuota:    3,
-		Gravatar:            false,
-		Require2FARoles:     []string{rbac.RoleAdmin},
-		AuditRetentionDays:  365,
-		HistoryDays:         90,
-		UnusedWarnDays:      7,
+		Endpoint:             cfg.Bootstrap.Endpoint,
+		ListenPort:           51820,
+		Addresses:            []string{"10.8.0.1/24", "fd42:42:42::1/64"},
+		DNS:                  []string{"1.1.1.1", "2606:4700:4700::1111"},
+		MTU:                  1420,
+		PersistentKeepalive:  25,
+		AllowedIPs:           []string{"0.0.0.0/0", "::/0"},
+		FirewallBackend:      cfg.Firewall.Backend,
+		WANInterface:         cfg.Firewall.WANInterface,
+		NAT:                  true,
+		OneTimeLinkHours:     24,
+		DefaultUserQuota:     3,
+		Gravatar:             false,
+		Require2FARoles:      []string{rbac.RoleAdmin},
+		AuditRetentionDays:   365,
+		HistoryDays:          90,
+		UnusedWarnDays:       7,
+		BandwidthWarnPercent: 80,
 
 		InviteLinkHours:       72,
 		SelfServiceReset:      true,
@@ -302,6 +309,9 @@ func (s *Settings) Validate() error {
 	case s.UnusedWarnDays >= s.UnusedDays:
 		add("the warning before an unused client is disabled must be shorter than the time after which it is")
 	}
+	if s.BandwidthWarnPercent < 0 || s.BandwidthWarnPercent > 99 {
+		add("the warning before data is used up must be between 0 (off) and 99 percent")
+	}
 	if s.UnusedWarnDays < 0 || s.UnusedWarnDays > 90 {
 		add("the warning before an unused client is disabled must be between 0 (off) and 90 days")
 	}
@@ -400,6 +410,13 @@ func (svc *Service) updateSettings(ctx context.Context, change func(*Settings) e
 	}
 	if err := after.Validate(); err != nil {
 		return before, after, &ValidationError{Errs: []string{err.Error()}}
+	}
+	if after.HistoryDays == 0 && before.HistoryDays > 0 {
+		if has, err := svc.Store.HasDataLimits(ctx); err != nil {
+			return before, after, err
+		} else if has {
+			return before, after, &ValidationError{Errs: []string{"bandwidth.err_history_off"}}
+		}
 	}
 	// Changing server networks must not orphan existing client addresses, or
 	// take those that are routed to a client.

@@ -74,33 +74,39 @@ func countDays(sets []map[int64]bool, from, to int64) int {
 // UnusedClients returns how long each client was not used that can be
 // disabled for it, by ID, as the settings s say: none when they never are.
 func (svc *Service) UnusedClients(ctx context.Context, s *Settings, now time.Time) (map[string]Unused, error) {
-	out, _, err := svc.unusedClients(ctx, s, now)
+	out, _, _, err := svc.unusedClients(ctx, s, now)
 	return out, err
 }
 
-func (svc *Service) unusedClients(ctx context.Context, s *Settings, now time.Time) (map[string]Unused, []*store.Client, error) {
+// unusedClients also returns all clients, and which are cut off because
+// their data is used up: they cannot be used.
+func (svc *Service) unusedClients(ctx context.Context, s *Settings, now time.Time) (out map[string]Unused, clients []*store.Client, cut map[string]bool, err error) {
 	if s.UnusedDays == 0 || s.HistoryDays == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	last, began, err := svc.LastConnected(ctx, storeAll)
 	if err != nil || began == 0 {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	watched, err := svc.Store.WatchedDays(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	locs, err := svc.Locations(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	clients, a, err := svc.clientAssignments(ctx, true)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	out := map[string]Unused{}
+	out, cut = map[string]Unused{}, map[string]bool{}
 	today := now.Unix() / 86400
 	for _, c := range clients {
+		if c.Enabled && a.access.OutOfData(c) {
+			cut[c.ID] = true
+			continue
+		}
 		if !c.Enabled || c.KeepUnused || c.Expired(now) || a.access.OwnerOff(c) {
 			continue
 		}
@@ -127,7 +133,7 @@ func (svc *Service) unusedClients(ctx context.Context, s *Settings, now time.Tim
 		}
 		out[c.ID] = u
 	}
-	return out, clients, nil
+	return out, clients, cut, nil
 }
 
 // unusedSoon returns with how many days left it is noted that a client will
@@ -146,15 +152,20 @@ func (svc *Service) disableUnused(ctx context.Context, now time.Time) {
 		svc.Log.Error("looking for unused clients failed", "err", err)
 		return
 	}
-	unused, clients, err := svc.unusedClients(ctx, &s, now)
+	unused, clients, cut, err := svc.unusedClients(ctx, &s, now)
 	if err != nil {
 		svc.Log.Error("looking for unused clients failed", "err", err)
 		return
 	}
 	mail := svc.MailConfigured(ctx)
 	changed := false
-	var soon, not []string // to be noted
+	var soon, not, off []string // to be noted
 	for _, c := range clients {
+		if cut[c.ID] && c.IdleFrom/86400 < now.Unix()/86400 {
+			// These days do not count when it can be used again.
+			off = append(off, c.ID)
+			continue
+		}
 		u, ok := unused[c.ID]
 		if u.Noted > 0 && c.IdleNoted == 0 {
 			soon = append(soon, c.ID)
@@ -174,6 +185,9 @@ func (svc *Service) disableUnused(ctx context.Context, now time.Time) {
 		case mail && u.Left <= s.UnusedWarnDays:
 			svc.warnUnused(ctx, c, u)
 		}
+	}
+	if err := svc.Store.NotUnusedUntil(ctx, off, now.Unix()); err != nil {
+		svc.Log.Error("recording unused clients failed", "err", err)
 	}
 	for at, ids := range map[int64][]string{now.Unix(): soon, 0: not} {
 		if err := svc.Store.NoteUnused(ctx, ids, at); err != nil {

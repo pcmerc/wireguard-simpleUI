@@ -8,7 +8,7 @@
     </label>
     <select name="status" aria-label="{{.T "clients.filter_status"}}">
       <option value="">{{.T "clients.all_statuses"}}</option>
-      {{range $s := (list "connected" "offline" "locked" "owner_off" "enabled" "disabled" "expiring" "expired")}}<option value="{{$s}}" {{if eq $s $l.Status}}selected{{end}}>{{$.T (printf "status.%s" $s)}}</option>{{end}}
+      {{range $s := (list "connected" "offline" "locked" "owner_off" "data_used" "enabled" "disabled" "expiring" "expired")}}<option value="{{$s}}" {{if eq $s $l.Status}}selected{{end}}>{{$.T (printf "status.%s" $s)}}</option>{{end}}
     </select>
     {{if $l.Groups}}
     <select name="group" aria-label="{{.T "client.group"}}">

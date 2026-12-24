@@ -63,7 +63,7 @@ func voidRow(table string, row map[string]any) {
 // wipeTables are emptied by a restore: every table of the schema.
 var wipeTables = []string{
 	"alert_messages", "alerts", "alert_channels",
-	"client_connections", "client_usage", "client_activity", "watched_days", "client_unlocks", "group_policies", "group_resources", "resources",
+	"client_connections", "client_usage", "client_activity", "watched_days", "bandwidth_usage", "client_unlocks", "group_policies", "group_resources", "resources",
 	"client_locations", "group_locations", "locations",
 	"sessions", "one_time_links", "account_tokens",
 	"audit_log", "notifications_sent", "clients", "passkeys", "recovery_codes",
@@ -211,6 +211,18 @@ var dumpUpgrades = map[int64]func(*Dump) error{
 		}
 		return nil
 	},
+	// 14: limits of data and speed. In a backup from before there are none.
+	14: func(d *Dump) error {
+		for _, t := range []string{"clients", "app_users"} {
+			for _, r := range d.Tables[t] {
+				r["bandwidth"] = ""
+			}
+		}
+		for _, r := range d.Tables["group_policies"] {
+			r["client_bandwidth"], r["member_bandwidth"] = "", ""
+		}
+		return nil
+	},
 }
 
 // ExportLimits bound the audit log entries Export holds: once it has read
@@ -314,7 +326,7 @@ func (s *Store) Export(ctx context.Context, lim ExportLimits) (*Dump, error) {
 					row[c.Name] = *v
 				}
 			}
-			if table == "app_settings" && isInstanceRow(row) {
+			if table == "app_settings" && isPassingRow(row) {
 				continue
 			}
 			voidRow(table, row)
@@ -410,7 +422,7 @@ func (s *Store) Import(ctx context.Context, d *Dump, running func([]*Instance) e
 			kinds[c.Name] = c.Kind
 		}
 		for i, row := range d.Tables[table] {
-			if table == "app_settings" && isInstanceRow(row) {
+			if table == "app_settings" && isPassingRow(row) {
 				continue
 			}
 			voidRow(table, row)

@@ -82,9 +82,9 @@ func (s *Store) PurgeInstances(ctx context.Context, before int64) error {
 	return nil
 }
 
-// isInstanceRow reports whether an app_settings row of a dump records a
-// running service.
-func isInstanceRow(row map[string]any) bool {
+// isPassingRow reports whether an app_settings row records a running service
+// or the latest release, which backups leave out.
+func isPassingRow(row map[string]any) bool {
 	name, _ := row["name"].(string)
-	return strings.HasPrefix(name, instancePrefix)
+	return strings.HasPrefix(name, instancePrefix) || name == releaseSetting
 }

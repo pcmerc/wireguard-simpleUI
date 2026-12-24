@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -25,11 +26,12 @@ const (
 	AlertBackup     = "backup_failed"
 	AlertForward    = "audit_forward_failed"
 	AlertLocked     = "accounts_locked"
+	AlertUpdate     = "update_available" // not a problem yet: a newer version
 )
 
 // AlertKinds returns the kinds of alerts there can be here.
 func (svc *Service) AlertKinds() []string {
-	k := []string{AlertNotApplied, AlertBackup, AlertForward, AlertLocked}
+	k := []string{AlertNotApplied, AlertBackup, AlertForward, AlertLocked, AlertUpdate}
 	if svc.Distributed() {
 		k = append([]string{AlertOffline}, k...)
 	}
@@ -110,7 +112,11 @@ func (svc *Service) problems(ctx context.Context, now time.Time) (wrong map[aler
 		offline, notApplied := alertKey{AlertOffline, li.ID}, alertKey{AlertNotApplied, li.ID}
 		if li.Main {
 			watched[notApplied] = true
-			if _, err := svc.Status(); err != nil {
+			_, err := svc.Status()
+			if err == nil {
+				err = svc.LimitsErr()
+			}
+			if err != nil {
 				p.detail = err.Error()
 				wrong[notApplied] = p
 			}
@@ -125,8 +131,7 @@ func (svc *Service) problems(ctx context.Context, now time.Time) (wrong map[aler
 			p.since = st.LastSeen
 			wrong[offline] = p
 			wrong[notApplied] = problem{unknown: true}
-		} else if st.Error != "" {
-			p.detail = st.Error
+		} else if p.detail = cmp.Or(st.Error, st.LimitsError); p.detail != "" {
 			wrong[notApplied] = p
 		}
 	}
@@ -160,6 +165,13 @@ func (svc *Service) problems(ctx context.Context, now time.Time) (wrong map[aler
 			name += fmt.Sprintf(" (+%d)", more)
 		}
 		wrong[locked] = problem{name: name}
+	}
+	// It is not watched: that it was installed, or that there is a newer one,
+	// needs no message.
+	if up, err := svc.Update(ctx); err != nil {
+		return nil, nil, err
+	} else if up.Newer {
+		wrong[alertKey{AlertUpdate, up.Latest}] = problem{name: up.Latest}
 	}
 	return wrong, watched, nil
 }
@@ -253,7 +265,9 @@ func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
 		// runs in its place: on the same host, or alone and only since then,
 		// as a container that was made anew. Another one, which ran next to
 		// it, cannot tell whether it is over.
-		lost := false
+		// Neither can one that has the new version already tell whether the one
+		// that told of it, and is started again just now, has it too.
+		lost := k.kind == AlertUpdate && !wrong && a.Server != self && len(others) > 0
 		if k.own() && a.Server != self {
 			here := a.Host == host || len(others) == 0 && !st.met[a.Server]
 			if !here && slices.Contains(slices.Collect(maps.Values(others)), a.Host) {
@@ -312,7 +326,7 @@ func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
 		if !p.since.IsZero() && p.since.Before(since) {
 			since = p.since
 		}
-		a := &store.Alert{Kind: k.kind, Subject: k.subject, Name: p.name, Detail: p.detail, RaisedAt: since.Unix(), Server: self, Host: host, Own: k.own()}
+		a := &store.Alert{Kind: k.kind, Subject: k.subject, Name: p.name, Detail: p.detail, RaisedAt: since.Unix(), Server: self, Host: host, Own: k.own(), Once: k.kind == AlertUpdate}
 		raised, err := svc.Store.RaiseAlert(ctx, a)
 		if err != nil {
 			errs = append(errs, err)
@@ -476,6 +490,8 @@ func (svc *Service) alertText(lang string, m *store.AlertMessage) string {
 		args = []any{name, args[0]}
 	case AlertLocked:
 		args = []any{m.Alert.Name}
+	case AlertUpdate:
+		return svc.tr(lang, "alert."+m.Alert.Kind+what, m.Alert.Name)
 	}
 	return svc.tr(lang, head) + ": " + svc.tr(lang, "alert."+m.Alert.Kind+what, args...)
 }
@@ -485,6 +501,7 @@ type alertData struct {
 	Alert      string     `json:"alert"`
 	Kind       string     `json:"kind"`
 	Location   string     `json:"location,omitempty"`
+	Version    string     `json:"version,omitempty"` // of AlertUpdate
 	RaisedAt   time.Time  `json:"raised_at"`
 	ResolvedAt *time.Time `json:"resolved_at,omitempty"`
 }
@@ -508,8 +525,11 @@ func (svc *Service) sendAlert(ctx context.Context, c *store.AlertChannel, id, te
 	if m != nil {
 		w.Type = "alert.raised"
 		d := alertData{Alert: m.Alert.ID, Kind: m.Alert.Kind, Location: m.Alert.Name, RaisedAt: time.Unix(m.Alert.RaisedAt, 0).UTC()}
-		if m.Alert.Kind == AlertLocked {
+		switch m.Alert.Kind {
+		case AlertLocked:
 			d.Location = ""
+		case AlertUpdate:
+			d.Location, d.Version = "", m.Alert.Name
 		}
 		if m.Resolved {
 			w.Type = "alert.resolved"

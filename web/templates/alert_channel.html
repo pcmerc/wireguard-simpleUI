@@ -32,7 +32,7 @@
     <label class="field"><span>{{.T "alerts.language"}}</span>
       <select name="language">{{range .Languages}}<option value="{{.Code}}" {{if eq .Code $in.Language}}selected{{end}}>{{.Name}}</option>{{end}}</select></label>
     <fieldset class="field"><legend>{{.T "alerts.kinds"}}</legend>
-      <div class="check-grid">{{range $f.Kinds}}<label class="check"><input type="checkbox" name="kinds" value="{{.}}" {{if contains $in.Kinds .}}checked{{end}}> <span>{{$.T (printf "alert.%s" .)}}</span></label>{{end}}</div></fieldset>
+      <div class="check-grid">{{range $f.Kinds}}<label class="check"><input type="checkbox" name="kinds" value="{{.}}" {{if contains $in.Kinds .}}checked{{end}}> <span>{{$.T (printf "alert.%s" .)}}</span></label>{{end}}</div>{{if $f.NoUpdates}}<small>{{.T "alerts.no_updates"}}</small>{{end}}</fieldset>
     <label class="check"><input type="checkbox" name="enabled" {{if $in.Enabled}}checked{{end}}> {{.T "alerts.enabled"}}</label>
     {{if $f.Signed}}<label class="check"><input type="checkbox" name="new_secret"> {{.T "alerts.new_secret"}}</label>{{end}}
   </section>

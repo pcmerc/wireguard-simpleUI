@@ -17,7 +17,7 @@ import (
 
 const clientColumns = `id, name, email, notes, enabled, public_key, private_key, preshared_key, addresses,
 	allowed_ips, routed_ips, dns, mtu, keepalive, filter_enabled, filter_rules, group_id, owner_id,
-	expires_at, sign_in_exempt, keep_without_owner, keep_unused, idle_from, idle_noted, key_pending, handed_at, created_by, created_at, updated_at`
+	expires_at, sign_in_exempt, keep_without_owner, keep_unused, idle_from, idle_noted, key_pending, handed_at, created_by, created_at, updated_at, bandwidth`
 
 func encodeList(v []string) string {
 	if v == nil {
@@ -41,7 +41,7 @@ func scanClient(r scanner) (*Client, error) {
 	var addrs, allowed, routed, dns, rules string
 	err := r.Scan(&c.ID, &c.Name, &c.Email, &c.Notes, &c.Enabled, &c.PublicKey, &c.PrivateKey, &c.PresharedKey,
 		&addrs, &allowed, &routed, &dns, &c.MTU, &c.Keepalive, &c.FilterEnabled, &rules, &c.GroupID, &c.OwnerID,
-		&c.ExpiresAt, &c.SignInExempt, &c.KeepWithoutOwner, &c.KeepUnused, &c.IdleFrom, &c.IdleNoted, &c.KeyPending, &c.HandedAt, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt)
+		&c.ExpiresAt, &c.SignInExempt, &c.KeepWithoutOwner, &c.KeepUnused, &c.IdleFrom, &c.IdleNoted, &c.KeyPending, &c.HandedAt, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt, &c.Bandwidth)
 	if err != nil {
 		return nil, wrapErr(err)
 	}
@@ -88,11 +88,11 @@ func (s *Store) CreateClientWithin(ctx context.Context, c *Client, maxOwned int6
 				return ErrQuota
 			}
 		}
-		_, err := s.exec(ctx, tx, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(29)+`)`,
+		_, err := s.exec(ctx, tx, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(30)+`)`,
 			c.ID, c.Name, c.Email, c.Notes, c.Enabled, c.PublicKey, c.PrivateKey, c.PresharedKey,
 			encodeList(c.Addresses), encodeList(c.AllowedIPs), encodeList(c.RoutedIPs), encodeList(c.DNS),
 			c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID,
-			c.ExpiresAt, c.SignInExempt, c.KeepWithoutOwner, c.KeepUnused, c.IdleFrom, c.IdleNoted, c.KeyPending, c.HandedAt, c.CreatedBy, c.CreatedAt, c.UpdatedAt)
+			c.ExpiresAt, c.SignInExempt, c.KeepWithoutOwner, c.KeepUnused, c.IdleFrom, c.IdleNoted, c.KeyPending, c.HandedAt, c.CreatedBy, c.CreatedAt, c.UpdatedAt, c.Bandwidth.encode())
 		if err != nil {
 			return wrapErr(err)
 		}
@@ -116,7 +116,7 @@ func ClientVersion(c *Client, narrowed []string) string {
 	b, _ := json.Marshal([]any{c.ID, c.Name, c.Email, c.Notes, c.Enabled,
 		encodeList(c.Addresses), encodeList(c.AllowedIPs), encodeList(c.RoutedIPs), encodeList(c.DNS),
 		c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID, c.ExpiresAt, c.SignInExempt,
-		c.KeepWithoutOwner, c.KeepUnused, n})
+		c.KeepWithoutOwner, c.KeepUnused, c.Bandwidth, n})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:16])
 }
@@ -168,10 +168,10 @@ func (s *Store) updateClient(ctx context.Context, c *Client, version string, set
 		_, err = s.exec(ctx, tx, `UPDATE clients SET name = ?, email = ?, notes = ?, enabled = ?, addresses = ?,
 			allowed_ips = ?, routed_ips = ?, dns = ?, mtu = ?, keepalive = ?, filter_enabled = ?, filter_rules = ?,
 			group_id = ?, owner_id = ?, expires_at = ?, sign_in_exempt = ?, keep_without_owner = ?, keep_unused = ?,
-			idle_from = ?, updated_at = ? WHERE id = ?`,
+			bandwidth = ?, idle_from = ?, updated_at = ? WHERE id = ?`,
 			c.Name, c.Email, c.Notes, c.Enabled, encodeList(c.Addresses), encodeList(c.AllowedIPs),
 			encodeList(c.RoutedIPs), encodeList(c.DNS), c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules),
-			c.GroupID, c.OwnerID, c.ExpiresAt, c.SignInExempt, c.KeepWithoutOwner, c.KeepUnused, idle, t, c.ID)
+			c.GroupID, c.OwnerID, c.ExpiresAt, c.SignInExempt, c.KeepWithoutOwner, c.KeepUnused, c.Bandwidth.encode(), idle, t, c.ID)
 		if err != nil {
 			return wrapErr(err)
 		}
@@ -563,6 +563,22 @@ func (s *Store) NoteUnused(ctx context.Context, ids []string, at int64) error {
 	return s.retryTx(ctx, func(tx *sql.Tx) error {
 		for _, id := range ids {
 			if _, err := s.exec(ctx, tx, `UPDATE clients SET idle_noted = ? WHERE id = ?`, at, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// NotUnusedUntil records that the clients ids were not left unused until at,
+// as they could not be used.
+func (s *Store) NotUnusedUntil(ctx context.Context, ids []string, at int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return s.retryTx(ctx, func(tx *sql.Tx) error {
+		for _, id := range ids {
+			if _, err := s.exec(ctx, tx, `UPDATE clients SET idle_from = ?, idle_noted = 0 WHERE id = ? AND idle_from < ?`, at, id, at); err != nil {
 				return err
 			}
 		}

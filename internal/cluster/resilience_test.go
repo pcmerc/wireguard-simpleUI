@@ -481,7 +481,7 @@ func TestWorkerSyncFailureDisconnects(t *testing.T) {
 	var mu sync.Mutex
 	var lastRules string
 	runner := func(_ context.Context, stdin, name string, args ...string) (string, error) {
-		if name == "nft" && stdin != "" {
+		if name == "nft" && stdin != "" && !strings.Contains(stdin, "_limits") { // not the speeds
 			mu.Lock()
 			lastRules = stdin
 			mu.Unlock()

@@ -62,6 +62,8 @@ func readStatus(r io.Reader, maxPeers int) (*statusRequest, error) {
 			err = dec.Decode(&req.Applied)
 		case "error":
 			err = dec.Decode(&req.Error)
+		case "limits_error":
+			err = dec.Decode(&req.LimitsError)
 		case "time":
 			err = dec.Decode(&req.Time)
 		case "peers":

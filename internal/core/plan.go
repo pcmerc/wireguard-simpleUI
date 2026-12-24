@@ -41,8 +41,11 @@ type Snapshot struct {
 	Peers           []SnapshotPeer `json:"peers"`
 	// Lists are the lists of destinations that peers are restricted to.
 	Lists [][]string `json:"lists,omitempty"`
+	// Limits are the speeds that peers are limited to.
+	Limits []SnapshotLimit `json:"limits,omitempty"`
 
-	index map[string]int // of Lists, by content
+	index  map[string]int // of Lists, by content
+	limits map[string]int // of Limits, by whose they are
 	// unlocked is what the main server watches: it is no part of the
 	// snapshot.
 	unlocked unlockState
@@ -62,6 +65,7 @@ type SnapshotPeer struct {
 	Allow     []string `json:"allow,omitempty"`
 	HostDNS   []string `json:"host_dns,omitempty"`
 	ExpiresAt int64    `json:"expires_at,omitempty"`
+	Limits    []int    `json:"limits,omitempty"` // those of Limits that count for it
 }
 
 // addList adds a list for Within, once however many peers have it, and
@@ -136,7 +140,8 @@ type Plan struct {
 	Device   wg.DeviceConfig // without the private key
 	PeerIDs  []string        // client ID of each Device.Peers entry
 	Spec     *firewall.Spec  // without the interface
-	Ends     int64           // when the first of the peers expires; 0: none does
+	Limits   []firewall.Limit
+	Ends     int64 // when the first of the peers expires; 0: none does
 }
 
 var firewallBackends = []string{firewall.BackendAuto, firewall.BackendIPTables, firewall.BackendNFTables, firewall.BackendNone}
@@ -235,7 +240,54 @@ func PlanFromSnapshot(s *Snapshot, implementation string, now time.Time, log *sl
 		p.Spec.Clients = append(p.Spec.Clients, fc)
 	}
 	p.separate(log)
+	p.limit(s, log)
 	return p, nil
+}
+
+// limit adds the speed limits of s for the peers of p.
+func (p *Plan) limit(s *Snapshot, log *slog.Logger) {
+	if len(s.Limits) == 0 {
+		return
+	}
+	of := make(map[string][]int, len(s.Peers))
+	for _, c := range s.Peers {
+		of[c.ID] = c.Limits
+	}
+	members := make([][]netip.Prefix, len(s.Limits))
+	for i, id := range p.PeerIDs {
+		for _, l := range of[id] {
+			if l >= 0 && l < len(members) {
+				members[l] = append(members[l], p.Device.Peers[i].AllowedIPs...)
+			}
+		}
+	}
+	for i, l := range s.Limits {
+		if len(members[i]) == 0 {
+			continue
+		}
+		x := firewall.Limit{ID: l.ID, Shared: l.Shared, Up: l.Up, Down: l.Down, Members: outermost(members[i])}
+		if err := x.Validate(); err != nil {
+			log.Warn("skipping an invalid speed limit", "id", l.ID, "err", err)
+			continue
+		}
+		p.Limits = append(p.Limits, x)
+	}
+}
+
+// outermost returns nets without those that are in others of them: the
+// kernel takes each address once.
+func outermost(nets []netip.Prefix) []netip.Prefix {
+	nets = maskAll(nets)
+	slices.SortFunc(nets, func(a, b netip.Prefix) int {
+		return cmp.Or(a.Addr().Compare(b.Addr()), a.Bits()-b.Bits())
+	})
+	out := nets[:0]
+	for _, n := range nets {
+		if len(out) == 0 || !out[len(out)-1].Contains(n.Addr()) {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // maxPieces bounds the networks that one is cut into: more would make the
@@ -427,6 +479,10 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 	if !inForce {
 		dev.Peers = safePeers(dev.Peers, ids, want, a.applied)
 	}
+	// Before the peers, so that a new one is limited from the start. No
+	// client is left out because of its speed: whether the limits hold is
+	// told apart from the rest (firewall.Manager.LimitsErr).
+	_ = a.Firewall.ApplyLimits(ctx, &firewall.Limits{Interface: spec.Interface, List: p.Limits})
 	if err := a.Device.Sync(ctx, dev); err != nil {
 		syncErr := fmt.Errorf("apply WireGuard configuration: %w", err)
 		if err := a.prune(ctx, dev.Peers); err != nil {
@@ -441,6 +497,17 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 		return fmt.Errorf("apply firewall (clients whose rules are not active were disconnected): %w", fwErr)
 	}
 	return nil
+}
+
+// RestoreLimits applies the speed limits again if something else on the host
+// removed them, and reports whether it did.
+func (a *Applier) RestoreLimits(ctx context.Context) (gone bool, err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.Firewall == nil {
+		return false, nil
+	}
+	return a.Firewall.RestoreLimits(ctx)
 }
 
 // applyRules applies the firewall rules want and keeps track of which hold

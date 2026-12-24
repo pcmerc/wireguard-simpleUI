@@ -49,7 +49,7 @@ may still change.
 - Search, filter (status, group), sort and paginate; bulk enable, disable and delete.
 - Generate keys in the app, let the device make its own through a one-time link, or register its public key by hand. In the last two cases the private key never leaves the device, and a setting makes that the rule.
 - Download or copy the full configuration, or a template when the device holds the key.
-- QR code and PNG export when the app manages the private key.
+- QR code and PNG export when the app manages the private key. A configuration too large for a QR code can be downloaded; trying does not use up a one-time link.
 - Rotate key pairs; add, rotate or remove preshared keys.
 - One-time download links with expiry. Opening a link does not consume it, so link-preview bots cannot burn it. New keys or a new preshared key revoke a client's links.
 - Client expiry with date and time; expired clients are disabled automatically.
@@ -673,8 +673,9 @@ To try passkeys locally, start the dev server with
 - **Groups** scope access. A client belongs to at most one group and may have an
   owner. Operators and viewers see their groups' clients and clients they own.
   Operators can only assign clients to groups they belong to.
-  With a client they own that is not in one of their groups, operators can do
-  what a user can: not enable or move it, for example.
+  With a client they own that is not in one of their groups, or in no group,
+  operators can do what a user can: not enable or move it, for example, which
+  an administrator does then.
   An operator in several groups can move a client from one to another, which
   also changes what it can reach when a group is
   [restricted](#access-by-group).
@@ -730,6 +731,16 @@ To try passkeys locally, start the dev server with
   attempts an hour per account. A new password that is refused, for example
   because it is too short, does not count. Lifting the lock of an account
   after wrong passwords (**Unlock** on its user page) needs a recent sign-in.
+  Attempts at sign-in and those of someone who is signed in count apart, so
+  a stranger cannot use up yours. Passwords for one name are checked one
+  after the other.
+- **Limits**: users, viewers and operators can make up to 300 changes an hour
+  and see or download client configurations up to 300 times an hour. Changes
+  to the own account, such as a new password or ending sessions, count apart:
+  up to 100 an hour in each session. A client can have up to 20 one-time
+  links that work, and everyone can change their own email address up to five
+  times a day; removing it always works. When a limit is reached, the page
+  says so. When several servers share a database, each counts for itself.
 - **Self-service users** see only clients they own. Their limit comes from the
   user, else the highest group limit, else the default (Settings, default 3).
   It is counted in the same transaction that creates the client, so it also
@@ -972,8 +983,9 @@ complete file. How long entries are kept is set on the Settings page.
 
 The entry of a change to a client, an account or the settings names the
 fields with their old and new values, and that of a bulk action all its
-clients. Notes and the mail server's user name and password are only named
-as changed. A value that is empty, could be taken for more than one or has
+clients. That of a location names its fields and groups in the same way.
+Notes and the mail server's user name and password are only named as
+changed. A value that is empty, could be taken for more than one or has
 characters that are not shown is in quotes.
 
 `WGSUI_AUDIT_FORWARD` sends a copy of the entries to another place as they
@@ -1019,7 +1031,8 @@ its new owner sees only what happened since: also on the client's page, where
 the traffic is then left out, as WireGuard's counters run on. Give the client
 a new key pair when the last owner still has the old one; everything
 is counted anew then. A restored backup that gives a client back to an
-earlier owner counts as a new owner too.
+earlier owner counts as a new owner too, and so does a change of owner that
+another server with the same database makes.
 
 - **It is on after an installation or upgrade and kept for 90 days.** Change
   that on the Settings page, up to 365 days; 0 turns it off and deletes what
@@ -1061,8 +1074,9 @@ A problem is over when it is gone for 5 minutes, so one that comes and goes
 is told once. When a location is turned off or deleted, or backups or the
 forwarding of the audit log are turned off, their problems end without a
 message. When several servers share a database, each one reports its own
-problems, with its host name; those of one that stops go on when it is
-started again under the same name, and otherwise end without a message. This
+problems, with its host name, and no other says that they are solved; those
+of one that stops go on when it is started again under the same name, and
+otherwise end without a message. This
 server cannot tell you that it is down itself: watch `/healthz` from
 elsewhere for that.
 
@@ -1186,7 +1200,7 @@ AmneziaWG) live in the database and are edited on the **Settings** page.
 | `WGSUI_AUDIT_FORWARD_CA_FILE` | – | PEM CA bundle for a `tls://` server with a private certificate |
 | `WGSUI_ALERTS_ALLOW_PRIVATE_WEBHOOKS` | `false` | Let [alerts](#alerts) go to webhooks in private networks and at addresses of this server |
 | `WGSUI_METRICS_ENABLED` | `false` | Enable `/metrics` and `/api/v1/metrics` |
-| `WGSUI_METRICS_TOKEN` / `_FILE` | – | Bearer token (≥ 16 characters) |
+| `WGSUI_METRICS_TOKEN` / `_FILE` | – | Bearer token (≥ 16 characters), for example from `openssl rand -hex 24`. The server does not start with the sample of earlier versions |
 | `WGSUI_ADMIN_USERNAME` | `admin` | First administrator (first start only) |
 | `WGSUI_ADMIN_PASSWORD` / `_FILE` | random | First administrator's password |
 | `WGSUI_ENDPOINT` | – | Public `host[:port]` for client configs (first start) |
@@ -1300,10 +1314,12 @@ The restore:
   encrypted with the configured backup passphrase, or else with the
   backup's, and keeps the current key as `secret.key.replaced-<time>`. If it
   cannot (for example because the current secret key does not decrypt the
-  data), it refuses before asking; `-no-safety-copy` replaces the data
-  without saving it;
+  data, or the backup directory cannot be written), it refuses before asking;
+  `-no-safety-copy` replaces the data without saving it;
 - changes nothing before you confirm. The database of an earlier version is
-  upgraded then, to save its data; one of a later version is refused;
+  upgraded then, to save its data, and an error after that says so, because
+  the earlier version can no longer use it. A database of a later version, or
+  one that cannot be read, is refused;
 - installs the backup's key as `secret.key` and replaces the data in one
   transaction, so a restore that fails changes nothing;
 - signs everyone out; one-time links, invitations and join tokens no longer
@@ -1389,8 +1405,11 @@ connected to each other.
   itself unhealthy until the main server sends one it can apply.
 - The dashboard, the client list and the metrics add up traffic across
   locations. The **Locations** page shows whether each worker is online and
-  up to date, and its version.
-- Only administrators manage locations.
+  up to date, and its version. When a worker cannot apply its configuration,
+  the location's page shows its error.
+- Only administrators manage locations, and creating, changing or deleting
+  one needs a recent sign-in. A location is saved together with its groups,
+  or not at all.
 
 **1. Make the server the main server.** Set `WGSUI_CLUSTER_MODE=main` and
 let the workers reach TCP port 5001: uncomment that port in
@@ -1587,7 +1606,9 @@ wireguard-simpleUI can send email over SMTP for:
   user and 500 in total are sent per day.
 - **Security notices**: password changed or reset, 2FA enabled, disabled or
   reset, a passkey added or removed, email address changed (sent to the
-  previous address), and account lockouts.
+  previous address), and account lockouts. An account gets at most 30 an
+  hour, and 10 a day while its address is not confirmed; these name neither
+  the display name nor the new address. Lockouts count apart.
 - **Expiry warnings**: the owner of a client (or the client's own address) is
   warned a configurable number of days before it expires.
 
@@ -1640,10 +1661,22 @@ stay intact:
   the rules of many clients may take longer, up to two minutes.
   Per-client filtering and client isolation need a backend: with `none`, the
   affected clients are not connected.
+- **Switching the backend**: when the rules of the other backend cannot be
+  looked for or removed in time, the first change after 5 minutes tries it
+  again. They are no danger, but can keep clients from what they may reach;
+  the commands below remove them by hand. When you switch to iptables on a
+  host that cannot load its rules for IPv6, those of nftables stay, as they
+  still restrict IPv6.
 - **Hosts without IPv6** (iptables): when the rules for IPv6 cannot be applied
   and the VPN has no IPv6 network of its own, only the clients whose routed
   IPv6 networks need rules are not connected, and the dashboard shows the
   error.
+- **Overlapping networks**: an address belongs to the client with the smallest
+  network that has it, as in WireGuard itself. When a network routed to a
+  client has the addresses of other clients, it is cut around them, so
+  `wg show` lists its parts, and the client is disconnected for a moment when
+  one of the others comes or goes. The server's networks cannot be changed to
+  ones that overlap a routed network.
 - **Put back when removed**: when something else on the host removes the
   rules or replaces them by others, such as a firewall that is loaded again
   (`nft flush ruleset`, `iptables -F`, `iptables-restore`), they are applied

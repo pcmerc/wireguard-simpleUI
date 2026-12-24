@@ -134,6 +134,7 @@ func TestUnusedClients(t *testing.T) {
 	if s.UnusedFrom == 0 {
 		t.Fatal("not known since when")
 	}
+	s.UnusedFrom = now.Unix() // the tracker's time can be in another day
 	age(t, svc, now, 100)
 	state := func(c *store.Client) Unused {
 		t.Helper()

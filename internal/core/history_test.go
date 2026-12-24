@@ -21,8 +21,15 @@ type tracker struct {
 }
 
 func newTracker(t *testing.T, svc *Service) *tracker {
-	// The middle of a day, so that a test does not cross into the next.
-	return &tracker{t: t, svc: svc, now: time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour), peers: map[string]wg.PeerStat{}}
+	// The middle of a day, so that a test does not cross into the next, and
+	// hours after the time that it is: the service notes that one when a
+	// client gets another owner, which was not after what a test does then.
+	now := time.Now().UTC()
+	start := now.Truncate(24 * time.Hour).Add(12 * time.Hour)
+	if start.Sub(now) < 3*time.Hour {
+		start = start.Add(24 * time.Hour)
+	}
+	return &tracker{t: t, svc: svc, now: start, peers: map[string]wg.PeerStat{}}
 }
 
 // at makes c connected from endpoint, with the counters rx and tx.

@@ -168,6 +168,9 @@ func (s *Store) SaveHistory(ctx context.Context, b *HistoryBatch) error {
 				return err
 			}
 		}
+		if err := s.countBandwidth(ctx, tx, b.Usage); err != nil {
+			return err
+		}
 		for _, a := range b.Activity {
 			if a.ClientID == historyBegan {
 				continue
@@ -210,6 +213,7 @@ func (s *Store) PurgeHistory(ctx context.Context, before int64) error {
 		{`DELETE FROM client_usage WHERE day < ? OR` + gone, []any{before / 86400}},
 		{`DELETE FROM client_activity WHERE client_id <> ? AND` + gone, []any{historyBegan}},
 		{`DELETE FROM watched_days WHERE day < ?`, []any{now()/86400 - MaxUnusedDays - 1}},
+		{`DELETE FROM bandwidth_usage WHERE month_start < ?`, []any{PeriodStart(PeriodMonth, now()/86400) - 31}},
 	} {
 		if err := s.retryTx(ctx, func(tx *sql.Tx) error { _, err := s.exec(ctx, tx, q.sql, q.args...); return err }); err != nil {
 			return err
@@ -264,7 +268,7 @@ func (s *Store) WatchedDays(ctx context.Context) (map[string]map[int64]bool, err
 // ClearHistory deletes the whole history.
 func (s *Store) ClearHistory(ctx context.Context) error {
 	return s.retryTx(ctx, func(tx *sql.Tx) error {
-		for _, t := range append(historyTables[:len(historyTables):len(historyTables)], "watched_days") {
+		for _, t := range append(historyTables[:len(historyTables):len(historyTables)], "watched_days", "bandwidth_usage") {
 			if _, err := s.exec(ctx, tx, `DELETE FROM `+t); err != nil { //nolint:gosec // fixed names
 				return err
 			}
@@ -280,7 +284,7 @@ func (s *Store) clearClientHistory(ctx context.Context, tx *sql.Tx, id string) e
 			return err
 		}
 	}
-	return nil
+	return s.forgetBandwidth(ctx, tx, ClientSubject(id))
 }
 
 // ClientActivity returns what was last known of every client.

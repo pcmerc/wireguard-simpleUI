@@ -12,13 +12,16 @@ import (
 // development without a WireGuard device, and for tests.
 func NewMemoryRunner() Runner {
 	var mu sync.Mutex
-	loaded := map[string]string{} // by tool: nft, iptables, ip6tables
+	loaded := map[string]string{} // by tool: nft, iptables, ip6tables; the limits apart
 	absent := errors.New("not loaded")
 	return func(_ context.Context, stdin, name string, args ...string) (string, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		line := " " + strings.Join(args, " ") + " "
-		if name == "nft" {
+		if strings.Contains(stdin+line, nftLimits) || strings.Contains(stdin+line, iptLimits) {
+			name += "+limits"
+		}
+		if strings.HasPrefix(name, "nft") {
 			switch {
 			case strings.Contains(stdin, "chain "):
 				loaded[name] = stdin
@@ -29,7 +32,7 @@ func NewMemoryRunner() Runner {
 			}
 			return loaded[name], nil
 		}
-		tool := strings.TrimSuffix(strings.TrimSuffix(name, "-restore"), "-save")
+		tool := strings.NewReplacer("-restore", "", "-save", "").Replace(name)
 		switch {
 		case stdin != "":
 			if !strings.Contains(stdin, "\n-X ") { // that removes unused chains

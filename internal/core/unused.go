@@ -101,7 +101,7 @@ func (svc *Service) unusedClients(ctx context.Context, s *Settings, now time.Tim
 	out := map[string]Unused{}
 	today := now.Unix() / 86400
 	for _, c := range clients {
-		if !c.Enabled || c.KeepUnused || c.Expired(now) || a.access.OwnerOff(c) {
+		if !c.Enabled || c.KeepUnused || c.Expired(now) || a.access.OwnerOff(c) || a.access.OutOfData(c) {
 			continue
 		}
 		var days []map[int64]bool // of each location it may use

@@ -283,6 +283,10 @@ type Backend interface {
 	Present(ctx context.Context) (bool, error)
 	// Cleanup removes them.
 	Cleanup(ctx context.Context) error
+	// ApplyLimits makes l the speed limits and returns their marks, and
+	// LimitsInPlace reports whether those with these marks are still there.
+	ApplyLimits(ctx context.Context, l *Limits) (marks []string, err error)
+	LimitsInPlace(ctx context.Context, marks []string) bool
 }
 
 // Runner executes a command with optional stdin. It is replaceable in tests.
@@ -391,6 +395,7 @@ type Manager struct {
 	// could not be removed in time, it is not tried again before tidyAt.
 	alone  bool
 	tidyAt time.Time
+	limits limitState
 	// shown is what Status returns, without waiting for a command.
 	shown atomic.Pointer[status]
 }
@@ -576,6 +581,10 @@ func (m *Manager) Cleanup(ctx context.Context) error {
 	defer m.mu.Unlock()
 	if m.backend == nil {
 		return nil
+	}
+	if m.limits.last != nil {
+		_, _ = m.backend.ApplyLimits(ctx, &Limits{Interface: m.limits.last.Interface})
+		m.limits = limitState{}
 	}
 	return m.backend.Cleanup(ctx)
 }

@@ -109,6 +109,7 @@ func parseAccess(r *http.Request) store.GroupAccess {
 		}
 		a.SignInHours = h
 	}
+	a.ClientBandwidth, a.MemberBandwidth = parseBandwidth(r, "client"), parseBandwidth(r, "member")
 	return a
 }
 
@@ -234,6 +235,12 @@ func (s *Server) accessDetail(r *http.Request, d *auditDetails, a store.GroupAcc
 		d.text(signInState(a))
 	}
 	d.list("resources", s.resourceNames(r, a.Resources))
+	if a.ClientBandwidth != (store.Bandwidth{}) {
+		d.text("each client: " + a.ClientBandwidth.String())
+	}
+	if a.MemberBandwidth != (store.Bandwidth{}) {
+		d.text("each user: " + a.MemberBandwidth.String())
+	}
 }
 
 // accessDiff adds a change of the access of a group to d.
@@ -252,6 +259,12 @@ func (s *Server) accessDiff(r *http.Request, d *auditDetails, before, after stor
 	d.change("resources", b, a)
 	if before.Restricted != after.Restricted {
 		d.list("resources", a)
+	}
+	if before.ClientBandwidth != after.ClientBandwidth {
+		d.text("each client: " + before.ClientBandwidth.String() + " -> " + after.ClientBandwidth.String())
+	}
+	if before.MemberBandwidth != after.MemberBandwidth {
+		d.text("each user: " + before.MemberBandwidth.String() + " -> " + after.MemberBandwidth.String())
 	}
 }
 

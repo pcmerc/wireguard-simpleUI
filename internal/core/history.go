@@ -102,13 +102,19 @@ func (svc *Service) watchHistory(ctx context.Context) {
 	t := time.NewTicker(historyTick)
 	defer t.Stop()
 	failing := false
+	var checked time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
-		err := svc.recordHistory(ctx, time.Now(), false)
+		now := time.Now()
+		err := svc.recordHistory(ctx, now, false)
+		if err == nil && (now.Sub(checked) >= historySave || now.Before(checked)) {
+			err = svc.watchBandwidth(ctx)
+			checked = now
+		}
 		if err != nil && !failing && ctx.Err() == nil {
 			svc.Log.Error("recording the history of connections failed", "err", err)
 		}

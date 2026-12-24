@@ -362,6 +362,26 @@ var migrations = [][]string{
 		// Whoever used a location that day was recorded there.
 		`INSERT INTO watched_days (location_id, day) SELECT DISTINCT location_id, day FROM client_usage`,
 	},
+	// 14: limits of data and speed (Bandwidth as JSON, "" for none or for
+	// those of the groups), and what clients and users moved in the present
+	// day, week and month.
+	{
+		`ALTER TABLE clients ADD COLUMN bandwidth VARCHAR(255) NOT NULL DEFAULT ''`,
+		`ALTER TABLE app_users ADD COLUMN bandwidth VARCHAR(255) NOT NULL DEFAULT ''`,
+		`ALTER TABLE group_policies ADD COLUMN client_bandwidth VARCHAR(255) NOT NULL DEFAULT ''`,
+		`ALTER TABLE group_policies ADD COLUMN member_bandwidth VARCHAR(255) NOT NULL DEFAULT ''`,
+		`CREATE TABLE bandwidth_usage (
+			subject VARCHAR(80) NOT NULL PRIMARY KEY,
+			day_start BIGINT NOT NULL,
+			day_bytes BIGINT NOT NULL,
+			week_start BIGINT NOT NULL,
+			week_bytes BIGINT NOT NULL,
+			month_start BIGINT NOT NULL,
+			month_bytes BIGINT NOT NULL,
+			noted BIGINT NOT NULL,
+			noted_from BIGINT NOT NULL
+		)`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

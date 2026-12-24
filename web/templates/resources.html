@@ -33,6 +33,7 @@
     {{if $d.NoneOpen}}<div class="alert alert-warn">{{.T "access.no_group_open"}}</div>{{end}}
     {{if $d.NoneNoSignIn}}<div class="alert alert-warn">{{.T "access.no_group_no_sign_in"}}</div>{{end}}
     {{template "access_fields" (access . $d.None)}}
+    {{template "bandwidth_group" (access . $d.None)}}
     <div class="form-actions"><button type="submit" class="btn btn-primary">{{.T "action.save"}}</button></div>
   </section>
 </form>

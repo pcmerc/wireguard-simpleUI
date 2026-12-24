@@ -100,6 +100,7 @@ type ClientInput struct {
 	// KeepWithoutOwner and KeepUnused: see store.Client.
 	KeepWithoutOwner bool
 	KeepUnused       bool
+	Bandwidth        store.OwnBandwidth
 	// Locations narrows the client to some of its group's locations (none:
 	// all of them). Only applied with SetLocations.
 	Locations    []string `json:",omitempty"`
@@ -289,6 +290,7 @@ func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, crea
 	if err != nil {
 		return nil, err
 	}
+	s.checkBandwidth(v, in.Bandwidth.Bandwidth)
 	c := &store.Client{ID: secure.RandomID()}
 	in.PublicKey = strings.TrimSpace(in.PublicKey)
 	if in.PublicKey != "" {
@@ -392,6 +394,7 @@ func apply(c *store.Client, in *ClientInput) {
 	c.FilterEnabled, c.FilterRules = in.FilterEnabled, in.FilterRules
 	c.GroupID, c.OwnerID, c.ExpiresAt = in.GroupID, in.OwnerID, in.ExpiresAt
 	c.SignInExempt, c.KeepWithoutOwner, c.KeepUnused = in.SignInExempt, in.KeepWithoutOwner, in.KeepUnused
+	c.Bandwidth = in.Bandwidth
 }
 
 // InputFromClient returns the editable fields of an existing client.
@@ -401,7 +404,7 @@ func InputFromClient(c *store.Client) ClientInput {
 		Addresses: c.Addresses, AllowedIPs: c.AllowedIPs, RoutedIPs: c.RoutedIPs, DNS: c.DNS,
 		MTU: c.MTU, Keepalive: c.Keepalive, FilterEnabled: c.FilterEnabled, FilterRules: c.FilterRules,
 		GroupID: c.GroupID, OwnerID: c.OwnerID, ExpiresAt: c.ExpiresAt,
-		SignInExempt: c.SignInExempt, KeepWithoutOwner: c.KeepWithoutOwner, KeepUnused: c.KeepUnused,
+		SignInExempt: c.SignInExempt, KeepWithoutOwner: c.KeepWithoutOwner, KeepUnused: c.KeepUnused, Bandwidth: c.Bandwidth,
 	}
 }
 
@@ -416,6 +419,7 @@ func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in Client
 		svc.syncMu.Unlock()
 		return err
 	}
+	s.checkBandwidth(v, in.Bandwidth.Bandwidth)
 	svc.checkNetwork(ctx, &s, &in, c.ID, v)
 	if err := v.err(); err != nil {
 		svc.syncMu.Unlock()

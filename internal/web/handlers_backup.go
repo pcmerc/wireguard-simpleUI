@@ -28,7 +28,7 @@ func (s *Server) backupPage(w http.ResponseWriter, r *http.Request, status int, 
 	d := backupData{Status: st, MinLen: backup.MinPassphrase, MaxLen: backup.MaxPassphrase}
 	d.Interval = strings.TrimSuffix(strings.TrimSuffix(st.Interval.String(), "0s"), "0m")
 	if st.Count > 0 {
-		d.LastSize = humanBytes(st.LastSize)
+		d.LastSize = core.FormatBytes(st.LastSize)
 	}
 	s.render(w, r, status, "backup", &Page{Title: "backup.title", Active: "backup", Data: d, Errors: errs})
 }

@@ -21,11 +21,13 @@ type User struct {
 	TOTPLastStep       int64
 	Language           string
 	ClientQuota        int64 // -1 = inherit from groups/global default
-	FailedLogins       int64
-	LockedUntil        int64
-	LastLoginAt        int64
-	CreatedAt          int64
-	UpdatedAt          int64
+	// Bandwidth limits what all clients of the user together move.
+	Bandwidth    OwnBandwidth
+	FailedLogins int64
+	LockedUntil  int64
+	LastLoginAt  int64
+	CreatedAt    int64
+	UpdatedAt    int64
 	// Passkeys is how many passkeys the account has, UsablePasskeys how many
 	// of them can be used on this server: a passkey works only under the
 	// host name it was made for (see SetPasskeySite). They are read with the
@@ -116,6 +118,8 @@ type Client struct {
 	// IdleNoted is since when it is known that the client will be disabled
 	// soon for not being used; 0: it will not.
 	IdleNoted int64
+	// Bandwidth limits what the client moves; its owner's counts as well.
+	Bandwidth OwnBandwidth
 	// HandedAt is when the client, with the key it has, was given to its
 	// owner, or got a key that had been in use before; 0: the key was theirs
 	// from the start. What is known of the key from before is not for them

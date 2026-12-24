@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 )
@@ -54,6 +55,7 @@ type Access struct {
 	SignIn     map[string]int64     // group ID -> hours a sign-in lasts (not in it: none needed)
 	Unlocks    map[string]Unlock    // client ID -> unlock
 	Disabled   map[string]bool      // the ID of every disabled account
+	Bandwidth  BandwidthPolicy
 }
 
 // OwnerOff reports whether the client c is not served because its owner's
@@ -179,7 +181,8 @@ func (s *Store) readAccess(ctx context.Context, tx *sql.Tx) (*Access, error) {
 	for _, r := range list {
 		a.ByID[r.ID] = r
 	}
-	return a, nil
+	a.Bandwidth, err = s.readBandwidth(ctx, tx, time.Now())
+	return a, err
 }
 
 // DisabledUsers returns the IDs of the accounts that are disabled.
@@ -399,6 +402,10 @@ type GroupAccess struct {
 	// SignInHours, when not 0, is for how long clients work after their
 	// owner signed in and unlocked them.
 	SignInHours int64 `json:"sign_in_hours"`
+	// ClientBandwidth limits each client of the group, MemberBandwidth each
+	// member with all their clients, also those of other groups.
+	ClientBandwidth Bandwidth `json:"client_bandwidth"`
+	MemberBandwidth Bandwidth `json:"member_bandwidth"`
 }
 
 // GroupAccess returns the access of the group id ("" for clients without a
@@ -409,10 +416,13 @@ func (s *Store) GroupAccess(ctx context.Context, id string) (GroupAccess, error)
 
 func (s *Store) groupAccess(ctx context.Context, q querier, id string) (GroupAccess, error) {
 	a := GroupAccess{}
-	err := s.queryRow(ctx, q, `SELECT restricted, sign_in_hours FROM group_policies WHERE group_id = ?`, id).Scan(&a.Restricted, &a.SignInHours)
+	var clients, members string
+	err := s.queryRow(ctx, q, `SELECT restricted, sign_in_hours, client_bandwidth, member_bandwidth FROM group_policies WHERE group_id = ?`, id).
+		Scan(&a.Restricted, &a.SignInHours, &clients, &members)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return a, err
 	}
+	a.ClientBandwidth, a.MemberBandwidth = decodeBandwidth(clients), decodeBandwidth(members)
 	rows, err := s.query(ctx, q, `SELECT resource_id FROM group_resources WHERE group_id = ? ORDER BY resource_id`, id)
 	if err != nil {
 		return a, err
@@ -437,25 +447,32 @@ func (s *Store) UpdateGroupAccess(ctx context.Context, id string, shown, want Gr
 
 // updateGroupAccess merges the change from shown to want into the access
 // of the group id (call in a lockedTx). A box that two administrators
-// changed, they changed to the same value; for hours that both changed it
-// returns a ChangedError.
+// changed, they changed to the same value; for hours and limits that both
+// changed it returns a ChangedError.
 func (s *Store) updateGroupAccess(ctx context.Context, tx *sql.Tx, id string, shown, want GroupAccess) (before, after GroupAccess, err error) {
 	if before, err = s.groupAccess(ctx, tx, id); err != nil {
 		return before, after, err
 	}
+	var c conflicts
 	hours, ok := merge(shown.SignInHours, want.SignInHours, before.SignInHours)
-	if !ok {
-		return before, after, &ChangedError{Err: ErrGroupChanged, Fields: []string{"sign_in_hours"}}
+	c.check("sign_in_hours", ok)
+	clients, ok := merge(shown.ClientBandwidth, want.ClientBandwidth, before.ClientBandwidth)
+	c.check("client_bandwidth", ok)
+	members, ok := merge(shown.MemberBandwidth, want.MemberBandwidth, before.MemberBandwidth)
+	c.check("member_bandwidth", ok)
+	if err := c.err(ErrGroupChanged); err != nil {
+		return before, after, err
 	}
 	restricted := before.Restricted
 	if want.Restricted != shown.Restricted {
 		restricted = want.Restricted
 	}
-	if restricted != before.Restricted || hours != before.SignInHours {
+	if restricted != before.Restricted || hours != before.SignInHours || clients != before.ClientBandwidth || members != before.MemberBandwidth {
 		if _, err := s.exec(ctx, tx, `DELETE FROM group_policies WHERE group_id = ?`, id); err != nil {
 			return before, after, err
 		}
-		if _, err := s.exec(ctx, tx, `INSERT INTO group_policies (group_id, restricted, sign_in_hours) VALUES (?, ?, ?)`, id, restricted, hours); err != nil {
+		if _, err := s.exec(ctx, tx, `INSERT INTO group_policies (group_id, restricted, sign_in_hours, client_bandwidth, member_bandwidth) VALUES (?, ?, ?, ?, ?)`,
+			id, restricted, hours, clients.encode(), members.encode()); err != nil {
 			return before, after, wrapErr(err)
 		}
 	}

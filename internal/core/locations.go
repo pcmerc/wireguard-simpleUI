@@ -470,6 +470,7 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 				p.Within = append(p.Within, snap.addList(l))
 			}
 		}
+		snap.addLimits(&p, a.access, c)
 		snap.Peers = append(snap.Peers, p)
 	}
 	return snap, nil
@@ -477,7 +478,7 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 
 // serves reports whether a location serves a client at time now.
 func (svc *Service) serves(a *assignments, c *store.Client, loc string, now time.Time) bool {
-	return c.Enabled && !c.Expired(now) && !a.access.OwnerOff(c) && !a.access.Locked(c, now) && (!svc.Distributed() || a.allows(c, loc))
+	return c.Enabled && !c.Expired(now) && !a.access.OwnerOff(c) && !a.access.Locked(c, now) && !a.access.OutOfData(c) && (!svc.Distributed() || a.allows(c, loc))
 }
 
 // servedKeys returns the public keys of the clients a location serves.

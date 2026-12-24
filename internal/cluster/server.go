@@ -31,6 +31,8 @@ const (
 	// paramLists is in the configuration request of a worker that reads
 	// the lists of a snapshot; others get it without (see core.Snapshot).
 	paramLists = "lists"
+	// paramLimits is there when it takes Snapshot.Limits.
+	paramLimits = "limits"
 )
 
 type joinRequest struct {
@@ -499,6 +501,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request, l *store.L
 		var cut []string
 		if !r.URL.Query().Has(paramLists) {
 			snap, cut = snap.Flat()
+		}
+		if !r.URL.Query().Has(paramLimits) {
+			snap = snap.WithoutLimits()
 		}
 		if h := snap.Hash(); h != have {
 			if len(cut) > 0 {

@@ -947,7 +947,7 @@ func (w *Worker) configLoop(ctx context.Context) {
 		if fresh {
 			have = ""
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+pathConfig+"?"+paramLists+"=1&have="+url.QueryEscape(have), nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+pathConfig+"?"+paramLists+"=1&"+paramLimits+"=1&have="+url.QueryEscape(have), nil)
 		if err != nil {
 			w.Log.Error("invalid main server address", "err", err)
 			return
@@ -1148,6 +1148,11 @@ func (w *Worker) watchdog(ctx context.Context) {
 			gone, err := w.Applier.RestoreRules(ctx)
 			if gone {
 				core.LogRestored(w.Log, err)
+			}
+			if err == nil {
+				if gone, err = w.Applier.RestoreLimits(ctx); gone {
+					core.LogLimitsRestored(w.Log, err)
+				}
 			}
 			unrestored = err != nil
 		}

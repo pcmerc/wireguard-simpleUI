@@ -31,15 +31,19 @@ const (
 type unlockState struct {
 	used    bool // there are clients that need a sign-in, or may be
 	unlocks map[string]store.Unlock
-	next    int64 // when the first of them ends; 0: none does
+	next    int64 // when the first of them, or of the data limits in over, ends; 0: none does
 	// disabled are the accounts that were disabled, and off tells of the
 	// clients that were: deleting an account disables its clients.
 	disabled map[string]bool
 	off      store.ClientsOff
+	// bandwidth is what limits whom, and over whose data was used up.
+	bandwidth store.BandwidthPolicy
+	over      map[string]string
 }
 
 func newUnlockState(clients []*store.Client, a *store.Access, now time.Time) unlockState {
-	st := unlockState{used: len(a.SignIn) > 0, unlocks: a.Unlocks, disabled: a.Disabled}
+	st := unlockState{used: len(a.SignIn) > 0, unlocks: a.Unlocks, disabled: a.Disabled, bandwidth: a.Bandwidth}
+	st.over, st.next = bandwidthOver(clients, a)
 	for _, c := range clients {
 		st.off.Add(c)
 		if a.SignInHours(c) == 0 || a.OwnerOff(c) {
@@ -107,8 +111,9 @@ func (svc *Service) watchUnlocks(ctx context.Context) {
 }
 
 // applyLocks synchronises when an unlock that the applied configuration
-// was made from has ended or changed, other accounts are disabled, or
-// clients were disabled, such as those of an account that was deleted.
+// was made from has ended or changed, other accounts are disabled, clients
+// were disabled, such as those of an account that was deleted, or other
+// limits of data and speed hold.
 func (svc *Service) applyLocks(ctx context.Context, now time.Time) error {
 	svc.statusMu.RLock()
 	snap := svc.applied
@@ -129,8 +134,8 @@ func (svc *Service) applyLocks(ctx context.Context, now time.Time) error {
 	return svc.Sync(ctx)
 }
 
-// sameLocks reports whether the unlocks and the disabled accounts and clients
-// are still those of st.
+// sameLocks reports whether the unlocks, the disabled accounts and clients
+// and the limits are still those of st.
 func (svc *Service) sameLocks(ctx context.Context, st unlockState) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
@@ -140,6 +145,9 @@ func (svc *Service) sameLocks(ctx context.Context, st unlockState) (bool, error)
 	}
 	off, err := svc.Store.ClientsOff(ctx)
 	if err != nil || off != st.off {
+		return false, err
+	}
+	if same, err := svc.sameBandwidth(ctx, st); err != nil || !same {
 		return false, err
 	}
 	if !st.used {

@@ -300,6 +300,14 @@ input[type=checkbox], input[type=radio] { width: 16px; height: 16px; accent-colo
 .meter { height: 4px; background: var(--bg-sunk); border-radius: 4px; overflow: hidden; margin: -6px 0 6px; }
 .meter span { display: block; height: 100%; width: 0; background: var(--danger); transition: width .2s, background .2s; }
 .meter span.s1 { width: 25%; } .meter span.s2 { width: 50%; background: var(--warn); } .meter span.s3 { width: 75%; background: var(--ok); } .meter span.s4 { width: 100%; background: var(--ok); }
+.use + .use { border-top: 1px solid var(--border); margin-top: 12px; padding-top: 12px; }
+.use p { margin: 0 0 6px; }
+.use progress { appearance: none; display: block; width: 100%; height: 8px; border: 0; border-radius: 4px; overflow: hidden; background: var(--bg-sunk); margin: 8px 0 6px; }
+.use progress::-webkit-progress-bar { background: var(--bg-sunk); }
+.use progress::-webkit-progress-value { background: var(--accent); }
+.use progress::-moz-progress-bar { background: var(--accent); }
+.use progress.over::-webkit-progress-value { background: var(--warn); }
+.use progress.over::-moz-progress-bar { background: var(--warn); }
 .steps { padding-left: 20px; color: var(--text-2); }
 
 /* ---------- buttons ---------- */

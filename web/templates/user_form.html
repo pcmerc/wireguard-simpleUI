@@ -34,6 +34,11 @@
     <label class="check"><input type="checkbox" name="disabled" {{if $u.Disabled}}checked{{end}} {{if $f.Self}}disabled{{end}}> {{.T "user.disabled"}}</label>
     {{if not $f.IsNew}}<p class="hint">{{.T "user.disabled_hint"}}</p>{{end}}
   </section>
+  <section class="card">
+    <h2>{{.T "bandwidth.title"}}</h2>
+    <p class="hint">{{.T "bandwidth.user_hint"}}</p>
+    {{template "bandwidth_own" (own . $u.Bandwidth)}}
+  </section>
   {{if $f.IsNew}}
   <section class="card">
     <h2>{{.T "login.password"}}</h2>
@@ -54,6 +59,12 @@
 </form>
 
 {{if not $f.IsNew}}
+{{with $f.Bandwidth}}
+<section class="card">
+  <h2>{{$.T "bandwidth.use"}}</h2>
+  {{range .}}{{template "bandwidth_use" .}}{{end}}
+</section>
+{{end}}
 <section class="card">
   <h2>{{.T "user.security"}}</h2>
   <dl class="kv">

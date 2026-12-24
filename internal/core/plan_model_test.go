@@ -53,6 +53,9 @@ func (k *modelKernel) load(tool, table, mark string) {
 func (k *modelKernel) clear(tool string) { delete(k.marks, tool); delete(k.guard, tool) }
 
 func (k *modelKernel) run(_ context.Context, stdin, name string, args ...string) (string, error) {
+	if forLimits(stdin, args) {
+		return "", errors.New("no speed limits")
+	}
 	oops := func() error {
 		if k.r.Float64() >= k.fail {
 			return nil

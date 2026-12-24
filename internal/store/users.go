@@ -15,7 +15,7 @@ var ErrUserChanged = errors.New("store: the account was changed meanwhile")
 
 const userColumns = `id, username, email, display_name, password_hash, role, disabled, must_change_password,
 	totp_secret, totp_enabled, totp_last_step, language, client_quota, failed_logins, locked_until,
-	last_login_at, created_at, updated_at, email_verified`
+	last_login_at, created_at, updated_at, email_verified, bandwidth`
 
 // userSelect is userColumns and how many passkeys the account has, in all
 // and for the site given as the first argument, for reading accounts
@@ -53,7 +53,7 @@ func scanUser(r scanner) (*User, error) {
 	u := &User{}
 	err := r.Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.PasswordHash, &u.Role, &u.Disabled,
 		&u.MustChangePassword, &u.TOTPSecret, &u.TOTPEnabled, &u.TOTPLastStep, &u.Language, &u.ClientQuota,
-		&u.FailedLogins, &u.LockedUntil, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt, &u.EmailVerified, &u.Passkeys, &u.UsablePasskeys)
+		&u.FailedLogins, &u.LockedUntil, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt, &u.EmailVerified, &u.Bandwidth, &u.Passkeys, &u.UsablePasskeys)
 	if err != nil {
 		return nil, wrapErr(err)
 	}
@@ -102,10 +102,10 @@ func (s *Store) createUser(ctx context.Context, u *User, link *SSOIdentity) erro
 		if err := s.emailFree(ctx, tx, u.Email, u.ID); err != nil {
 			return err
 		}
-		if _, err := s.exec(ctx, tx, `INSERT INTO app_users (`+userColumns+`) VALUES (`+placeholders(19)+`)`,
+		if _, err := s.exec(ctx, tx, `INSERT INTO app_users (`+userColumns+`) VALUES (`+placeholders(20)+`)`,
 			u.ID, u.Username, u.Email, u.DisplayName, u.PasswordHash, u.Role, u.Disabled, u.MustChangePassword,
 			u.TOTPSecret, u.TOTPEnabled, u.TOTPLastStep, u.Language, u.ClientQuota, u.FailedLogins, u.LockedUntil,
-			u.LastLoginAt, u.CreatedAt, u.UpdatedAt, u.EmailVerified); err != nil {
+			u.LastLoginAt, u.CreatedAt, u.UpdatedAt, u.EmailVerified, u.Bandwidth.encode()); err != nil {
 			return wrapErr(err)
 		}
 		if link == nil {
@@ -597,6 +597,9 @@ func (s *Store) DeleteUser(ctx context.Context, id string) (disabled []string, e
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNotFound
+		}
+		if err := s.forgetBandwidth(ctx, tx, UserSubject(id)); err != nil {
+			return err
 		}
 		return nil
 	})

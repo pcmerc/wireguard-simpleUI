@@ -26,6 +26,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/i18n"
 	"github.com/pcmerc/wireguard-simpleui/internal/metrics"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	assets "github.com/pcmerc/wireguard-simpleui/web"
 )
 
@@ -180,7 +181,7 @@ func hashFS(fsys fs.FS) (string, error) {
 
 func (s *Server) loadTemplates() error {
 	funcs := template.FuncMap{
-		"bytes":    humanBytes,
+		"bytes":    core.FormatBytes,
 		"join":     strings.Join,
 		"add":      func(a, b int) int { return a + b },
 		"sub":      func(a, b int) int { return a - b },
@@ -196,7 +197,9 @@ func (s *Server) loadTemplates() error {
 		"sessions": func(p *Page, rows []sessionRow, action string) map[string]any {
 			return map[string]any{"P": p, "Rows": rows, "Action": action}
 		},
-		"access": func(p *Page, a any) map[string]any { return map[string]any{"P": p, "A": a} },
+		"bandwidth": func(p *Page, prefix string, b store.Bandwidth) bandwidthForm { return bandwidthForm{p, prefix, b} },
+		"own":       func(p *Page, o store.OwnBandwidth) map[string]any { return map[string]any{"P": p, "Own": o} },
+		"access":    func(p *Page, a any) map[string]any { return map[string]any{"P": p, "A": a} },
 		"gated": func(p *Page, rows []clientRow) map[string]any {
 			return map[string]any{"P": p, "Rows": rows, "From": ""}
 		},
@@ -212,7 +215,7 @@ func (s *Server) loadTemplates() error {
 			return map[string]any{"P": p, "L": l}
 		},
 		"badge": func(p *Page, r clientRow) map[string]any {
-			return map[string]any{"P": p, "Connected": r.Connected, "Expired": r.Expired, "Enabled": r.Enabled, "OwnerOff": r.OwnerOff, "Locked": r.Locked}
+			return map[string]any{"P": p, "Connected": r.Connected, "Expired": r.Expired, "Enabled": r.Enabled, "OwnerOff": r.OwnerOff, "NoData": r.CutUntil > 0, "Locked": r.Locked}
 		},
 		"seq": func(n int) []int {
 			out := make([]int, n)
@@ -308,6 +311,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("GET /clients/{id}/edit", s.perm(rbac.ClientsEdit, s.handleClientEdit))
 	mux.Handle("POST /clients/{id}", s.perm(rbac.ClientsEdit, s.handleClientUpdate))
 	mux.Handle("POST /clients/{id}/delete", s.perm(rbac.ClientsDelete, s.handleClientDelete))
+	mux.Handle("POST /clients/{id}/bandwidth", s.perm(rbac.ResourcesManage, s.handleClientBandwidthReset))
 	mux.Handle("POST /clients/{id}/enable", s.perm(rbac.ClientsState, s.handleClientEnable))
 	mux.Handle("POST /clients/{id}/disable", s.perm(rbac.ClientsState, s.handleClientDisable))
 	mux.Handle("GET /clients/{id}/config", s.perm(rbac.ClientsSecrets, s.handleClientConfig))
@@ -482,17 +486,4 @@ func containsStr(list []string, v string) bool {
 		}
 	}
 	return false
-}
-
-func humanBytes(n int64) string {
-	const unit = 1024
-	if n < unit {
-		return fmt.Sprintf("%d B", n)
-	}
-	div, exp := int64(unit), 0
-	for m := n / unit; m >= unit; m /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }

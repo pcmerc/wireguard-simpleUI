@@ -407,6 +407,15 @@ func LogRestored(log *slog.Logger, err error) {
 	log.Warn("something else on this host removed the firewall rules; they were applied again")
 }
 
+// LogLimitsRestored logs what RestoreLimits did.
+func LogLimitsRestored(log *slog.Logger, err error) {
+	if err != nil {
+		log.Error("something else on this host removed the speed limits, and applying them again failed", "err", err)
+		return
+	}
+	log.Warn("something else on this host removed the speed limits; they were applied again")
+}
+
 // restoreRules applies the firewall rules again if they are gone. If that
 // fails, retrySync connects the clients again that need none.
 func (svc *Service) restoreRules(ctx context.Context) {
@@ -415,6 +424,14 @@ func (svc *Service) restoreRules(ctx context.Context) {
 	svc.applyMu.Unlock()
 	if gone {
 		LogRestored(svc.Log, err)
+	}
+	if err == nil {
+		svc.applyMu.Lock()
+		gone, err = svc.applier.RestoreLimits(ctx)
+		svc.applyMu.Unlock()
+		if gone {
+			LogLimitsRestored(svc.Log, err)
+		}
 	}
 	if err != nil {
 		svc.statusMu.Lock()

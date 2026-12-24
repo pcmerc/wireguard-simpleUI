@@ -196,8 +196,9 @@ private keys, so the web UI is treated as a high-value target.
 - **Step-up authentication**: creating users, changes to administrator
   accounts, changing or confirming another user's email address, password
   and 2FA resets, unlocking an account, account links, SSO unlinking, user deletion, audit log
-  exports, settings and changes of locations need proof of identity within the last 10 minutes. So do enrolling a second
-  factor, and, for SSO-only accounts, setting a first password or changing
+  exports, settings, changes of locations and changes of what groups can
+  reach need proof of identity within the last 10 minutes. So do enrolling a
+  second factor, and, for SSO-only accounts, setting a first password or changing
   their email address. Proof is a password, an authenticator code (not
   for a user who must use their passkey), a
   passkey (also a passwordless sign-in with one), or an OIDC
@@ -228,10 +229,12 @@ private keys, so the web UI is treated as a high-value target.
   rules. When both restrict it, it gets the intersection, so a role that may
   edit a client's rules cannot widen what an administrator set for the
   group. Resources and the access of groups can be changed only by
-  administrators, and every change is recorded with the access before and
-  after. A restricted group is not deleted while its clients would reach
-  more without it, and a page that cannot read a restriction shows the
-  client as restricted.
+  administrators with a recent sign-in, and every change is recorded with the
+  access before and after. A single client can still be moved to another
+  group, which gives it no more than that group has, or be let work without a
+  sign-in, without confirming an identity first. A restricted group is not
+  deleted while its clients would reach more without it, and a page that
+  cannot read a restriction shows the client as restricted.
 - **Regular sign-in**: a client that needs one is a peer of the interface
   only while it is unlocked. Only its owner unlocks it, with proof of
   identity from the last 10 minutes and from a session that still exists;

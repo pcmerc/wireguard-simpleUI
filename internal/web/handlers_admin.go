@@ -770,7 +770,12 @@ func (s *Server) groupFormPage(w http.ResponseWriter, r *http.Request, status in
 	s.render(w, r, status, "group_form", &Page{Title: title, Active: "groups", Data: f, Errors: errs})
 }
 
+// handleGroupNew asks for a recent sign-in first, as saving the group does
+// (see handleResourceNew).
 func (s *Server) handleGroupNew(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRecentAuth(w, r, "/groups/new") {
+		return
+	}
 	s.groupFormPage(w, r, http.StatusOK, &groupForm{IsNew: true, G: &store.Group{ClientQuota: -1}}, nil)
 }
 
@@ -805,6 +810,9 @@ func (s *Server) parseGroupForm(r *http.Request, g *store.Group) (members []stri
 }
 
 func (s *Server) handleGroupCreate(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRecentAuth(w, r, "/groups/new") {
+		return
+	}
 	g := &store.Group{}
 	members, errs := s.parseGroupForm(r, g)
 	access := parseAccess(r)
@@ -874,6 +882,9 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	sentShown := r.PostFormValue("shown")
 	access := parseAccess(r)
+	if shown.Access != nil && !shown.Access.SameReach(access) && !s.requireRecentAuth(w, r, "/groups/"+g.ID) {
+		return
+	}
 	var saved *store.GroupSaved
 	if len(errs) == 0 {
 		want := store.GroupFormFields(g, members, &access)
@@ -924,6 +935,9 @@ func (s *Server) handleGroupDelete(w http.ResponseWriter, r *http.Request) {
 	g, err := s.svc.Store.GetGroup(r.Context(), r.PathValue("id"))
 	if err != nil {
 		s.notFound(w, r)
+		return
+	}
+	if !s.requireRecentAuth(w, r, "/groups/"+g.ID) {
 		return
 	}
 	var we *core.WidenError

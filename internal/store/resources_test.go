@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
@@ -282,4 +283,80 @@ func TestDeleteRestrictedGroup(t *testing.T) {
 			}
 		})
 	}
+}
+
+// What SameReach says of a form is what saving it does: when it is the same,
+// nothing of the access changes, whatever is stored and whatever the form
+// says it showed.
+func TestSameReach(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	rnd := rand.New(rand.NewPCG(1, 2))
+	ids := []string{newResource(t, s, "A", nil, "10.1.0.1/32").ID, newResource(t, s, "B", nil, "10.1.0.2/32").ID}
+	access := func() GroupAccess {
+		a := GroupAccess{Restricted: rnd.IntN(2) == 0, SignInHours: int64(rnd.IntN(2) * 8)}
+		for range rnd.IntN(4) {
+			a.Resources = append(a.Resources, ids[rnd.IntN(2)]) // also twice
+		}
+		a.ClientBandwidth.Down = rnd.IntN(2) * 5
+		return a
+	}
+	reach := func(a GroupAccess) string {
+		slices.Sort(a.Resources)
+		return fmt.Sprint(a.Restricted, a.SignInHours, slices.Compact(a.Resources))
+	}
+	same, changed := 0, 0
+	for i := range 400 {
+		stored, shown, want := access(), access(), access()
+		stored.Resources = groupSetOf(stored.Resources)
+		if i%2 == 0 {
+			shown = stored
+		}
+		if i%4 == 0 {
+			want.Restricted, want.SignInHours, want.Resources = shown.Restricted, shown.SignInHours, append(slices.Clone(shown.Resources), "")
+			slices.Reverse(want.Resources)
+		}
+		g := newGroup(t, s, fmt.Sprint("g", i), stored)
+		before, after, err := s.UpdateGroupAccess(ctx, g.ID, shown, want)
+		var ce *ChangedError
+		if err != nil && !errors.As(err, &ce) {
+			t.Fatal(err)
+		}
+		if err != nil || reach(before) == reach(after) {
+			after = groupAccess(t, s, g.ID)
+			if reach(after) != reach(stored) {
+				t.Fatalf("refused, and changed: %+v %+v", stored, after)
+			}
+			same++
+			continue
+		}
+		changed++
+		if shown.SameReach(want) {
+			t.Fatalf("stored %+v shown %+v want %+v: changed without a confirmation", stored, shown, want)
+		}
+	}
+	if same < 50 || changed < 50 {
+		t.Errorf("%d saves changed nothing, %d did", same, changed)
+	}
+	a := GroupAccess{Restricted: true, Resources: ids, SignInHours: 8}
+	for name, b := range map[string]GroupAccess{
+		"restriction": {Resources: ids, SignInHours: 8},
+		"resources":   {Restricted: true, Resources: ids[:1], SignInHours: 8},
+		"hours":       {Restricted: true, Resources: ids, SignInHours: 9},
+	} {
+		if a.SameReach(b) || b.SameReach(a) {
+			t.Errorf("another %s counts as the same", name)
+		}
+	}
+	b := a
+	b.ClientBandwidth.Down, b.MemberBandwidth.Down = 5, 5
+	if !a.SameReach(b) {
+		t.Error("other limits count as another access")
+	}
+}
+
+func groupSetOf(ids []string) []string {
+	out := slices.Clone(ids)
+	slices.Sort(out)
+	return slices.Compact(out)
 }

@@ -243,6 +243,12 @@ func (f *ResourceFields) Refresh(cur ResourceFields, fields []string) {
 	}
 }
 
+// SameReach reports whether saving a form that showed f and sent g
+// (UpdateResourceForm) leaves the rules and the groups as they are.
+func (f ResourceFields) SameReach(g ResourceFields) bool {
+	return f.Rules == g.Rules && slices.Equal(groupSet(f.Groups), groupSet(g.Groups))
+}
+
 // CreateResource inserts r for the groups groups. It returns ErrConflict
 // for a name that exists, ErrNoGroup for an unknown group,
 // ErrTooManyResources and ErrTooManyRules.
@@ -406,6 +412,14 @@ type GroupAccess struct {
 	// member with all their clients, also those of other groups.
 	ClientBandwidth Bandwidth `json:"client_bandwidth"`
 	MemberBandwidth Bandwidth `json:"member_bandwidth"`
+}
+
+// SameReach reports whether saving a form that showed a and sent b
+// (UpdateGroupAccess) leaves what the clients reach, and how often they need
+// a sign-in, as it is. The limits of speed and data do not count.
+func (a GroupAccess) SameReach(b GroupAccess) bool {
+	added, removed := setChanges(a.Resources, b.Resources)
+	return a.Restricted == b.Restricted && a.SignInHours == b.SignInHours && len(added)+len(removed) == 0
 }
 
 // GroupAccess returns the access of the group id ("" for clients without a

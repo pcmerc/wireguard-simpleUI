@@ -341,3 +341,31 @@ func TestSnapshotLists(t *testing.T) {
 		}
 	}
 }
+
+// A form that writes the same rules another way changes nothing that clients
+// can reach; one that UpdateResource refuses does not either.
+func TestChangesReach(t *testing.T) {
+	shown := store.ResourceFields{Name: "NAS", Rules: "10.0.0.1/32 tcp 443\n10.0.0.2/32", Groups: []string{"", "a"}}
+	for name, c := range map[string]struct {
+		change func(*store.ResourceFields)
+		want   bool
+	}{
+		"nothing":            {func(*store.ResourceFields) {}, false},
+		"name, description":  {func(f *store.ResourceFields) { f.Name, f.Description = "Files", "x" }, false},
+		"as a browser sends": {func(f *store.ResourceFields) { f.Rules = "10.0.0.1/32 tcp 443\r\n10.0.0.2/32\r\n" }, false},
+		"written otherwise":  {func(f *store.ResourceFields) { f.Rules = " 10.0.0.1  tcp 443\n\n10.0.0.2\n10.0.0.2/32" }, false},
+		"groups again":       {func(f *store.ResourceFields) { f.Groups = []string{"a", "", "a"} }, false},
+		"another rule":       {func(f *store.ResourceFields) { f.Rules += "\n10.0.0.3" }, true},
+		"another port":       {func(f *store.ResourceFields) { f.Rules = "10.0.0.1/32 tcp 444\n10.0.0.2/32" }, true},
+		"a rule less":        {func(f *store.ResourceFields) { f.Rules = "10.0.0.2/32" }, true},
+		"another group":      {func(f *store.ResourceFields) { f.Groups = []string{"", "a", "b"} }, true},
+		"no longer no group": {func(f *store.ResourceFields) { f.Groups = []string{"a"} }, true},
+		"refused":            {func(f *store.ResourceFields) { f.Rules = "0.0.0.0/99" }, false},
+	} {
+		want := shown
+		c.change(&want)
+		if got := ChangesReach(shown, want); got != c.want {
+			t.Errorf("%s: %t", name, got)
+		}
+	}
+}

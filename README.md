@@ -8,7 +8,7 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.14.1](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.1)**:
+**Latest release: [v0.14.2](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.2)**:
 an existing WireGuard server can be
 [taken over](#taking-over-a-wireguard-server) with its clients from its
 `wg0.conf`, and the devices go on without a change. The server can also make
@@ -146,7 +146,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.14.1` in production so upgrades happen only when
+Pin a release tag such as `0.14.2` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -195,6 +195,14 @@ end in `-wal` and `-shm` in the data directory; with MySQL or PostgreSQL,
 let the earlier version use a new, empty database. Then
 [restore](#backup-and-restore) the backup made before the upgrade with the
 earlier version. What was changed since then is lost.
+
+**Upgrading to 0.14.2.** No configuration changes are needed, and the database
+does not change: 0.14.1 can use it again. Coming from 0.14.0 or earlier, read
+the notes for 0.14.1 below too.
+
+- Creating or deleting a group or a resource, and changing
+  [what groups can reach](#access-by-group), asks administrators to confirm
+  their identity when they last did so more than 10 minutes ago.
 
 **Upgrading to 0.14.1.** Security and reliability fixes. No configuration
 changes are needed; the database gains a column, created automatically at
@@ -671,7 +679,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.14.1
+VERSION=0.14.2
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -1162,6 +1170,10 @@ per-client filtering. A few things to know:
   only what is meant.
 - Changes apply at once on the main server and on
   [workers](#distributed-mode), also to connections that are already open.
+- They need a recent sign-in, and so does creating or deleting a group or a
+  resource. When the last one is more than 10 minutes ago, you confirm your
+  identity first and then make the change again. A group's name, members and
+  limits can be changed without it.
 - A resource alone restricts nobody, and neither do groups that a single
   sign-on or an import refers to: a new group starts unrestricted.
 - A restricted group with clients is deleted only when they would not reach

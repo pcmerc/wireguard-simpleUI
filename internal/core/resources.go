@@ -210,6 +210,13 @@ type ResourceChange struct {
 	GroupsBefore, GroupsAfter []string
 }
 
+// ChangesReach reports whether UpdateResource with the same shown and want
+// changes what clients can reach. It is false for fields that UpdateResource
+// refuses.
+func ChangesReach(shown, want store.ResourceFields) bool {
+	return checkResource(&want) == nil && !shown.SameReach(want)
+}
+
 // UpdateResource validates and saves what changed from shown to want (see
 // store.UpdateResourceForm), and applies it.
 func (svc *Service) UpdateResource(ctx context.Context, id string, shown, want store.ResourceFields) (*ResourceChange, error) {

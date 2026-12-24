@@ -142,9 +142,9 @@ func TestFirstRecordWaitsForLongRestore(t *testing.T) {
 			if len(all) > 0 {
 				return errors.New("a service runs")
 			}
+			doneAt.Store(time.Now().UnixNano()) // before it releases the lock
 			return nil
 		})
-		doneAt.Store(time.Now().UnixNano())
 		restored <- err
 	}()
 	<-started

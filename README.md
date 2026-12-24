@@ -70,7 +70,7 @@ may still change.
 - CSV import of clients, with or without an owner, and optional emailed one-time links.
 - Local accounts (Argon2id), two-factor authentication with passkeys (WebAuthn) or an authenticator app (TOTP), recovery codes, and mandatory 2FA or passkeys per role.
 - Passwordless sign-in with a passkey, which proves both factors at once.
-- Password and 2FA changes (passkeys included), new recovery codes, and an administrator's role change, disable or *Unlink SSO*, sign the account out of its other sessions.
+- Password and 2FA changes (passkeys included), new recovery codes, a new role, and an administrator's disable or *Unlink SSO*, sign the account out of its other sessions.
 - Sign-in with Google, GitHub or any OpenID Connect provider (Authelia, Authentik, Keycloak, …), with allowlists and claim-to-role/group mapping.
 - Audit log of every change, failed sign-in and password reset request; those
   from the public pages are recorded within limits, so nobody can fill the
@@ -670,18 +670,21 @@ To try passkeys locally, start the dev server with
   resets its password or resets its 2FA gets no session, and neither does a
   sign-in through a single sign-on identity that an administrator unlinks
   meanwhile.
+- **Settings changes**: saving the general settings or the email settings is
+  refused when someone else changed that form's settings after the page was
+  opened: the page then shows the current ones, so make your changes again.
 - **Active sessions**: **Profile** lists where you are signed in (browser,
   address, and when), and ends one session or all others.
   Administrators see and end the sessions of any account on its user page.
 - **Sessions end with account changes**: a password change or reset, a 2FA
   enrolment, reset or removal, a passkey added or removed, new recovery
-  codes, and a new role, a disable or **Unlink SSO** set on the Users page
-  end the account's sessions in the same transaction as the change, except
-  the session that made it. That includes a sign-in still waiting for its
-  second step, and an administrator who resets their own password or 2FA is
-  signed out everywhere else too. A sign-in without the second step that
-  read the account just before its 2FA was enabled gets no session: sign in
-  again. A passkey sign-in gets a session only while the passkey still
+  codes, a new role, a disable or **Unlink SSO** set on the Users page, and a
+  new role from [single sign-on](#single-sign-on) end the account's sessions
+  in the same transaction as the change, except the session that made it.
+  That includes a sign-in still waiting for its second step, and an
+  administrator who resets their own password or 2FA is signed out everywhere
+  else too. A sign-in without the second step that read the account just
+  before its 2FA was enabled gets no session: sign in again. A passkey sign-in gets a session only while the passkey still
   belongs to the account, so one that runs while the passkey is removed
   starts none. A request is checked against its sender's session and account
   once its whole body has arrived, so a request held back while its sender
@@ -690,6 +693,11 @@ To try passkeys locally, start the dev server with
   once its sender is signed out, disabled or given another role or groups. A
   request body over 1 MiB is refused with status 413. A sign-out that cannot
   end the session shows an error instead of seeming to succeed.
+- **Wrong passwords and codes**: confirming your identity, the second step of
+  a sign-in and the page for changing the password share a limit of 10
+  attempts an hour per account. A new password that is refused, for example
+  because it is too short, does not count. Lifting the lock of an account
+  after wrong passwords (**Unlock** on its user page) needs a recent sign-in.
 - **Self-service users** see only clients they own. Their limit comes from the
   user, else the highest group limit, else the default (Settings, default 3).
   It is counted in the same transaction that creates the client, so it also
@@ -845,7 +853,8 @@ per-client filtering. A few things to know:
   never widen them: it reaches only what both allow. An operator who may
   edit a client can therefore never give it more than its group. The one
   exception is DNS on the VPN server itself: a client that has one of the
-  server's tunnel addresses as its DNS server may ask it (port 53).
+  server's tunnel addresses as its DNS server may ask it (port 53), when the
+  host's own [firewall](#firewall) lets it.
 - If the clients use a DNS server other than the VPN server, make it a
   resource too (`udp 53` and `tcp 53`), or names stop resolving.
 - A destination that includes the VPN's own network also opens the VPN
@@ -895,6 +904,9 @@ Before you turn it on:
 - **Clients without an owner** can be unlocked by nobody. The group's page
   lists them. For servers and site-to-site clients, an administrator ticks
   *Works without a sign-in* on the client's edit page.
+- **Clients without a group** need a sign-in only when you say so for them
+  too; the Resources page warns while those of some groups need one and
+  these do not.
 - **All clients of the group are disconnected** when you save it, until they
   are unlocked.
 
@@ -904,9 +916,9 @@ A few things to know:
   10 minutes of proving who they are; otherwise the page asks again.
 - Whatever ends a user's other sessions also locks their devices: *Sign out
   everywhere else*, a changed or reset password, a changed second factor,
-  and an administrator's *Sign out everywhere*, *Disable*, *Unlink SSO* or
-  change of the role. Ending a single session, signing out and an idle session do
-  not.
+  an administrator's *Sign out everywhere*, *Disable*, *Unlink SSO* or
+  change of the role, and a new role from single sign-on. Ending a single
+  session, signing out and an idle session do not.
 - A new key pair or another owner locks the client. A new preshared key does
   not. An exemption ends when someone who is not an administrator gives the
   client another group or owner.
@@ -925,6 +937,12 @@ hour and is itself recorded. In the CSV, an apostrophe stands before every
 character that a spreadsheet would take for the start of a formula. An
 export that cannot be finished shows as a failed download, never as a
 complete file. How long entries are kept is set on the Settings page.
+
+The entry of a change to a client, an account or the settings names the
+fields with their old and new values, and that of a bulk action all its
+clients. Notes and the mail server's user name and password are only named
+as changed. A value that is empty, could be taken for more than one or has
+characters that are not shown is in quotes.
 
 `WGSUI_AUDIT_FORWARD` sends a copy of the entries to another place as they
 are written, which someone who takes over this server cannot change
@@ -953,7 +971,9 @@ stays the complete record:
   the entries of the last 15 seconds are sent again on the next one, with
   the same `id`, so an entry can arrive twice. Let the log server keep idle
   connections open for longer than that.
-- The Audit log page shows the target and the last error.
+- The Audit log page shows the target and the last error. An
+  [alert](#alerts) about it stays open until an entry was sent, also when the
+  service is restarted meanwhile.
 
 ### History of connections
 
@@ -966,7 +986,8 @@ operators those of their groups. Of a client that had another owner before,
 its new owner sees only what happened since: also on the client's page, where
 the traffic is then left out, as WireGuard's counters run on. Give the client
 a new key pair when the last owner still has the old one; everything
-is counted anew then.
+is counted anew then. A restored backup that gives a client back to an
+earlier owner counts as a new owner too.
 
 - **It is on after an installation or upgrade and kept for 90 days.** Change
   that on the Settings page, up to 365 days; 0 turns it off and deletes what
@@ -1497,7 +1518,9 @@ doesn't start, and `docker compose logs` says why.
   only the role and groups: a new role only while the account still has the
   role the sign-in read and is enabled, groups only while it is enabled.
   Otherwise the sign-in is refused, so it does not undo an administrator's
-  role change or disable made meanwhile. A new role that would leave no
+  role change or disable made meanwhile. A role that changes signs the
+  account out of its other sessions and locks its devices that need a
+  [regular sign-in](#regular-sign-in). A new role that would leave no
   active administrator is not applied: the account keeps its role, and the
   server logs a warning.
 - Uses Authorization Code with PKCE, `state` and `nonce`; ID tokens are
@@ -1574,9 +1597,14 @@ stay intact:
   whose addresses change, are disconnected before the rules change, also when
   the WireGuard configuration cannot be applied (for example because its
   listen port is in use), on the main server and on workers. A backend switch
-  removes the old rules only after the new ones are in place. Per-client filtering and client
-  isolation need a backend: with `none`, the affected clients are not
-  connected.
+  removes the old rules only after the new ones are in place. A firewall
+  command that hangs is ended after 30 seconds and counts as failed.
+  Per-client filtering and client isolation need a backend: with `none`, the
+  affected clients are not connected.
+- **Hosts without IPv6** (iptables): when the rules for IPv6 cannot be applied
+  and the VPN has no IPv6 network of its own, only the clients whose routed
+  IPv6 networks need rules are not connected, and the dashboard shows the
+  error.
 - **Put back when removed**: when something else on the host removes the
   rules or replaces them by others, such as a firewall that is loaded again
   (`nft flush ruleset`, `iptables -F`, `iptables-restore`), they are applied

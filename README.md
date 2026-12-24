@@ -8,12 +8,17 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.12.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.12.0)**:
-disabling an account now [cuts off its VPN clients](#when-someone-leaves),
-clients that nobody uses can be [disabled automatically](#unused-clients),
-and [administration can be limited](#administration-from-some-networks-only)
-to some networks, such as the VPN itself. Read the
-[upgrade notes](#upgrading) first when you have disabled accounts.
+**Latest release: [v0.13.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.13.0)**:
+[limits of data and speed](#limits-of-data-and-speed) for groups, users and
+clients, and a [notice when there is a new version](#new-versions), if you
+want one.
+0.12.0 changed that disabling an account
+[cuts off its VPN clients](#when-someone-leaves),
+and added that clients nobody uses can be
+[disabled automatically](#unused-clients) and that
+[administration can be limited](#administration-from-some-networks-only)
+to some networks, such as the VPN itself. Coming from 0.11 or earlier, read
+the [upgrade notes](#upgrading) first when you have disabled accounts.
 0.11.0 added [keys that devices make for themselves](#keys-made-on-the-device)
 through a one-time link, [alerts](#alerts) by email, Slack, Microsoft Teams
 or webhook, and a [history of connections](#history-of-connections) and
@@ -36,7 +41,7 @@ configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.12.0`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.13.0`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -76,6 +81,7 @@ may still change.
 - CSV import of users, with email invitations or single sign-on, and an optional first client per user.
 - CSV import of clients, with or without an owner, and optional emailed one-time links.
 - Local accounts (Argon2id), two-factor authentication with passkeys (WebAuthn) or an authenticator app (TOTP), recovery codes, and mandatory 2FA or passkeys per role.
+- Limits of data per day, week or month and of speed, per group, user or client: when the data is used up, the clients are cut off, slowed down or only told.
 - Administration only from networks you choose, such as the VPN: a stolen password is not enough from elsewhere.
 - Passwordless sign-in with a passkey, which proves both factors at once.
 - Password and 2FA changes (passkeys included), new recovery codes, a new role, and an administrator's disable or *Unlink SSO*, sign the account out of its other sessions.
@@ -99,7 +105,7 @@ may still change.
 - Email a client its one-time link to the configuration or to set up its own key (the configuration itself is never attached).
 - Send alerts to an email address.
 - Security notices for password, 2FA, passkey and email address changes and account lockouts.
-- Warnings before a client expires, or is disabled because nobody uses it.
+- Warnings before a client expires, is disabled because nobody uses it, or has used up its data.
 
 **Platform**
 - Firewall backends: **nftables**, **iptables** or **auto** (prefers nftables). Switchable at runtime.
@@ -166,7 +172,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.12.0` in production so upgrades happen only when
+Pin a release tag such as `0.13.0` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -206,6 +212,26 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.13.0.** Adds limits of data and speed and a notice about new
+versions. Both are off until you turn them on, and no configuration changes
+are needed. The database gains four columns and a table, created
+automatically at start.
+
+- What clients and users move is counted from the upgrade on, so the first
+  day, week and month of a [limit of data](#limits-of-data-and-speed) begin
+  with it.
+- In distributed mode, main server and workers can be upgraded in any order,
+  but a worker of 0.12.0 or earlier limits no speeds. It does cut off clients
+  whose data is used up.
+- If several servers share a MySQL or PostgreSQL database, stop all of them
+  before you start the first one on the new version.
+- To go back to 0.12.0, restore a backup made before the upgrade: 0.12.0 does
+  not start on a database that 0.13.0 has used.
+- A backup made by 0.13.0 can be restored only by 0.13.0 or later; backups
+  from earlier versions restore as before.
+- Coming from 0.11.2 or earlier, read the notes for 0.12.0 below too:
+  **clients of disabled accounts stop working**.
 
 **Upgrading to 0.12.0.** Ties VPN clients to their owner's account, and adds
 the automatic disabling of unused clients and administration from some
@@ -524,6 +550,22 @@ they reconnect on their own when it is back. A link-local address in
 `fe80::1%eth0`; without one it trusts nobody, and the server says so in a
 warning at start.
 
+### New versions
+
+The server can look once a day whether there is a newer release: turn on
+**Settings → Look once a day whether there is a new version**. It is off by
+default. When there is one, administrators see it on the dashboard with a link
+to its notes, and [alert channels](#alerts) that want it get a message. The
+server never downloads or installs anything by itself: see
+[Upgrading](#upgrading).
+
+It asks `https://api.github.com` for the latest release of this project. The
+request does not say which version you run or anything else about your server,
+but GitHub sees the address it comes from. Without a connection there, the
+settings page shows why it failed, and nothing else changes. To hear of
+releases without it, watch the repository on GitHub (*Watch → Custom →
+Releases*).
+
 ### Other deployments
 
 PostgreSQL or MySQL instead of SQLite: download the matching override file,
@@ -582,7 +624,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.12.0
+VERSION=0.13.0
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -1011,6 +1053,60 @@ enables it again, and it then has the whole time anew.
 - Clients that expired, are disabled or are cut off with their owner are left
   as they are.
 
+### Limits of data and speed
+
+An administrator can limit how much and how fast clients send and receive, so
+that one user does not take the whole connection or the traffic you pay for.
+Data and speed are separate, and each is optional.
+
+| Where | Holds for |
+|---|---|
+| A group's page, *Each client* | each client in the group by itself |
+| A group's page, *Each user* | each member with all their clients together, whichever groups those are in |
+| **Resources → Clients without a group** | the same for clients and users without a group |
+| The page of a user, or a client's edit page, *Own limits instead of those of the groups* | only that one; with nothing filled in, it has no limit |
+
+The limits of a client and those of its owner both hold: the one that is
+reached first counts. A user in several groups gets the highest of their
+limits. Limit users rather than only clients where people make their own
+clients: a new client begins with a new count.
+
+**Data** is what is received and sent together, per day, week or month. Days
+begin at midnight UTC and weeks on Monday. When it is used up, until the
+period ends:
+
+- *Disconnect* cuts the clients off at every location, or
+- *Slow down* limits them to the speed you set, or
+- *Only tell the user* changes nothing.
+
+Users see on their profile and their clients' pages what is used, and get an
+[email](#email) when most of it is (at 80 % by default, see Settings) and when
+all of it is. The audit log records the latter. An administrator can start the
+count from zero on the page of the client or user (*Count anew*), and a
+changed limit holds at once. The filter *Data used up* on the **Clients** page finds
+who is cut off or slowed down.
+
+- It is counted about once a minute, so a fast client can get somewhat more
+  than its limit. The count is that of WireGuard, with its own overhead.
+- It is counted together with the
+  [history of connections](#history-of-connections), which must be on and
+  cannot be turned off while there is a limit of data.
+- In [distributed mode](#distributed-mode) all locations count together. A
+  worker without contact to the main server goes on with what it had, and
+  what its clients moved is counted when it is back.
+
+**Speed** is limited by the [firewall](#firewall), nftables or iptables, on
+each server: packets above the limit are dropped, which makes connections
+slow down to about that speed. *Upload* is what a client sends.
+
+- Each location limits by itself, so a user with clients at two locations
+  can get the speed twice.
+- With iptables, IPv4 and IPv6 are also counted apart. With nftables they are
+  not.
+- With the firewall backend `none`, or when the host's kernel cannot do it,
+  speeds are not limited. The dashboard then says so, and nobody is
+  disconnected because of it.
+
 ### Administration from some networks only
 
 By default, whoever has an administrator's password and second factor can use
@@ -1200,6 +1296,7 @@ something stops working, and another one when it works again:
 | Scheduled backup failed | at once |
 | Audit log not forwarded | after 5 minutes |
 | Accounts locked after wrong passwords | at once, then no more until it was quiet for an hour |
+| New version available | once for each version, if the server [looks for them](#new-versions) |
 
 A problem is over when it is gone for 5 minutes, so one that comes and goes
 is told once. When a location is turned off or deleted, or backups or the
@@ -1234,7 +1331,8 @@ A plain webhook gets JSON:
 }
 ```
 
-`type` is `alert.raised`, `alert.resolved` or `alert.test`. The request is
+`type` is `alert.raised`, `alert.resolved` or `alert.test`. For
+`update_available`, `data` has a `version` instead of a location. The request is
 signed as [Standard Webhooks](https://www.standardwebhooks.com) describes:
 `webhook-signature` is `v1,` and the Base64 HMAC-SHA256 of
 `{webhook-id}.{webhook-timestamp}.{body}` with the channel's secret, which

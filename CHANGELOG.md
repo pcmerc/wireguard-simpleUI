@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-24
+
+Limits how much and how fast clients and users can send and receive, and tells administrators about new versions if they want. Both are off until you turn them on. The database gains four columns and a table, created automatically at start; a backup made by 0.13.0 can be restored only by 0.13.0 or later. When several servers share a database, stop all of them before starting the first on the new version.
+
+### Added
+- **Limits of data** per day, week or month, for each client of a group, each user with all their clients together, or a single user or client. When the data is used up, the clients are cut off until the period ends, slowed down to a speed you set, or the user is only told. Users see what is used and get an email before (at 80 % by default) and when all of it is; administrators can let the count begin anew.
+- **Limits of speed** for upload and download in the same places, with nftables and iptables, on the main server and on workers.
+- The client list can be filtered by those whose data is used up.
+- **New versions**: the server can look once a day whether there is a newer release (Settings; off by default), show it to administrators and send an alert. The request to GitHub says nothing about the server, and nothing is installed.
+
+### Changed
+- The history of connections cannot be turned off while there is a limit of data, because it counts the data.
+
 ## [0.12.0] - 2026-12-24
 
 Ties VPN clients to their owner's account, disables clients that nobody uses, and limits where the server can be administered from. The database gains four columns and a table, created automatically at start. **Clients of accounts that are already disabled stop working with the upgrade**: see the upgrade notes in the README.

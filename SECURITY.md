@@ -269,6 +269,16 @@ private keys, so the web UI is treated as a high-value target.
   every location the client may use reported its connections, so a server or
   worker that was off makes no client look unused. The client is disabled in
   a step that checks that it was not used, enabled or given away meanwhile.
+- **Limits of data and speed** are set by administrators only; a client's own
+  limits stay when anyone else changes the client. A client whose data, or
+  its owner's, is used up is left out of the interface like one whose owner is
+  disabled, on workers too. What all clients of an owner moved is shown only
+  to the owner and to administrators. The limits share out a connection; they
+  are no protection against floods. The counts lag by about a minute and come
+  from the workers in distributed mode, so a worker that lies can use up the
+  data of the clients it serves. When speed limits cannot be applied, the
+  clients stay connected without them and the server reports it, unlike the
+  rules that restrict clients, which fail closed.
 - A client whose group does not exist counts as one without a group.
 - Users see and end only their own sessions; administrators see those of any
   account. Sessions are named by a public ID, never by their token.
@@ -759,6 +769,14 @@ off rather than ended as if it were complete.
 - Webhooks other than those of Slack and Teams are signed (Standard Webhooks, HMAC-SHA256) with a random
   256-bit secret per channel.
 
+### Looking for new versions
+- Off unless an administrator turns it on. Then the server sends one request
+  a day to `https://api.github.com`, with nothing about itself in it; GitHub
+  sees its address. Redirects to other hosts are not followed. Only the
+  version number is taken from the answer, when it has the form of one, and
+  the link that is shown is made from it by this program. Nothing is
+  downloaded or installed.
+
 ### Logs
 - The service's log names a request to a one-time, invitation or reset link
   without its token, since a link that failed may still work.
@@ -781,5 +799,5 @@ off rather than ended as if it were complete.
 - [ ] Disable accounts of people who leave; that cuts off their VPN clients too. Have unused clients disabled automatically.
 - [ ] Restrict groups, and clients without a group, to the resources they need.
 - [ ] Require a regular sign-in for the clients of people, and exempt only servers and site-to-site clients.
-- [ ] Keep the image up to date (`make vuln` runs `govulncheck`).
+- [ ] Keep the image up to date, and consider letting the server look for new versions (`make vuln` runs `govulncheck`).
 - [ ] Don't log full request paths at the reverse proxy, or redact `/l/…` and `/account/…`: they carry single-use tokens.

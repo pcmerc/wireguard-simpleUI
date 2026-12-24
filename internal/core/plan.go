@@ -265,13 +265,29 @@ func (p *Plan) limit(s *Snapshot, log *slog.Logger) {
 		if len(members[i]) == 0 {
 			continue
 		}
-		x := firewall.Limit{ID: l.ID, Shared: l.Shared, Up: l.Up, Down: l.Down, Members: maskAll(members[i])}
+		x := firewall.Limit{ID: l.ID, Shared: l.Shared, Up: l.Up, Down: l.Down, Members: outermost(members[i])}
 		if err := x.Validate(); err != nil {
 			log.Warn("skipping an invalid speed limit", "id", l.ID, "err", err)
 			continue
 		}
 		p.Limits = append(p.Limits, x)
 	}
+}
+
+// outermost returns nets without those that are in others of them: the
+// kernel takes each address once.
+func outermost(nets []netip.Prefix) []netip.Prefix {
+	nets = maskAll(nets)
+	slices.SortFunc(nets, func(a, b netip.Prefix) int {
+		return cmp.Or(a.Addr().Compare(b.Addr()), a.Bits()-b.Bits())
+	})
+	out := nets[:0]
+	for _, n := range nets {
+		if len(out) == 0 || !out[len(out)-1].Contains(n.Addr()) {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // maxPieces bounds the networks that one is cut into: more would make the

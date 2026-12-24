@@ -16,7 +16,8 @@ import (
 // reaching the main server.
 //
 // The clients of a disabled account are left out too (see
-// store.Access.OwnerOff), and watched for in the same way.
+// store.Access.OwnerOff), and watched for in the same way, as
+// are the clients that were disabled when an account was deleted.
 
 const (
 	// unlockTick is how often the ends of unlocks are checked: a client
@@ -31,13 +32,16 @@ type unlockState struct {
 	used    bool // there are clients that need a sign-in, or may be
 	unlocks map[string]store.Unlock
 	next    int64 // when the first of them ends; 0: none does
-	// disabled are the accounts that were disabled.
+	// disabled are the accounts that were disabled, and off tells of the
+	// clients that were: deleting an account disables its clients.
 	disabled map[string]bool
+	off      store.ClientsOff
 }
 
 func newUnlockState(clients []*store.Client, a *store.Access, now time.Time) unlockState {
 	st := unlockState{used: len(a.SignIn) > 0, unlocks: a.Unlocks, disabled: a.Disabled}
 	for _, c := range clients {
+		st.off.Add(c)
 		if a.SignInHours(c) == 0 || a.OwnerOff(c) {
 			continue
 		}
@@ -103,7 +107,8 @@ func (svc *Service) watchUnlocks(ctx context.Context) {
 }
 
 // applyLocks synchronises when an unlock that the applied configuration
-// was made from has ended or changed, or other accounts are disabled.
+// was made from has ended or changed, other accounts are disabled, or
+// clients were disabled, such as those of an account that was deleted.
 func (svc *Service) applyLocks(ctx context.Context, now time.Time) error {
 	svc.statusMu.RLock()
 	snap := svc.applied
@@ -124,13 +129,17 @@ func (svc *Service) applyLocks(ctx context.Context, now time.Time) error {
 	return svc.Sync(ctx)
 }
 
-// sameLocks reports whether the unlocks and the disabled accounts are still
-// those of st.
+// sameLocks reports whether the unlocks and the disabled accounts and clients
+// are still those of st.
 func (svc *Service) sameLocks(ctx context.Context, st unlockState) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 	disabled, err := svc.Store.DisabledUsers(ctx)
 	if err != nil || !maps.Equal(disabled, st.disabled) {
+		return false, err
+	}
+	off, err := svc.Store.ClientsOff(ctx)
+	if err != nil || off != st.off {
 		return false, err
 	}
 	if !st.used {

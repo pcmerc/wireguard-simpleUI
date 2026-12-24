@@ -285,6 +285,7 @@
   "client.unused_now": "Questo client non viene usato da così tanto tempo che verrà disabilitato entro un'ora.",
   "client.unused_soon": "Questo client non viene usato da molto tempo. Giorni senza connessione prima che venga disabilitato: %d.",
   "client.without_owner": "Funziona senza proprietario",
+  "client.without_owner_sign_in": "In un gruppo con accesso periodico deve funzionare anche senza accesso: nessuno può accedere al suo posto.",
   "client.without_owner_works": "Anche quando l'account del proprietario è disabilitato",
   "clientimport.col_email": "email: destinatario del link monouso. Facoltativo.",
   "clientimport.col_expires": "expires: AAAA-MM-GG o AAAA-MM-GG HH:MM nel tuo fuso orario. Una data da sola scade all'inizio di quel giorno. Facoltativo.",

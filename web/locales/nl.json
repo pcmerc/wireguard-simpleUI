@@ -285,6 +285,7 @@
   "client.unused_now": "Deze client is zo lang niet gebruikt dat die binnen een uur wordt uitgeschakeld.",
   "client.unused_soon": "Deze client is lange tijd niet gebruikt. Dagen zonder verbinding tot die wordt uitgeschakeld: %d.",
   "client.without_owner": "Werkt zonder eigenaar",
+  "client.without_owner_sign_in": "In een groep met regelmatig inloggen moet het ook zonder login werken: niemand kan ervoor inloggen.",
   "client.without_owner_works": "Ook zolang het account van de eigenaar is uitgeschakeld",
   "clientimport.col_email": "email: ontvanger van de eenmalige link. Optioneel.",
   "clientimport.col_expires": "expires: JJJJ-MM-DD of JJJJ-MM-DD UU:MM in uw tijdzone. Een datum alleen verloopt aan het begin van die dag. Optioneel.",

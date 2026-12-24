@@ -285,6 +285,7 @@
   "client.unused_now": "This client was not used for so long that it will be disabled within the hour.",
   "client.unused_soon": "This client was not used for a long time. Days without a connection until it is disabled: %d.",
   "client.without_owner": "Works without its owner",
+  "client.without_owner_sign_in": "In a group with a regular sign-in it also has to work without a sign-in: nobody can sign in for it.",
   "client.without_owner_works": "Also while the owner's account is disabled",
   "clientimport.col_email": "email: where the one-time link is sent. Optional.",
   "clientimport.col_expires": "expires: YYYY-MM-DD or YYYY-MM-DD HH:MM in your time zone. A date alone expires at the start of that day. Optional.",

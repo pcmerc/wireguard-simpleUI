@@ -285,6 +285,7 @@
   "client.unused_now": "此客户端长时间未使用,将在一小时内被禁用。",
   "client.unused_soon": "此客户端已长时间未使用。距离被禁用还剩的无连接天数:%d。",
   "client.without_owner": "无需所有者",
+  "client.without_owner_sign_in": "在需要定期登录的分组中,还必须允许它无需登录即可使用:没有人可以替它登录。",
   "client.without_owner_works": "所有者的账户被禁用期间也可使用",
   "clientimport.col_email": "email：一次性链接的收件人。可选。",
   "clientimport.col_expires": "expires：您所在时区的 YYYY-MM-DD 或 YYYY-MM-DD HH:MM。只填日期时在当天开始时过期。可选。",

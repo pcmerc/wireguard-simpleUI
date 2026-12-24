@@ -804,7 +804,9 @@ func (c *Config) Validate() error {
 		c.trustedPrefixes = append(c.trustedPrefixes, p)
 	}
 	for _, s := range c.AdminNetworks {
-		if _, err := parsePrefixOrAddr(s); err != nil {
+		if strings.Contains(s, "%") {
+			add("admin_networks: %q: an interface (%%name) is not allowed here", s)
+		} else if _, err := parsePrefixOrAddr(s); err != nil {
 			add("admin_networks: %q: %v", s, err)
 		}
 	}

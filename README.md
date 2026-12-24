@@ -210,7 +210,7 @@ The database schema is migrated automatically at start. Data lives in the
 **Upgrading to 0.12.0.** Ties VPN clients to their owner's account, and adds
 the automatic disabling of unused clients and administration from some
 networks only. The last two are off until you turn them on. No configuration
-changes are needed; the database gains three columns and a table, created
+changes are needed; the database gains four columns and a table, created
 automatically at start.
 
 - **Clients of accounts that are disabled stop working with the upgrade.**
@@ -952,8 +952,10 @@ per-client filtering. A few things to know:
 
 Disabling an account signs its user out everywhere and cuts off the VPN
 clients they own, at every location: within seconds when you do it on the
-**Users** page, and within about 10 seconds when a command or another server
-with the same database did it. The clients keep their settings and keys and
+**Users** page, and within about 10 seconds when another server with the same
+database did it. A [worker](#distributed-mode) that has no contact with the
+main server learns it when it has again, and stops by itself after the time
+set in the settings (24 hours by default). The clients keep their settings and keys and
 work again as soon as the account is enabled, or when they get another
 owner. The user's page lists the clients, so you see what you cut off, and
 so does the audit log. On the **Clients** page, the filter *Owner disabled*
@@ -965,8 +967,10 @@ links to them end in both cases.
 
 A server, a site-to-site client or a shared printer should not stop because
 the person who set it up has left. An administrator ticks *Works without its
-owner* on its edit page, or gives it no owner at all. The exemption ends when
-someone who is not an administrator gives the client another group or owner.
+owner* on its edit page, or gives it no owner at all. In a group that needs a
+[regular sign-in](#regular-sign-in) it needs *Works without a sign-in* as
+well, since nobody can sign in for it. The exemption ends when someone who is
+not an administrator gives the client another group or owner.
 
 Two things that go on: a client with no owner, and a copy of a configuration
 that belongs to another account. If a leaver could see configurations of
@@ -991,16 +995,17 @@ enables it again, and it then has the whole time anew.
   to keep the client.
 - The client's page and **Activity → Unused clients** show how many days are
   left, so you can see who will be affected before anything happens.
-- After you turn it on, or choose fewer days, no client is disabled before
-  the days of the warning have passed.
+- Every client has at least the days of the warning (or one day) left from
+  the moment it is known that it will be disabled: also after you turned this
+  on or chose fewer days, and when its exemption ended.
 - *Never disabled for not being used* on a client's edit page exempts it, for
   example an emergency access. Only administrators can tick it, and the
   exemption ends when someone else gives the client another group or owner.
 - A day counts only when the server was watching: one on which the service
   or, in [distributed mode](#distributed-mode), the worker of a location the
-  client may use did not run at all or had no contact does not. So a location that
-  is offline for good keeps its clients from being disabled: delete or
-  disable it.
+  client may use did not run at all, had no contact or reported an error does
+  not. So a location that is offline for good keeps its clients from being
+  disabled: delete or disable it.
 - It uses the [history of connections](#history-of-connections), which must
   be on, but may be shorter than the number of days here.
 - Clients that expired, are disabled or are cut off with their owner are left
@@ -1036,7 +1041,8 @@ elsewhere is marked in the audit log.
   It replaces the networks of the settings page, which then shows it but
   cannot change it: `0.0.0.0/0,::/0` allows every network. Setting the
   networks there from the start has the advantage that no administrator can
-  change them in the UI.
+  change them in the UI. As with every setting, the variable counts more than
+  the file, also when it is set but empty: remove it to use the file's.
 - It limits people, not programs: the metrics have their token, and workers
   their own port.
 

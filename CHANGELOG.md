@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.12.0] - 2026-12-24
 
-Ties VPN clients to their owner's account, disables clients that nobody uses, and limits where the server can be administered from. The database gains three columns and a table, created automatically at start. **Clients of accounts that are already disabled stop working with the upgrade**: see the upgrade notes in the README.
+Ties VPN clients to their owner's account, disables clients that nobody uses, and limits where the server can be administered from. The database gains four columns and a table, created automatically at start. **Clients of accounts that are already disabled stop working with the upgrade**: see the upgrade notes in the README.
 
 ### Added
 - **Unused clients** can be disabled automatically after 7 to 365 days without a connection (Settings; off by default), with an email to their owners before. Days on which the server or a worker was not watching do not count. The client's page and the Activity page show the days left, and administrators can exempt a client.

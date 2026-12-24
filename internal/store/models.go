@@ -113,6 +113,9 @@ type Client struct {
 	// IdleFrom is since when it counts how long the client was not used:
 	// when it was last enabled, got a key or an owner (0: from the start).
 	IdleFrom int64
+	// IdleNoted is since when it is known that the client will be disabled
+	// soon for not being used; 0: it will not.
+	IdleNoted int64
 	// HandedAt is when the client, with the key it has, was given to its
 	// owner, or got a key that had been in use before; 0: the key was theirs
 	// from the start. What is known of the key from before is not for them

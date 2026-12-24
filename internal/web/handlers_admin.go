@@ -491,9 +491,15 @@ func (s *Server) offboarded(ctx context.Context, d *auditDetails, u *store.User)
 	if err != nil {
 		return err
 	}
+	a, err := s.svc.Store.ReadAccess(ctx)
+	if err != nil {
+		return err
+	}
 	var list []string
 	for _, c := range clients {
-		if c.Enabled && !c.KeepWithoutOwner && !c.Expired(time.Now()) {
+		// One that works without its owner still needs their sign-in when its
+		// group does.
+		if c.Enabled && !c.Expired(time.Now()) && (!c.KeepWithoutOwner || u.Disabled && a.SignInHours(c) > 0) {
 			list = append(list, auditText(c.Name))
 		}
 	}
@@ -1012,7 +1018,7 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request, status int
 	if unused, err := s.svc.UnusedClients(r.Context(), &stored, time.Now()); err == nil && unused != nil {
 		d.Unused = 0
 		for _, u := range unused {
-			if u.Left <= stored.UnusedWarnDays {
+			if u.Noted > 0 {
 				d.Unused++
 			}
 		}

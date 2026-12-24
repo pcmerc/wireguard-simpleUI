@@ -436,7 +436,7 @@ type clientDetail struct {
 
 // UnusedSoon reports whether the client is about to be disabled.
 func (d *clientDetail) UnusedSoon() bool {
-	return d.Unused != nil && d.Unused.Left <= max(d.Settings.UnusedWarnDays, 1)
+	return d.Unused != nil && d.Unused.Noted > 0
 }
 
 // clientLocationRow is one location of a client on its detail page.
@@ -1471,6 +1471,9 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 		if err := s.svc.SendClientLink(r.Context(), c, setup, rc.user, rc.ip, s.i18n.Resolve(rc.user.Language, r)); errors.Is(err, store.ErrTooManyLinks) {
 			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_too_many_links")
 			return
+		} else if errors.Is(err, store.ErrOwnerDisabled) {
+			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_link_disabled")
+			return
 		} else if err != nil {
 			s.log.Warn("one-time link email not sent", "client", c.ID, "err", err)
 			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_link_not_sent")
@@ -1491,6 +1494,9 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, store.ErrTooManyLinks):
 		redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_too_many_links")
 		return
+	case errors.Is(err, store.ErrOwnerDisabled):
+		redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_link_disabled")
+		return
 	case err != nil:
 		s.serverError(w, r, err)
 		return
@@ -1503,7 +1509,8 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 }
 
 // ownerOff reports whether the client c is cut off because its owner's
-// account is disabled: no link to it works, and none is made.
+// account is disabled: no link to it works, and none is made (see
+// store.CreateOneTimeLink).
 func (s *Server) ownerOff(ctx context.Context, c *store.Client) (bool, error) {
 	if c.OwnerID == "" || c.KeepWithoutOwner {
 		return false, nil

@@ -307,12 +307,18 @@ func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, now tim
 		u.RxBytes += rx
 		u.TxBytes += tx
 	}
-	if !wg.IsConnected(st, now) {
-		return
-	}
 	// It was there at its last handshake, or now if it moved something. A
 	// worker's clock may be ahead.
 	seen := min(st.LatestHandshake.Unix(), now.Unix())
+	if !wg.IsConnected(st, now) {
+		// It may have come and gone while this service did not run, or the
+		// worker had no contact: then only that is known.
+		if _, handed := h.handed[at]; !handed && seen > max(last.LastSeen, c.HandedAt) {
+			last.LastSeen, last.OwnerID = seen, c.OwnerID
+			h.changed[at] = true
+		}
+		return
+	}
 	begin := seen
 	if rx == 0 && seen <= c.HandedAt {
 		return // what it did last was before it was its owner's

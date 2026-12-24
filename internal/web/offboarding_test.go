@@ -71,6 +71,19 @@ func TestDisabledAccountsClients(t *testing.T) {
 	if d := lastAudit(t, e, "user.updated").Details; !strings.Contains(d, "clients cut off=[laptop]") {
 		t.Error(d)
 	}
+	// One in a group with a regular sign-in needs it from its owner.
+	e.signInEvery(e.group("gated").ID, 8)
+	storetest.Exec(t, e.svc.Store, "UPDATE clients SET group_id = (SELECT id FROM app_groups WHERE name = 'gated') WHERE name = 'phone'")
+	if body := admin.get("/clients/" + phone.ID).Body; !strings.Contains(body, "it also has to work without a sign-in") {
+		t.Error("the client's page does not say that it is locked")
+	}
+	d := &auditDetails{}
+	if u, err := e.svc.Store.GetUser(context.Background(), bob.ID); err != nil {
+		t.Fatal(err)
+	} else if err := (&Server{svc: e.svc}).offboarded(context.Background(), d, u); err != nil || !strings.Contains(strings.Join(d.entries(), " "), "laptop") || !strings.Contains(strings.Join(d.entries(), " "), "phone") {
+		t.Error(strings.Join(d.entries(), " "), err)
+	}
+	storetest.Exec(t, e.svc.Store, "UPDATE clients SET group_id = '' WHERE name = 'phone'")
 	if body := admin.get("/clients?status=owner_off").Body; !strings.Contains(body, laptop.ID) || strings.Contains(body, phone.ID) || !strings.Contains(body, "Owner disabled") {
 		t.Error("the list does not find the client that is cut off")
 	}

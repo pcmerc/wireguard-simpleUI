@@ -346,12 +346,14 @@ var migrations = [][]string{
 		`CREATE INDEX idx_client_connections_network ON client_connections (client_id, owner_id, network)`,
 	},
 	// 13: clients that go on without their owner, and what tells which are
-	// not used: since when that counts, and on which days (since 1970-01-01,
+	// not used: since when that counts, since when each will be disabled soon
+	// for it, and on which days (since 1970-01-01,
 	// in UTC) the history of a location was kept.
 	{
 		`ALTER TABLE clients ADD COLUMN keep_without_owner BOOLEAN NOT NULL DEFAULT FALSE`,
 		`ALTER TABLE clients ADD COLUMN keep_unused BOOLEAN NOT NULL DEFAULT FALSE`,
 		`ALTER TABLE clients ADD COLUMN idle_from BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE clients ADD COLUMN idle_noted BIGINT NOT NULL DEFAULT 0`,
 		`CREATE TABLE watched_days (
 			location_id VARCHAR(64) NOT NULL,
 			day BIGINT NOT NULL,

@@ -285,6 +285,7 @@
   "client.unused_now": "Dieser Client wurde so lange nicht benutzt, dass er innerhalb der nächsten Stunde deaktiviert wird.",
   "client.unused_soon": "Dieser Client wurde lange nicht benutzt. Tage ohne Verbindung, bis er deaktiviert wird: %d.",
   "client.without_owner": "Funktioniert ohne Besitzer",
+  "client.without_owner_sign_in": "In einer Gruppe mit regelmäßiger Anmeldung muss er auch ohne Anmeldung funktionieren: Niemand kann sich für ihn anmelden.",
   "client.without_owner_works": "Auch solange das Konto des Besitzers deaktiviert ist",
   "clientimport.col_email": "email: Empfänger des Einmal-Links. Optional.",
   "clientimport.col_expires": "expires: JJJJ-MM-TT oder JJJJ-MM-TT HH:MM in Ihrer Zeitzone. Ein Datum allein läuft zu Beginn dieses Tages ab. Optional.",

@@ -843,7 +843,7 @@ func TestCommandsForwardAudit(t *testing.T) {
 func olderDatabase(t *testing.T, dir string, exec ...string) {
 	t.Helper()
 	schemaOf(t, dir, append([]string{`DROP TABLE watched_days`, `ALTER TABLE clients DROP COLUMN keep_without_owner`,
-		`ALTER TABLE clients DROP COLUMN keep_unused`, `ALTER TABLE clients DROP COLUMN idle_from`,
+		`ALTER TABLE clients DROP COLUMN keep_unused`, `ALTER TABLE clients DROP COLUMN idle_from`, `ALTER TABLE clients DROP COLUMN idle_noted`,
 		`DELETE FROM schema_migrations WHERE version = 13`, `DROP INDEX idx_client_connections_network`, `ALTER TABLE alerts DROP COLUMN server`,
 		`ALTER TABLE alerts DROP COLUMN host`, `ALTER TABLE clients DROP COLUMN handed_at`, `DELETE FROM schema_migrations WHERE version = 12`}, exec...)...)
 }

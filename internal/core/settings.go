@@ -55,8 +55,9 @@ type Settings struct {
 	HistoryDays int `json:"history_days"`
 	// UnusedDays is after how many days without a connection a client is
 	// disabled (0: never), and UnusedWarnDays how long before its owner is
-	// told. UnusedFrom is since when it is that few days: whoever was not
-	// connected for long by then still has UnusedWarnDays.
+	// told: every client has at least these days left when it becomes known
+	// that it will be disabled. UnusedFrom is since when it is that few days;
+	// what was known before does not count.
 	UnusedDays     int   `json:"unused_days"`
 	UnusedWarnDays int   `json:"unused_warn_days"`
 	UnusedFrom     int64 `json:"unused_from"`
@@ -298,6 +299,8 @@ func (s *Settings) Validate() error {
 		add("unused clients must be disabled after %d to %d days, or never (0)", MinUnusedDays, store.MaxUnusedDays)
 	case s.HistoryDays == 0:
 		add("disabling unused clients needs the history of connections; keep it for at least a day")
+	case s.UnusedWarnDays >= s.UnusedDays:
+		add("the warning before an unused client is disabled must be shorter than the time after which it is")
 	}
 	if s.UnusedWarnDays < 0 || s.UnusedWarnDays > 90 {
 		add("the warning before an unused client is disabled must be between 0 (off) and 90 days")

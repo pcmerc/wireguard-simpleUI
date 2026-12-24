@@ -285,6 +285,7 @@
   "client.unused_now": "このクライアントは長い間使われていないため、1 時間以内に無効になります。",
   "client.unused_soon": "このクライアントは長い間使われていません。接続がないまま無効になるまでの日数: %d。",
   "client.without_owner": "所有者なしで動作",
+  "client.without_owner_sign_in": "定期的なサインインが必要なグループでは、サインインなしでの動作も許可する必要があります。代わりにサインインできる人がいないためです。",
   "client.without_owner_works": "所有者のアカウントが無効の間も",
   "clientimport.col_email": "email: ワンタイムリンクの送信先。省略可。",
   "clientimport.col_expires": "expires: あなたのタイムゾーンでの YYYY-MM-DD または YYYY-MM-DD HH:MM。日付だけの場合はその日の開始時に期限切れになります。省略可。",

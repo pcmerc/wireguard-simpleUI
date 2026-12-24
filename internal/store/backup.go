@@ -207,7 +207,7 @@ var dumpUpgrades = map[int64]func(*Dump) error{
 	// from before there are none.
 	13: func(d *Dump) error {
 		for _, c := range d.Tables["clients"] {
-			c["keep_without_owner"], c["keep_unused"], c["idle_from"] = false, false, int64(0)
+			c["keep_without_owner"], c["keep_unused"], c["idle_from"], c["idle_noted"] = false, false, int64(0), int64(0)
 		}
 		return nil
 	},

@@ -23,6 +23,7 @@ type Unused struct {
 	Since int64 // when it was last connected, or since when that is known
 	Days  int   // the full days since then that count
 	Left  int   // after how many more it is disabled; 0: now
+	Noted int64 // since when it is known that it will be soon; 0: it will not
 }
 
 // saveWatched records on which day the history of the locations was kept.
@@ -30,10 +31,7 @@ func (svc *Service) saveWatched(ctx context.Context, h *historian, now time.Time
 	day := now.Unix() / 86400
 	var locs []string
 	for loc := range svc.collectors() {
-		if at, err := svc.Collector.Healthy(); loc == store.MainLocation && (err != nil || now.Sub(at) > remoteStale) {
-			continue // its statistics cannot be read
-		}
-		if h.watched[loc] != day {
+		if h.watched[loc] != day && svc.watches(loc, now) {
 			locs = append(locs, loc)
 		}
 	}
@@ -47,6 +45,18 @@ func (svc *Service) saveWatched(ctx context.Context, h *historian, now time.Time
 		h.watched[loc] = day
 	}
 	return nil
+}
+
+// watches reports whether the clients of a location can use it at time now,
+// and their statistics tell when they do.
+func (svc *Service) watches(loc string, now time.Time) bool {
+	if loc == store.MainLocation {
+		at, err := svc.Collector.Healthy()
+		_, syncErr := svc.Status()
+		return err == nil && syncErr == nil && now.Sub(at) <= remoteStale
+	}
+	st, ok := svc.LocationStatusOf(loc)
+	return ok && st.Complete
 }
 
 // countDays returns how many of the days after from and before to are in
@@ -105,12 +115,24 @@ func (svc *Service) unusedClients(ctx context.Context, s *Settings, now time.Tim
 		}
 		u := Unused{Since: max(UnusedSince(c, storeAll, last, began), c.IdleFrom)}
 		u.Days = countDays(days, u.Since/86400, today)
-		grace := s.UnusedWarnDays - countDays(days, s.UnusedFrom/86400, today)
-		u.Left = max(s.UnusedDays-u.Days, grace, 0)
+		u.Left = s.UnusedDays - u.Days
+		if warn := s.unusedSoon(); u.Left <= warn {
+			// It may have got here at once: an exemption ended, or a server
+			// that kept its days from counting is gone.
+			u.Noted = now.Unix()
+			if c.IdleNoted > 0 {
+				u.Noted = max(c.IdleNoted, s.UnusedFrom)
+			}
+			u.Left = max(u.Left, warn-countDays(days, u.Noted/86400-1, today), 0)
+		}
 		out[c.ID] = u
 	}
 	return out, clients, nil
 }
+
+// unusedSoon returns with how many days left it is noted that a client will
+// be disabled. It has at least these days from then on.
+func (s *Settings) unusedSoon() int { return max(s.UnusedWarnDays, 1) }
 
 // disableUnused disables the clients that were not used for as long as the
 // settings say, and tells the owners of those that will be before.
@@ -131,8 +153,14 @@ func (svc *Service) disableUnused(ctx context.Context, now time.Time) {
 	}
 	mail := svc.MailConfigured(ctx)
 	changed := false
+	var soon, not []string // to be noted
 	for _, c := range clients {
 		u, ok := unused[c.ID]
+		if u.Noted > 0 && c.IdleNoted == 0 {
+			soon = append(soon, c.ID)
+		} else if u.Noted == 0 && c.IdleNoted > 0 {
+			not = append(not, c.ID)
+		}
 		switch {
 		case !ok:
 		case u.Left == 0:
@@ -147,6 +175,11 @@ func (svc *Service) disableUnused(ctx context.Context, now time.Time) {
 			svc.warnUnused(ctx, c, u)
 		}
 	}
+	for at, ids := range map[int64][]string{now.Unix(): soon, 0: not} {
+		if err := svc.Store.NoteUnused(ctx, ids, at); err != nil {
+			svc.Log.Error("recording unused clients failed", "err", err)
+		}
+	}
 	if changed {
 		_ = svc.Sync(ctx)
 	}
@@ -158,7 +191,7 @@ func (svc *Service) warnUnused(ctx context.Context, c *store.Client, u Unused) {
 	if to == "" {
 		return
 	}
-	first, err := svc.Store.MarkNotified(ctx, "unused", fmt.Sprintf("%s:%d", c.ID, u.Since/86400))
+	first, err := svc.Store.MarkNotified(ctx, "unused", fmt.Sprintf("%s:%d", c.ID, u.Noted/86400))
 	if err != nil || !first {
 		return
 	}

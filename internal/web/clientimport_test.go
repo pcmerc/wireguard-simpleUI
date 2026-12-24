@@ -11,6 +11,7 @@ import (
 
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 func (e *env) clientsByName(t *testing.T) map[string]*store.Client {
@@ -204,6 +205,24 @@ func TestClientImportCreatesClients(t *testing.T) {
 	if n := len(e.clientsByName(t)); n != 2 {
 		t.Errorf("%d clients after the second import", n)
 	}
+}
+
+// No link goes to a client that is cut off with its owner's account.
+func TestClientImportDisabledOwner(t *testing.T) {
+	e := newEnv(t)
+	rec := e.enableMail()
+	e.user("alice", rbac.RoleUser)
+	storetest.Exec(t, e.svc.Store, "UPDATE app_users SET disabled = TRUE WHERE username = 'alice'")
+	admin := e.login("admin")
+	r := admin.postMultipart("/clients/import", map[string]string{"client_link": "on"}, "clients.csv",
+		[]byte("name,email,owner\nlaptop,alice@example.com,alice\nkiosk,desk@example.com,\n"))
+	if r.StatusCode != http.StatusOK || !strings.Contains(r.Body, "Created 2 of 2 clients.") || !strings.Contains(r.Body, "The link could not be sent.") {
+		t.Fatalf("import: %d\n%s", r.StatusCode, r.Body)
+	}
+	if m := waitMail(t, rec, 1); m[0].To != "desk@example.com" {
+		t.Errorf("sent to %s", m[0].To)
+	}
+	noMoreMail(t, rec, 1)
 }
 
 // An import applies its clients to the interface once, not once per client.

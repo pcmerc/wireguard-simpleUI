@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"strconv"
@@ -155,8 +156,15 @@ func TestUnusedClients(t *testing.T) {
 	if u := state(laptop); u.Days != 38 || u.Left != 7 {
 		t.Errorf("not warned for 7 days: %+v", u)
 	}
+	noted := func(days int64) {
+		storetest.Exec(t, svc.Store, "UPDATE clients SET idle_noted = "+strconv.FormatInt(now.Unix()-days*86400, 10))
+	}
+	noted(20)
+	if u := state(laptop); u.Left != 7 { // before the setting was made
+		t.Errorf("%+v", u)
+	}
 	s.UnusedFrom = now.Unix() - 5*86400
-	if u := state(laptop); u.Left != 5 { // two of the four days since count
+	if u := state(laptop); u.Left != 4 { // three of the five days since count
 		t.Errorf("%+v", u)
 	}
 	s.UnusedFrom = 0
@@ -189,6 +197,21 @@ func TestUnusedClients(t *testing.T) {
 		t.Errorf("with a worker watched for a while: %+v", u)
 	}
 	watch(t, svc, loc.ID, now, 40)
+
+	// When it is not known yet, it still has the days of the warning.
+	noted(0)
+	storetest.Exec(t, svc.Store, "UPDATE clients SET idle_noted = 0 WHERE name = 'orphan'")
+	if u := state(orphan); u.Left != 7 {
+		t.Errorf("at once: %+v", u)
+	}
+	svc.disableUnused(ctx, now)
+	if c, err := svc.Store.GetClient(ctx, orphan.ID); err != nil || !c.Enabled || c.IdleNoted != now.Unix() {
+		t.Fatalf("%+v %v", c, err)
+	}
+	if c, err := svc.Store.GetClient(ctx, kept.ID); err != nil || c.IdleNoted != 0 {
+		t.Fatalf("one that is kept: %+v %v", c, err)
+	}
+	noted(20)
 
 	// Used today, as the history says.
 	tr.at(used, "192.0.2.1:1000", 10, 10)
@@ -262,15 +285,134 @@ func TestUnusedWarning(t *testing.T) {
 	watch(t, svc, store.MainLocation, tr.now, 22)
 	svc.disableUnused(ctx, tr.now) // 8 days left
 	waitMessages(t, rec, 0)
-	watch(t, svc, store.MainLocation, tr.now, 25)
+	watch(t, svc, store.MainLocation, tr.now, 50) // all at once
 	svc.disableUnused(ctx, tr.now)
-	svc.disableUnused(ctx, tr.now)
+	svc.disableUnused(ctx, tr.now.Add(time.Hour))
 	m := waitMessages(t, rec, 1)[0]
-	if m.To != "alice@example.test" || !strings.Contains(m.Subject, "laptop") || !strings.Contains(m.Body, ": 5") {
+	if m.To != "alice@example.test" || !strings.Contains(m.Subject, "laptop") || !strings.Contains(m.Body, ": 7") {
 		t.Errorf("%+v", m)
 	}
-	if c, _ := svc.Store.GetClient(ctx, laptop.ID); !c.Enabled {
-		t.Error("disabled early")
+	enabled := func(when string, want bool) {
+		t.Helper()
+		if c, err := svc.Store.GetClient(ctx, laptop.ID); err != nil || c.Enabled != want {
+			t.Errorf("%s: enabled %t (%v)", when, c.Enabled, err)
+		}
+	}
+	enabled("with 7 days left", true)
+	exempt := func(on bool) {
+		t.Helper()
+		c, err := svc.Store.GetClient(ctx, laptop.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := InputFromClient(c)
+		in.Version, in.KeepUnused = store.ClientVersion(c, nil), on
+		if err := svc.UpdateClient(ctx, c, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	later := func(days int) time.Time { return tr.now.AddDate(0, 0, days) }
+	watch(t, svc, store.MainLocation, later(40), 40)
+	svc.disableUnused(ctx, later(6))
+	enabled("with a day left", true)
+
+	// An exemption that ends does not end it at once: it is told again.
+	exempt(true)
+	svc.disableUnused(ctx, later(20))
+	exempt(false)
+	svc.disableUnused(ctx, later(21))
+	enabled("no longer exempt", true)
+	if m := waitMessages(t, rec, 2)[1]; !strings.Contains(m.Body, ": 7") {
+		t.Errorf("%+v", m)
+	}
+	svc.disableUnused(ctx, later(27))
+	enabled("six days later", true)
+	svc.disableUnused(ctx, later(28))
+	enabled("seven days later", false)
+	waitMessages(t, rec, 2)
+}
+
+// A day counts only when it is known who was connected, and one that came and
+// went while the service did not look was used all the same.
+func TestWatches(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	tr := newTracker(t, svc)
+	c := mkClient(t, svc, "laptop", "")
+	loc := join(t, svc, mkLocation(t, svc, "fra", ""), strings.Repeat("a", 64))
+	peer := wg.PeerStat{PublicKey: c.PublicKey, LatestHandshake: time.Now()}
+	for _, x := range []struct {
+		what string
+		r    Report
+		want bool
+	}{
+		{"its clients", Report{Peers: []wg.PeerStat{peer}}, true},
+		{"none", Report{}, false},
+		{"an error", Report{Peers: []wg.PeerStat{peer}, Error: "nft: not permitted"}, false},
+		{"its clients again", Report{Peers: []wg.PeerStat{peer}}, true},
+	} {
+		x.r.Version, x.r.Implementation = "1.0.0", "wireguard"
+		if err := svc.LocationReport(ctx, loc, x.r); err != nil {
+			t.Fatal(err)
+		}
+		if got := svc.watches(loc.ID, time.Now()); got != x.want {
+			t.Errorf("%s: %t", x.what, got)
+		}
+	}
+	if svc.watches("other", time.Now()) {
+		t.Error("one nobody heard of")
+	}
+	svc.Collector.Ingest(nil, tr.now)
+	if !svc.watches(store.MainLocation, tr.now) || svc.watches(store.MainLocation, tr.now.Add(time.Hour)) {
+		t.Error("the main server")
+	}
+	svc.statusMu.Lock()
+	svc.wgErr = errors.New("failed")
+	svc.statusMu.Unlock()
+	if svc.watches(store.MainLocation, tr.now) {
+		t.Error("a main server whose configuration could not be applied")
+	}
+
+	// Seen ten minutes after its last handshake.
+	tr.at(c, "192.0.2.1:1000", 10, 10)
+	at := tr.now
+	tr.now = tr.now.Add(10 * time.Minute)
+	tr.step(0)
+	tr.restart(true)
+	last, _, err := svc.LastConnected(ctx, storeAll)
+	if err != nil || last[c.ID] != at.Unix() {
+		t.Errorf("last connected %d, not %d (%v)", last[c.ID], at.Unix(), err)
+	}
+	if n := len(tr.connections(store.HistoryFilter{})); n != 0 {
+		t.Errorf("%d connections", n)
+	}
+}
+
+// Deleting an account disconnects its clients, whichever server does it.
+func TestDeletedAccountsClients(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	alice, _, laptop := handedClient(t, svc)
+	other := mkClient(t, svc, "other", "")
+	if !connected(t, svc, laptop) {
+		t.Fatal("not connected")
+	}
+	if _, err := svc.Store.DeleteUser(ctx, alice.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.applyLocks(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if connected(t, svc, laptop) || !connected(t, svc, other) {
+		t.Error("not disconnected")
+	}
+	// Nothing changed since.
+	at, _ := svc.Status()
+	if err := svc.applyLocks(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if now, _ := svc.Status(); now != at {
+		t.Error("applied again for nothing")
 	}
 }
 
@@ -280,7 +422,7 @@ func TestUnusedSettings(t *testing.T) {
 	for _, x := range []struct {
 		unused, warn, history int
 		ok                    bool
-	}{{0, 7, 90, true}, {0, 7, 0, true}, {7, 0, 1, true}, {365, 90, 90, true}, {6, 7, 90, false}, {366, 7, 90, false}, {-1, 7, 90, false}, {30, 7, 0, false}, {30, 91, 90, false}, {30, -1, 90, false}} {
+	}{{0, 7, 90, true}, {0, 7, 0, true}, {7, 0, 1, true}, {7, 6, 90, true}, {7, 7, 90, false}, {30, 60, 90, false}, {365, 90, 90, true}, {6, 7, 90, false}, {366, 7, 90, false}, {-1, 7, 90, false}, {30, 7, 0, false}, {365, 91, 90, false}, {30, -1, 90, false}} {
 		_, _, err := svc.UpdateSettings(ctx, func(s *Settings) error {
 			s.UnusedDays, s.UnusedWarnDays, s.HistoryDays = x.unused, x.warn, x.history
 			return nil
@@ -298,7 +440,7 @@ func TestUnusedSettings(t *testing.T) {
 			if x.anew && s.UnusedDays > 0 && s.UnusedDays <= x.days {
 				s.UnusedDays = 0 // the row before
 			}
-			s.HistoryDays, s.UnusedDays, s.UnusedFrom = 90, x.days, 1
+			s.HistoryDays, s.UnusedDays, s.UnusedWarnDays, s.UnusedFrom = 90, x.days, 7, 1
 			return nil
 		})
 		if err != nil || (s.UnusedFrom != 1) != x.anew {

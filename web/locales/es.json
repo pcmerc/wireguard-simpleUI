@@ -285,6 +285,7 @@
   "client.unused_now": "Este cliente lleva tanto tiempo sin usarse que se deshabilitará en menos de una hora.",
   "client.unused_soon": "Este cliente lleva mucho tiempo sin usarse. Días sin conexión hasta que se deshabilite: %d.",
   "client.without_owner": "Funciona sin propietario",
+  "client.without_owner_sign_in": "En un grupo con inicio de sesión periódico, también debe funcionar sin inicio de sesión: nadie puede iniciar sesión por él.",
   "client.without_owner_works": "También mientras la cuenta del propietario está deshabilitada",
   "clientimport.col_email": "email: destinatario del enlace de un solo uso. Opcional.",
   "clientimport.col_expires": "expires: AAAA-MM-DD o AAAA-MM-DD HH:MM en tu zona horaria. Una fecha sola caduca al comienzo de ese día. Opcional.",

@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -195,4 +196,53 @@ func TestWatchedDays(t *testing.T) {
 	if days, err := s.WatchedDays(ctx); err != nil || len(days) != 0 {
 		t.Error(days, err)
 	}
+}
+
+// Nobody is given a client that is cut off with its owner's account.
+func TestLinkOfDisabledOwner(t *testing.T) {
+	s := storetest.Open(t)
+	ctx := context.Background()
+	u, plain, shared, _ := owned(t, s)
+	link := func(c *Client, hash string) error {
+		return s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: hash, ExpiresAt: time.Now().Unix() + 3600}, c, nil)
+	}
+	storetest.Exec(t, s, "UPDATE app_users SET disabled = TRUE WHERE id = '"+u.ID+"'")
+	if err := link(plain, "a"); !errors.Is(err, ErrOwnerDisabled) {
+		t.Error(err)
+	}
+	if err := link(shared, "b"); err != nil {
+		t.Error("one that works without its owner:", err)
+	}
+	storetest.Exec(t, s, "UPDATE app_users SET disabled = FALSE WHERE id = '"+u.ID+"'")
+	if err := link(plain, "a"); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestClientsOff(t *testing.T) {
+	s := storetest.Open(t)
+	ctx := context.Background()
+	if o, err := s.ClientsOff(ctx); err != nil || o != (ClientsOff{}) {
+		t.Fatalf("%+v %v", o, err)
+	}
+	u, _, _, _ := owned(t, s)
+	want := func(when string, n int) {
+		t.Helper()
+		all, err := s.ListClients(ctx, ClientScope{All: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var counted ClientsOff
+		for _, c := range all {
+			counted.Add(c)
+		}
+		if o, err := s.ClientsOff(ctx); err != nil || o != counted || o.Count != n || o.Last == 0 {
+			t.Errorf("%s: %+v, counted %+v (%v)", when, o, counted, err)
+		}
+	}
+	want("one was", 1)
+	if _, err := s.DeleteUser(ctx, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	want("account deleted", 2)
 }

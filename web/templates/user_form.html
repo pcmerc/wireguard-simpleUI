@@ -85,9 +85,9 @@
   <p class="hint">{{if $u.Disabled}}{{.T "user.clients_off"}}{{else}}{{.T "user.clients_hint"}}{{end}}</p>
   <div class="table-wrap">
   <table class="table">
-    <thead><tr><th>{{.T "client.name"}}</th><th>{{.T "client.status"}}</th><th>{{.T "client.address"}}</th></tr></thead>
+    <thead><tr><th>{{.T "client.name"}}</th><th>{{.T "client.status"}}</th><th class="hide-sm">{{.T "client.address"}}</th></tr></thead>
     <tbody>
-    {{range $f.Clients}}<tr><td><a href="/clients/{{.ID}}"><b>{{.Name}}</b></a>{{if .KeepWithoutOwner}} <span class="tag">{{$.T "client.without_owner"}}</span>{{end}}</td><td>{{template "status_badge" (badge $ .)}}</td><td><code>{{join .Addresses ", "}}</code></td></tr>
+    {{range $f.Clients}}<tr><td><a href="/clients/{{.ID}}"><b>{{.Name}}</b></a>{{if .KeepWithoutOwner}} <span class="tag">{{$.T "client.without_owner"}}</span>{{end}}</td><td>{{template "status_badge" (badge $ .)}}</td><td class="hide-sm"><code>{{join .Addresses ", "}}</code></td></tr>
     {{end}}
     </tbody>
   </table>

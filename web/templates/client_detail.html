@@ -68,7 +68,7 @@
       <dt>{{.T "client.expires"}}</dt><dd>{{if $c.ExpiresAt}}<time class="{{if $c.Expired}}text-danger{{else if $c.Expiring}}text-warn{{end}}" datetime="{{.ISO $c.ExpiresAt}}" data-local>{{.When $c.ExpiresAt}}</time>{{else}}{{.T "client.never"}}{{end}}</dd>
       <dt>{{.T "client.created"}}</dt><dd><time datetime="{{.ISO $c.CreatedAt}}" data-local>{{.When $c.CreatedAt}}</time></dd>
       {{if $d.UnusedAfter}}<dt>{{.T "client.unused"}}</dt><dd>{{if $c.KeepUnused}}{{.T "client.unused_keep"}}{{else}}{{.T "client.unused_after" $d.UnusedAfter}}{{end}}</dd>{{end}}
-      {{if and $c.KeepWithoutOwner $c.OwnerID}}<dt>{{.T "client.without_owner"}}</dt><dd>{{.T "client.without_owner_works"}}</dd>{{end}}
+      {{if and $c.KeepWithoutOwner $c.OwnerID}}<dt>{{.T "client.without_owner"}}</dt><dd>{{if and $c.GroupHours (not $c.SignInExempt)}}<span class="text-warn">{{.T "client.without_owner_sign_in"}}</span>{{else}}{{.T "client.without_owner_works"}}{{end}}</dd>{{end}}
       {{if $c.GroupHours}}<dt>{{.T "client.sign_in"}}</dt><dd>{{template "client_sign_in" .}}</dd>{{end}}
       <dt>{{.T "reach.title"}}</dt><dd>{{template "reach" .}}</dd>
       {{if $c.Notes}}<dt>{{.T "client.notes"}}</dt><dd class="pre">{{$c.Notes}}</dd>{{end}}

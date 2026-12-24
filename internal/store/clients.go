@@ -17,7 +17,7 @@ import (
 
 const clientColumns = `id, name, email, notes, enabled, public_key, private_key, preshared_key, addresses,
 	allowed_ips, routed_ips, dns, mtu, keepalive, filter_enabled, filter_rules, group_id, owner_id,
-	expires_at, sign_in_exempt, keep_without_owner, keep_unused, idle_from, key_pending, handed_at, created_by, created_at, updated_at`
+	expires_at, sign_in_exempt, keep_without_owner, keep_unused, idle_from, idle_noted, key_pending, handed_at, created_by, created_at, updated_at`
 
 func encodeList(v []string) string {
 	if v == nil {
@@ -41,7 +41,7 @@ func scanClient(r scanner) (*Client, error) {
 	var addrs, allowed, routed, dns, rules string
 	err := r.Scan(&c.ID, &c.Name, &c.Email, &c.Notes, &c.Enabled, &c.PublicKey, &c.PrivateKey, &c.PresharedKey,
 		&addrs, &allowed, &routed, &dns, &c.MTU, &c.Keepalive, &c.FilterEnabled, &rules, &c.GroupID, &c.OwnerID,
-		&c.ExpiresAt, &c.SignInExempt, &c.KeepWithoutOwner, &c.KeepUnused, &c.IdleFrom, &c.KeyPending, &c.HandedAt, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt)
+		&c.ExpiresAt, &c.SignInExempt, &c.KeepWithoutOwner, &c.KeepUnused, &c.IdleFrom, &c.IdleNoted, &c.KeyPending, &c.HandedAt, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return nil, wrapErr(err)
 	}
@@ -88,11 +88,11 @@ func (s *Store) CreateClientWithin(ctx context.Context, c *Client, maxOwned int6
 				return ErrQuota
 			}
 		}
-		_, err := s.exec(ctx, tx, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(28)+`)`,
+		_, err := s.exec(ctx, tx, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(29)+`)`,
 			c.ID, c.Name, c.Email, c.Notes, c.Enabled, c.PublicKey, c.PrivateKey, c.PresharedKey,
 			encodeList(c.Addresses), encodeList(c.AllowedIPs), encodeList(c.RoutedIPs), encodeList(c.DNS),
 			c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID,
-			c.ExpiresAt, c.SignInExempt, c.KeepWithoutOwner, c.KeepUnused, c.IdleFrom, c.KeyPending, c.HandedAt, c.CreatedBy, c.CreatedAt, c.UpdatedAt)
+			c.ExpiresAt, c.SignInExempt, c.KeepWithoutOwner, c.KeepUnused, c.IdleFrom, c.IdleNoted, c.KeyPending, c.HandedAt, c.CreatedBy, c.CreatedAt, c.UpdatedAt)
 		if err != nil {
 			return wrapErr(err)
 		}
@@ -552,4 +552,40 @@ func (s *Store) DisableUnusedClient(ctx context.Context, c *Client, since int64)
 		return nil
 	})
 	return done && err == nil, err
+}
+
+// NoteUnused records that the clients ids will be disabled soon for not
+// being used, as known since at, or for at = 0 that they will not.
+func (s *Store) NoteUnused(ctx context.Context, ids []string, at int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return s.retryTx(ctx, func(tx *sql.Tx) error {
+		for _, id := range ids {
+			if _, err := s.exec(ctx, tx, `UPDATE clients SET idle_noted = ? WHERE id = ?`, at, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// ClientsOff tells whether clients were disabled since it was last read.
+type ClientsOff struct {
+	Count int   // of those that are disabled
+	Last  int64 // when one of them was changed last
+}
+
+// Add counts the client c.
+func (o *ClientsOff) Add(c *Client) {
+	if !c.Enabled {
+		o.Count++
+		o.Last = max(o.Last, c.UpdatedAt)
+	}
+}
+
+// ClientsOff returns the ClientsOff of all clients.
+func (s *Store) ClientsOff(ctx context.Context) (o ClientsOff, err error) {
+	err = s.queryRow(ctx, s.db, `SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM clients WHERE enabled = ?`, false).Scan(&o.Count, &o.Last)
+	return o, err
 }

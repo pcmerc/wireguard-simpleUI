@@ -422,7 +422,7 @@ func TestLastAdminKept(t *testing.T) {
 		{"form demotion", func() error { return demote(a2.ID) }},
 		{"form disable", func() error { return disable(a2.ID) }},
 		{"role sync", func() error { return s.SetUserRole(ctx, a2.ID, "admin", "viewer") }},
-		{"deletion", func() error { return s.DeleteUser(ctx, a2.ID) }},
+		{"deletion", func() error { _, err := s.DeleteUser(ctx, a2.ID); return err }},
 	} {
 		if err := c.do(); !errors.Is(err, ErrLastAdmin) {
 			t.Errorf("%s: %v", c.what, err)
@@ -435,7 +435,7 @@ func TestLastAdminKept(t *testing.T) {
 	if err := s.SetUserRole(ctx, op.ID, "operator", "viewer"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteUser(ctx, op.ID); err != nil {
+	if _, err := s.DeleteUser(ctx, op.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -448,7 +448,7 @@ func TestLastAdminKept(t *testing.T) {
 		demote,
 		disable,
 		func(id string) error { return s.SetUserRole(ctx, id, "admin", "viewer") },
-		func(id string) error { return s.DeleteUser(ctx, id) },
+		func(id string) error { _, err := s.DeleteUser(ctx, id); return err },
 	}
 	for i := range rounds() {
 		x, y := ways[i%len(ways)], ways[(i/len(ways))%len(ways)]
@@ -648,7 +648,7 @@ func TestUpdateGroupFormKeepsOtherChanges(t *testing.T) {
 	}
 	// A deleted account is not joined; a name in use is refused; a deleted
 	// group is not found.
-	if err := s.DeleteUser(ctx, a.ID); err != nil {
+	if _, err := s.DeleteUser(ctx, a.ID); err != nil {
 		t.Fatal(err)
 	}
 	shown.Description = "theirs"

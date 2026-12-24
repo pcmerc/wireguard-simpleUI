@@ -458,6 +458,17 @@ func MaskEmail(addr string) string {
 
 // ---- expiry warnings ----
 
+// clientRecipient returns whom to write about the client c: its owner or,
+// without one, its own address ("" when there is none).
+func (svc *Service) clientRecipient(ctx context.Context, c *store.Client) (to, name, lang string) {
+	if c.OwnerID != "" {
+		if owner, err := svc.Store.GetUser(ctx, c.OwnerID); err == nil && !owner.Disabled && owner.Email != "" {
+			return owner.Email, greetingName(owner), svc.LangFor(owner, "")
+		}
+	}
+	return c.Email, "", i18n.Fallback
+}
+
 // expiryWarnings emails the owner (or, without an owner, the client
 // address) of every client that expires within the warning window. Each
 // expiry date is announced once.
@@ -479,12 +490,7 @@ func (svc *Service) expiryWarnings(ctx context.Context) {
 		if !c.Enabled || c.ExpiresAt == 0 || c.ExpiresAt <= now.Unix() || c.ExpiresAt > horizon {
 			continue
 		}
-		to, name, lang := c.Email, "", i18n.Fallback
-		if c.OwnerID != "" {
-			if owner, err := svc.Store.GetUser(ctx, c.OwnerID); err == nil && !owner.Disabled && owner.Email != "" {
-				to, name, lang = owner.Email, greetingName(owner), svc.LangFor(owner, "")
-			}
-		}
+		to, name, lang := svc.clientRecipient(ctx, c)
 		if to == "" {
 			continue
 		}

@@ -8,9 +8,13 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.11.2](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.11.2)**,
-with security and reliability fixes; upgrading is recommended (see
-[Upgrading](#upgrading)). 0.11.0 added [keys that devices make for themselves](#keys-made-on-the-device)
+**Latest release: [v0.12.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.12.0)**:
+disabling an account now [cuts off its VPN clients](#when-someone-leaves),
+clients that nobody uses can be [disabled automatically](#unused-clients),
+and [administration can be limited](#administration-from-some-networks-only)
+to some networks, such as the VPN itself. Read the
+[upgrade notes](#upgrading) first when you have disabled accounts.
+0.11.0 added [keys that devices make for themselves](#keys-made-on-the-device)
 through a one-time link, [alerts](#alerts) by email, Slack, Microsoft Teams
 or webhook, and a [history of connections](#history-of-connections) and
 monthly usage, which is on after the upgrade.
@@ -32,7 +36,7 @@ configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.11.2`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.12.0`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -53,10 +57,13 @@ may still change.
 - Rotate key pairs; add, rotate or remove preshared keys.
 - One-time download links with expiry. Opening a link does not consume it, so link-preview bots cannot burn it. New keys or a new preshared key revoke a client's links.
 - Client expiry with date and time; expired clients are disabled automatically.
+- **Unused clients** are disabled automatically after a number of days you choose, with a warning to their owners before.
 - IPv4 and IPv6 dual stack, CIDR addressing with automatic allocation, site-to-site routed networks.
 - **Per-client firewall filtering**: allowed destinations by CIDR, protocol and port.
 - **Access by group**: name what is behind the VPN ("NAS", "Git server") and tick which groups reach it. A change applies to all their clients at once, and each client's page says what it can reach and why.
 - **Regular sign-in**: the clients of a group work only for some hours after their owner signed in and unlocked them, so a lost laptop or a copied configuration stops working by itself.
+
+- **When someone leaves**: disabling an account cuts off its clients at once, everywhere, and deleting it disables them.
 
 **Monitoring**
 - Live dashboard of connected clients, per-client Tx/Rx charts.
@@ -69,6 +76,7 @@ may still change.
 - CSV import of users, with email invitations or single sign-on, and an optional first client per user.
 - CSV import of clients, with or without an owner, and optional emailed one-time links.
 - Local accounts (Argon2id), two-factor authentication with passkeys (WebAuthn) or an authenticator app (TOTP), recovery codes, and mandatory 2FA or passkeys per role.
+- Administration only from networks you choose, such as the VPN: a stolen password is not enough from elsewhere.
 - Passwordless sign-in with a passkey, which proves both factors at once.
 - Password and 2FA changes (passkeys included), new recovery codes, a new role, and an administrator's disable or *Unlink SSO*, sign the account out of its other sessions.
 - Sign-in with Google, GitHub or any OpenID Connect provider (Authelia, Authentik, Keycloak, …), with allowlists and claim-to-role/group mapping.
@@ -91,7 +99,7 @@ may still change.
 - Email a client its one-time link to the configuration or to set up its own key (the configuration itself is never attached).
 - Send alerts to an email address.
 - Security notices for password, 2FA, passkey and email address changes and account lockouts.
-- Warnings before a client expires.
+- Warnings before a client expires, or is disabled because nobody uses it.
 
 **Platform**
 - Firewall backends: **nftables**, **iptables** or **auto** (prefers nftables). Switchable at runtime.
@@ -158,7 +166,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.11.2` in production so upgrades happen only when
+Pin a release tag such as `0.12.0` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -198,6 +206,30 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.12.0.** Ties VPN clients to their owner's account, and adds
+the automatic disabling of unused clients and administration from some
+networks only. The last two are off until you turn them on. No configuration
+changes are needed; the database gains three columns and a table, created
+automatically at start.
+
+- **Clients of accounts that are disabled stop working with the upgrade.**
+  Until now, a disabled account's clients went on. Before you upgrade, look
+  at the disabled accounts on the **Users** page: enable the ones whose
+  clients are still needed, or give those clients another owner. Servers and
+  other shared devices that belong to someone's account can be exempted
+  after the upgrade (*Works without its owner* on the client's edit page).
+- **Deleting an account disables its clients**; before, they went on without
+  an owner.
+- One-time links of a client that is cut off do not work, and those made
+  before the account was disabled end with it.
+- If several servers share a MySQL or PostgreSQL database, stop all of them
+  before you start the first one on the new version.
+- To go back to 0.11.2, restore a backup made before the upgrade: 0.11.2 does
+  not start on a database that 0.12.0 has used.
+- A backup made by 0.12.0 can be restored only by 0.12.0 or later; backups
+  from earlier versions restore as before.
+- In distributed mode, main server and workers can be upgraded in any order.
 
 **Upgrading to 0.11.2.** Security and reliability fixes. The database schema
 stays as it is, and no configuration changes are needed, unless you use one of
@@ -550,7 +582,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.11.2
+VERSION=0.12.0
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -916,6 +948,98 @@ per-client filtering. A few things to know:
   group. A packet is compared with the destinations of its client one after
   the other, so one wide destination is faster than hundreds of small ones.
 
+### When someone leaves
+
+Disabling an account signs its user out everywhere and cuts off the VPN
+clients they own, at every location: within seconds when you do it on the
+**Users** page, and within about 10 seconds when a command or another server
+with the same database did it. The clients keep their settings and keys and
+work again as soon as the account is enabled, or when they get another
+owner. The user's page lists the clients, so you see what you cut off, and
+so does the audit log. On the **Clients** page, the filter *Owner disabled*
+finds them.
+
+Deleting an account disables its clients for good: they are kept without an
+owner until an administrator enables, reassigns or deletes them. One-time
+links to them end in both cases.
+
+A server, a site-to-site client or a shared printer should not stop because
+the person who set it up has left. An administrator ticks *Works without its
+owner* on its edit page, or gives it no owner at all. The exemption ends when
+someone who is not an administrator gives the client another group or owner.
+
+Two things that go on: a client with no owner, and a copy of a configuration
+that belongs to another account. If a leaver could see configurations of
+others, such as an operator, give those clients new key pairs.
+
+With [single sign-on](#single-sign-on), someone who is removed from the
+provider can no longer sign in, but the server is not told about it, so
+their VPN clients go on until the account is disabled here. A group that
+needs a [regular sign-in](#regular-sign-in) closes that gap: its clients stop
+when their owner cannot sign in any more.
+
+### Unused clients
+
+A client that nobody uses is a key that nobody misses when it is stolen.
+Set **Settings → Disable unused clients after** to a number of days (7 to
+365; 0, the default, turns it off), and clients that did not connect for
+that long are disabled. Nothing is deleted: whoever may enable a client
+enables it again, and it then has the whole time anew.
+
+- Its owner, or the client's own address, gets an [email](#email) a number of
+  days before (7 by default; 0 sends none), once. Connecting once is enough
+  to keep the client.
+- The client's page and **Activity → Unused clients** show how many days are
+  left, so you can see who will be affected before anything happens.
+- After you turn it on, or choose fewer days, no client is disabled before
+  the days of the warning have passed.
+- *Never disabled for not being used* on a client's edit page exempts it, for
+  example an emergency access. Only administrators can tick it, and the
+  exemption ends when someone else gives the client another group or owner.
+- A day counts only when the server was watching: one on which the service
+  or, in [distributed mode](#distributed-mode), the worker of a location the
+  client may use did not run at all or had no contact does not. So a location that
+  is offline for good keeps its clients from being disabled: delete or
+  disable it.
+- It uses the [history of connections](#history-of-connections), which must
+  be on, but may be shorter than the number of days here.
+- Clients that expired, are disabled or are cut off with their owner are left
+  as they are.
+
+### Administration from some networks only
+
+By default, whoever has an administrator's password and second factor can use
+the account from anywhere. With **Settings → Administration only from these
+networks**, administrators can do so only from the addresses and networks
+listed there, for example the VPN's own `10.8.0.0/24`. *Operators too* limits
+operators in the same way.
+
+From elsewhere, they can still sign in, but see only their own clients,
+without the configurations, and [unlock](#regular-sign-in) them. That is
+enough to get into the VPN with a device that is set up, and to administer
+from there. A page they may not use says why. The limit is checked with
+every request, so it also holds for sessions that move, and a sign-in from
+elsewhere is marked in the audit log.
+
+- **Behind a reverse proxy**, set `WGSUI_TRUSTED_PROXIES` first: otherwise
+  every request has the proxy's address. The settings page shows the address
+  your request came from, refuses networks that do not include it, and
+  refuses to save when it finds a proxy it does not trust.
+- **Check both ways** before you rely on it. Connect to the VPN and look at
+  the address on the settings page: when the UI is reached at its public
+  address through the tunnel, NAT can replace the client's address with one
+  of the server or the Docker network. Then look at it without the VPN. If
+  both show the same address, the limit tells nobody apart: let VPN clients
+  open the UI at its address inside the tunnel, or without NAT.
+- **To get back in** when nobody can use an allowed network, set
+  `WGSUI_ADMIN_NETWORKS`, or `admin_networks` in the YAML file, and restart.
+  It replaces the networks of the settings page, which then shows it but
+  cannot change it: `0.0.0.0/0,::/0` allows every network. Setting the
+  networks there from the start has the advantage that no administrator can
+  change them in the UI.
+- It limits people, not programs: the metrics have their token, and workers
+  their own port.
+
 ### Regular sign-in
 
 A WireGuard configuration works for as long as it exists: whoever has the
@@ -1048,7 +1172,8 @@ another server with the same database makes.
   as one without an address.
 - When a client was last connected is kept until the client is deleted or the
   history is turned off, however long ago it was: that is how the page knows
-  the clients nobody uses.
+  the clients nobody uses. They can be
+  [disabled automatically](#unused-clients).
 - The history does not say where in the network a client went, and the
   server does not record it anywhere else.
 - Deleting a client deletes its history. No backup holds the history.
@@ -1169,8 +1294,8 @@ Configuration is read from an optional YAML file (`-config` or `WGSUI_CONFIG`;
 see [config.example.yaml](config.example.yaml)), then `WGSUI_*` environment
 variables. Every secret can also be read from a file (`*_FILE`). Settings that
 change at runtime (addresses, port, DNS, MTU, firewall backend, NAT, isolation,
-2FA policy, quotas, link lifetime, history, where keys are made, email,
-AmneziaWG) live in the database and are edited on the **Settings** page.
+2FA policy, quotas, link lifetime, history, unused clients, networks for
+administration, where keys are made, email, AmneziaWG) live in the database and are edited on the **Settings** page.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -1180,6 +1305,7 @@ AmneziaWG) live in the database and are edited on the **Settings** page.
 | `WGSUI_DATA_DIR` | `/data` | Database, master key, runtime files |
 | `WGSUI_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `WGSUI_TRUSTED_PROXIES` | – | CIDRs allowed to set `X-Forwarded-For`; a link-local proxy with its interface, such as `fe80::1%eth0` (no other entry may have one) |
+| `WGSUI_ADMIN_NETWORKS` | – | Networks (CIDR, comma-separated) from which administrators can use their role; replaces those of the settings page (see [Administration from some networks only](#administration-from-some-networks-only)) |
 | `WGSUI_SECRET_KEY` / `_FILE` | generated | Base64 master key (≥ 32 bytes) for encryption at rest; a key file that group or others can read is warned about at start |
 | `WGSUI_TLS_MODE` | `none` | `none`, `file`, `acme` |
 | `WGSUI_TLS_CERT_FILE`, `WGSUI_TLS_KEY_FILE` | – | Certificate files for `file` mode |
@@ -1611,6 +1737,8 @@ wireguard-simpleUI can send email over SMTP for:
   the display name nor the new address. Lockouts count apart.
 - **Expiry warnings**: the owner of a client (or the client's own address) is
   warned a configurable number of days before it expires.
+- **Unused clients**: the same people are warned before a client is
+  [disabled because nobody uses it](#unused-clients).
 
 Configure the server on **Settings → Email**, or in the YAML file or
 environment. Values set in the file or environment take precedence and are

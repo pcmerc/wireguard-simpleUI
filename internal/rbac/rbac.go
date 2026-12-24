@@ -87,6 +87,12 @@ type Subject struct {
 	GroupIDs []string
 }
 
+// Elsewhere returns what the subject may do outside the networks its role may
+// be used from: it sees its own clients, and nothing more. It must not make a
+// client there, nor get the configuration of one: whoever has only the
+// account could connect with it, and use the role from inside the VPN.
+func (s Subject) Elsewhere() Subject { return Subject{UserID: s.UserID, Role: RoleViewer} }
+
 // Can reports whether the subject's role grants p (without object scoping).
 func (s Subject) Can(p Permission) bool {
 	return slices.Contains(matrix[s.Role], p)

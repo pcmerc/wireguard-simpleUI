@@ -49,7 +49,7 @@ func TestBackupSchemaMatchesDatabase(t *testing.T) {
 			left = append(left, tbl)
 		}
 	}
-	if !slices.Equal(sorted(left), []string{"account_tokens", "alert_messages", "alerts", "client_activity", "client_connections", "client_unlocks", "client_usage", "one_time_links", "sessions"}) {
+	if !slices.Equal(sorted(left), []string{"account_tokens", "alert_messages", "alerts", "client_activity", "client_connections", "client_unlocks", "client_usage", "one_time_links", "sessions", "watched_days"}) {
 		t.Fatalf("tables left out of a backup: %v", left)
 	}
 	for _, tbl := range all {
@@ -213,7 +213,7 @@ func TestExportImportRoundTrip(t *testing.T) {
 	}
 	for _, u := range users {
 		if u.Username == "alice1" {
-			if err := s.DeleteUser(ctx, u.ID); err != nil {
+			if _, err := s.DeleteUser(ctx, u.ID); err != nil {
 				t.Fatal(err)
 			}
 		}

@@ -547,14 +547,16 @@ func (s *Store) ListUsers(ctx context.Context) ([]*User, error) {
 }
 
 // DeleteUser removes a user and everything that belongs to their account.
-// Clients they own are kept but become unowned.
+// Clients they own are kept but become unowned, and are disabled unless they
+// are to go on without their owner; it returns the names of those it
+// disabled.
 //
 // It runs alone (lockedTx), like LinkSSOIdentity, so no identity is linked
 // to the account after it is gone. It returns ErrLastAdmin, deleting
 // nothing, for the last enabled administrator, and ErrNotFound for an
 // account that does not exist.
-func (s *Store) DeleteUser(ctx context.Context, id string) error {
-	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+func (s *Store) DeleteUser(ctx context.Context, id string) (disabled []string, err error) {
+	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
 		cur, err := s.selectUser(ctx, tx, `WHERE id = ?`+s.forUpdate(), id)
 		if err != nil {
 			return err
@@ -563,6 +565,16 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 			return err
 		}
 		if err := s.revokeLinksOf(ctx, tx, `owner_id = ?`, id); err != nil {
+			return err
+		}
+		rows, err := s.query(ctx, tx, `SELECT name FROM clients WHERE owner_id = ? AND enabled = ? AND keep_without_owner = ? ORDER BY name, id`, id, true, false)
+		if err != nil {
+			return err
+		}
+		if disabled, err = scanStrings(rows); err != nil {
+			return err
+		}
+		if _, err := s.exec(ctx, tx, `UPDATE clients SET enabled = ?, updated_at = ? WHERE owner_id = ? AND keep_without_owner = ?`, false, now(), id, false); err != nil {
 			return err
 		}
 		for _, q := range []string{
@@ -588,6 +600,10 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return disabled, nil
 }
 
 // UserGroupIDs returns the IDs of groups the user belongs to.

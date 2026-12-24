@@ -109,3 +109,31 @@ func TestMigrateHandovers(t *testing.T) {
 		}
 	}
 }
+
+// Upgrading from schema 12 knows the days on which a location was used, and
+// disables, exempts and forgets nothing.
+func TestMigrateWatchedDays(t *testing.T) {
+	ctx := context.Background()
+	all := migrations
+	migrations = all[:12]
+	s, err := Open(ctx, "sqlite", "", t.TempDir())
+	migrations = all
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, q := range []string{
+		`INSERT INTO client_usage (client_id, owner_id, location_id, day, rx_bytes, tx_bytes) VALUES ('a', '', 'main', 20000, 1, 1), ('b', '', 'main', 20000, 1, 1), ('a', '', 'fra', 20001, 1, 1)`,
+	} {
+		if _, err := s.db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	days, err := s.WatchedDays(ctx)
+	if err != nil || len(days) != 2 || len(days["main"]) != 1 || !days["main"][20000] || !days["fra"][20001] {
+		t.Error(days, err)
+	}
+}

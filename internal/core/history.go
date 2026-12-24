@@ -86,14 +86,15 @@ type historyState struct {
 	usage    map[usageKey]*store.Usage
 	started  map[place]int // connections on startDay
 	startDay int64
-	mark     int64 // of the last batch
-	unsure   bool  // whether that was saved is not known
+	watched  map[string]int64 // the last day on which each location is known to be watched
+	mark     int64            // of the last batch
+	unsure   bool             // whether that was saved is not known
 }
 
 func (h *historian) reset() {
 	h.historyState = historyState{
 		counters: map[place]*store.Activity{}, changed: map[place]bool{}, handed: map[place]int64{}, open: map[connKey]*openConn{},
-		usage: map[usageKey]*store.Usage{}, started: map[place]int{}, mark: h.mark,
+		usage: map[usageKey]*store.Usage{}, started: map[place]int{}, watched: map[string]int64{}, mark: h.mark,
 	}
 }
 
@@ -422,6 +423,9 @@ func (svc *Service) saveHistory(ctx context.Context, h *historian, now time.Time
 		c.saved, c.changed = true, false
 	}
 	h.usage, h.changed, h.saved = map[usageKey]*store.Usage{}, map[place]bool{}, now
+	if err := svc.saveWatched(ctx, h, now); err != nil {
+		return err
+	}
 	return svc.loadClients(ctx, h)
 }
 

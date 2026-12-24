@@ -53,6 +53,13 @@ type Access struct {
 	Groups     map[string]bool      // the ID of every group
 	SignIn     map[string]int64     // group ID -> hours a sign-in lasts (not in it: none needed)
 	Unlocks    map[string]Unlock    // client ID -> unlock
+	Disabled   map[string]bool      // the ID of every disabled account
+}
+
+// OwnerOff reports whether the client c is not served because its owner's
+// account is disabled.
+func (a *Access) OwnerOff(c *Client) bool {
+	return c.OwnerID != "" && !c.KeepWithoutOwner && a.Disabled[c.OwnerID]
 }
 
 // PolicyGroup returns the group whose access holds for the clients of the
@@ -68,6 +75,7 @@ func (a *Access) PolicyGroup(id string) string {
 const (
 	resourceColumns     = `id, name, description, rules, created_at, updated_at`
 	resourcesQuery      = `SELECT ` + resourceColumns + ` FROM resources ORDER BY name, id`
+	disabledUsersQuery  = `SELECT id FROM app_users WHERE disabled = ? ORDER BY id`
 	groupResourcesQuery = `SELECT group_id, resource_id FROM group_resources ORDER BY group_id, resource_id`
 )
 
@@ -158,6 +166,9 @@ func (s *Store) readAccess(ctx context.Context, tx *sql.Tx) (*Access, error) {
 	if a.Unlocks, err = s.unlocks(ctx, tx); err != nil {
 		return nil, err
 	}
+	if a.Disabled, err = set(disabledUsersQuery, true); err != nil {
+		return nil, err
+	}
 	if a.Resources, err = s.pairsIn(ctx, tx, groupResourcesQuery); err != nil {
 		return nil, err
 	}
@@ -169,6 +180,16 @@ func (s *Store) readAccess(ctx context.Context, tx *sql.Tx) (*Access, error) {
 		a.ByID[r.ID] = r
 	}
 	return a, nil
+}
+
+// DisabledUsers returns the IDs of the accounts that are disabled.
+func (s *Store) DisabledUsers(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.query(ctx, s.db, disabledUsersQuery, true)
+	if err != nil {
+		return nil, err
+	}
+	ids, err := scanStrings(rows)
+	return lookup(ids), err
 }
 
 func (s *Store) signInByGroup(ctx context.Context, tx *sql.Tx) (map[string]int64, error) {

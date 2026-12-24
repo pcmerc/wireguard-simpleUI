@@ -14,6 +14,9 @@ import (
 // snapshot, like a disabled one. One that is unlocked is in it with the end
 // of its unlock as its expiry, so that a worker drops it in time without
 // reaching the main server.
+//
+// The clients of a disabled account are left out too (see
+// store.Access.OwnerOff), and watched for in the same way.
 
 const (
 	// unlockTick is how often the ends of unlocks are checked: a client
@@ -28,12 +31,14 @@ type unlockState struct {
 	used    bool // there are clients that need a sign-in, or may be
 	unlocks map[string]store.Unlock
 	next    int64 // when the first of them ends; 0: none does
+	// disabled are the accounts that were disabled.
+	disabled map[string]bool
 }
 
 func newUnlockState(clients []*store.Client, a *store.Access, now time.Time) unlockState {
-	st := unlockState{used: len(a.SignIn) > 0, unlocks: a.Unlocks}
+	st := unlockState{used: len(a.SignIn) > 0, unlocks: a.Unlocks, disabled: a.Disabled}
 	for _, c := range clients {
-		if a.SignInHours(c) == 0 {
+		if a.SignInHours(c) == 0 || a.OwnerOff(c) {
 			continue
 		}
 		if until := a.UnlockedUntil(c, now); until > 0 && (st.next == 0 || until < st.next) {
@@ -60,8 +65,8 @@ func servedUntil(a *store.Access, c *store.Client, now time.Time) int64 {
 }
 
 // CheckUnlocks makes the running service look for clients that were locked,
-// soon and without waiting for it. Everything that ends a user's sessions
-// locks their clients.
+// or whose owner's account was disabled, soon and without waiting for it.
+// Everything that ends a user's sessions locks their clients.
 func (svc *Service) CheckUnlocks() {
 	select {
 	case svc.unlockSignal() <- struct{}{}:
@@ -74,8 +79,9 @@ func (svc *Service) unlockSignal() chan struct{} {
 	return svc.unlockCheck
 }
 
-// watchUnlocks locks clients when their unlock ends or was removed, also by
-// a command that runs beside the server.
+// watchUnlocks locks clients when their unlock ends or was removed, and cuts
+// off those of a disabled account, also when another server or a command
+// that runs beside this one did it.
 func (svc *Service) watchUnlocks(ctx context.Context) {
 	t := time.NewTicker(unlockTick)
 	defer t.Stop()
@@ -97,27 +103,41 @@ func (svc *Service) watchUnlocks(ctx context.Context) {
 }
 
 // applyLocks synchronises when an unlock that the applied configuration
-// was made from has ended or changed.
+// was made from has ended or changed, or other accounts are disabled.
 func (svc *Service) applyLocks(ctx context.Context, now time.Time) error {
 	svc.statusMu.RLock()
 	snap := svc.applied
 	svc.statusMu.RUnlock()
-	if snap == nil || !snap.unlocked.used {
+	if snap == nil {
 		return nil
 	}
 	if st := snap.unlocked; st.next == 0 || now.Unix() < st.next {
-		rctx, cancel := context.WithTimeout(ctx, readTimeout)
-		cur, err := svc.Store.Unlocks(rctx)
-		cancel()
+		same, err := svc.sameLocks(ctx, st)
 		if err != nil {
 			svc.Log.Error("checking for locked clients failed", "err", err)
 			return err
 		}
-		if maps.Equal(cur, st.unlocks) {
+		if same {
 			return nil
 		}
 	}
 	return svc.Sync(ctx)
+}
+
+// sameLocks reports whether the unlocks and the disabled accounts are still
+// those of st.
+func (svc *Service) sameLocks(ctx context.Context, st unlockState) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	disabled, err := svc.Store.DisabledUsers(ctx)
+	if err != nil || !maps.Equal(disabled, st.disabled) {
+		return false, err
+	}
+	if !st.used {
+		return true, nil
+	}
+	unlocks, err := svc.Store.Unlocks(ctx)
+	return err == nil && maps.Equal(unlocks, st.unlocks), err
 }
 
 // watchApplied disconnects the clients whose time is up and restores the

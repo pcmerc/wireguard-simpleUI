@@ -11,6 +11,7 @@
 {{if .Connected}}<span class="badge badge-ok"><span class="dot"></span>{{.P.T "status.connected"}}</span>
 {{else if .Expired}}<span class="badge badge-warn">{{.P.T "status.expired"}}</span>
 {{else if not .Enabled}}<span class="badge badge-muted">{{.P.T "status.disabled"}}</span>
+{{else if .OwnerOff}}<span class="badge badge-warn">{{.P.T "status.owner_off"}}</span>
 {{else if .Locked}}<span class="badge badge-warn">{{.P.T "status.locked"}}</span>
 {{else}}<span class="badge badge-idle"><span class="dot"></span>{{.P.T "status.offline"}}</span>{{end}}
 {{end}}

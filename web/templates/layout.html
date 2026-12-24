@@ -70,6 +70,7 @@
       <h1>{{.T .Title}}</h1>
     </header>
     <main class="content{{if .Wide}} content-wide{{end}}">
+      {{if .Away}}<div class="alert alert-info">{{.T "away.banner" (.T (printf "role.%s" .User.Role)) .Address}}</div>{{end}}
       {{template "flash" .}}
       {{template "content" .}}
     </main>

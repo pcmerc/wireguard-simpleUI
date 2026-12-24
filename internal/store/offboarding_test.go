@@ -1,0 +1,198 @@
+package store_test
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	. "github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
+)
+
+// owned returns a user with three clients: one that works like any other,
+// one that goes on without its owner, and one that is disabled.
+func owned(t *testing.T, s *Store) (u *User, plain, shared, off *Client) {
+	t.Helper()
+	ctx := context.Background()
+	u = newUser(t, s, &User{Username: "alice", Role: "user", PasswordHash: "pw"})
+	plain = &Client{Name: "laptop", PublicKey: "k-laptop", Enabled: true, OwnerID: u.ID}
+	shared = &Client{Name: "printer", PublicKey: "k-printer", Enabled: true, OwnerID: u.ID, KeepWithoutOwner: true, KeepUnused: true}
+	off = &Client{Name: "old", PublicKey: "k-old", OwnerID: u.ID}
+	for _, c := range []*Client{plain, shared, off} {
+		if err := s.CreateClient(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CreateOneTimeLink(ctx, &OneTimeLink{TokenHash: "l-" + c.Name, ExpiresAt: time.Now().Unix() + 3600}, c, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return u, plain, shared, off
+}
+
+func links(t *testing.T, s *Store, c *Client) int {
+	t.Helper()
+	n, err := s.CountActiveOneTimeLinks(context.Background(), c.ID, time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestDeleteUserDisablesClients(t *testing.T) {
+	s := storetest.Open(t)
+	ctx := context.Background()
+	u, plain, shared, off := owned(t, s)
+	names, err := s.DeleteUser(ctx, u.ID)
+	if err != nil || !slices.Equal(names, []string{"laptop"}) {
+		t.Fatal(names, err)
+	}
+	for c, want := range map[*Client]bool{plain: false, shared: true, off: false} {
+		got, err := s.GetClient(ctx, c.ID)
+		if err != nil || got.Enabled != want || got.OwnerID != "" || got.KeepWithoutOwner != c.KeepWithoutOwner || got.KeepUnused != c.KeepUnused {
+			t.Errorf("%s: %+v %v", c.Name, got, err)
+		}
+		if n := links(t, s, c); n != 0 {
+			t.Errorf("%s: %d links", c.Name, n)
+		}
+	}
+}
+
+func TestDisableUserAndClients(t *testing.T) {
+	s := storetest.Open(t)
+	ctx := context.Background()
+	u, plain, shared, _ := owned(t, s)
+	form := func(disabled bool) {
+		t.Helper()
+		cur, err := s.GetUser(ctx, u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shown := FormFields(cur, nil)
+		want := shown
+		want.Disabled = disabled
+		if _, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
+			t.Fatal(err)
+		}
+	}
+	form(true)
+	a, err := s.ReadAccess(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !a.OwnerOff(plain) || a.OwnerOff(shared) || a.OwnerOff(&Client{}) || a.OwnerOff(&Client{OwnerID: "other"}) {
+		t.Error("wrong clients are cut off")
+	}
+	if off, err := s.DisabledUsers(ctx); err != nil || len(off) != 1 || !off[u.ID] {
+		t.Error(off, err)
+	}
+	if links(t, s, plain) != 0 {
+		t.Error("a link to a client that is cut off is kept")
+	}
+	if c, err := s.GetClient(ctx, plain.ID); err != nil || !c.Enabled || c.IdleFrom != 0 {
+		t.Errorf("%+v %v", c, err)
+	}
+	form(false)
+	if c, err := s.GetClient(ctx, plain.ID); err != nil || time.Now().Unix()-c.IdleFrom > 60 {
+		t.Errorf("%+v %v", c, err)
+	}
+	if off, err := s.DisabledUsers(ctx); err != nil || len(off) != 0 {
+		t.Error(off, err)
+	}
+}
+
+// Whatever makes a client usable again starts the time anew.
+func TestIdleFrom(t *testing.T) {
+	s := storetest.Open(t)
+	ctx := context.Background()
+	u, plain, _, _ := owned(t, s)
+	idle := func(what string, anew bool, change func(c *Client) error) {
+		t.Helper()
+		c, err := s.GetClient(ctx, plain.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := change(c); err != nil {
+			t.Fatal(what, err)
+		}
+		got, err := s.GetClient(ctx, plain.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (got.IdleFrom != 0) != anew {
+			t.Errorf("%s: %d", what, got.IdleFrom)
+		}
+		storetest.Exec(t, s, "UPDATE clients SET idle_from = 0")
+	}
+	save := func(change func(c *Client)) func(*Client) error {
+		return func(c *Client) error {
+			v := ClientVersion(c, nil)
+			change(c)
+			return s.UpdateClient(ctx, c, v)
+		}
+	}
+	idle("another name", false, save(func(c *Client) { c.Name = "laptop2" }))
+	idle("disabled", false, func(c *Client) error { return s.SetClientEnabled(ctx, c, false) })
+	idle("enabled", true, func(c *Client) error { return s.SetClientEnabled(ctx, c, true) })
+	idle("disabled in the form", false, save(func(c *Client) { c.Enabled = false }))
+	idle("enabled in the form", true, save(func(c *Client) { c.Enabled = true }))
+	idle("another owner", true, save(func(c *Client) { c.OwnerID = "" }))
+	idle("the owner again", true, save(func(c *Client) { c.OwnerID = u.ID }))
+}
+
+func TestDisableUnusedClient(t *testing.T) {
+	s := storetest.Open(t)
+	ctx := context.Background()
+	_, plain, shared, off := owned(t, s)
+	try := func(what string, c *Client, since int64, want bool) {
+		t.Helper()
+		done, err := s.DisableUnusedClient(ctx, c, since)
+		if err != nil || done != want {
+			t.Errorf("%s: %t %v", what, done, err)
+		}
+	}
+	try("one that is kept", shared, 100, false)
+	try("one that is disabled", off, 100, false)
+	stale := *plain
+	stale.IdleFrom = 1
+	try("enabled again meanwhile", &stale, 100, false)
+	stale = *plain
+	stale.OwnerID = "other"
+	try("given away meanwhile", &stale, 100, false)
+	if err := s.SaveHistory(ctx, &HistoryBatch{Mark: 1, Activity: []Activity{{ClientID: plain.ID, LocationID: MainLocation, LastSeen: 200}}}); err != nil {
+		t.Fatal(err)
+	}
+	try("used meanwhile", plain, 199, false)
+	if c, err := s.GetClient(ctx, plain.ID); err != nil || !c.Enabled {
+		t.Fatalf("%+v %v", c, err)
+	}
+	try("unused", plain, 200, true)
+	if c, err := s.GetClient(ctx, plain.ID); err != nil || c.Enabled {
+		t.Errorf("%+v %v", c, err)
+	}
+	try("deleted", &Client{ID: "none"}, 200, false)
+}
+
+func TestWatchedDays(t *testing.T) {
+	s := storetest.Open(t)
+	ctx := context.Background()
+	today := time.Now().Unix() / 86400
+	for _, day := range []int64{today, today, today - 1, today - MaxUnusedDays - 5} {
+		if err := s.WatchedDay(ctx, []string{MainLocation, "fra"}, day); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.PurgeHistory(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	days, err := s.WatchedDays(ctx)
+	if err != nil || len(days) != 2 || len(days["fra"]) != 2 || !days[MainLocation][today] || !days[MainLocation][today-1] {
+		t.Error(days, err)
+	}
+	if err := s.ClearHistory(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if days, err := s.WatchedDays(ctx); err != nil || len(days) != 0 {
+		t.Error(days, err)
+	}
+}

@@ -27,6 +27,9 @@
   </div>
 </div>
 
+{{if $c.CutOff}}<div class="alert alert-warn">{{if $d.CanState}}{{.T "client.owner_off_hint"}}{{else}}{{.T "client.owner_off"}}{{end}}</div>{{end}}
+{{if $d.UnusedSoon}}<div class="alert alert-warn">{{if $d.Unused.Left}}{{.T "client.unused_soon" $d.Unused.Left}}{{else}}{{.T "client.unused_now"}}{{end}}</div>{{end}}
+
 {{if $d.NewLink}}
 <div class="alert alert-success">
   <p><b>{{.T "otl.created"}}</b> {{.T "otl.created_hint"}}</p>
@@ -64,6 +67,8 @@
       {{if $c.OwnerName}}<dt>{{.T "client.owner"}}</dt><dd>{{$c.OwnerName}}</dd>{{end}}
       <dt>{{.T "client.expires"}}</dt><dd>{{if $c.ExpiresAt}}<time class="{{if $c.Expired}}text-danger{{else if $c.Expiring}}text-warn{{end}}" datetime="{{.ISO $c.ExpiresAt}}" data-local>{{.When $c.ExpiresAt}}</time>{{else}}{{.T "client.never"}}{{end}}</dd>
       <dt>{{.T "client.created"}}</dt><dd><time datetime="{{.ISO $c.CreatedAt}}" data-local>{{.When $c.CreatedAt}}</time></dd>
+      {{if $d.UnusedAfter}}<dt>{{.T "client.unused"}}</dt><dd>{{if $c.KeepUnused}}{{.T "client.unused_keep"}}{{else}}{{.T "client.unused_after" $d.UnusedAfter}}{{end}}</dd>{{end}}
+      {{if and $c.KeepWithoutOwner $c.OwnerID}}<dt>{{.T "client.without_owner"}}</dt><dd>{{.T "client.without_owner_works"}}</dd>{{end}}
       {{if $c.GroupHours}}<dt>{{.T "client.sign_in"}}</dt><dd>{{template "client_sign_in" .}}</dd>{{end}}
       <dt>{{.T "reach.title"}}</dt><dd>{{template "reach" .}}</dd>
       {{if $c.Notes}}<dt>{{.T "client.notes"}}</dt><dd class="pre">{{$c.Notes}}</dd>{{end}}

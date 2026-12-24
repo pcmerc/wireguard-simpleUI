@@ -99,8 +99,13 @@ func (p *Page) Can(perm string) bool {
 // Distributed reports whether this server manages worker locations.
 func (p *Page) Distributed() bool { return p.s.svc.Distributed() }
 
-// Role returns the user's role.
+// Role returns the role the user has in this request.
 func (p *Page) Role() string { return p.rc.subject.Role }
+
+// Away reports whether the user has fewer rights than their role gives, as
+// they are not in a network they may work from, and Address where they are.
+func (p *Page) Away() bool      { return p.User() != nil && p.rc.away }
+func (p *Page) Address() string { return p.rc.ip }
 
 // Path returns the request path.
 func (p *Page) Path() string { return p.r.URL.Path }

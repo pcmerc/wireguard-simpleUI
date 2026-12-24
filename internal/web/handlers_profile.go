@@ -515,6 +515,12 @@ func (s *Server) loadOTL(w http.ResponseWriter, r *http.Request, get func(tokenH
 	if err == nil {
 		err = s.mayStillLink(r.Context(), l.CreatedBy, c)
 	}
+	if err == nil {
+		var off bool
+		if off, err = s.ownerOff(r.Context(), c); off {
+			err = store.ErrNotFound
+		}
+	}
 	// A failure is not a link that does not work: whoever has it would
 	// give it up.
 	if err != nil && !errors.Is(err, store.ErrNotFound) {

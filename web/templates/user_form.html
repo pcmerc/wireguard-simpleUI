@@ -32,6 +32,7 @@
     <label class="check"><input type="checkbox" name="email_verified" {{if or $f.IsNew $u.EmailVerified}}checked{{end}}> {{.T "user.email_verified"}}</label>
     <label class="check"><input type="checkbox" name="must_change_password" {{if $u.MustChangePassword}}checked{{end}}> {{.T "user.must_change"}}</label>
     <label class="check"><input type="checkbox" name="disabled" {{if $u.Disabled}}checked{{end}} {{if $f.Self}}disabled{{end}}> {{.T "user.disabled"}}</label>
+    {{if not $f.IsNew}}<p class="hint">{{.T "user.disabled_hint"}}</p>{{end}}
   </section>
   {{if $f.IsNew}}
   <section class="card">
@@ -78,6 +79,21 @@
   <h2>{{.T "session.title"}}</h2>
   {{template "session_list" (sessions $ $f.Sessions (printf "/users/%s/action" $u.ID))}}
 </section>
+{{if $f.Clients}}
+<section class="card">
+  <h2>{{.T "nav.clients"}}</h2>
+  <p class="hint">{{if $u.Disabled}}{{.T "user.clients_off"}}{{else}}{{.T "user.clients_hint"}}{{end}}</p>
+  <div class="table-wrap">
+  <table class="table">
+    <thead><tr><th>{{.T "client.name"}}</th><th>{{.T "client.status"}}</th><th>{{.T "client.address"}}</th></tr></thead>
+    <tbody>
+    {{range $f.Clients}}<tr><td><a href="/clients/{{.ID}}"><b>{{.Name}}</b></a>{{if .KeepWithoutOwner}} <span class="tag">{{$.T "client.without_owner"}}</span>{{end}}</td><td>{{template "status_badge" (badge $ .)}}</td><td><code>{{join .Addresses ", "}}</code></td></tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+</section>
+{{end}}
 {{if not $f.Self}}
 <section class="card card-danger">
   <div class="card-head">

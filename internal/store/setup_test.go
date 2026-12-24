@@ -202,7 +202,7 @@ func TestLinksEndWithMove(t *testing.T) {
 			return s.UpdateClient(ctx, c, ClientVersion(reloadClient(t, s, c), nil))
 		}, false},
 		{"the group is gone", func() error { _, err := s.DeleteGroup(ctx, sales.ID); return err }, false},
-		{"the owner is gone", func() error { return s.DeleteUser(ctx, carol.ID) }, false},
+		{"the owner is gone", func() error { _, err := s.DeleteUser(ctx, carol.ID); return err }, false},
 	} {
 		c = reloadClient(t, s, c)
 		hash := fmt.Sprint("l", i)

@@ -393,7 +393,7 @@ func TestTwoFactorWritesWithPasskeys(t *testing.T) {
 	if _, err := s.AddPasskey(ctx, newPasskey(u.ID, "k2"), codes("f"), "s2"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteUser(ctx, u.ID); err != nil {
+	if _, err := s.DeleteUser(ctx, u.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.GetPasskeyByCredential(ctx, []byte("credential-k2")); !errors.Is(err, ErrNotFound) {

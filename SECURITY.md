@@ -246,6 +246,29 @@ private keys, so the web UI is treated as a high-value target.
   administrators exempt a client or change the hours, and the audit log
   records both. An exemption ends when anyone else gives the client another
   group or owner.
+- **Accounts and their clients**: a client is a peer of the interface only
+  while its owner's account is enabled, on the main server and on workers.
+  This is worked out from the account each time the peers are, so no state
+  of the client has to be kept in step, and it is checked every 10 seconds
+  for changes made by a command or another server. A client that is cut off
+  cannot be handed out through a one-time link, and deleting an account
+  disables its clients in the same transaction. Only administrators exempt a
+  client; the exemption ends when anyone else gives it another group or
+  owner, and the audit log records which clients were cut off.
+- **Administration from some networks only**: an administrator (and, if set, an
+  operator) whose request comes from elsewhere has the rights of a viewer
+  without groups for that request: they see their own clients and unlock
+  them, but cannot see a configuration, or create or change a client. So a stolen password and second factor do not lead into the VPN and
+  from there to administration. The role is worked out from the address of
+  each request, and again during imports and bulk actions. When the settings
+  cannot be read, nobody has more than that. Networks set with
+  `WGSUI_ADMIN_NETWORKS` cannot be changed in the UI. The limit is as good as
+  the address: it relies on `WGSUI_TRUSTED_PROXIES`, and does not help against
+  someone who already is in one of the networks.
+- **Unused clients** can be disabled automatically. Only days count on which
+  every location the client may use reported its connections, so a server or
+  worker that was off makes no client look unused. The client is disabled in
+  a step that checks that it was not used, enabled or given away meanwhile.
 - A client whose group does not exist counts as one without a group.
 - Users see and end only their own sessions; administrators see those of any
   account. Sessions are named by a public ID, never by their token.
@@ -754,6 +777,8 @@ off rather than ended as if it were complete.
 - [ ] If you enable email, use `starttls` or `tls`, a dedicated SMTP account, and keep security notifications on.
 - [ ] Prefer device-held keys for high-value clients.
 - [ ] Review the audit log regularly; adjust retention in Settings, and forward it to a log server (`WGSUI_AUDIT_FORWARD=tls://…`).
+- [ ] Limit administration to networks you trust, such as the VPN, once `WGSUI_TRUSTED_PROXIES` is right.
+- [ ] Disable accounts of people who leave; that cuts off their VPN clients too. Have unused clients disabled automatically.
 - [ ] Restrict groups, and clients without a group, to the resources they need.
 - [ ] Require a regular sign-in for the clients of people, and exempt only servers and site-to-site clients.
 - [ ] Keep the image up to date (`make vuln` runs `govulncheck`).

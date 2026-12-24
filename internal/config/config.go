@@ -26,26 +26,29 @@ import (
 // Config is the static (restart-required) configuration. Runtime settings that
 // administrators can edit in the UI live in the database instead.
 type Config struct {
-	Listen         string          `yaml:"listen"`
-	BaseURL        string          `yaml:"base_url"`
-	DataDir        string          `yaml:"data_dir"`
-	LogLevel       string          `yaml:"log_level"`
-	TrustedProxies []string        `yaml:"trusted_proxies"`
-	SecretKey      string          `yaml:"secret_key"`
-	SecretKeyFile  string          `yaml:"secret_key_file"`
-	TLS            TLSConfig       `yaml:"tls"`
-	Database       DatabaseConfig  `yaml:"database"`
-	Session        SessionConfig   `yaml:"session"`
-	WireGuard      WireGuardConfig `yaml:"wireguard"`
-	Firewall       FirewallConfig  `yaml:"firewall"`
-	Auth           AuthConfig      `yaml:"auth"`
-	Metrics        MetricsConfig   `yaml:"metrics"`
-	SMTP           SMTPConfig      `yaml:"smtp"`
-	Backup         BackupConfig    `yaml:"backup"`
-	Audit          AuditConfig     `yaml:"audit"`
-	Alerts         AlertsConfig    `yaml:"alerts"`
-	Cluster        ClusterConfig   `yaml:"cluster"`
-	Bootstrap      BootstrapConfig `yaml:"bootstrap"`
+	Listen         string   `yaml:"listen"`
+	BaseURL        string   `yaml:"base_url"`
+	DataDir        string   `yaml:"data_dir"`
+	LogLevel       string   `yaml:"log_level"`
+	TrustedProxies []string `yaml:"trusted_proxies"`
+	// AdminNetworks are the networks administrators may work from. They
+	// replace those of the settings page.
+	AdminNetworks []string        `yaml:"admin_networks"`
+	SecretKey     string          `yaml:"secret_key"`
+	SecretKeyFile string          `yaml:"secret_key_file"`
+	TLS           TLSConfig       `yaml:"tls"`
+	Database      DatabaseConfig  `yaml:"database"`
+	Session       SessionConfig   `yaml:"session"`
+	WireGuard     WireGuardConfig `yaml:"wireguard"`
+	Firewall      FirewallConfig  `yaml:"firewall"`
+	Auth          AuthConfig      `yaml:"auth"`
+	Metrics       MetricsConfig   `yaml:"metrics"`
+	SMTP          SMTPConfig      `yaml:"smtp"`
+	Backup        BackupConfig    `yaml:"backup"`
+	Audit         AuditConfig     `yaml:"audit"`
+	Alerts        AlertsConfig    `yaml:"alerts"`
+	Cluster       ClusterConfig   `yaml:"cluster"`
+	Bootstrap     BootstrapConfig `yaml:"bootstrap"`
 
 	trustedPrefixes []netip.Prefix
 	trustedZoned    []netip.Addr
@@ -408,6 +411,7 @@ func (c *Config) applyEnv() error {
 	str("WGSUI_DATA_DIR", &c.DataDir)
 	str("WGSUI_LOG_LEVEL", &c.LogLevel)
 	list("WGSUI_TRUSTED_PROXIES", &c.TrustedProxies)
+	list("WGSUI_ADMIN_NETWORKS", &c.AdminNetworks)
 	str("WGSUI_SECRET_KEY", &c.SecretKey)
 	str("WGSUI_SECRET_KEY_FILE", &c.SecretKeyFile)
 	str("WGSUI_TLS_MODE", &c.TLS.Mode)
@@ -798,6 +802,11 @@ func (c *Config) Validate() error {
 			continue
 		}
 		c.trustedPrefixes = append(c.trustedPrefixes, p)
+	}
+	for _, s := range c.AdminNetworks {
+		if _, err := parsePrefixOrAddr(s); err != nil {
+			add("admin_networks: %q: %v", s, err)
+		}
 	}
 	return errors.Join(errs...)
 }

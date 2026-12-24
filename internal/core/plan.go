@@ -43,7 +43,8 @@ type Snapshot struct {
 	Lists [][]string `json:"lists,omitempty"`
 
 	index map[string]int // of Lists, by content
-	// unlocked is set for the main server, which watches it.
+	// unlocked is what the main server watches: it is no part of the
+	// snapshot.
 	unlocked unlockState
 }
 

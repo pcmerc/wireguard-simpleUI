@@ -452,6 +452,7 @@ func (svc *Service) purge(ctx context.Context) {
 		svc.purgeHistory(ctx, &s, t)
 	}
 	svc.expiryWarnings(ctx)
+	svc.disableUnused(ctx, t)
 }
 
 // Shutdown leaves the interface and the firewall rules in place: connected

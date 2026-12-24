@@ -188,7 +188,7 @@ func (s *Server) handlePasskeySignIn(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.svc.Store.RecordLoginSuccess(ctx, u.ID)
 	s.markRecentAuth(r)
-	s.audit(r, "login.success", u.Username, "passkey")
+	s.auditSignIn(r, u, "passkey")
 	http.Redirect(w, r, safeNext(r.PostFormValue("next")), http.StatusSeeOther)
 }
 
@@ -269,7 +269,7 @@ func (s *Server) handlePasskeySecond(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.markRecentAuth(r)
-	s.audit(r, "login.success", u.Username, "second factor: passkey")
+	s.auditSignIn(r, u, "second factor: passkey")
 	http.Redirect(w, r, safeNext(r.PostFormValue("next")), http.StatusSeeOther)
 }
 

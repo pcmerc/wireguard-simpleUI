@@ -504,7 +504,7 @@ func TestRestoreSafetyCopy(t *testing.T) {
 		if err := st.UpdateUser(ctx, u); err != nil {
 			t.Fatal(err)
 		}
-		if err := st.DeleteUser(ctx, u.ID); err != nil {
+		if _, err := st.DeleteUser(ctx, u.ID); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -842,7 +842,9 @@ func TestCommandsForwardAudit(t *testing.T) {
 // and before) again, runs exec on it and returns the version it has.
 func olderDatabase(t *testing.T, dir string, exec ...string) {
 	t.Helper()
-	schemaOf(t, dir, append([]string{`DROP INDEX idx_client_connections_network`, `ALTER TABLE alerts DROP COLUMN server`,
+	schemaOf(t, dir, append([]string{`DROP TABLE watched_days`, `ALTER TABLE clients DROP COLUMN keep_without_owner`,
+		`ALTER TABLE clients DROP COLUMN keep_unused`, `ALTER TABLE clients DROP COLUMN idle_from`,
+		`DELETE FROM schema_migrations WHERE version = 13`, `DROP INDEX idx_client_connections_network`, `ALTER TABLE alerts DROP COLUMN server`,
 		`ALTER TABLE alerts DROP COLUMN host`, `ALTER TABLE clients DROP COLUMN handed_at`, `DELETE FROM schema_migrations WHERE version = 12`}, exec...)...)
 }
 

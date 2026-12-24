@@ -63,7 +63,7 @@ func voidRow(table string, row map[string]any) {
 // wipeTables are emptied by a restore: every table of the schema.
 var wipeTables = []string{
 	"alert_messages", "alerts", "alert_channels",
-	"client_connections", "client_usage", "client_activity", "client_unlocks", "group_policies", "group_resources", "resources",
+	"client_connections", "client_usage", "client_activity", "watched_days", "client_unlocks", "group_policies", "group_resources", "resources",
 	"client_locations", "group_locations", "locations",
 	"sessions", "one_time_links", "account_tokens",
 	"audit_log", "notifications_sent", "clients", "passkeys", "recovery_codes",
@@ -200,6 +200,14 @@ var dumpUpgrades = map[int64]func(*Dump) error{
 	12: func(d *Dump) error {
 		for _, c := range d.Tables["clients"] {
 			c["handed_at"] = int64(0)
+		}
+		return nil
+	},
+	// 13: clients that go on without their owner or unused. In a backup
+	// from before there are none.
+	13: func(d *Dump) error {
+		for _, c := range d.Tables["clients"] {
+			c["keep_without_owner"], c["keep_unused"], c["idle_from"] = false, false, int64(0)
 		}
 		return nil
 	},

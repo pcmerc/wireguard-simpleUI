@@ -212,7 +212,7 @@ func (s *Server) loadTemplates() error {
 			return map[string]any{"P": p, "L": l}
 		},
 		"badge": func(p *Page, r clientRow) map[string]any {
-			return map[string]any{"P": p, "Connected": r.Connected, "Expired": r.Expired, "Enabled": r.Enabled, "Locked": r.Locked}
+			return map[string]any{"P": p, "Connected": r.Connected, "Expired": r.Expired, "Enabled": r.Enabled, "OwnerOff": r.OwnerOff, "Locked": r.Locked}
 		},
 		"seq": func(n int) []int {
 			out := make([]int, n)

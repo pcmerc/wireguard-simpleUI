@@ -176,7 +176,7 @@ func TestUnlockEnds(t *testing.T) {
 			_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
 			return err
 		}, true},
-		{"deleted", func(u *User, _ *Client) error { return s.DeleteUser(ctx, u.ID) }, true},
+		{"deleted", func(u *User, _ *Client) error { _, err := s.DeleteUser(ctx, u.ID); return err }, true},
 		{"new key", func(_ *User, c *Client) error { return s.SetClientKeys(ctx, c, c.PublicKey+"2", "") }, true},
 		{"another owner and back", func(_ *User, c *Client) error {
 			for _, owner := range []string{"", c.OwnerID} {

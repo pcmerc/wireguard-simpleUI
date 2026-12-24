@@ -281,14 +281,15 @@ func auditForwarder(cfg *config.Config, log *slog.Logger) (*auditfwd.Forwarder, 
 	return f, nil
 }
 
-// newRunner returns the command runner for firewall rules: a logging no-op
-// with the mock device. With a real device it also turns IP forwarding on
+// newRunner returns the command runner for firewall rules: one that runs
+// nothing with the mock device. With a real device it also turns IP forwarding on
 // when configured.
 func newRunner(cfg *config.Config, log *slog.Logger) firewall.Runner {
 	if cfg.WireGuard.Implementation == "mock" {
+		run := firewall.NewMemoryRunner()
 		return func(ctx context.Context, stdin, name string, args ...string) (string, error) {
 			log.Debug("mock firewall", "cmd", name, "args", args)
-			return "", nil
+			return run(ctx, stdin, name, args...)
 		}
 	}
 	if cfg.WireGuard.EnableIPForwarding {

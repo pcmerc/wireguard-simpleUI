@@ -267,7 +267,7 @@ func (s *Server) activityUnused(r *http.Request, v *activityView, now time.Time)
 	_, owners, _ := s.nameMaps(r)
 	before := now.AddDate(0, 0, -v.UnusedDays).Unix()
 	for _, c := range clients {
-		if since := core.UnusedSince(c, seen, began); c.Enabled && since > 0 && since <= before {
+		if since := core.UnusedSince(c, getRC(r).subject.Scope(), seen, began); c.Enabled && since > 0 && since <= before {
 			v.Unused = append(v.Unused, usageRow{ID: c.ID, Name: c.Name, OwnerName: owners[c.OwnerID], Last: seen[c.ID]})
 		}
 	}

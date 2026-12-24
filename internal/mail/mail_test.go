@@ -2,6 +2,7 @@ package mail
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -13,10 +14,12 @@ import (
 	"errors"
 	"math/big"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestValidate(t *testing.T) {
@@ -384,4 +387,86 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("condition not met in time")
+}
+
+// A mail server cannot fill the memory with its answers, and the error does
+// not repeat all of a long one.
+func TestSendLimitsAnswers(t *testing.T) {
+	for name, tc := range map[string]struct {
+		greeting string
+		repeat   int // of the greeting's last byte
+		want     string
+	}{
+		"endless":    {"220 a", 64 << 20, "too long"},
+		"many lines": {"554-no\r\n", 1, `554 "no`},
+		"long":       {"554 " + strings.Repeat("ü", 50000) + "\r\n", 1, "ü [cut]"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			sent := make(chan int, 1)
+			go func() {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				if name == "many lines" {
+					_, _ = c.Write([]byte(strings.Repeat(tc.greeting, 1000) + "554 no\r\n"))
+					return
+				}
+				n, _ := c.Write([]byte(tc.greeting))
+				for b := bytes.Repeat([]byte{'a'}, 1<<20); n < tc.repeat; {
+					m, err := c.Write(b)
+					n += m
+					if err != nil {
+						break
+					}
+				}
+				sent <- n
+			}()
+			host, port, _ := net.SplitHostPort(l.Addr().String())
+			p, _ := strconv.Atoi(port)
+			err = SMTP{}.Send(context.Background(), Config{Host: host, Port: p, From: "vpn@example.com", Security: SecurityStartTLS},
+				Message{To: "a@example.com", Subject: "x", Body: "y"})
+			if err == nil || len(err.Error()) > maxError+10 || !utf8.ValidString(err.Error()) || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error: %.700v", err)
+			}
+			if name == "endless" && <-sent == tc.repeat {
+				t.Error("read all of it")
+			}
+		})
+	}
+}
+
+// A server that says nothing does not hold up whoever stops waiting.
+func TestSendStops(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+		}
+	}()
+	host, port, _ := net.SplitHostPort(l.Addr().String())
+	n, _ := strconv.Atoi(port)
+	for _, security := range []string{SecurityStartTLS, SecurityTLS} {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		start := time.Now()
+		err := SMTP{}.Send(ctx, Config{Host: host, Port: n, Security: security, From: "vpn@example.com", Timeout: time.Minute}, Message{To: "a@example.com", Subject: "x", Body: "x"})
+		cancel()
+		if err == nil || time.Since(start) > 10*time.Second {
+			t.Errorf("%s: %v after %s", security, err, time.Since(start))
+		}
+	}
 }

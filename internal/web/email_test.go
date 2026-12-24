@@ -265,11 +265,11 @@ func TestSMTPSettingsRequireReauth(t *testing.T) {
 	admin := e.login("admin")
 	form := url.Values{"smtp_host": {"localhost"}, "smtp_security": {mail.SecurityNone}, "smtp_from": {"vpn@example.test"},
 		"invite_link_hours": {"48"}, "expiry_warning_days": {"3"}}
-	if r := admin.post("/settings/mail", form); r.StatusCode == http.StatusSeeOther {
+	if r := admin.saveSettings("/settings/mail", form); r.StatusCode == http.StatusSeeOther {
 		t.Fatal("saved without re-authentication")
 	}
 	form.Set("password", "wrong-password")
-	if r := admin.post("/settings/mail", form); r.StatusCode == http.StatusSeeOther {
+	if r := admin.saveSettings("/settings/mail", form); r.StatusCode == http.StatusSeeOther {
 		t.Fatal("saved with a wrong password")
 	}
 	if e.svc.MailConfigured(context.Background()) {
@@ -278,12 +278,12 @@ func TestSMTPSettingsRequireReauth(t *testing.T) {
 	form.Set("password", testPassword)
 	// A remote host without TLS is rejected.
 	form.Set("smtp_host", "mail.example.test")
-	if r := admin.post("/settings/mail", form); r.StatusCode == http.StatusSeeOther {
+	if r := admin.saveSettings("/settings/mail", form); r.StatusCode == http.StatusSeeOther {
 		t.Fatal("plaintext SMTP to a remote host accepted")
 	}
 	form.Set("smtp_host", "localhost")
 	form.Set("smtp_password", "smtp-secret")
-	if r := admin.post("/settings/mail", form); r.StatusCode != http.StatusSeeOther {
+	if r := admin.saveSettings("/settings/mail", form); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("save: %d", r.StatusCode)
 	}
 	st, _ := e.svc.Settings(context.Background())

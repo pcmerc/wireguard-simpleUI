@@ -62,6 +62,13 @@ const (
 	appName  = "wireguard-simpleui"
 )
 
+// ready is a channel that is always ready.
+var ready = func() <-chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}()
+
 // Forwarder sends entries to one target.
 type Forwarder struct {
 	target config.AuditTarget
@@ -234,8 +241,13 @@ func (f *Forwarder) run(ctx context.Context) {
 	}
 	for open := true; open; {
 		var b []byte
+		var tell <-chan struct{}
+		if f.incomplete() {
+			tell = ready
+		}
 		select {
 		case b, open = <-f.queue:
+		case <-tell: // that entries were left out
 		case <-c.ended():
 		case <-c.stands:
 			// What failed before works again.
@@ -263,10 +275,17 @@ func (f *Forwarder) run(ctx context.Context) {
 	}
 	for !c.finish(ctx) {
 		if !f.deliver(ctx, c, nil) {
-			left(0)
-			return
+			break
 		}
 	}
+	left(0)
+}
+
+// incomplete reports whether entries were left out and that was not told.
+func (f *Forwarder) incomplete() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dropped > 0
 }
 
 func (f *Forwarder) takeDropped() int {
@@ -317,10 +336,11 @@ func (f *Forwarder) result(err error) {
 	}
 }
 
-func (f *Forwarder) failing() bool {
+// works reports whether the last attempt is known to have succeeded.
+func (f *Forwarder) works() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.err != nil
+	return f.known && f.err == nil
 }
 
 // message returns b as a syslog message (RFC 5424).
@@ -334,17 +354,25 @@ type conn struct {
 	f    *Forwarder
 	l    *link     // nil when there is none
 	sent []written // over l, not received for certain yet, oldest first
+	// over are those that sent has no room for, oldest first.
+	over []uncertain
 	// again are the entries to send again, before any other.
 	again [][]byte
 	wait  time.Duration // before the next attempt, when one fails
 	// stands fires when l has stood for long enough to say that forwarding
-	// works again; nil when it did not fail.
+	// works; nil when that is known.
 	stands <-chan time.Time
 }
 
 type written struct {
 	b  []byte
 	at time.Time
+}
+
+// uncertain counts entries written between from and to.
+type uncertain struct {
+	n        int
+	from, to time.Time
 }
 
 // link is one connection.
@@ -376,7 +404,7 @@ func (c *conn) close() {
 	if c.l != nil {
 		c.l.Close()
 	}
-	c.l, c.sent, c.stands = nil, nil, nil
+	c.l, c.sent, c.over, c.stands = nil, nil, nil, nil
 }
 
 // lost closes the connection, and keeps what was written shortly before it
@@ -395,12 +423,16 @@ func (c *conn) lost() {
 		}
 	}
 	again = append(again, c.again...)
-	if n := len(again) - queueSize; n > 0 {
-		c.f.mu.Lock()
-		c.f.dropped += n
-		c.f.mu.Unlock()
-		again = again[n:]
+	n := max(0, len(again)-queueSize)
+	again = again[n:]
+	for _, o := range c.over {
+		if end.Sub(o.to) < c.f.confirm {
+			n += o.n
+		}
 	}
+	c.f.mu.Lock()
+	c.f.dropped += n
+	c.f.mu.Unlock()
 	c.close()
 	c.again = again
 }
@@ -470,13 +502,31 @@ func (c *conn) send(ctx context.Context, b []byte) error {
 		f.result(nil)
 		return nil
 	}
-	now := time.Now()
-	n := max(0, len(c.sent)+1-queueSize)
+	now, n := time.Now(), 0
 	for n < len(c.sent) && now.Sub(c.sent[n].at) >= f.confirm {
 		n++
 	}
+	for ; len(c.sent)-n >= queueSize; n++ {
+		c.forget(c.sent[n].at)
+	}
 	c.sent = append(slices.Delete(c.sent, 0, n), written{b, now})
 	return nil
+}
+
+// forget counts an entry written at the given time, which cannot be sent
+// again if it turns out to be lost.
+func (c *conn) forget(at time.Time) {
+	n := 0
+	for n < len(c.over) && at.Sub(c.over[n].to) >= c.f.confirm {
+		n++
+	}
+	c.over = slices.Delete(c.over, 0, n)
+	// A few counts are enough to tell the recent ones.
+	if last := len(c.over) - 1; last >= 0 && at.Sub(c.over[last].from) < c.f.confirm/16 {
+		c.over[last].n, c.over[last].to = c.over[last].n+1, at
+		return
+	}
+	c.over = append(c.over, uncertain{1, at, at})
 }
 
 func (c *conn) dial(ctx context.Context) error {
@@ -521,7 +571,7 @@ func (c *conn) dial(ctx context.Context) error {
 	case <-ctx.Done():
 		err = ctx.Err()
 	case <-wait.C:
-		if f.failing() {
+		if !f.works() {
 			c.stands = time.After(f.confirm)
 		}
 		return nil

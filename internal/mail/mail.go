@@ -212,6 +212,49 @@ type SMTP struct{}
 
 // Send delivers m through the server in cfg.
 func (SMTP) Send(ctx context.Context, cfg Config, m Message) error {
+	return shorten(send(ctx, cfg, m))
+}
+
+const (
+	// maxAnswers bounds what a server sends in one conversation, with what
+	// TLS needs: its answers are kept in memory until they end.
+	maxAnswers = 256 << 10
+	// maxError bounds the text of an error, which can be an answer.
+	maxError = 500
+)
+
+// limitedConn is a connection that ends when the other side sent n bytes.
+type limitedConn struct {
+	net.Conn
+	n int
+}
+
+func (c *limitedConn) Read(b []byte) (int, error) {
+	if c.n <= 0 {
+		return 0, errors.New("the server's answers are too long")
+	}
+	n, err := c.Conn.Read(b[:min(len(b), c.n)])
+	c.n -= n
+	return n, err
+}
+
+// shortError is an error whose text was cut.
+type shortError struct {
+	text string
+	err  error
+}
+
+func (e *shortError) Error() string { return e.text }
+func (e *shortError) Unwrap() error { return e.err }
+
+func shorten(err error) error {
+	if err == nil || len(err.Error()) <= maxError {
+		return err
+	}
+	return &shortError{strings.ToValidUTF8(err.Error()[:maxError], "") + " [cut]", err}
+}
+
+func send(ctx context.Context, cfg Config, m Message) error {
 	if !cfg.Enabled() {
 		return ErrNotConfigured
 	}
@@ -226,17 +269,18 @@ func (SMTP) Send(ctx context.Context, cfg Config, m Message) error {
 	defer cancel()
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	d := net.Dialer{Timeout: min(cfg.Timeout, 15*time.Second)}
-	conn, err := d.DialContext(ctx, "tcp", addr)
+	raw, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("mail: connect %s: %w", addr, err)
 	}
-	defer conn.Close()
+	defer raw.Close()
 	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
+		_ = raw.SetDeadline(dl)
 	}
 	// Abort a stalled conversation when the context ends.
-	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	stop := context.AfterFunc(ctx, func() { _ = raw.SetDeadline(time.Now()) })
 	defer stop()
+	var conn net.Conn = &limitedConn{raw, maxAnswers} // below TLS, which net/smtp looks for
 
 	tlsCfg := &tls.Config{ServerName: cfg.Host, MinVersion: tls.VersionTLS12, RootCAs: cfg.RootCAs}
 	if cfg.Security == SecurityTLS {

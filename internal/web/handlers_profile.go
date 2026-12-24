@@ -1,6 +1,7 @@
 package web
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -117,7 +118,12 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 	if !emailChanged {
 		u.Email, u.EmailVerified = rc.user.Email, rc.user.EmailVerified
 	}
-	s.audit(r, "profile.updated", u.Username, "")
+	d := &auditDetails{}
+	d.fields(store.FormFields(rc.user, nil), store.FormFields(&u, nil))
+	if u.Language != rc.user.Language {
+		d.text("language: " + cmp.Or(rc.user.Language, "automatic") + " -> " + cmp.Or(u.Language, "automatic"))
+	}
+	s.auditAll(r, "profile.updated", u.Username, d)
 	s.notifyEmailChange(r, rc.user, &u)
 	redirect(w, r, "/profile?flash=flash.profile_saved")
 }
@@ -136,7 +142,21 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 	fail := func(key string) {
 		s.render(w, r, http.StatusUnprocessableEntity, "password", &Page{Title: "password.title", Active: "profile", Errors: []string{key}})
 	}
-	if !s.mfa.Allow("pw:" + u.ID) {
+	// What is wrong with the new one costs no attempt.
+	if next != confirm {
+		fail("password.err_mismatch")
+		return
+	}
+	if err := auth.CheckPasswordPolicy(next, u.Username); err != nil {
+		fail(err.Error())
+		return
+	}
+	if current != "" && current == next {
+		fail("password.err_same")
+		return
+	}
+	// Guesses of the password count as those of a confirmation do.
+	if !s.mfa.Allow("pw:"+u.ID) || u.PasswordHash != "" && !s.mfaUser.Allow(u.ID) {
 		fail("login.err_rate_limited")
 		return
 	}
@@ -149,18 +169,6 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 	if u.PasswordHash != "" && !auth.VerifyPassword(ctx, u.PasswordHash, current) {
 		s.audit(r, "password.change_failed", u.Username, "wrong current password")
 		fail("password.err_current")
-		return
-	}
-	if next != confirm {
-		fail("password.err_mismatch")
-		return
-	}
-	if err := auth.CheckPasswordPolicy(next, u.Username); err != nil {
-		fail(err.Error())
-		return
-	}
-	if current != "" && current == next {
-		fail("password.err_same")
 		return
 	}
 	h, err := auth.HashPassword(ctx, next)

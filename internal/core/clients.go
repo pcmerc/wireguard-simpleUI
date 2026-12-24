@@ -283,6 +283,7 @@ func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, crea
 		if !wg.ValidKey(in.PublicKey) {
 			v.add("public key is not a valid WireGuard key")
 		}
+		c.HandedAt = svc.handedAt(c, in.PublicKey)
 		c.PublicKey = in.PublicKey
 	} else {
 		kp, err := wg.GenerateKeyPair()
@@ -433,6 +434,9 @@ func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in Client
 		*c = prev
 		return saveErr(err)
 	}
+	if c.OwnerID != prev.OwnerID {
+		svc.history.stale.Store(true)
+	}
 	_ = svc.Sync(ctx)
 	return nil
 }
@@ -544,6 +548,7 @@ func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic s
 		if newPublic == mustServerPub(ctx, svc) {
 			return &ValidationError{Errs: []string{"public key must differ from the server key"}}
 		}
+		c.HandedAt = svc.handedAt(c, newPublic)
 		c.PublicKey, c.PrivateKey = newPublic, ""
 	} else {
 		kp, err := wg.GenerateKeyPair()
@@ -554,7 +559,7 @@ func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic s
 		if err != nil {
 			return err
 		}
-		c.PublicKey, c.PrivateKey = kp.Public, sealed
+		c.PublicKey, c.PrivateKey, c.HandedAt = kp.Public, sealed, 0
 	}
 	if err := svc.storeKeys(ctx, c); err != nil {
 		*c = prev
@@ -565,6 +570,19 @@ func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic s
 	}
 	c.KeyPending = false
 	return svc.apply(ctx)
+}
+
+// handedAt returns the HandedAt of the client c with the key public. What
+// the statistics know of a key can be someone else's: the client's last
+// owner's, also when it has another key for a moment or is made anew.
+func (svc *Service) handedAt(c *store.Client, public string) int64 {
+	switch {
+	case public == c.PublicKey:
+		return c.HandedAt
+	case svc.keySeen(public):
+		return time.Now().Unix()
+	}
+	return 0
 }
 
 // SetupAgain is for how long after a setup link was used the device that
@@ -601,7 +619,9 @@ func (svc *Service) SetupClient(ctx context.Context, l *store.OneTimeLink, c *st
 			details += "; the private key stored here was deleted"
 		}
 		e := auditEntry(nil, ip, "otl.setup", c.Name, details)
-		done, err = svc.Store.SetupClient(ctx, l.TokenHash, time.Now().Unix(), c, public, e)
+		as := *c
+		as.HandedAt = svc.handedAt(c, public)
+		done, err = svc.Store.SetupClient(ctx, l.TokenHash, time.Now().Unix(), &as, public, e)
 		if done || err != nil {
 			svc.setups.set() // also after an error: it may have been done all the same
 		}

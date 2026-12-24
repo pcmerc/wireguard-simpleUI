@@ -1,8 +1,11 @@
 package web
 
 import (
+	"cmp"
 	"fmt"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -49,21 +52,100 @@ func (d *auditDetails) list(label string, items []string) {
 	d.cur += "]"
 }
 
-// change adds the items that were added to and removed from a list.
-func (d *auditDetails) change(label string, before, after []string) {
-	diff := func(what string, a, b []string) {
+// change adds the items that were added to and removed from a list, and
+// returns whether the others are in the same order.
+func (d *auditDetails) change(label string, before, after []string) bool {
+	diff := func(what string, a, b []string) (common []string) {
+		have := map[string]int{}
+		for _, x := range b {
+			have[x]++
+		}
 		var out []string
 		for _, x := range a {
-			if !slices.Contains(b, x) {
+			if have[x]--; have[x] < 0 {
 				out = append(out, x)
+			} else {
+				common = append(common, x)
 			}
 		}
 		if len(out) > 0 {
 			d.list(label+" "+what, out)
 		}
+		return common
 	}
-	diff("added", after, before)
-	diff("removed", before, after)
+	return slices.Equal(diff("added", after, before), diff("removed", before, after))
+}
+
+// maxListDiff is how long both values of a list may be to be written whole.
+const maxListDiff = 1000
+
+// fields adds each field that differs between two values of the same struct
+// type, under its name there, with both values. The credentials of the mail
+// server are only named: with some providers the username is as secret as the
+// password. So are notes, which are not for the log.
+func (d *auditDetails) fields(before, after any) {
+	var walk func(name string, a, b reflect.Value)
+	walk = func(name string, a, b reflect.Value) {
+		if a.Kind() == reflect.Struct {
+			if name != "" {
+				name += "."
+			}
+			for i := range a.NumField() {
+				f := a.Type().Field(i)
+				tag, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+				if tag == "-" {
+					continue
+				}
+				walk(name+cmp.Or(tag, f.Name), a.Field(i), b.Field(i))
+			}
+			return
+		}
+		if reflect.DeepEqual(a.Interface(), b.Interface()) {
+			return
+		}
+		x, y := auditValue(a), auditValue(b)
+		switch {
+		case x == y: // both empty lists
+		case name == "smtp.password" || name == "smtp.username" || name == "Notes":
+			d.text(name + " changed")
+		case a.Kind() == reflect.Slice && len(x)+len(y) > maxListDiff:
+			if !d.change(name, auditItems(a), auditItems(b)) {
+				d.text(name + ": in another order")
+			}
+		default:
+			d.text(fmt.Sprintf("%s: %s -> %s", name, x, y))
+		}
+	}
+	walk("", reflect.ValueOf(before), reflect.ValueOf(after))
+}
+
+func auditItems(v reflect.Value) []string {
+	var items []string
+	for i := range v.Len() {
+		items = append(items, auditValue(v.Index(i)))
+	}
+	return items
+}
+
+// auditValue is a value as fields writes it.
+func auditValue(v reflect.Value) string {
+	switch v.Kind() {
+	case reflect.Slice:
+		return "[" + strings.Join(auditItems(v), ", ") + "]"
+	case reflect.String:
+		return auditText(v.String())
+	}
+	return fmt.Sprint(v)
+}
+
+// auditText is text that someone typed in as it is written in details:
+// quoted when it could be taken for more than one value, or when it is not
+// shown as it is, such as a character that turns the direction of writing.
+func auditText(s string) string {
+	if s == "" || strings.ContainsAny(s, "\",;>=[]") || strings.ContainsFunc(s, func(r rune) bool { return !strconv.IsPrint(r) }) {
+		return strconv.Quote(s)
+	}
+	return s
 }
 
 // entries returns the details of each entry to write.
@@ -77,13 +159,13 @@ func (d *auditDetails) entries() []string {
 	return out
 }
 
-// names returns the names of ids, sorted. One without a name, as when the
+// names returns the names of ids for details, sorted. One without a name, as when the
 // names could not be read, is given by its ID.
 func names(byID map[string]string, ids []string) []string {
 	var out []string
 	for _, id := range ids {
 		if n, ok := byID[id]; ok {
-			out = append(out, n)
+			out = append(out, auditText(n))
 		} else {
 			out = append(out, "ID "+id)
 		}

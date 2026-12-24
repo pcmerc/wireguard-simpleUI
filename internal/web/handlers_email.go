@@ -189,13 +189,13 @@ func (s *Server) handleSMTPSave(w http.ResponseWriter, r *http.Request) {
 		return
 	} else if !ok {
 		s.audit(r, "settings.smtp_failed", "smtp", "re-authentication failed")
-		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, []string{"settings.err_reauth"}, "")
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, st, []string{"settings.err_reauth"}, "")
 		return
 	}
 	port := 0
 	if v := strings.TrimSpace(r.PostFormValue("smtp_port")); v != "" {
 		if port, err = strconv.Atoi(v); err != nil {
-			s.settingsPage(w, r, http.StatusUnprocessableEntity, st, []string{"SMTP port must be a number"}, "")
+			s.settingsPage(w, r, http.StatusUnprocessableEntity, st, st, []string{"SMTP port must be a number"}, "")
 			return
 		}
 	}
@@ -205,7 +205,11 @@ func (s *Server) handleSMTPSave(w http.ResponseWriter, r *http.Request) {
 	}
 	hours, hoursErr := strconv.Atoi(strings.TrimSpace(r.PostFormValue("invite_link_hours")))
 	days, daysErr := strconv.Atoi(strings.TrimSpace(r.PostFormValue("expiry_warning_days")))
+	stale := false
 	before, after, err := s.svc.UpdateSettings(ctx, func(st *core.Settings) error {
+		if stale = r.PostFormValue("version") != mailVersion(*st); stale {
+			return errFormInvalid
+		}
 		if err := s.svc.SetSMTP(st, in, r.PostFormValue("smtp_password"), r.PostFormValue("smtp_clear_password") == "on"); err != nil {
 			return err
 		}
@@ -220,8 +224,11 @@ func (s *Server) handleSMTPSave(w http.ResponseWriter, r *http.Request) {
 		st.SecurityNotifications = r.PostFormValue("security_notifications") == "on"
 		return nil
 	})
-	if errs := validationErrs(err); errs != nil {
-		s.settingsPage(w, r, http.StatusUnprocessableEntity, after, errs, "")
+	if stale {
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, before, before, []string{"settings.err_changed"}, "")
+		return
+	} else if errs := validationErrs(err); errs != nil {
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, before, after, errs, "")
 		return
 	} else if err != nil {
 		s.serverError(w, r, err)
@@ -230,7 +237,7 @@ func (s *Server) handleSMTPSave(w http.ResponseWriter, r *http.Request) {
 	mc, _ := s.svc.MailConfig(ctx)
 	d := &auditDetails{}
 	d.text("host=" + mc.Host + " port=" + strconv.Itoa(mc.Port) + " security=" + mc.Security + " from=" + mc.From)
-	d.settings(&before, &after)
+	d.fields(before, after)
 	s.auditAll(r, "settings.smtp_updated", "smtp", d)
 	redirect(w, r, "/settings?flash=flash.settings_saved#email")
 }
@@ -244,11 +251,11 @@ func (s *Server) handleSMTPTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rc.user.Email == "" {
-		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, []string{"settings.err_test_no_email"}, "")
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, st, []string{"settings.err_test_no_email"}, "")
 		return
 	}
 	if !s.mailSend.Allow("test:" + rc.user.ID) {
-		s.settingsPage(w, r, http.StatusTooManyRequests, st, []string{"login.err_rate_limited"}, "")
+		s.settingsPage(w, r, http.StatusTooManyRequests, st, st, []string{"login.err_rate_limited"}, "")
 		return
 	}
 	if err := s.svc.SendTestEmail(ctx, rc.user.Email, rc.user.Name(), s.i18n.Resolve(rc.user.Language, r)); err != nil {
@@ -257,9 +264,9 @@ func (s *Server) handleSMTPTest(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, mail.ErrNotConfigured) {
 			msg = "settings.err_mail_not_configured"
 		}
-		s.settingsPage(w, r, http.StatusBadGateway, st, []string{msg}, "")
+		s.settingsPage(w, r, http.StatusBadGateway, st, st, []string{msg}, "")
 		return
 	}
 	s.audit(r, "settings.smtp_test", rc.user.Email, "")
-	s.settingsPage(w, r, http.StatusOK, st, nil, "flash.test_email_sent")
+	s.settingsPage(w, r, http.StatusOK, st, st, nil, "flash.test_email_sent")
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -66,6 +67,8 @@ type openConn struct {
 type historian struct {
 	mu sync.Mutex
 	historyState
+	// stale says that a client has another owner, or key, than in clients.
+	stale atomic.Bool
 }
 
 type historyState struct {
@@ -76,7 +79,8 @@ type historyState struct {
 
 	clients  map[string]*store.Client // by public key
 	counters map[place]*store.Activity
-	changed  map[place]bool // counters to save
+	changed  map[place]bool  // counters to save
+	handed   map[place]int64 // when a client was first seen to have another owner than when it was last connected
 	open     map[connKey]*openConn
 	usage    map[usageKey]*store.Usage
 	started  map[place]int // connections on startDay
@@ -87,7 +91,7 @@ type historyState struct {
 
 func (h *historian) reset() {
 	h.historyState = historyState{
-		counters: map[place]*store.Activity{}, changed: map[place]bool{}, open: map[connKey]*openConn{},
+		counters: map[place]*store.Activity{}, changed: map[place]bool{}, handed: map[place]int64{}, open: map[connKey]*openConn{},
 		usage: map[usageKey]*store.Usage{}, started: map[place]int{}, mark: h.mark,
 	}
 }
@@ -203,9 +207,11 @@ func (svc *Service) observe(ctx context.Context, h *historian, now time.Time) er
 			}
 		}
 	}
-	// The clients are read anew at each save, and when there is a new one.
-	if !fresh {
+	// The clients are read anew at each save, when there is a new one, and
+	// when one was given to someone else.
+	if stale := h.stale.Swap(false); stale || !fresh {
 		if err := svc.loadClients(ctx, h); err != nil {
+			h.stale.Store(true)
 			return err
 		}
 	}
@@ -269,11 +275,18 @@ func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, now tim
 		last.RxBytes, last.TxBytes = st.RxBytes, st.TxBytes
 		h.changed[at] = true
 	}
+	owner := c.OwnerID // of what this reading tells
+	if last.LastSeen == 0 || last.OwnerID == owner {
+		delete(h.handed, at)
+	} else if h.handed[at] == 0 {
+		h.handed[at] = now.Unix()
+		owner = last.OwnerID // mostly from before
+	}
 	if rx > 0 || tx > 0 {
-		k := usageKey{at, c.OwnerID, now.Unix() / 86400}
+		k := usageKey{at, owner, now.Unix() / 86400}
 		u := h.usage[k]
 		if u == nil {
-			u = &store.Usage{ClientID: c.ID, OwnerID: c.OwnerID, LocationID: loc, Day: k.day}
+			u = &store.Usage{ClientID: c.ID, OwnerID: owner, LocationID: loc, Day: k.day}
 			h.usage[k] = u
 		}
 		u.RxBytes += rx
@@ -286,10 +299,22 @@ func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, now tim
 	// worker's clock may be ahead.
 	seen := min(st.LatestHandshake.Unix(), now.Unix())
 	begin := seen
+	if rx == 0 && seen <= c.HandedAt {
+		return // what it did last was before it was its owner's
+	}
+	if since, ok := h.handed[at]; ok {
+		// Its handshake and its address can be those of its last owner. They
+		// are its present one's once it sent something.
+		if owner != c.OwnerID || rx == 0 {
+			return
+		}
+		begin = max(begin, since)
+		delete(h.handed, at)
+	}
 	if rx > 0 || tx > 0 {
 		seen = now.Unix()
 	}
-	if seen > last.LastSeen {
+	if seen > last.LastSeen || last.OwnerID != c.OwnerID { // also when the clock was set back
 		last.LastSeen, last.OwnerID = seen, c.OwnerID
 		h.changed[at] = true
 	}
@@ -412,9 +437,14 @@ func (svc *Service) LastConnected(ctx context.Context, scope store.ClientScope) 
 
 // UnusedSince returns since when a client was not connected, as far as is
 // known, given the results of LastConnected; 0: that is not known.
-func UnusedSince(c *store.Client, last map[string]int64, began int64) int64 {
+// Within scope a client can be known only since it was given to its owner.
+func UnusedSince(c *store.Client, scope store.ClientScope, last map[string]int64, began int64) int64 {
 	if began == 0 {
 		return 0
 	}
-	return max(last[c.ID], c.CreatedAt, began)
+	since := max(last[c.ID], c.CreatedAt, began)
+	if scope.OnlyAsOwner(c) {
+		since = max(since, c.HandedAt)
+	}
+	return since
 }

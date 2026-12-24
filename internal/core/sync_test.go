@@ -38,11 +38,12 @@ func syncService(t *testing.T, fail *atomic.Bool) *Service {
 		t.Fatal(err)
 	}
 	// Loading rules fails; those loaded before stay.
-	run := func(_ context.Context, stdin, name string, _ ...string) (string, error) {
+	mem := firewall.NewMemoryRunner()
+	run := func(ctx context.Context, stdin, name string, args ...string) (string, error) {
 		if fail.Load() && stdin != "" {
 			return "", errors.New(name + " failed")
 		}
-		return "", nil
+		return mem(ctx, stdin, name, args...)
 	}
 	svc := &Service{
 		Cfg: cfg, Store: storetest.Open(t), Box: box, Device: dev,

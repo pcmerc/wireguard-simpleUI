@@ -195,6 +195,14 @@ var dumpUpgrades = map[int64]func(*Dump) error{
 		}
 		return nil
 	},
+	// 12: since when a client is its owner's. For one from before it is not
+	// known.
+	12: func(d *Dump) error {
+		for _, c := range d.Tables["clients"] {
+			c["handed_at"] = int64(0)
+		}
+		return nil
+	},
 }
 
 // ExportLimits bound the audit log entries Export holds: once it has read
@@ -435,6 +443,10 @@ func (s *Store) Import(ctx context.Context, d *Dump, running func([]*Instance) e
 				return err
 			}
 		}
+		handed, err := s.handovers(ctx, tx, d.Tables["clients"])
+		if err != nil {
+			return err
+		}
 		for _, table := range wipeTables {
 			if _, err := s.exec(ctx, tx, "DELETE FROM "+table); err != nil { //nolint:gosec // fixed names
 				return fmt.Errorf("store: clear %s: %w", table, err)
@@ -446,8 +458,50 @@ func (s *Store) Import(ctx context.Context, d *Dump, running func([]*Instance) e
 				return fmt.Errorf("store: restore %s: %w", in.table, err)
 			}
 		}
+		for key, at := range handed {
+			if _, err := s.exec(ctx, tx, `UPDATE clients SET handed_at = ? WHERE public_key = ? AND handed_at < ?`, at, key, at); err != nil {
+				return fmt.Errorf("store: restore clients: %w", err)
+			}
+		}
 		return nil
 	})
+}
+
+// handovers returns, by public key, the HandedAt of the clients that are
+// there and that a restore of clients gives to someone else, or that were
+// given to someone since the backup: the interface can go on counting for
+// their keys.
+func (s *Store) handovers(ctx context.Context, tx *sql.Tx, clients []map[string]any) (map[string]int64, error) {
+	owners := map[any]any{}
+	for _, c := range clients {
+		owners[c["public_key"]] = c["owner_id"]
+	}
+	rows, err := s.query(ctx, tx, `SELECT public_key, owner_id, handed_at FROM clients`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var (
+			key, owner string
+			at         int64
+		)
+		if err := rows.Scan(&key, &owner, &at); err != nil {
+			return nil, err
+		}
+		restored, ok := owners[key]
+		if !ok {
+			continue
+		}
+		if restored != owner {
+			at = now()
+		}
+		if at > 0 {
+			out[key] = at
+		}
+	}
+	return out, rows.Err()
 }
 
 // convert checks a decoded JSON value against a column kind. Numbers must

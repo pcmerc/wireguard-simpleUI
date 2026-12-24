@@ -425,7 +425,7 @@ func (s *Server) handlePasskeyAdd(w http.ResponseWriter, r *http.Request) {
 func passkeyDetails(k *store.Passkey) string {
 	d := "passkey"
 	if k.Name != "" {
-		d += " " + k.Name
+		d += " " + auditText(k.Name)
 	}
 	if k.BackupEligible {
 		d += " (synced)"
@@ -449,7 +449,7 @@ func (s *Server) handlePasskeyRename(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	s.audit(r, "passkey.renamed", rc.user.Username, "passkey "+name)
+	s.audit(r, "passkey.renamed", rc.user.Username, "passkey "+auditText(name))
 	redirect(w, r, "/profile/2fa?flash=flash.passkey_renamed")
 }
 

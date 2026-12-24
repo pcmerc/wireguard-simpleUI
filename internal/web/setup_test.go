@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -220,18 +221,49 @@ func TestSettingsAudit(t *testing.T) {
 	after.DeviceKeysOnly, after.HistoryDays, after.DNS = true, 0, []string{"9.9.9.9"}
 	after.SMTP.Host, after.SMTP.Username, after.SMTP.Password = "mail.example.com", "t0ken", "sealed"
 	after.Amnezia.Jc = 4
-	got := strings.Join(changedSettings(&s, &after), "; ")
-	want := `dns: [1.1.1.1, 2606:4700:4700::1111] -> [9.9.9.9]; amnezia.jc: 0 -> 4; device_keys_only: false -> true; history_days: 90 -> 0; ` +
+	diff := func(after core.Settings) string {
+		d := &auditDetails{}
+		d.fields(s, after)
+		return strings.Join(d.entries(), "\n")
+	}
+	got := diff(after)
+	want := `dns: [1.1.1.1, 2606:4700:4700::1111] -> [9.9.9.9]; amnezia.Jc: 0 -> 4; device_keys_only: false -> true; history_days: 90 -> 0; ` +
 		`smtp.host: "" -> mail.example.com; smtp.username changed; smtp.password changed`
 	if got != want {
 		t.Errorf("%s", got)
 	}
-	if c := changedSettings(&s, &s); len(c) != 0 {
-		t.Error(c)
+	if got := diff(s); got != "" {
+		t.Error(got)
+	}
+	// A list that is long is not written twice, and never cut.
+	for i := range 300 {
+		s.DNS = append(s.DNS, fmt.Sprintf("2001:db8:1111:2222:3333:4444:5555:%x", i))
+	}
+	after = s
+	after.DNS = append(slices.Clone(s.DNS[1:]), "192.0.2.53")
+	if got := diff(after); got != "dns added=[192.0.2.53]; dns removed=[1.1.1.1]" {
+		t.Error(got)
+	}
+	after.DNS = slices.Clone(s.DNS)
+	slices.Reverse(after.DNS)
+	if got := diff(after); got != "dns: in another order" {
+		t.Error(got)
+	}
+	after.DNS = append([]string{"192.0.2.53"}, after.DNS...)
+	if got := diff(after); got != "dns added=[192.0.2.53]; dns: in another order" {
+		t.Error(got)
+	}
+	after.DNS = append(slices.Clone(s.DNS), s.DNS[7])
+	if got := diff(after); got != "dns added=["+s.DNS[7]+"]" {
+		t.Error(got)
+	}
+	after.DNS = nil
+	if got := diff(after); strings.Count(got, "2001:db8") != 300 || strings.Contains(got, "[cut]") {
+		t.Error(got)
 	}
 
 	admin := e.login("admin")
-	if r := admin.post("/settings", url.Values{"endpoint": {"vpn.example.com"}, "listen_port": {"51820"}, "addresses": {"10.8.0.1/24"}, "mtu": {"1420"},
+	if r := admin.saveSettings("/settings", url.Values{"endpoint": {"vpn.example.com"}, "listen_port": {"51820"}, "addresses": {"10.8.0.1/24"}, "mtu": {"1420"},
 		"one_time_link_hours": {"24"}, "audit_retention_days": {"365"}, "firewall_backend": {"none"}, "device_keys_only": {"on"}, "history_days": {"30"},
 		"invite_link_hours": {"72"}, "worker_offline_hours": {"24"}}); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("%d", r.StatusCode)
@@ -244,7 +276,7 @@ func TestSettingsAudit(t *testing.T) {
 	form := url.Values{"smtp_host": {"mail.example.com"}, "smtp_port": {"587"}, "smtp_security": {"starttls"}, "smtp_from": {"vpn@example.com"},
 		"smtp_username": {"t0ken"}, "smtp_password": {"Secret-9"}, "invite_link_hours": {"48"}, "expiry_warning_days": {"7"}, "self_service_reset": {"on"},
 		"password": {testPassword}}
-	if r := admin.post("/settings/mail", form); r.StatusCode != http.StatusSeeOther {
+	if r := admin.saveSettings("/settings/mail", form); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("%d %s", r.StatusCode, r.Body)
 	}
 	d := lastAudit(t, e, "settings.smtp_updated").Details
@@ -259,7 +291,7 @@ func TestSettingsAudit(t *testing.T) {
 	// The form is saved as a whole or not at all.
 	form.Set("smtp_host", "other.example.com")
 	form.Set("invite_link_hours", "-1")
-	if r := admin.post("/settings/mail", form); r.StatusCode != http.StatusUnprocessableEntity {
+	if r := admin.saveSettings("/settings/mail", form); r.StatusCode != http.StatusUnprocessableEntity {
 		t.Fatalf("%d", r.StatusCode)
 	}
 	if st, err := e.svc.Settings(context.Background()); err != nil || st.SMTP.Host != "mail.example.com" || st.InviteLinkHours != 48 {
@@ -278,7 +310,7 @@ func TestAuditNotApplied(t *testing.T) {
 	admin := e.login("admin")
 	c := e.client("laptop", "", "")
 	e.svc.Device = failingDevice{e.svc.Device}
-	if r := admin.post("/settings", url.Values{"endpoint": {"vpn.example.com"}, "listen_port": {"51820"}, "addresses": {"10.8.0.1/24, fd42:42:42::1/64"}, "mtu": {"1420"},
+	if r := admin.saveSettings("/settings", url.Values{"endpoint": {"vpn.example.com"}, "listen_port": {"51820"}, "addresses": {"10.8.0.1/24, fd42:42:42::1/64"}, "mtu": {"1420"},
 		"one_time_link_hours": {"24"}, "audit_retention_days": {"365"}, "firewall_backend": {"none"}, "history_days": {"30"}}); r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "no device") {
 		t.Fatalf("%d %s", r.StatusCode, regexp.MustCompile(`(?s)class="alert.*?</div>`).FindString(r.Body))
 	}

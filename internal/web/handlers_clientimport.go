@@ -119,7 +119,7 @@ func (s *Server) handleClientsImportPost(w http.ResponseWriter, r *http.Request)
 		row.ClientID = c.ID
 		created = append(created, c)
 		f.Created++
-		s.audit(r, "client.created", c.Name, fmt.Sprintf("id=%s managed_key=%t psk=%t import owner=%s group=%s", c.ID, c.Managed(), c.HasPSK(), row.OwnerName, row.GroupName))
+		s.audit(r, "client.created", c.Name, fmt.Sprintf("id=%s managed_key=%t psk=%t import owner=%s group=%s", c.ID, c.Managed(), c.HasPSK(), auditText(row.OwnerName), auditText(row.GroupName)))
 		if f.Link {
 			links = append(links, row)
 		}

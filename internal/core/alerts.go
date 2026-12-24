@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -66,6 +68,12 @@ func alertDelay(kind string) time.Duration {
 
 type alertKey struct{ kind, subject string }
 
+// own reports whether each server that uses the database can have the
+// problem for itself. The others are the same for all of them.
+func (k alertKey) own() bool {
+	return k.kind == AlertBackup || k.kind == AlertForward || k == alertKey{AlertNotApplied, store.MainLocation}
+}
+
 // problem is what is wrong now.
 type problem struct {
 	name   string
@@ -80,8 +88,13 @@ type problem struct {
 type alertState struct {
 	mu    sync.Mutex
 	since map[alertKey]time.Time // when a problem was first seen
-	clear map[alertKey]time.Time // since when an open alert's problem is gone
+	clear map[string]time.Time   // since when the problem of an open alert is gone, by its ID
+	marks map[string]serverMark  // the records of the other servers
 }
+
+// serverMark is when a server's record changed last, by this one's clock:
+// theirs may differ.
+type serverMark struct{ at, seen int64 }
 
 // problems returns what is wrong at time now, and everything that it looked
 // at.
@@ -150,6 +163,39 @@ func (svc *Service) problems(ctx context.Context, now time.Time) (wrong map[aler
 	return wrong, watched, nil
 }
 
+// servers returns the ID and the host name of this server, and which others
+// use the same database now, with their host names (svc.alerts.mu held).
+func (svc *Service) servers(ctx context.Context, now time.Time) (self, host string, others map[string]string, err error) {
+	svc.running.mu.Lock()
+	self = svc.running.id
+	svc.running.mu.Unlock()
+	all, err := svc.Store.Instances(ctx)
+	if err != nil {
+		return "", "", nil, err
+	}
+	others = map[string]string{}
+	marks := map[string]serverMark{}
+	for _, in := range all {
+		if in.ID == self {
+			host = in.Host
+			continue
+		}
+		m, ok := svc.alerts.marks[in.ID]
+		if !ok || m.at != in.At {
+			m = serverMark{in.At, now.Unix()}
+		}
+		marks[in.ID] = m
+		if now.Sub(time.Unix(m.seen, 0)) < 3*RunningInterval {
+			others[in.ID] = in.Host
+		}
+	}
+	svc.alerts.marks = marks
+	if host == "" {
+		host, _ = os.Hostname()
+	}
+	return self, host, others, nil
+}
+
 // checkAlerts raises an alert for every problem that lasts, and resolves
 // those that are over.
 func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
@@ -166,43 +212,76 @@ func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
 	st := &svc.alerts
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	self, host, others, err := svc.servers(ctx, now)
+	if err != nil {
+		return err
+	}
+	for k, p := range found {
+		if len(others) > 0 && p.detail != "" {
+			p.detail = host + ": " + p.detail
+		}
+		p.name, p.detail = store.AlertText(p.name), store.AlertText(p.detail) // as they are kept
+		found[k] = p
+	}
 	if st.since == nil {
-		st.since, st.clear = map[alertKey]time.Time{}, map[alertKey]time.Time{}
+		st.since = map[alertKey]time.Time{}
 	}
 	var errs []error
 	isOpen := map[alertKey]bool{}
 	for _, a := range open {
+		if k := (alertKey{a.Kind, a.Subject}); a.Server == self || !k.own() {
+			isOpen[k] = true
+		}
+	}
+	gone := map[string]time.Time{} // what stays of st.clear
+	for _, a := range open {
 		k := alertKey{a.Kind, a.Subject}
-		isOpen[k] = true
+		if _, runs := others[a.Server]; runs {
+			continue // what this server sees says nothing about that one
+		}
 		p, wrong := found[k]
-		if wrong {
-			delete(st.clear, k)
-			if !p.unknown && p.detail != a.Detail {
-				errs = append(errs, svc.Store.SetAlertDetail(ctx, a.ID, p.detail))
+		// What a server that stopped had for itself goes on with the one that
+		// runs in its place. Another one cannot tell whether it is over.
+		lost := false
+		if k.own() && a.Server != self {
+			here := len(others) == 0 || a.Host == host
+			if !here && slices.Contains(slices.Collect(maps.Values(others)), a.Host) {
+				continue
+			}
+			lost = isOpen[k] || !here && (!wrong || p.unknown)
+			isOpen[k] = isOpen[k] || !lost
+		}
+		if wrong && !lost {
+			if !p.unknown && (p.name != a.Name || p.detail != a.Detail || a.Server != self || a.Host != host) {
+				a.Name, a.Detail, a.Server, a.Host = p.name, p.detail, self, host
+				errs = append(errs, svc.Store.UpdateAlert(ctx, a))
 			}
 			continue
 		}
-		if st.clear[k].IsZero() {
-			st.clear[k] = now
+		since, ok := st.clear[a.ID]
+		if !ok {
+			since = now
 		}
 		wait := alertClear
 		if a.Kind == AlertLocked {
 			wait = lockedClear
 		}
-		if watched[k] && now.Sub(st.clear[k]) < wait {
+		if (watched[k] || lost) && now.Sub(since) < wait {
+			gone[a.ID] = since
 			continue
 		}
-		a.ResolvedAt = st.clear[k].Unix()
+		a.ResolvedAt = since.Unix()
 		// That nobody is locked any more needs no message. And what is not
 		// watched any more, such as a location that was turned off or
 		// deleted, does not work again.
-		if err := svc.Store.ResolveAlert(ctx, a, watched[k] && a.Kind != AlertLocked); err != nil {
+		if err := svc.Store.ResolveAlert(ctx, a, watched[k] && !lost && a.Kind != AlertLocked); err != nil {
+			gone[a.ID] = since
 			errs = append(errs, err)
 			continue
 		}
-		delete(st.clear, k)
 		svc.Log.Info("a problem is over", "kind", a.Kind, "location", a.Name)
 	}
+	st.clear = gone
 	for k := range st.since {
 		if p, ok := found[k]; !ok || p.unknown {
 			delete(st.since, k)
@@ -222,10 +301,14 @@ func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
 		if !p.since.IsZero() && p.since.Before(since) {
 			since = p.since
 		}
-		a := &store.Alert{Kind: k.kind, Subject: k.subject, Name: p.name, Detail: p.detail, RaisedAt: since.Unix()}
-		if err := svc.Store.RaiseAlert(ctx, a); err != nil {
+		a := &store.Alert{Kind: k.kind, Subject: k.subject, Name: p.name, Detail: p.detail, RaisedAt: since.Unix(), Server: self, Host: host, Own: k.own()}
+		raised, err := svc.Store.RaiseAlert(ctx, a)
+		if err != nil {
 			errs = append(errs, err)
 			continue
+		}
+		if !raised {
+			continue // another server was first
 		}
 		svc.Log.Warn("a problem lasts", "kind", k.kind, "location", p.name)
 	}

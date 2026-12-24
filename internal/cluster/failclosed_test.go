@@ -195,7 +195,7 @@ func TestWorkerRejoinServesNoneUntilConfig(t *testing.T) {
 	mk := func(tok string) *Worker {
 		w := newWorker(t, dir, box, tok)
 		w.Device = dev
-		w.Applier = &core.Applier{Device: dev, Firewall: firewall.NewManager(noFirewall, quiet)}
+		w.Applier = &core.Applier{Device: dev, Firewall: firewall.NewManager(firewall.NewMemoryRunner(), quiet)}
 		return w
 	}
 	w := mk(f.token(t))
@@ -233,7 +233,7 @@ func TestWorkerInvalidSavedSnapshot(t *testing.T) {
 	mk := func(tok string) *Worker {
 		w := newWorker(t, dir, box, tok)
 		w.Device = dev
-		w.Applier = &core.Applier{Device: dev, Firewall: firewall.NewManager(noFirewall, quiet)}
+		w.Applier = &core.Applier{Device: dev, Firewall: firewall.NewManager(firewall.NewMemoryRunner(), quiet)}
 		return w
 	}
 	tok := f.token(t)
@@ -316,6 +316,29 @@ func TestLongPollDatabaseError(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("no answer")
+	}
+}
+
+// A worker's handshakes are told by the main server's clock, by which it says
+// since when a client is its owner's.
+func TestWorkerClockDiffers(t *testing.T) {
+	m := newMain(t)
+	l := m.location(t, "fra")
+	a := m.client(t, "a")
+	client := joinedClient(t, m, m.token(t, l))
+	for _, ahead := range []int64{-3600, 0, 2, 3600} {
+		now := time.Now().Unix()
+		body, _ := json.Marshal(statusRequest{Version: "0.11.1", Implementation: "mock", Time: now + ahead,
+			Peers: []peerStat{{PublicKey: a.PublicKey, Endpoint: "192.0.2.7:1234", Handshake: now + ahead - 60}}})
+		resp, err := client.Post("https://"+m.addr+pathStatus, "application/json", strings.NewReader(string(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		st := m.svc.LocationPeerStats(l.ID)[a.PublicKey]
+		if d := st.LatestHandshake.Unix() - (now - 60); d < 0 || d > 5 {
+			t.Errorf("%d s ahead: a handshake is off by %d s", ahead, d)
+		}
 	}
 }
 

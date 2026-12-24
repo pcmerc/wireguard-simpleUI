@@ -520,3 +520,123 @@ func TestTLS(t *testing.T) {
 		t.Error("a missing CA file is accepted")
 	}
 }
+
+// readAll returns the entries that arrive on c until it is quiet for d.
+func readAll(t *testing.T, c net.Conn, d time.Duration) []Entry {
+	t.Helper()
+	var out []Entry
+	r := bufio.NewReader(c)
+	for {
+		_ = c.SetReadDeadline(time.Now().Add(d))
+		size, err := r.ReadString(' ')
+		if err != nil {
+			return out
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(size))
+		if err != nil {
+			t.Fatalf("frame %q", size)
+		}
+		b := make([]byte, n)
+		if _, err := io.ReadFull(r, b); err != nil {
+			return out
+		}
+		out = append(out, parse(t, string(b)))
+	}
+}
+
+// Something before a log server that is away takes more entries than can be
+// sent again: those that are lost for that are counted.
+func TestLostEntriesAreCounted(t *testing.T) {
+	for name, burst := range map[string]int{"at once": 3000, "over several attempts": 2000} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			l := listen(t)
+			f := quick(t, "tcp://"+l.Addr().String(), "", discard, 15*time.Second)
+			sent := 0
+			send := func() {
+				for range burst {
+					sent++
+					f.Send(entry(sent))
+				}
+			}
+			if burst == 3000 {
+				send()
+				c := accept(t, l)
+				readAll(t, c, 200*time.Millisecond)
+				send()
+				readAll(t, c, 200*time.Millisecond)
+				c.Close()
+				waitErr(t, f, true)
+			} else {
+				for range 3 {
+					send()
+					c := accept(t, l)
+					readAll(t, c, 200*time.Millisecond)
+					c.Close()
+					waitErr(t, f, true)
+				}
+			}
+			have, counted := map[string]bool{}, 0
+			c := accept(t, l)
+			for _, e := range readAll(t, c, time.Second) {
+				if e.Action == "audit.forward_dropped" {
+					var n int
+					_, _ = fmt.Sscan(e.Details, &n)
+					counted += n
+				} else {
+					have[e.ID] = true
+				}
+			}
+			if missing := sent - len(have); missing == 0 || counted != missing {
+				t.Errorf("%d of %d entries are missing, %d are counted", missing, sent, counted)
+			}
+			closeNow(t, f)
+		})
+	}
+}
+
+// Entries of a steady stream that were surely received do not count.
+func TestForgetOld(t *testing.T) {
+	c := &conn{f: &Forwarder{confirm: 16 * time.Second}}
+	start := time.Now()
+	for i := range 40 {
+		c.forget(start.Add(time.Duration(i) * time.Second / 2))
+	}
+	n := 0
+	for _, o := range c.over {
+		n += o.n
+	}
+	if n < 32 || n > 34 || len(c.over) > 18 {
+		t.Errorf("%d entries in %d counts", n, len(c.over))
+	}
+	// The last entry of a count says until when it matters.
+	c.over = nil
+	c.forget(start)
+	c.forget(start.Add(900 * time.Millisecond))
+	c.forget(start.Add(16500 * time.Millisecond))
+	if len(c.over) != 2 || c.over[0].n != 2 {
+		t.Errorf("%+v", c.over)
+	}
+}
+
+// Forwarding that works from the start is known to work, once a connection
+// has stood for long enough.
+func TestKnownToWork(t *testing.T) {
+	l := listen(t)
+	f := quick(t, "tcp://"+l.Addr().String(), "", discard, 300*time.Millisecond)
+	f.Send(entry(1))
+	c := accept(t, l)
+	readAll(t, c, 100*time.Millisecond)
+	if st := f.Status(); st.Known {
+		t.Errorf("known at once: %+v", st)
+	}
+	for deadline := time.Now().Add(10 * time.Second); !f.Status().Known; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("not known")
+		}
+	}
+	if st := f.Status(); st.Err != "" {
+		t.Errorf("%+v", st)
+	}
+	closeNow(t, f)
+}

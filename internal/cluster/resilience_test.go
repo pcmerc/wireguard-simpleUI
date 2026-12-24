@@ -29,7 +29,7 @@ func sharedDev(t *testing.T, dir string, box *secure.Box, dev wg.Device) func(to
 	return func(tok string) *Worker {
 		w := newWorker(t, dir, box, tok)
 		w.Device = dev
-		w.Applier = &core.Applier{Device: dev, Firewall: firewall.NewManager(noFirewall, quiet)}
+		w.Applier = &core.Applier{Device: dev, Firewall: firewall.NewManager(firewall.NewMemoryRunner(), quiet)}
 		return w
 	}
 }
@@ -282,7 +282,7 @@ func TestWorkerUpFailureRemovesClients(t *testing.T) {
 	w := newWorker(t, t.TempDir(), newBox(t), tok)
 	dev := v6FailDev{w.Device}
 	w.Device = dev
-	w.Applier = &core.Applier{Device: dev, Firewall: firewall.NewManager(noFirewall, quiet)}
+	w.Applier = &core.Applier{Device: dev, Firewall: firewall.NewManager(firewall.NewMemoryRunner(), quiet)}
 	start(t, w)
 	eventually(t, "serves x and y", func() bool { return len(peersOf(t, dev)) == 2 })
 	// The admin revokes y and adds an IPv6 subnet.
@@ -610,7 +610,8 @@ func TestWorkerRestoresRules(t *testing.T) {
 	w := newWorker(t, t.TempDir(), newBox(t), f.token(t))
 	var mu sync.Mutex
 	there, loads := false, 0
-	w.Applier = &core.Applier{Device: w.Device, Firewall: firewall.NewManager(func(_ context.Context, stdin, name string, _ ...string) (string, error) {
+	mem := firewall.NewMemoryRunner()
+	w.Applier = &core.Applier{Device: w.Device, Firewall: firewall.NewManager(func(ctx context.Context, stdin, name string, args ...string) (string, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if name == "nft" && stdin != "" {
@@ -619,7 +620,7 @@ func TestWorkerRestoresRules(t *testing.T) {
 		if !there {
 			return "", errors.New("no such table")
 		}
-		return "", nil
+		return mem(ctx, stdin, name, args...)
 	}, quiet)}
 	w.tick, w.resumeCheck, w.rulesCheck = time.Hour, 20*time.Millisecond, 20*time.Millisecond
 	start(t, w)

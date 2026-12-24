@@ -336,6 +336,15 @@ var migrations = [][]string{
 		`ALTER TABLE clients ADD COLUMN key_pending BOOLEAN NOT NULL DEFAULT FALSE`,
 		`ALTER TABLE one_time_links ADD COLUMN kind VARCHAR(16) NOT NULL DEFAULT ''`,
 	},
+	// 12: which server sees the problem of an alert, since when a client is
+	// its owner's, and an index to tell new networks in the history by.
+	{
+		`ALTER TABLE alerts ADD COLUMN server VARCHAR(64) NOT NULL DEFAULT ''`,
+		`ALTER TABLE alerts ADD COLUMN host VARCHAR(255) NOT NULL DEFAULT ''`,
+		`ALTER TABLE clients ADD COLUMN handed_at BIGINT NOT NULL DEFAULT 0`,
+		`UPDATE clients SET handed_at = COALESCE((SELECT MAX(h.last_seen) FROM client_connections h WHERE h.client_id = clients.id AND h.owner_id <> clients.owner_id), 0)`,
+		`CREATE INDEX idx_client_connections_network ON client_connections (client_id, owner_id, network)`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

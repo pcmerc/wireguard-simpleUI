@@ -44,8 +44,8 @@ func TestSensitiveAdminActionsNeedRecentAuth(t *testing.T) {
 		t.Fatal("promoted without re-authentication")
 	}
 	// Harmless actions still work.
-	if r := admin.post("/users/"+bob.ID+"/action", url.Values{"action": {"unlock"}}); strings.HasPrefix(r.Header.Get("Location"), "/reauth") {
-		t.Fatal("unlock asked for re-authentication")
+	if r := admin.post("/users/"+bob.ID+"/action", url.Values{"action": {"revoke_sessions"}}); strings.HasPrefix(r.Header.Get("Location"), "/reauth") {
+		t.Fatal("ending the sessions asked for re-authentication")
 	}
 
 	if r := admin.get("/reauth?next=/users/" + bob.ID); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, `name="password"`) {
@@ -78,7 +78,7 @@ func TestSSOOnlyAccountNeedsRecentSignIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.later()
-	pw := "Carol-New-Passw0rd-1"
+	pw := "Another-Passw0rd-1"
 	r := b.post("/profile/password", url.Values{"new_password": {pw}, "confirm_password": {pw}})
 	if !strings.HasPrefix(r.Header.Get("Location"), "/reauth") {
 		t.Fatalf("password set without recent sign-in: %d %s", r.StatusCode, r.Header.Get("Location"))
@@ -95,8 +95,8 @@ func TestSSOOnlyAccountNeedsRecentSignIn(t *testing.T) {
 	}
 	// Right after signing in, the same changes are allowed.
 	e.srv.now = time.Now
-	if r := b.post("/profile/password", url.Values{"new_password": {pw}, "confirm_password": {pw}}); strings.HasPrefix(r.Header.Get("Location"), "/reauth") {
-		t.Fatal("recent sign-in not accepted")
+	if r := b.post("/profile/password", url.Values{"new_password": {pw}, "confirm_password": {pw}}); !strings.HasPrefix(r.Header.Get("Location"), "/profile?") || e.fresh("carol").PasswordHash == "" {
+		t.Fatalf("recent sign-in not accepted: %d %s", r.StatusCode, r.Header.Get("Location"))
 	}
 }
 

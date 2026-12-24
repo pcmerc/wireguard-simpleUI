@@ -11,8 +11,11 @@ package firewall
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/netip"
 	"os/exec"
@@ -21,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -177,17 +181,28 @@ func dnsRules(resolvers []netip.Addr, v6 bool) []Rule {
 	return out
 }
 
-// usesIPv6 reports whether any server network or client source is IPv6.
-func (s *Spec) usesIPv6() bool {
-	if _, v6 := split(s.Networks); len(v6) > 0 {
-		return true
-	}
-	for _, c := range s.Clients {
-		if _, v6 := split(c.Sources); len(v6) > 0 {
-			return true
-		}
-	}
-	return false
+// HasIPv6 reports whether the server has an IPv6 network.
+func (s *Spec) HasIPv6() bool {
+	_, v6 := split(s.Networks)
+	return len(v6) > 0
+}
+
+// HasIPv6 reports whether the client has an IPv6 address or network.
+func (c Client) HasIPv6() bool {
+	_, v6 := split(c.Sources)
+	return len(v6) > 0
+}
+
+// RestrictsIPv6 reports whether rules restrict what the client c, one of s,
+// sends from an IPv6 network.
+func (s *Spec) RestrictsIPv6(c Client) bool {
+	return c.HasIPv6() && (c.Filter || s.ClientIsolation)
+}
+
+// needsIPv6 reports whether the rules for IPv6 have to hold: many hosts have
+// no IPv6, and clients may have a network of it all the same.
+func (s *Spec) needsIPv6() bool {
+	return s.HasIPv6() || slices.ContainsFunc(s.Clients, s.RestrictsIPv6)
 }
 
 // Validate ensures every value is safe to place in a rule set.
@@ -221,12 +236,47 @@ func (s *Spec) Validate() error {
 	return nil
 }
 
+// ErrIPv6 is returned when only the rules for IPv6 could not be applied, as
+// on a host without it. Those for IPv4 are the new ones.
+var ErrIPv6 = errors.New("firewall: the rules for IPv6 could not be applied")
+
+// marks are the marks of the rules that may be in force: every rule set has
+// one of its own, which tells it from an earlier one that the host saved
+// and loads again.
+type marks []string
+
+// markOf returns the mark of a rule set, given without it.
+func markOf(parts ...string) string {
+	h := sha256.New()
+	for _, p := range parts {
+		_, _ = io.WriteString(h, p)
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+// applying adds the mark of rules about to be applied. If that fails, those
+// of before may be in force, or part of the new ones.
+func (m *marks) applying(mark string) {
+	if !slices.Contains(*m, mark) {
+		*m = append(*m, mark)
+	}
+}
+
+// applied records that the rules with this mark, and no others, hold.
+func (m *marks) applied(mark string) { *m = marks{mark} }
+
+// in reports whether one of the marks is in out, each after prefix.
+func (m marks) in(out, prefix string) bool {
+	return slices.ContainsFunc(m, func(mark string) bool { return strings.Contains(out, prefix+mark) })
+}
+
 // Backend applies a Spec.
 type Backend interface {
 	Name() string
 	Apply(ctx context.Context, s *Spec) error
 	// InPlace reports whether the rules for s, which were applied, are
-	// still there: something else on the host may have removed them.
+	// still there: something else on the host may have removed them, or
+	// loaded a copy of earlier ones.
 	InPlace(ctx context.Context, s *Spec) bool
 	// Present reports whether the host has any rules of this backend.
 	Present(ctx context.Context) bool
@@ -237,13 +287,28 @@ type Backend interface {
 // Runner executes a command with optional stdin. It is replaceable in tests.
 type Runner func(ctx context.Context, stdin string, name string, args ...string) (string, error)
 
+// commandTimeout is how long a command may take. One that waits, for example
+// for the lock that another program holds, would hold up the disconnection
+// of clients whose time is over: the change fails instead.
+const commandTimeout = 30 * time.Second
+
 // ExecRunner runs commands directly (never through a shell).
 func ExecRunner(ctx context.Context, stdin, name string, args ...string) (string, error) {
+	return runFor(ctx, commandTimeout, stdin, name, args...)
+}
+
+func runFor(ctx context.Context, limit time.Duration, stdin, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = time.Second // what it started may keep the output open
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
 	out, err := cmd.CombinedOutput()
+	if err != nil && ctx.Err() != nil {
+		return string(out), fmt.Errorf("%s did not finish: %w", name, ctx.Err())
+	}
 	if err != nil {
 		return string(out), fmt.Errorf("%s: %w: %s", name, err, strings.TrimSpace(string(out)))
 	}
@@ -295,10 +360,25 @@ type Manager struct {
 	log     *slog.Logger
 	backend Backend
 	setting string // configured value (may be auto)
-	lastErr error
-	spec    *Spec // applied last
+	spec    *Spec  // applied last
 	// alone is whether the host has no rules of the other backends.
 	alone bool
+	// shown is what Status returns, without waiting for a command.
+	shown atomic.Pointer[status]
+}
+
+type status struct {
+	backend string
+	err     error
+}
+
+// result records how applying rules ended, for Status, and returns err
+// (m.mu held).
+func (m *Manager) result(err error) error {
+	if m.backend != nil {
+		m.shown.Store(&status{m.backend.Name(), err})
+	}
+	return err
 }
 
 // NewManager creates a manager using run to execute commands.
@@ -332,19 +412,17 @@ func (m *Manager) Apply(ctx context.Context, setting string, s *Spec) error {
 	if b == nil || b.Name() != name {
 		nb, err := New(name, m.run)
 		if err != nil {
-			m.lastErr = err
-			return err
+			return m.result(err)
 		}
 		b = nb
 	}
 	if b.Name() == BackendNone && s.NeedsFiltering() {
-		m.lastErr = ErrNoBackend
-		return m.lastErr
+		return m.result(ErrNoBackend)
 	}
 	if err := b.Apply(ctx, s); err != nil {
 		// It may have got as far as one address family.
-		m.lastErr, m.alone = err, false
-		return err
+		m.alone = false
+		return m.result(err)
 	}
 	if m.backend == nil || m.backend.Name() != b.Name() {
 		m.alone = false
@@ -353,8 +431,8 @@ func (m *Manager) Apply(ctx context.Context, setting string, s *Spec) error {
 	if !m.alone {
 		m.alone = m.removeOthers(ctx, name)
 	}
-	m.backend, m.setting, m.spec, m.lastErr = b, setting, s, nil
-	return nil
+	m.backend, m.setting, m.spec = b, setting, s
+	return m.result(nil)
 }
 
 // removeOthers removes the rules of every backend but the one named, and
@@ -377,7 +455,8 @@ func (m *Manager) removeOthers(ctx context.Context, name string) bool {
 }
 
 // Gone reports whether something else on the host, such as a firewall that
-// was loaded again, has removed the rules that were applied last.
+// was loaded again, has removed the rules that were applied last or put
+// earlier ones, which it had saved, in their place.
 func (m *Manager) Gone(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -393,8 +472,7 @@ func (m *Manager) Restore(ctx context.Context) error {
 	if m.backend == nil {
 		return nil
 	}
-	m.lastErr = m.backend.Apply(ctx, m.spec)
-	return m.lastErr
+	return m.result(m.backend.Apply(ctx, m.spec))
 }
 
 // Cleanup removes all rules created by the active backend.
@@ -409,12 +487,10 @@ func (m *Manager) Cleanup(ctx context.Context) error {
 
 // Status returns the active backend name and the last apply error.
 func (m *Manager) Status() (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.backend == nil {
-		return "", nil
+	if s := m.shown.Load(); s != nil {
+		return s.backend, s.err
 	}
-	return m.backend.Name(), m.lastErr
+	return "", nil
 }
 
 func split(ps []netip.Prefix) (v4, v6 []netip.Prefix) {

@@ -30,8 +30,6 @@ import (
 
 var quiet = slog.New(slog.DiscardHandler)
 
-func noFirewall(context.Context, string, string, ...string) (string, error) { return "", nil }
-
 func newBox(t *testing.T) *secure.Box {
 	t.Helper()
 	b, err := secure.NewBox(secure.RandomBytes(secure.MasterKeySize))
@@ -73,7 +71,7 @@ func newMain(t *testing.T, opts ...func(*Server)) *mainSetup {
 	svc := &core.Service{
 		Cfg: cfg, Store: storetest.Open(t), Box: newBox(t), Device: dev,
 		Collector: wg.NewCollector(dev, time.Second, time.Hour, quiet),
-		Firewall:  firewall.NewManager(noFirewall, quiet), Log: quiet,
+		Firewall:  firewall.NewManager(firewall.NewMemoryRunner(), quiet), Log: quiet,
 	}
 	if err := svc.Init(ctx); err != nil {
 		t.Fatal(err)
@@ -141,7 +139,7 @@ func newWorker(t *testing.T, dir string, box *secure.Box, token string) *Worker 
 	t.Helper()
 	dev := mockDevice(t, "wg1")
 	return &Worker{
-		DataDir: dir, Box: box, Device: dev, Applier: &core.Applier{Device: dev, Firewall: firewall.NewManager(noFirewall, quiet)},
+		DataDir: dir, Box: box, Device: dev, Applier: &core.Applier{Device: dev, Firewall: firewall.NewManager(firewall.NewMemoryRunner(), quiet)},
 		Implementation: "mock", Version: "0.7.0-test", JoinToken: token, StatsInterval: 50 * time.Millisecond, Log: quiet,
 		retry: 20 * time.Millisecond, tick: 50 * time.Millisecond, boot: noBoot,
 	}

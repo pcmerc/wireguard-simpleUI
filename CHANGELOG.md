@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-24
+
+Security and reliability fixes; upgrading is recommended, above all for servers that use the iptables backend. The database schema gains the columns `clients.handed_at`, `alerts.server` and `alerts.host` and an index, added automatically at start; a backup made by 0.11.1 can be restored only by 0.11.1 or later. When several servers share a database, stop all of them before starting the first on the new version. **On a host whose own iptables rules block connections from VPN clients to the server, restricted clients now need a rule there for what they use on it, such as DNS** (see the upgrade notes in the README).
+
+### Changed
+- **Unlock** on a user's page needs a recent sign-in.
+- A page that updates itself no longer keeps its session active, so an open dashboard is signed out after the idle timeout too.
+- An administrator's or operator's exemption of a client from the regular sign-in ends when someone who may not exempt clients gives it another group or owner.
+- A settings form that is not up to date is no longer saved: the page shows the current settings, to change again. Each of the page's two forms counts for itself. The time the history is kept can no longer be left empty.
+- The **Resources** page says when clients without a group need no sign-in although those of some groups do.
+- When several servers share a database, each alert names the server that has the problem.
+
+### Security
+- **Firewall**: with iptables, what a restricted client sends to the server itself is now left to the host's own rules after its own ones, as with nftables. It used to be accepted before them.
+- **Firewall**: rules that something else on the host replaced, for example with ones it had saved before, are noticed and applied again like missing ones. They used to count as in place while the chains were there.
+- **Firewall**: a command that hangs is ended after 30 seconds and counts as failed. On a host without IPv6, a client whose IPv6 networks need rules no longer keeps the others from being connected, and rules for IPv6 that could not be replaced are reported.
+- **History**: who is given a client sees neither its last address and handshake nor its traffic from before, and its history begins when its device sends something as theirs. That includes a client that a restored backup gives back to its earlier owner.
+- **Accounts**: wrong passwords on the page for changing it count towards the same limit as other confirmations (a new password that is refused does not), and a role that single sign-on changes ends the account's sessions, as a change by an administrator does.
+- **Webhooks**: an address of the server itself counts as a private one, also when it is public.
+- **Email, webhooks**: what a mail server sends is bounded, and so are the errors that are kept of it.
+- **Audit log**: entries of changes name the client's or account's fields with their old and new values, bulk changes name all clients, and values that look like other fields, or are not shown as they are written, are quoted. The other settings are no longer left out when a long list changed.
+- With SQLite, data that is deleted, such as keys and the history, is overwritten in the database file.
+
+### Fixed
+- Alerts stay open when a server restarts. Servers that share a database each raise and end their own, also while their clocks differ.
+- The dashboard no longer waits for a firewall command that takes long.
+- **History**: handshakes of a worker whose clock is wrong are shown at the right time.
+- **Audit log forwarding**: after a restart, a log server that does not take entries is no longer reported as working again, and entries that had to be left out are reported at once instead of with the next one.
+- **History**: saving it no longer takes longer the more connections there are of a client.
+
 ## [0.11.0] - 2026-12-24
 
 Keys made on the device, alerts, and a history of connections. The database schema gains the tables `client_connections`, `client_usage`, `client_activity`, `alert_channels`, `alerts` and `alert_messages` and the columns `clients.key_pending` and `one_time_links.kind`, added automatically at start; a backup made by 0.11.0 can be restored only by 0.11.0 or later. **The history is on after the upgrade and kept for 90 days. It holds the addresses clients connect from: tell your users, or change or turn it off on the Settings page.**

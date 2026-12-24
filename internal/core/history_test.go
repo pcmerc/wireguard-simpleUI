@@ -264,10 +264,121 @@ func TestLastConnectedPerOwner(t *testing.T) {
 		t.Error(all, err)
 	}
 	tr.at(c, "192.0.2.10:1", 10, 0)
+	tr.step(time.Minute) // moved since the last reading: maybe before
+	tr.at(c, "192.0.2.10:1", 20, 0)
 	seen = tr.now.Unix()
 	tr.step(time.Minute)
 	if a, b := last(alice), last(bob); a != 0 || b != seen {
 		t.Errorf("used by bob: %d %d, want %d", a, b, seen)
+	}
+}
+
+// What a client did last before it was given to someone else is not theirs:
+// their history begins when it does something as their client.
+func TestHistoryOfNewOwner(t *testing.T) {
+	ctx := context.Background()
+	for _, known := range []bool{true, false} { // whether the history saw it before
+		svc := mainService(t)
+		alice, bob := &store.User{Username: "alice", Role: "user", PasswordHash: "x"}, &store.User{Username: "bob", Role: "user", PasswordHash: "x"}
+		for _, u := range []*store.User{alice, bob} {
+			if err := svc.Store.CreateUser(ctx, u); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c, err := svc.CreateClient(ctx, ClientInput{Name: "laptop", Enabled: true, Keepalive: -1, OwnerID: alice.ID}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := newTracker(t, svc)
+		tr.now = time.Now().Add(-time.Minute)
+		tr.at(c, "192.0.2.10:1", 1000, 1000)
+		if known {
+			for range 3 {
+				tr.step(10 * time.Second)
+			}
+		}
+		in := InputFromClient(c)
+		in.Version, in.OwnerID = store.ClientVersion(c, nil), bob.ID
+		if err := svc.UpdateClient(ctx, c, in); err != nil {
+			t.Fatal(err)
+		}
+		bobs := func() ([]*store.Connection, []store.Usage, int64) {
+			t.Helper()
+			if err := svc.recordHistory(ctx, tr.now, true); err != nil {
+				t.Fatal(err)
+			}
+			f := store.HistoryFilter{Scope: store.ClientScope{OwnerID: bob.ID}}
+			cs, _, err := svc.Store.ListConnections(ctx, f, 10, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			us, err := svc.Store.ListUsage(ctx, f, store.UsageByClient, 0, 1<<30)
+			if err != nil {
+				t.Fatal(err)
+			}
+			at, err := svc.Store.LastSeen(ctx, f.Scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return cs, us, at[c.ID]
+		}
+		for i := range 12 {
+			if i == 6 {
+				tr.restart(true)
+			}
+			tr.step(5 * time.Second)
+		}
+		if cs, us, at := bobs(); len(cs) != 0 || len(us) != 0 || at != 0 {
+			t.Errorf("known %t: %d connections, %v, last connected %d", known, len(cs), us, at)
+		}
+		tr.now = time.Now().Add(time.Minute)
+		tr.at(c, "198.51.100.7:1", 1100, 1000)
+		tr.step(10 * time.Second)
+		tr.at(c, "198.51.100.7:1", 1200, 1000)
+		tr.step(10 * time.Second)
+		cs, us, at := bobs()
+		if len(cs) != 1 || cs[0].Address != "198.51.100.7" || cs[0].StartedAt <= c.HandedAt || cs[0].NewNetwork || at <= c.HandedAt || len(us) != 1 || us[0].RxBytes == 0 {
+			t.Errorf("known %t: %+v %v %d, handed over %d", known, cs, us, at, c.HandedAt)
+		}
+	}
+}
+
+// A client that changes hands after the clock was set back is its new owner's
+// from then on.
+func TestHistoryClockBackAndHandover(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	alice, bob := &store.User{Username: "alice", Role: "user", PasswordHash: "x"}, &store.User{Username: "bob", Role: "user", PasswordHash: "x"}
+	for _, u := range []*store.User{alice, bob} {
+		if err := svc.Store.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := svc.CreateClient(ctx, ClientInput{Name: "laptop", Enabled: true, Keepalive: -1, OwnerID: alice.ID}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := newTracker(t, svc)
+	base := tr.now
+	tr.now = base.Add(2 * time.Hour)
+	tr.at(c, "192.0.2.10:1", 1000, 0)
+	tr.step(10 * time.Second)
+	tr.now = base
+	in := InputFromClient(c)
+	in.Version, in.OwnerID = store.ClientVersion(c, nil), bob.ID
+	if err := svc.UpdateClient(ctx, c, in); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 20 {
+		tr.at(c, "198.51.100.7:1", int64(2000+i*1000), 0)
+		tr.step(10 * time.Second)
+	}
+	if err := svc.recordHistory(ctx, tr.now, true); err != nil {
+		t.Fatal(err)
+	}
+	us, err := svc.Store.ListUsage(ctx, store.HistoryFilter{Scope: store.ClientScope{OwnerID: bob.ID}}, store.UsageByClient, 0, 1<<30)
+	if err != nil || len(us) != 1 || us[0].RxBytes != 19000 {
+		t.Errorf("%+v %v", us, err)
 	}
 }
 
@@ -309,7 +420,7 @@ func TestHistorySettings(t *testing.T) {
 	if last, began, err := svc.LastConnected(ctx, storeAll); err != nil || began != 0 || len(last) != 0 {
 		t.Error(last, began, err)
 	}
-	if UnusedSince(c, nil, 0) != 0 {
+	if UnusedSince(c, storeAll, nil, 0) != 0 {
 		t.Error("unused without a history")
 	}
 	tr.at(c, "192.0.2.10:1", 1000, 0)

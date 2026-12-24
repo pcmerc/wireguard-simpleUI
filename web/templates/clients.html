@@ -85,8 +85,8 @@
         <td>{{template "status_badge" (badge $ .)}}</td>
         <td><code>{{join .Addresses ", "}}</code></td>
         <td class="hide-sm">{{if .HasStat}}{{$.Ago .Stat.LatestHandshake}}{{else}}—{{end}}</td>
-        <td class="num hide-sm">{{bytes .Stat.RxBytes}}</td>
-        <td class="num hide-sm">{{bytes .Stat.TxBytes}}</td>
+        <td class="num hide-sm">{{if .NoTotals}}—{{else}}{{bytes .Stat.RxBytes}}{{end}}</td>
+        <td class="num hide-sm">{{if .NoTotals}}—{{else}}{{bytes .Stat.TxBytes}}{{end}}</td>
         <td class="hide-md">{{if .ExpiresAt}}<time class="{{if .Expired}}text-danger{{else if .Expiring}}text-warn{{end}}" datetime="{{$.ISO .ExpiresAt}}" data-local>{{$.When .ExpiresAt}}</time>{{else}}<span class="muted">{{$.T "client.never"}}</span>{{end}}</td>
       </tr>
     {{end}}

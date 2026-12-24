@@ -42,7 +42,10 @@
 
     function load() {
       fetch(canvas.dataset.statsUrl, { credentials: "same-origin", headers: { "Accept": "application/json" } })
-        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (r) {
+          if (r.redirected) { window.location.reload(); return null; } // signed out: this does not count as use
+          return r.ok ? r.json() : null;
+        })
         .then(function (d) {
           if (!d) return;
           // Show seconds when the visible window is short, so ticks differ.
@@ -56,8 +59,8 @@
           chart.data.datasets[1].data = d.samples.map(function (s) { return s.tx; });
           chart.update();
           var rx = document.querySelector('[data-stat="rx"]'), tx = document.querySelector('[data-stat="tx"]');
-          if (rx) rx.textContent = fmtBytes(d.rx);
-          if (tx) tx.textContent = fmtBytes(d.tx);
+          if (rx && d.rx !== undefined) rx.textContent = fmtBytes(d.rx);
+          if (tx && d.tx !== undefined) tx.textContent = fmtBytes(d.tx);
         })
         .catch(function () { /* transient */ });
     }

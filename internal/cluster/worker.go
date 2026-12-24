@@ -1058,6 +1058,7 @@ func (w *Worker) statusLoop(ctx context.Context) {
 
 func (w *Worker) report(ctx context.Context) {
 	var peers []peerStat
+	at := time.Now().Unix()
 	if stats, err := w.Device.Peers(ctx); err == nil {
 		for _, s := range stats {
 			p := peerStat{PublicKey: s.PublicKey, Endpoint: s.Endpoint, Rx: s.RxBytes, Tx: s.TxBytes}
@@ -1068,7 +1069,7 @@ func (w *Worker) report(ctx context.Context) {
 		}
 	}
 	w.mu.Lock()
-	sr := statusRequest{Version: w.Version, Implementation: w.Implementation, Applied: w.applied, Peers: peers}
+	sr := statusRequest{Version: w.Version, Implementation: w.Implementation, Applied: w.applied, Peers: peers, Time: at}
 	if w.applyErr != nil {
 		sr.Error = w.applyErr.Error()
 	}

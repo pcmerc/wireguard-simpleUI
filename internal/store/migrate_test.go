@@ -77,3 +77,35 @@ func TestMigrateLocations(t *testing.T) {
 		t.Errorf("assignments %v", got)
 	}
 }
+
+// Clients that changed hands before that was recorded are told by the
+// history: what is known of them from then is not their new owner's.
+func TestMigrateHandovers(t *testing.T) {
+	ctx := context.Background()
+	all := migrations
+	migrations = all[:11]
+	s, err := Open(ctx, "sqlite", "", t.TempDir())
+	migrations = all
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, q := range []string{
+		`INSERT INTO clients (id, name, email, notes, enabled, public_key, private_key, preshared_key, addresses, allowed_ips, routed_ips, dns, mtu, keepalive, filter_enabled, filter_rules, group_id, owner_id, expires_at, created_by, created_at, updated_at)
+			SELECT id, id, '', '', TRUE, id, '', '', '[]', '[]', '[]', '[]', 0, -1, FALSE, '[]', '', owner, 0, '', 1, 1 FROM (SELECT 'given' AS id, 'bob' AS owner UNION SELECT 'kept', 'alice' UNION SELECT 'unseen', 'bob')`,
+		`INSERT INTO client_connections SELECT client || seen, client, owner, 'main', '192.0.2.7', '192.0.2.0/24', 1, seen, 0, 0, FALSE FROM
+			(SELECT 'given' AS client, 'alice' AS owner, 100 AS seen UNION SELECT 'given', '', 50 UNION SELECT 'given', 'bob', 200 UNION SELECT 'kept', 'alice', 300)`,
+	} {
+		if _, err := s.db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]int64{"given": 100, "kept": 0, "unseen": 0} {
+		if c, err := s.GetClient(ctx, id); err != nil || c.HandedAt != want {
+			t.Errorf("%s: %+v %v", id, c, err)
+		}
+	}
+}

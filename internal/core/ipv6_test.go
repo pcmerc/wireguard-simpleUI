@@ -54,7 +54,7 @@ func initService(t *testing.T, st *store.Store, implementation string) *Service 
 	svc := &Service{
 		Cfg: cfg, Store: st, Box: box, Device: dev,
 		Collector: wg.NewCollector(dev, time.Second, time.Hour, log),
-		Firewall:  firewall.NewManager(func(context.Context, string, string, ...string) (string, error) { return "", nil }, log), Log: log,
+		Firewall:  firewall.NewManager(firewall.NewMemoryRunner(), log), Log: log,
 	}
 	if err := svc.Init(context.Background()); err != nil {
 		t.Fatal(err)

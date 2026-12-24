@@ -336,7 +336,7 @@ func TestBulkRecordsWhatChanged(t *testing.T) {
 		if err != nil || len(entries) != 1 {
 			t.Fatalf("%s: %d entries, %v", action, len(entries), err)
 		}
-		if en := entries[0]; en.Target != "2 clients" || !strings.HasPrefix(en.Details, "c0, c3") || strings.Contains(en.Details, "c1") {
+		if en := entries[0]; en.Target != "2 clients" || !strings.HasSuffix(en.Details, "clients=[c0, c3]") || strings.Contains(en.Details, "c1") {
 			t.Errorf("%s recorded as %q, %q", action, en.Target, en.Details)
 		}
 	}

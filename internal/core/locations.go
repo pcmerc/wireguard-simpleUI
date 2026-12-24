@@ -1007,6 +1007,26 @@ func (svc *Service) collectors() map[string]*wg.Collector {
 	return out
 }
 
+// keySeen reports whether the statistics know the key public at any location,
+// also of a worker that has not reported for a while, or whether they were
+// not read yet.
+func (svc *Service) keySeen(public string) bool {
+	if at, _ := svc.Collector.Healthy(); at.IsZero() {
+		return true
+	}
+	if _, ok := svc.Collector.Stat(public); ok {
+		return true
+	}
+	svc.statsMu.Lock()
+	defer svc.statsMu.Unlock()
+	for _, c := range svc.remote {
+		if _, ok := c.Stat(public); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // PeerStats returns every peer's statistics across all locations: traffic
 // added up, and the handshake and endpoint of the latest location.
 func (svc *Service) PeerStats() map[string]wg.PeerStat {

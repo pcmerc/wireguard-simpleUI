@@ -221,6 +221,21 @@ func TestExportImportRoundTrip(t *testing.T) {
 	if err := s.Import(ctx, reload(t, raw), nil); err != nil {
 		t.Fatal(err)
 	}
+	// alice1's client had no owner any more, and is hers again.
+	handed := 0
+	clients, err := s.ListClients(ctx, ClientScope{All: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range clients {
+		if c.HandedAt > 0 {
+			handed++
+		}
+	}
+	if handed != 1 {
+		t.Errorf("%d clients changed hands", handed)
+	}
+	storetest.Exec(t, s, "UPDATE clients SET handed_at = 0")
 	_, after := exportJSON(t, s)
 	if got, want := canonical(t, after), canonical(t, reload(t, raw)); got != want {
 		t.Fatalf("restored data differs:\n%s\nwant:\n%s", got, want)

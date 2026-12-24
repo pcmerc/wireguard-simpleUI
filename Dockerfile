@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 #
 # wireguard-simpleUI production image.
 #
@@ -7,8 +7,8 @@
 #
 # The `binary` target outputs only the static binary attached to releases.
 #
-# Base images are pinned by digest (Dependabot keeps them current), so a
-# rebuild cannot silently pick up a different image.
+# Base images are pinned by digest (Dependabot keeps them current), and so is
+# the build frontend above: a rebuild cannot silently pick up another one.
 
 # ---- build the application ----
 # Runs on the build host and cross-compiles, so multi-arch builds stay fast.

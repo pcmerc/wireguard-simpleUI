@@ -147,7 +147,7 @@ func (s *Server) loadSession(w http.ResponseWriter, r *http.Request, rc *reqCtx)
 		s.clearSessionCookie(w)
 		return
 	}
-	if now.Unix()-sess.LastSeen >= 60 {
+	if now.Unix()-sess.LastSeen >= 60 && !polls(r) {
 		_ = s.svc.Store.TouchSession(ctx, hash, now.Unix())
 	}
 	groups, err := s.svc.Store.UserGroupIDs(ctx, u.ID)
@@ -156,6 +156,12 @@ func (s *Server) loadSession(w http.ResponseWriter, r *http.Request, rc *reqCtx)
 	}
 	rc.session, rc.rawToken, rc.user = sess, c.Value, u
 	rc.subject = rbac.Subject{UserID: u.ID, Role: u.Role, GroupIDs: groups}
+}
+
+// polls reports whether r is made by an open page again and again. It does
+// not keep a session from being idle: nobody may be there.
+func polls(r *http.Request) bool {
+	return r.URL.Path == "/dashboard/live" || strings.HasPrefix(r.URL.Path, "/clients/") && strings.HasSuffix(r.URL.Path, "/stats.json")
 }
 
 // senderCheck tells a request that writes many times (an import, a bulk

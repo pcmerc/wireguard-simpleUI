@@ -29,6 +29,7 @@ type clientRow struct {
 	*store.Client
 	Stat      wg.PeerStat
 	HasStat   bool
+	NoTotals  bool // Stat's traffic is partly from before the viewer had the client
 	Connected bool
 	Expired   bool
 	Expiring  bool // within 7 days
@@ -126,6 +127,29 @@ func (s *Server) nameMaps(r *http.Request) (map[string]string, map[string]string
 	return gm, um, groups
 }
 
+// shownFrom returns since when the viewer may see what the client c did: when
+// it is in their scope only as its owner's, from when it was given to them (0:
+// always).
+func shownFrom(r *http.Request, c *store.Client) int64 {
+	if getRC(r).subject.Scope().OnlyAsOwner(c) {
+		return c.HandedAt
+	}
+	return 0
+}
+
+// statSince returns what st tells of the time after from (0: all of it): not
+// the traffic, which is counted since before; noTotals says that.
+func statSince(st wg.PeerStat, from int64) (_ wg.PeerStat, noTotals bool) {
+	if from == 0 {
+		return st, false
+	}
+	st.RxBytes, st.TxBytes = 0, 0
+	if st.LatestHandshake.Unix() <= from {
+		st.LatestHandshake, st.Endpoint = time.Time{}, ""
+	}
+	return st, true
+}
+
 func (s *Server) rows(r *http.Request, clients []*store.Client) []clientRow {
 	gm, um, _ := s.nameMaps(r)
 	stats := s.svc.PeerStats()
@@ -140,6 +164,8 @@ func (s *Server) rows(r *http.Request, clients []*store.Client) []clientRow {
 			row.UnlockedUntil, row.Locked = access.UnlockedUntil(c, now), access.Locked(c, now)
 		}
 		row.Stat, row.HasStat = stats[c.PublicKey]
+		row.Stat, row.NoTotals = statSince(row.Stat, shownFrom(r, c))
+		row.HasStat = row.HasStat && !(row.NoTotals && row.Stat.LatestHandshake.IsZero())
 		row.Connected = row.HasStat && c.Enabled && wg.IsConnected(row.Stat, now)
 		row.Expired = c.Expired(now)
 		row.Expiring = !row.Expired && c.ExpiresAt > 0 && time.Unix(c.ExpiresAt, 0).Sub(now) < 7*24*time.Hour
@@ -398,6 +424,7 @@ type clientLocationRow struct {
 	core.LocationInfo
 	Stat      wg.PeerStat
 	HasStat   bool
+	NoTotals  bool // as in clientRow
 	Connected bool
 }
 
@@ -468,6 +495,8 @@ func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *sto
 		for _, li := range locs {
 			row := clientLocationRow{LocationInfo: li}
 			row.Stat, row.HasStat = stats[li.ID]
+			row.Stat, row.NoTotals = statSince(row.Stat, shownFrom(r, c))
+			row.HasStat = row.HasStat && !(row.NoTotals && row.Stat.LatestHandshake.IsZero())
 			row.Connected = row.HasStat && c.Enabled && wg.IsConnected(row.Stat, now)
 			d.Locations = append(d.Locations, row)
 		}
@@ -659,6 +688,7 @@ func (s *Server) applyForm(r *http.Request, in *core.ClientInput, errs *[]string
 	in.Name = r.PostFormValue("name")
 	in.Email = r.PostFormValue("email")
 	in.Notes = r.PostFormValue("notes")
+	group, owner := in.GroupID, in.OwnerID
 	if rc.subject.Can(rbac.ClientsState) {
 		in.Enabled = r.PostFormValue("enabled") == "on"
 		exp, err := parseExpiry(r)
@@ -671,6 +701,9 @@ func (s *Server) applyForm(r *http.Request, in *core.ClientInput, errs *[]string
 	}
 	if rc.subject.Can(rbac.ResourcesManage) {
 		in.SignInExempt = r.PostFormValue("sign_in_exempt") == "on"
+	} else if in.GroupID != group || in.OwnerID != owner {
+		// It was allowed for the owner and the group of before.
+		in.SignInExempt = false
 	}
 	if rc.subject.Can(rbac.ClientsNetwork) {
 		in.Addresses = splitList(r.PostFormValue("addresses"))
@@ -871,7 +904,7 @@ func (s *Server) handleClientUpdate(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, http.StatusUnprocessableEntity, "client_form", &Page{Title: "client.edit", Active: "clients", Data: f, Errors: errs})
 		return
 	}
-	s.audit(r, "client.updated", c.Name, diffInputs(before, core.InputFromClient(c))+locationsDetail(in))
+	s.auditAll(r, "client.updated", c.Name, clientDiff(before, core.InputFromClient(c), in))
 	redirect(w, r, "/clients/"+c.ID+"?flash=flash.client_updated")
 }
 
@@ -886,23 +919,17 @@ func locationsDetail(in core.ClientInput) string {
 	return " locations=" + strings.Join(in.Locations, ",")
 }
 
-func diffInputs(a, b core.ClientInput) string {
-	ja, _ := json.Marshal(a)
-	jb, _ := json.Marshal(b)
-	var ma, mb map[string]any
-	_ = json.Unmarshal(ja, &ma)
-	_ = json.Unmarshal(jb, &mb)
-	var changed []string
-	for k, v := range mb {
-		if fmt.Sprint(ma[k]) != fmt.Sprint(v) && k != "Notes" {
-			changed = append(changed, fmt.Sprintf("%s=%v", k, v))
-		}
+// clientDiff says what an update of a client changed.
+func clientDiff(before, after, sent core.ClientInput) *auditDetails {
+	d := &auditDetails{}
+	d.fields(before, after)
+	if l := strings.TrimSpace(locationsDetail(sent)); l != "" {
+		d.text(l)
 	}
-	sort.Strings(changed)
-	if len(changed) == 0 {
-		return "no changes"
+	if d.cur == "" {
+		d.text("no changes")
 	}
-	return strings.Join(changed, " ")
+	return d
 }
 
 func (s *Server) handleClientDelete(w http.ResponseWriter, r *http.Request) {
@@ -1030,9 +1057,14 @@ func (s *Server) handleClientsBulk(w http.ResponseWriter, r *http.Request) {
 	record := func(note string) {
 		names := make([]string, len(changed))
 		for i, c := range changed {
-			names[i] = c.Name
+			names[i] = auditText(c.Name)
 		}
-		s.audit(r, "client.bulk_"+action, fmt.Sprintf("%d clients", len(changed)), strings.Join(names, ", ")+note)
+		d := &auditDetails{}
+		if note != "" {
+			d.text(strings.TrimSpace(note))
+		}
+		d.list("clients", names)
+		s.auditAll(r, "client.bulk_"+action, fmt.Sprintf("%d clients", len(changed)), d)
 	}
 	if sender.stopped {
 		if err != nil && !errors.Is(err, store.ErrChanged) && !errors.Is(err, store.ErrNotFound) {
@@ -1404,11 +1436,17 @@ func (s *Server) handleClientStats(w http.ResponseWriter, r *http.Request) {
 	if samples == nil {
 		samples = []wg.Sample{} // encode as [], not null
 	}
+	from := shownFrom(r, c)
+	st, noTotals := statSince(st, from)
+	if noTotals {
+		samples = slices.DeleteFunc(slices.Clone(samples), func(x wg.Sample) bool { return x.T <= from*1000 })
+	}
 	resp := map[string]any{
 		"connected": has && c.Enabled && wg.IsConnected(st, time.Now()),
-		"rx":        st.RxBytes,
-		"tx":        st.TxBytes,
 		"samples":   samples,
+	}
+	if !noTotals {
+		resp["rx"], resp["tx"] = st.RxBytes, st.TxBytes
 	}
 	if !st.LatestHandshake.IsZero() {
 		resp["handshake"] = st.LatestHandshake.Unix()

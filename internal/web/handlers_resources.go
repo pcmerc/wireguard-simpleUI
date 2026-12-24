@@ -143,7 +143,8 @@ func (s *Server) resourcesPage(w http.ResponseWriter, r *http.Request, status in
 	s.render(w, r, status, "resources", &Page{Title: "resources.title", Active: "resources", Errors: errs,
 		// Some groups are restricted, and clients without a group are not:
 		// those are easily overlooked.
-		Data: map[string]any{"Rows": rows, "None": none, "NoneOpen": len(access.Restricted) > 0 && !access.Restricted[""]}})
+		Data: map[string]any{"Rows": rows, "None": none, "NoneOpen": len(access.Restricted) > 0 && !access.Restricted[""],
+			"NoneNoSignIn": len(access.SignIn) > 0 && access.SignIn[""] == 0}})
 }
 
 func (s *Server) handleResources(w http.ResponseWriter, r *http.Request) {
@@ -373,7 +374,7 @@ func (s *Server) resourceDetail(r *http.Request, res *store.Resource, groups []s
 func (s *Server) resourceDiff(r *http.Request, ch *core.ResourceChange) *auditDetails {
 	d := &auditDetails{}
 	if ch.Before.Name != ch.After.Name {
-		d.text("name=" + ch.Before.Name + " -> " + ch.After.Name)
+		d.text("name=" + auditText(ch.Before.Name) + " -> " + auditText(ch.After.Name))
 	}
 	d.change("groups", s.groupLabels(r, ch.GroupsBefore), s.groupLabels(r, ch.GroupsAfter))
 	d.change("rules", ch.Before.Rules, ch.After.Rules)

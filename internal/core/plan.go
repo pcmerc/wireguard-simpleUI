@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -295,20 +296,33 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 		// the rules that restrict them.
 		return fmt.Errorf("remove clients that must go: %w", err)
 	}
-	fwErr := a.Firewall.Apply(ctx, p.Backend, &spec)
-	if fwErr == nil {
-		a.applied = &spec
-	} else {
-		if a.Firewall.Gone(ctx) {
-			a.applied = nil // something else removed them
+	want, ids := &spec, p.PeerIDs
+	fwErr := a.applyRules(ctx, p.Backend, want)
+	inForce := fwErr == nil
+	var rest *firewall.Spec
+	var without map[string]bool
+	if errors.Is(fwErr, firewall.ErrIPv6) {
+		rest, without = withoutIPv6(want, a.applied)
+	}
+	if rest != nil {
+		// The host cannot filter IPv6, and only networks routed to some
+		// clients need it: those are left out, and the others get rules that
+		// do not need it.
+		var peers []wg.ServerPeer
+		var kept []string
+		for i, peer := range dev.Peers {
+			if !without[ids[i]] {
+				peers, kept = append(peers, peer), append(kept, ids[i])
+			}
 		}
-		// The peers kept have the same rules in the old and the new spec,
-		// so they are restricted whichever of the two holds. Which one
-		// holds now is not known (one address family may have taken the
-		// new rules and the other not), so only rules the two have in
-		// common count as active until the firewall is applied again.
-		dev.Peers = safePeers(dev.Peers, p.PeerIDs, &spec, a.applied)
-		a.applied = commonRules(a.applied, &spec)
+		dev.Peers, ids, want = peers, kept, rest
+		if err := a.prune(ctx, dev.Peers); err != nil {
+			return fmt.Errorf("remove clients that must go: %w", err)
+		}
+		inForce = a.applyRules(ctx, p.Backend, want) == nil
+	}
+	if !inForce {
+		dev.Peers = safePeers(dev.Peers, ids, want, a.applied)
 	}
 	if err := a.Device.Sync(ctx, dev); err != nil {
 		syncErr := fmt.Errorf("apply WireGuard configuration: %w", err)
@@ -324,6 +338,66 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 		return fmt.Errorf("apply firewall (clients whose rules are not active were disconnected): %w", fwErr)
 	}
 	return nil
+}
+
+// applyRules applies the firewall rules want and keeps track of which hold
+// (a.mu held).
+func (a *Applier) applyRules(ctx context.Context, backend string, want *firewall.Spec) error {
+	err := a.Firewall.Apply(ctx, backend, want)
+	if err == nil {
+		a.applied = want
+		return nil
+	}
+	gone := a.Firewall.Gone(ctx)
+	if gone {
+		a.applied = nil // something else removed them
+	}
+	// Whether the old or the new rules hold now is not known (one address
+	// family may have taken the new ones and the other not), so only what
+	// the two have in common counts as active until a change succeeds. The
+	// clients whose rules are the same in both are restricted either way.
+	a.applied = commonRules(a.applied, want)
+	if errors.Is(err, firewall.ErrIPv6) && !gone {
+		a.applied = withIPv4(a.applied, want)
+	}
+	return err
+}
+
+// withIPv4 returns the rules that hold when those of want do for IPv4, and
+// for IPv6 those that common has: of the clients of want, those without an
+// IPv6 network and those that are in common.
+func withIPv4(common, want *firewall.Spec) *firewall.Spec {
+	hold := *want
+	hold.Clients = nil
+	for _, c := range want.Clients {
+		if !c.HasIPv6() || active(common, want, c) {
+			hold.Clients = append(hold.Clients, c)
+		}
+	}
+	return &hold
+}
+
+// withoutIPv6 returns s without the clients whose IPv6 networks need rules
+// that do not hold already, and which those are. It returns nil when there
+// are none, or the server has IPv6 itself.
+func withoutIPv6(s, applied *firewall.Spec) (*firewall.Spec, map[string]bool) {
+	if s.HasIPv6() {
+		return nil, nil
+	}
+	without := map[string]bool{}
+	rest := *s
+	rest.Clients = nil
+	for _, c := range s.Clients {
+		if s.RestrictsIPv6(c) && !active(applied, s, c) {
+			without[c.ID] = true
+		} else {
+			rest.Clients = append(rest.Clients, c)
+		}
+	}
+	if len(without) == 0 {
+		return nil, nil
+	}
+	return &rest, without
 }
 
 // RestoreRules applies the firewall rules again if something else on the
@@ -361,6 +435,11 @@ func (a *Applier) removeOthers(ctx context.Context, privateKey string) error {
 		a.Log.Warn("removed the interface that an earlier run used", "interface", names, "now", a.Device.Name())
 	}
 	return err
+}
+
+// active reports whether applied restricts the client c of want as want does.
+func active(applied, want *firewall.Spec, c firewall.Client) bool {
+	return applied != nil && (applied.ClientIsolation || !want.ClientIsolation) && slices.ContainsFunc(applied.Clients, c.Equal)
 }
 
 // commonRules returns the rules that hold whether old or new is in force,

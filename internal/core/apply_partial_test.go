@@ -24,7 +24,7 @@ type fakeIPTables struct {
 	failV4, failV6 atomic.Bool
 }
 
-func (f *fakeIPTables) run(_ context.Context, stdin, name string, _ ...string) (string, error) {
+func (f *fakeIPTables) run(_ context.Context, stdin, name string, args ...string) (string, error) {
 	switch name {
 	case "iptables-restore":
 		if f.failV4.Load() {
@@ -40,6 +40,10 @@ func (f *fakeIPTables) run(_ context.Context, stdin, name string, _ ...string) (
 		f.mu.Lock()
 		f.v6 = stdin
 		f.mu.Unlock()
+	default:
+		if v4, v6 := f.rules(); slices.Contains(args, "-S") || strings.HasSuffix(name, "-save") {
+			return map[string]string{"iptables": v4, "ip6tables": v6}[strings.TrimSuffix(name, "-save")], nil
+		}
 	}
 	return "", nil
 }
@@ -184,14 +188,15 @@ func TestRestoreRules(t *testing.T) {
 	ctx := context.Background()
 	svc := syncService(t, &atomic.Bool{})
 	there, loads := false, 0
-	svc.Firewall = firewall.NewManager(func(_ context.Context, stdin, name string, _ ...string) (string, error) {
+	mem := firewall.NewMemoryRunner()
+	svc.Firewall = firewall.NewManager(func(ctx context.Context, stdin, name string, args ...string) (string, error) {
 		if name == "nft" && stdin != "" {
 			there, loads = true, loads+1
 		}
 		if !there {
 			return "", errors.New("no such table")
 		}
-		return "", nil
+		return mem(ctx, stdin, name, args...)
 	}, svc.Log)
 	if err := svc.Sync(ctx); err != nil {
 		t.Fatal(err)
@@ -230,11 +235,12 @@ func TestRulesGoneFailsClosed(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			svc := syncService(t, &atomic.Bool{})
 			gone := false
-			svc.Firewall = firewall.NewManager(func(_ context.Context, _, name string, _ ...string) (string, error) {
+			mem := firewall.NewMemoryRunner()
+			svc.Firewall = firewall.NewManager(func(ctx context.Context, stdin, name string, args ...string) (string, error) {
 				if gone {
 					return "", errors.New(name + " failed")
 				}
-				return "", nil
+				return mem(ctx, stdin, name, args...)
 			}, svc.Log)
 			open := mkClient(t, svc, "open", "")
 			filtered, err := svc.CreateClient(ctx, ClientInput{Name: "filtered", Enabled: true, Keepalive: -1, FilterEnabled: true, FilterRules: []string{"192.168.1.10 tcp 443"}}, "")
@@ -265,5 +271,140 @@ func TestRulesGoneFailsClosed(t *testing.T) {
 				t.Error(err)
 			}
 		})
+	}
+}
+
+// A host that cannot filter IPv6 does not serve the clients with IPv6
+// networks. Those of others are changed and added as before.
+func TestIPv6NetworkWithoutIPv6(t *testing.T) {
+	ctx := context.Background()
+	log := slog.New(slog.DiscardHandler)
+	dev, err := wg.NewDevice("mock", "wg0", filepath.Join(t.TempDir(), "run"), false, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw := &fakeIPTables{}
+	fw.failV6.Store(true)
+	a := &Applier{Device: dev, Firewall: firewall.NewManager(fw.run, log)}
+	server, _ := wg.GenerateKeyPair()
+	keys := map[string]string{}
+	peer := func(id, port string, allowed ...string) SnapshotPeer {
+		if keys[id] == "" {
+			kp, _ := wg.GenerateKeyPair()
+			keys[id] = kp.Public
+		}
+		return SnapshotPeer{ID: id, PublicKey: keys[id], AllowedIPs: allowed, Filter: port != "", Allow: []string{"192.0.2.10/32 tcp " + port}}
+	}
+	apply := func(peers ...SnapshotPeer) error {
+		s := &Snapshot{Location: "main", Enabled: true, ListenPort: 51820, Addresses: []string{"10.8.0.1/24"},
+			FirewallBackend: firewall.BackendIPTables, Peers: peers}
+		p, err := PlanFromSnapshot(s, "mock", time.Now(), log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.Apply(ctx, p, server.Private)
+	}
+	connected := func() string {
+		ps, _ := dev.Peers(ctx)
+		var ids []string
+		for id, key := range keys {
+			if slices.ContainsFunc(ps, func(p wg.PeerStat) bool { return p.PublicKey == key }) {
+				ids = append(ids, id)
+			}
+		}
+		slices.Sort(ids)
+		return strings.Join(ids, " ")
+	}
+	if err := apply(peer("aa", "443", "10.8.0.2/32"), peer("bb", "", "10.8.0.3/32")); err != nil || connected() != "aa bb" {
+		t.Fatalf("without IPv6 networks: %v, connected %q", err, connected())
+	}
+	// One that is not restricted needs no rules for it.
+	if err := apply(peer("aa", "443", "10.8.0.2/32"), peer("bb", "", "10.8.0.3/32", "fd99::/64")); err != nil || connected() != "aa bb" {
+		t.Fatalf("not restricted: %v, connected %q", err, connected())
+	}
+	// Now it is. aa's rules change, and cc is new.
+	for range 2 {
+		err := apply(peer("aa", "80", "10.8.0.2/32"), peer("bb", "443", "10.8.0.3/32", "fd99::/64"), peer("cc", "22", "10.8.0.4/32"))
+		if !errors.Is(err, firewall.ErrIPv6) || connected() != "aa cc" {
+			t.Fatalf("with one: %v, connected %q", err, connected())
+		}
+		if v4, _ := fw.rules(); !strings.Contains(v4, "--dport 80 ") || !strings.Contains(v4, "--dport 22 ") || strings.Contains(v4, "--dport 443") {
+			t.Fatalf("rules:\n%s", v4)
+		}
+	}
+	// If the rules for IPv4 fail as well, only what they had before stays.
+	fw.failV4.Store(true)
+	if err := apply(peer("aa", "80", "10.8.0.2/32"), peer("bb", "443", "10.8.0.3/32", "fd99::/64"), peer("cc", "23", "10.8.0.4/32")); err == nil || connected() != "aa" {
+		t.Fatalf("with a firewall that fails: %v, connected %q", err, connected())
+	}
+	fw.failV4.Store(false)
+	if err := apply(peer("aa", "80", "10.8.0.2/32"), peer("bb", "", "10.8.0.3/32"), peer("cc", "23", "10.8.0.4/32")); err != nil || connected() != "aa bb cc" {
+		t.Fatalf("without the network: %v, connected %q", err, connected())
+	}
+
+	// A failure while the rules for IPv6 are there takes nobody away whose
+	// rules hold: bb's are the same, and aa's for IPv4 are the new ones.
+	fw.failV6.Store(false)
+	bb := peer("bb", "443", "10.8.0.3/32", "fd99::/64")
+	if err := apply(peer("aa", "80", "10.8.0.2/32"), bb); err != nil || connected() != "aa bb" {
+		t.Fatalf("with IPv6: %v, connected %q", err, connected())
+	}
+	fw.failV6.Store(true)
+	for _, port := range []string{"81", "82"} {
+		if err := apply(peer("aa", port, "10.8.0.2/32"), bb, peer("cc", "443", "10.8.0.4/32", "fd98::/64")); !errors.Is(err, firewall.ErrIPv6) || connected() != "aa bb" {
+			t.Fatalf("a failure: %v, connected %q", err, connected())
+		}
+	}
+	// It is told also when nobody needs rules for IPv6 any more: those of
+	// before are still there.
+	if err := apply(peer("aa", "82", "10.8.0.2/32"), peer("bb", "", "10.8.0.3/32", "fd99::/64")); !errors.Is(err, firewall.ErrIPv6) || connected() != "aa bb" {
+		t.Fatalf("rules that stay: %v, connected %q", err, connected())
+	}
+	fw.failV6.Store(false)
+	if err := apply(peer("aa", "82", "10.8.0.2/32"), peer("bb", "", "10.8.0.3/32", "fd99::/64")); err != nil || connected() != "aa bb" {
+		t.Fatalf("when it works again: %v, connected %q", err, connected())
+	}
+}
+
+// Rules that the host saved before access was taken away, and loads again,
+// are replaced, also while the database does not answer.
+func TestSavedRulesLoadedAgain(t *testing.T) {
+	ctx := context.Background()
+	for backend, tool := range map[string]string{firewall.BackendNFTables: "nft", firewall.BackendIPTables: "iptables-restore"} {
+		svc := mainService(t)
+		run := firewall.NewMemoryRunner()
+		svc.Firewall = firewall.NewManager(run, svc.Log)
+		s, err := svc.Settings(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.FirewallBackend = backend
+		if err := svc.SaveSettingsRaw(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+		c, err := svc.CreateClient(ctx, ClientInput{Name: "bob", Enabled: true, Keepalive: -1, FilterEnabled: true, FilterRules: []string{"192.0.2.0/24"}}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rules := func() string {
+			out, _ := run(ctx, "", strings.TrimSuffix(tool, "-restore"), "list", "-S")
+			return out
+		}
+		saved := rules()
+		in := InputFromClient(c)
+		in.FilterRules = []string{"192.0.2.10/32 tcp 443"}
+		in.Version = formInput(t, svc, c).Version
+		if err := svc.UpdateClient(ctx, c, in); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = run(ctx, saved, tool)
+		if !strings.Contains(rules(), "192.0.2.0/24") {
+			t.Fatalf("%s: not loaded:\n%s", backend, rules())
+		}
+		_ = svc.Store.Close()
+		svc.restoreRules(ctx)
+		if strings.Contains(rules(), "192.0.2.0/24") || !strings.Contains(rules(), "192.0.2.10") {
+			t.Errorf("%s: the old access stays:\n%s", backend, rules())
+		}
 	}
 }

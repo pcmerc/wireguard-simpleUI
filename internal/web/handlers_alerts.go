@@ -175,7 +175,7 @@ func channelDiff(before, after *store.AlertChannel) *auditDetails {
 			d.text(label + ": " + a + " -> " + b)
 		}
 	}
-	change("name", before.Name, after.Name)
+	change("name", auditText(before.Name), auditText(after.Name))
 	switch a, b := channelDest(before), channelDest(after); {
 	case a != b:
 		change("to", a, b)

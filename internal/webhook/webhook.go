@@ -174,14 +174,10 @@ func in(list []netip.Prefix, a netip.Addr) bool {
 // or with private also one of a private network. Loopback, the link
 // (where clouds have their metadata service) and multicast are never.
 func Allowed(a netip.Addr, private bool) bool {
-	a = a.Unmap()
 	if a.Zone() != "" {
 		return false
 	}
-	if nat64.Contains(a) { // an IPv4 address behind a translator
-		b := a.As16()
-		return Allowed(netip.AddrFrom4([4]byte(b[12:])), private)
-	}
+	a = plain(a)
 	if !a.IsValid() || a.IsUnspecified() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsMulticast() || in(special, a) {
 		return false
 	}
@@ -189,6 +185,16 @@ func Allowed(a netip.Addr, private bool) bool {
 		return private
 	}
 	return a.Is4() || global.Contains(a)
+}
+
+// plain returns the IPv4 address that the IPv6 address a stands for, mapped
+// or behind a translator (NAT64), and otherwise a.
+func plain(a netip.Addr) netip.Addr {
+	if a = a.Unmap(); nat64.Contains(a) {
+		b := a.As16()
+		return netip.AddrFrom4([4]byte(b[12:]))
+	}
+	return a
 }
 
 // Sender sends webhooks.
@@ -203,7 +209,7 @@ func NewSender(private bool) *Sender {
 }
 
 func mayGo(a netip.Addr, private bool, own func(netip.Addr) bool) bool {
-	return Allowed(a, private) && (private || !own(a))
+	return Allowed(a, private) && (private || !own(plain(a)))
 }
 
 // own reports whether a is an address of an interface here, or that cannot

@@ -54,6 +54,8 @@ type fakeMain struct {
 	ahead atomic.Int64
 	// backend is the firewall backend of its snapshots.
 	backend string
+	// reported is the last report that was taken.
+	reported atomic.Pointer[statusRequest]
 }
 
 // heldConfig is a configuration request held on the way: taken is closed
@@ -112,6 +114,11 @@ func newFakeMain(t *testing.T) *fakeMain {
 		}
 	})
 	mux.HandleFunc("POST /v1/status", func(w http.ResponseWriter, r *http.Request) {
+		if req, err := readStatus(r.Body, 10); err != nil {
+			t.Errorf("a report that cannot be read: %v", err)
+		} else {
+			f.reported.Store(req)
+		}
 		switch f.phase.Load() {
 		case phaseRefuse:
 			writeJSON(w, http.StatusUnauthorized, errorResponse{"removed"})

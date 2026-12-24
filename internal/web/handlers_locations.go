@@ -158,6 +158,10 @@ func (s *Server) locationFormPage(w http.ResponseWriter, r *http.Request, status
 }
 
 func (s *Server) handleLocationNew(w http.ResponseWriter, r *http.Request) {
+	// Saving needs it. Asked for only then, what was entered would be lost.
+	if !s.requireRecentAuth(w, r, "/locations/new") {
+		return
+	}
 	st, err := s.svc.Settings(r.Context())
 	if err != nil {
 		s.serverError(w, r, err)
@@ -229,14 +233,24 @@ func notApplied(err error) bool {
 	return errors.As(err, &na)
 }
 
+// The settings of a location decide what its clients connect to, which DNS
+// server they get and what they are kept apart from, as the settings of the
+// server do: they need a recent sign-in too.
 func (s *Server) handleLocationCreate(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRecentAuth(w, r, "/locations/new") {
+		return
+	}
 	f := &locationForm{IsNew: true}
 	errs := parseLocationForm(r, f)
 	if len(errs) == 0 {
 		l, err := s.svc.CreateLocation(r.Context(), f.Name, f.Enabled, f.S, f.Groups)
 		saved := err == nil || notApplied(err)
 		if saved {
-			s.audit(r, "location.created", l.Name, fmt.Sprintf("endpoint=%s groups=%d enabled=%t", f.S.Endpoint, len(f.Groups), f.Enabled))
+			d := &auditDetails{}
+			d.text(fmt.Sprintf("enabled=%t", f.Enabled))
+			d.list("groups", s.auditGroups(r, f.Groups))
+			d.fields(core.LocationSettings{}, f.fields().Settings)
+			s.auditAll(r, "location.created", l.Name, d)
 		}
 		if errs = validationErrs(err); err != nil && errs == nil {
 			s.serverError(w, r, err)
@@ -285,6 +299,10 @@ func (s *Server) handleLocationUpdate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.requireRecentAuth(w, r, "/locations/"+f.ID) {
+		return
+	}
+	before := *f
 	errs := parseLocationForm(r, f)
 	if len(errs) == 0 {
 		var err error
@@ -295,13 +313,11 @@ func (s *Server) handleLocationUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		saved := err == nil || notApplied(err)
 		if saved {
-			details := fmt.Sprintf("groups=%d enabled=%t", len(f.Groups), f.Enabled)
-			if f.Main {
-				details += fmt.Sprintf(" offline_hours=%d", f.OfflineHours)
-			} else {
-				details += " endpoint=" + f.S.Endpoint
-			}
-			s.audit(r, "location.updated", s.locationLabel(r, f), details)
+			d := &auditDetails{}
+			d.text(fmt.Sprintf("enabled=%t", f.Enabled))
+			d.fields(before.fields(), f.fields())
+			d.change("groups", s.auditGroups(r, before.Groups), s.auditGroups(r, f.Groups))
+			s.auditAll(r, "location.updated", s.locationLabel(r, f), d)
 		}
 		if errs = validationErrs(err); err != nil && errs == nil {
 			s.serverError(w, r, err)
@@ -313,6 +329,26 @@ func (s *Server) handleLocationUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.locationFormPage(w, r, http.StatusUnprocessableEntity, f, errs)
+}
+
+// locationFields are the fields of the form of a location as the audit log
+// names them.
+type locationFields struct {
+	Name         string                `json:"name"`
+	Enabled      bool                  `json:"enabled"`
+	OfflineHours int                   `json:"worker_offline_hours"`
+	Settings     core.LocationSettings `json:"settings"`
+}
+
+func (f *locationForm) fields() locationFields {
+	ls := f.S
+	_ = ls.Validate() // as they are stored
+	return locationFields{Name: strings.TrimSpace(f.Name), Enabled: f.Enabled, OfflineHours: f.OfflineHours, Settings: ls}
+}
+
+// auditGroups names the groups of a location in the audit log.
+func (s *Server) auditGroups(r *http.Request, ids []string) []string {
+	return names(s.groupNames(r), ids)
 }
 
 // locationLabel names a location in the audit log.
@@ -365,6 +401,9 @@ func (s *Server) handleLocationDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	if f.Main {
 		s.notFound(w, r)
+		return
+	}
+	if !s.requireRecentAuth(w, r, "/locations/"+f.ID) {
 		return
 	}
 	var we *core.WidenError

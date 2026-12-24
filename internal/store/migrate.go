@@ -373,6 +373,12 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("store: %w", err)
 		}
 	}
+	if current == 0 && s.d == dialectSQLite {
+		// A new file has nothing to overwrite.
+		if _, err := s.db.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, overwritten)); err != nil {
+			return fmt.Errorf("store: %w", err)
+		}
+	}
 	return nil
 }
 

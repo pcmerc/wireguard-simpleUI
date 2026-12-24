@@ -4,7 +4,7 @@
 # server, so it publishes the WireGuard port alone.
 #
 #   mkdir -p secrets
-#   (umask 077; cat > secrets/join_token)   # paste the location's join token, then Ctrl-D
+#   sudo install -m 0600 /dev/stdin secrets/join_token   # paste the location's join token, press Enter, then Ctrl-D
 #   docker compose -f docker-compose.worker.yml up -d
 #
 # Set WGSUI_IMAGE (in .env next to this file) to the main server's image and

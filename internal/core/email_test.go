@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -101,7 +102,7 @@ func TestSecurityNoticeAndMask(t *testing.T) {
 	svc, rec := mailService(t)
 	ctx := context.Background()
 	u := &store.User{Username: "alice", Role: "user", Email: "alice@example.test"}
-	svc.NotifySecurity(ctx, u, "", NoticeEmailChanged, "192.0.2.1", MaskEmail("new-address@example.org"))
+	svc.NotifySecurity(ctx, u, NoticeEmailChanged, "192.0.2.1", MaskEmail("new-address@example.org"))
 	m := waitMessages(t, rec, 1)[0]
 	if m.To != "alice@example.test" || !strings.Contains(m.Body, "n***@example.org") || strings.Contains(m.Body, "new-address") {
 		t.Fatalf("unexpected notice:\n%s", m.Body)
@@ -112,6 +113,30 @@ func TestSecurityNoticeAndMask(t *testing.T) {
 	for in, want := range map[string]string{"a@b.c": "a***@b.c", "nope": "***", "@x.y": "***"} {
 		if got := MaskEmail(in); got != want {
 			t.Errorf("MaskEmail(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Notices that anyone can cause do not use up those of what the owner, or a
+// thief who is signed in, does.
+func TestNoticesOfLockouts(t *testing.T) {
+	svc, rec := mailService(t)
+	ctx := context.Background()
+	sent := 0
+	for _, tc := range []struct {
+		confirmed       bool
+		locked, changed int
+	}{
+		{false, unconfirmedLockedPerDay, unconfirmedNoticesPerDay},
+		{true, 40, noticesPerHour}, // of the first, the caller sends one an hour
+	} {
+		u := &store.User{ID: fmt.Sprint(tc.confirmed), Username: "bob", Role: "user", Email: "bob@example.test", EmailVerified: tc.confirmed}
+		for event, want := range map[string]int{NoticeLocked: tc.locked, NoticePasswordChanged: tc.changed} {
+			for range 40 {
+				svc.NotifySecurity(ctx, u, event, "192.0.2.1")
+			}
+			sent += want
+			waitMessages(t, rec, sent)
 		}
 	}
 }

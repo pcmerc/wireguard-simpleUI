@@ -21,10 +21,15 @@ private keys, so the web UI is treated as a high-value target.
 - Second-factor and re-authentication attempts, also on the page for changing
   the password, are limited per account
   (10 per hour), so guesses cannot be spread over sessions or addresses.
+  Attempts at sign-in count apart from those of sessions that are signed in:
+  someone who knows only the password cannot use up the owner's.
   Per-address limits treat an IPv6 /64 as one client.
 - Failed logins are rate-limited per IP and per username, and accounts lock
-  with exponential backoff (1 minute up to 1 hour). Login errors are generic,
-  and unknown usernames take as long as known ones (no user enumeration).
+  with exponential backoff (1 minute up to 1 hour). The passwords for one
+  name are checked one after the other, so guesses sent at the same moment do
+  not get past the lockout. Of several servers with one database each does
+  this, and counts for its limits, on its own. Login errors are generic, and
+  unknown usernames take as long as known ones (no user enumeration).
 - **TOTP 2FA** (RFC 6238) with replay protection: each time step is accepted
   at most once. Ten single-use recovery codes are stored as keyed HMACs.
   Administrators can make 2FA mandatory per role (admins by default). When
@@ -186,7 +191,7 @@ private keys, so the web UI is treated as a high-value target.
 - **Step-up authentication**: creating users, changes to administrator
   accounts, changing or confirming another user's email address, password
   and 2FA resets, unlocking an account, account links, SSO unlinking, user deletion, audit log
-  exports and settings need proof of identity within the last 10 minutes. So do enrolling a second
+  exports, settings and changes of locations need proof of identity within the last 10 minutes. So do enrolling a second
   factor, and, for SSO-only accounts, setting a first password or changing
   their email address. Proof is a password, an authenticator code (not
   for a user who must use their passkey), a
@@ -203,6 +208,17 @@ private keys, so the web UI is treated as a high-value target.
 - Objects outside the subject's scope return 404, not 403.
 - Form fields the role may not change (state, group, owner, network,
   firewall rules) are ignored server-side, not just hidden in the UI.
+- An operator who owns a client in a group that is not one of theirs, or in
+  none, has the rights of a user for it, so owning it does not let them undo what others
+  decided, such as its rules or that it is disabled. Errors about networks
+  that overlap name only those of clients the sender may see.
+- Users, viewers and operators can make up to 300 changes an hour and see
+  client configurations 300 times an hour, and a client can have up to 20
+  one-time links that work, so nobody can keep the server busy or fill the
+  audit log. What secures an account, such as changing the password, removing
+  a passkey or ending sessions, counts apart, up to 100 an hour for each
+  session: whoever has a session of an account cannot use up what its owner
+  needs.
 - What a client can reach is decided on the server from its own group and
   rules. When both restrict it, it gets the intersection, so a role that may
   edit a client's rules cannot widen what an administrator set for the
@@ -437,7 +453,11 @@ private keys, so the web UI is treated as a high-value target.
   replaced is refused, and there are read, write and idle timeouts. Status reports are
   checked: endpoints must be plain addresses with a port, handshake times
   cannot lie in the future, traffic totals cannot overflow, and control and
-  formatting characters are removed from error messages.
+  formatting characters are removed from error messages, which are cut to 500
+  characters. A report is read one
+  client at a time, and those without a valid key, or beyond 65,536
+  clients, are left out, so a report never takes much
+  more memory than its own size.
 - A worker checks every configuration it receives before taking it, as the
   main server checks its own: a configuration with invalid settings is
   refused and the last good one is kept, and invalid or expired clients are
@@ -518,7 +538,15 @@ private keys, so the web UI is treated as a high-value target.
   when set in the UI and never shown again.
 - Changing the email settings requires re-authentication, because they decide
   where password reset links go. Changing your own email address also requires
-  re-authentication, and the previous address is notified.
+  re-authentication, and the previous address is notified. It is possible five
+  times a day, attempts with an address that another account has included,
+  which are recorded: the answer tells that it is in use. Removing the address
+  always works. An account is the subject of at most 30 notices an hour, and
+  of 10 a day to an address nobody confirmed. An email to such an address has
+  neither the display name nor the new address, which users choose: the server
+  cannot be used to write to strangers. That an account was locked, which
+  anyone can cause, does not count for these limits: it is told once an hour,
+  and three times a day to an address nobody confirmed.
 - Links in emails, and one-time links shown in the UI, are built only from the
   configured `base_url`, never from the request's `Host` header (no reset-link
   poisoning). Without `base_url`, the UI shows the link's path and the browser
@@ -592,7 +620,8 @@ private keys, so the web UI is treated as a high-value target.
 - Something on the host with the right to do so can remove the rules or put
   others in their place, for example a firewall that is loaded again, or
   rules that were saved before. The service looks every 10 seconds
-  whether those it applied last are there and applies them again. This notices
+  whether those it applied last are there, for IPv4 and for IPv6, and applies
+  them again. This notices
   accidents, not someone who changes single rules on purpose and has
   the rights to do more. If it cannot, it disconnects
   the clients that they restrict. Load other firewalls before this service,
@@ -603,7 +632,12 @@ private keys, so the web UI is treated as a high-value target.
   connected without rules.
 - An address belongs to the client with the longest matching network, as in
   WireGuard itself: a client inside a network routed to another one has its
-  own rules, not those of the other.
+  own rules, not those of the other. The network of the other one is cut
+  around the addresses of such clients, for WireGuard and for the rules, so
+  that it cannot use them, or the rules for them, whatever becomes of those
+  clients. A network that would take more than 1024 pieces is left out, and
+  that is logged. The server's own networks cannot be changed to ones that
+  overlap a network routed to a client.
 - The lists of a client (its own and its group's) are checked one after the
   other, so their number of rules adds up and never multiplies. A worker of
   an earlier version gets them combined, and at most 1024 rules per client:
@@ -676,7 +710,8 @@ off rather than ended as if it were complete.
   the client is deleted or the history is turned off.
 - Counters reported by a worker are bounded, and a worker can only report
   about its own location. The history is not in backups.
-- With SQLite, what is deleted is overwritten in the database file. MySQL and
+- With SQLite, what is deleted is overwritten in the database file, which is
+  rewritten once to remove what versions before 0.11.1 left in it. MySQL and
   PostgreSQL reuse the space over time, and copies of the file or the volume
   keep what was in it when they were made.
 

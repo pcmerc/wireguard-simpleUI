@@ -2,7 +2,9 @@ package firewall
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 )
 
@@ -40,16 +42,26 @@ func (b *NFTables) Apply(ctx context.Context, s *Spec) error {
 }
 
 // InPlace reports whether the table is there, and is the one applied last.
-func (b *NFTables) InPlace(ctx context.Context, _ *Spec) bool {
+func (b *NFTables) InPlace(ctx context.Context, _ *Spec) (v4, v6 bool) {
 	out, err := b.forward(ctx)
-	return err == nil && b.marked.in(out, nftMark)
+	in := err == nil && b.marked.in(out, nftMark)
+	return in, in
 }
 
 // Present reports whether the host has the table.
-func (b *NFTables) Present(ctx context.Context) bool {
-	_, err := b.forward(ctx)
-	return err == nil
+func (b *NFTables) Present(ctx context.Context) (bool, error) {
+	out, err := b.forward(ctx)
+	switch {
+	case err == nil:
+		return true, nil
+	case strings.Contains(out, noTable), errors.Is(err, exec.ErrNotFound):
+		return false, nil
+	}
+	return false, fmt.Errorf("firewall: %w", err)
 }
+
+// noTable is what nft says of a table that is not there.
+const noTable = "No such file or directory"
 
 // forward lists the chain forward. Listing one chain is fast; for a list of
 // the tables nft reads all their rules.

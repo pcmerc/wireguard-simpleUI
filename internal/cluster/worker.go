@@ -297,6 +297,10 @@ type answer struct {
 // maxErrorBody bounds a response other than a snapshot.
 const maxErrorBody = 4 << 10
 
+// maxReportError bounds the error in a worker's report. The main server keeps
+// only its beginning, and refuses a report with a very long one.
+const maxReportError = 4 << 10
+
 // readAnswer reads resp's body, at most maxConfigBody for a snapshot (200)
 // and maxErrorBody otherwise.
 func readAnswer(resp *http.Response) answer {
@@ -1072,6 +1076,9 @@ func (w *Worker) report(ctx context.Context) {
 	sr := statusRequest{Version: w.Version, Implementation: w.Implementation, Applied: w.applied, Peers: peers, Time: at}
 	if w.applyErr != nil {
 		sr.Error = w.applyErr.Error()
+		if len(sr.Error) > maxReportError {
+			sr.Error = strings.ToValidUTF8(sr.Error[:maxReportError], "")
+		}
 	}
 	client, addr := w.client, w.mainAddress(w.st)
 	w.mu.Unlock()

@@ -63,6 +63,16 @@ func TestClientVisibility(t *testing.T) {
 	if !user.CanOnClient(ClientsSecrets, ownedByU) || user.CanOnClient(ClientsState, ownedByU) {
 		t.Error("user own-client permissions")
 	}
+	// An operator who owns a client elsewhere has the rights of a user there.
+	op.UserID = "u"
+	for _, p := range []Permission{ClientsView, ClientsEdit, ClientsSecrets, ClientsNetwork, ClientsState} {
+		if got, want := op.CanOnClient(p, ownedByU), user.CanOnClient(p, ownedByU); got != want {
+			t.Errorf("operator, own client in another group, permission %v: %t, want %t", p, got, want)
+		}
+		if !op.CanOnClient(p, inG1) || op.CanOnClient(p, inG2) || !admin.CanOnClient(p, ownedByU) {
+			t.Errorf("permission %v", p)
+		}
+	}
 	if (Subject{}).CanSeeClient(inG1) {
 		t.Error("anonymous subject")
 	}

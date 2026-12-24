@@ -90,6 +90,7 @@ type alertState struct {
 	since map[alertKey]time.Time // when a problem was first seen
 	clear map[string]time.Time   // since when the problem of an open alert is gone, by its ID
 	marks map[string]serverMark  // the records of the other servers
+	met   map[string]bool        // the servers that ran next to this one
 }
 
 // serverMark is when a server's record changed last, by this one's clock:
@@ -175,12 +176,20 @@ func (svc *Service) servers(ctx context.Context, now time.Time) (self, host stri
 	}
 	others = map[string]string{}
 	marks := map[string]serverMark{}
+	first := svc.alerts.marks == nil // the first time this server looks
 	for _, in := range all {
 		if in.ID == self {
 			host = in.Host
 			continue
 		}
 		m, ok := svc.alerts.marks[in.ID]
+		if ok && m.at != in.At || !ok && !first {
+			// It recorded that it runs while this one did.
+			if svc.alerts.met == nil {
+				svc.alerts.met = map[string]bool{}
+			}
+			svc.alerts.met[in.ID] = true
+		}
 		if !ok || m.at != in.At {
 			m = serverMark{in.At, now.Unix()}
 		}
@@ -241,10 +250,12 @@ func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
 		}
 		p, wrong := found[k]
 		// What a server that stopped had for itself goes on with the one that
-		// runs in its place. Another one cannot tell whether it is over.
+		// runs in its place: on the same host, or alone and only since then,
+		// as a container that was made anew. Another one, which ran next to
+		// it, cannot tell whether it is over.
 		lost := false
 		if k.own() && a.Server != self {
-			here := len(others) == 0 || a.Host == host
+			here := a.Host == host || len(others) == 0 && !st.met[a.Server]
 			if !here && slices.Contains(slices.Collect(maps.Values(others)), a.Host) {
 				continue
 			}

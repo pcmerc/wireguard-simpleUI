@@ -30,23 +30,36 @@ func MakeBackup(ctx context.Context, st *store.Store, master []byte, version str
 	return c, nil
 }
 
-// CheckBackupKey reports whether master decrypts the secrets in a dump: the
-// server key stands for all of them. A dump without a server key (of a
-// server that was never started) passes.
-func CheckBackupKey(d *store.Dump, master []byte) error {
+// CheckKey reports whether master decrypts the secrets of the database, which
+// can have an older schema. One without a server key passes.
+func CheckKey(ctx context.Context, st *store.Store, master []byte) error {
+	sealed, ok, err := st.GetSetting(ctx, settingServerPrivate)
+	if err != nil || !ok {
+		return err
+	}
+	return checkServerKey(sealed, master)
+}
+
+func checkServerKey(sealed string, master []byte) error {
 	box, err := secure.NewBox(master)
 	if err != nil {
 		return err
 	}
+	if _, err := box.OpenString(sealed, "server:private_key"); err != nil {
+		return errors.New("core: the secret key does not decrypt the server key")
+	}
+	return nil
+}
+
+// CheckBackupKey reports whether master decrypts the secrets in a dump: the
+// server key stands for all of them. A dump without a server key (of a
+// server that was never started) passes.
+func CheckBackupKey(d *store.Dump, master []byte) error {
 	for _, row := range d.Tables["app_settings"] {
-		if name, _ := row["name"].(string); name != settingServerPrivate {
-			continue
+		if name, _ := row["name"].(string); name == settingServerPrivate {
+			sealed, _ := row["val"].(string)
+			return checkServerKey(sealed, master)
 		}
-		sealed, _ := row["val"].(string)
-		if _, err := box.OpenString(sealed, "server:private_key"); err != nil {
-			return errors.New("core: the secret key does not decrypt the server key")
-		}
-		return nil
 	}
 	return nil
 }

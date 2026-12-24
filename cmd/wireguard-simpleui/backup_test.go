@@ -3,14 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -638,7 +641,7 @@ func TestRestoreServiceStartsMeanwhile(t *testing.T) {
 	isTerminal = func() bool { return true }
 	stdin = &startsMeanwhile{t: t, dir: dst}
 	err := runRestore(restoreOptions{passFile: passFile(t, testPass), file: file})
-	if err == nil || !strings.Contains(err.Error(), "vpn2.example.com, process 42") || !strings.Contains(err.Error(), "nothing was changed") {
+	if err == nil || !strings.Contains(err.Error(), "vpn2.example.com, process 42") || !strings.Contains(err.Error(), "no data was changed") {
 		t.Fatalf("restored under a service that started meanwhile: %v", err)
 	}
 	if gotKey, clients, _ := state(t, dst); clients[0] != "phone" || gotKey != key {
@@ -732,7 +735,7 @@ func TestRestoreKeyOutCleanedUp(t *testing.T) {
 	cli(t, dst)
 	keyOut := filepath.Join(t.TempDir(), "restored.key")
 	err = runRestore(restoreOptions{passFile: passFile(t, testPass), yes: true, file: bad, keyOut: keyOut})
-	if err == nil || !strings.Contains(err.Error(), "nothing was changed") {
+	if err == nil || !strings.Contains(err.Error(), "no data was changed") {
 		t.Fatalf("bad backup: %v", err)
 	}
 	if _, err := os.Stat(keyOut); !errors.Is(err, os.ErrNotExist) {
@@ -758,7 +761,7 @@ func TestRestoreKeyOutRemovedOnFailure(t *testing.T) {
 	}
 	keyOut := filepath.Join(t.TempDir(), "restored.key")
 	err := runRestore(restoreOptions{passFile: passFile(t, testPass), yes: true, file: file, keyOut: keyOut})
-	if err == nil || !strings.Contains(err.Error(), "nothing was changed") {
+	if err == nil || !strings.Contains(err.Error(), "no data was changed") {
 		t.Fatalf("restore: %v", err)
 	}
 	if _, err := os.Lstat(keyOut); !errors.Is(err, os.ErrNotExist) {
@@ -832,5 +835,183 @@ func TestCommandsForwardAudit(t *testing.T) {
 	create("-")
 	if bytes.Contains(b.Bytes(), []byte("backup.created")) {
 		t.Error("an entry is in the backup")
+	}
+}
+
+// olderDatabase makes the database in dir one of schema version 11 (0.11.0
+// and before) again, runs exec on it and returns the version it has.
+func olderDatabase(t *testing.T, dir string, exec ...string) {
+	t.Helper()
+	schemaOf(t, dir, append([]string{`DROP INDEX idx_client_connections_network`, `ALTER TABLE alerts DROP COLUMN server`,
+		`ALTER TABLE alerts DROP COLUMN host`, `ALTER TABLE clients DROP COLUMN handed_at`, `DELETE FROM schema_migrations WHERE version = 12`}, exec...)...)
+}
+
+func schemaOf(t *testing.T, dir string, exec ...string) (v int64) {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "wireguard-simpleui.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range exec {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if err := db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// A restore that is cancelled or refused changes nothing, not even the
+// schema: the service of an earlier version could not start any more.
+func TestRestoreKeepsOlderDatabase(t *testing.T) {
+	dir := t.TempDir()
+	startServer(t, dir, "laptop")
+	file := makeBackup(t, dir)
+	olderDatabase(t, dir)
+
+	out := cli(t, dir)
+	isTerminal = func() bool { return true }
+	stdin = strings.NewReader("no\n")
+	if err := runRestore(restoreOptions{passFile: passFile(t, testPass), file: file}); err == nil {
+		t.Fatal("not cancelled")
+	}
+	if !strings.Contains(out.String(), "earlier version") || !strings.Contains(out.String(), "ALL its data") {
+		t.Errorf("the prompt does not tell of the upgrade:\n%s", out)
+	}
+	if v := schemaOf(t, dir); v != 11 {
+		t.Errorf("a cancelled restore upgraded the schema to version %d", v)
+	}
+
+	schemaOf(t, dir, `INSERT INTO app_settings (name, val) VALUES ('instance:x', '{"host":"vpn3.example.com","pid":7,"at":`+strconv.FormatInt(time.Now().Unix(), 10)+`}')`)
+	cli(t, dir)
+	if err := runRestore(restoreOptions{passFile: passFile(t, testPass), file: file, yes: true}); err == nil || !strings.Contains(err.Error(), "vpn3.example.com") {
+		t.Errorf("a server runs: %v", err)
+	}
+	if v := schemaOf(t, dir); v != 11 {
+		t.Errorf("a refused restore upgraded the schema to version %d", v)
+	}
+
+	// Confirmed, it is upgraded, saved and replaced.
+	schemaOf(t, dir, `DELETE FROM app_settings WHERE name = 'instance:x'`, `UPDATE clients SET name = 'renamed'`)
+	out = cli(t, dir)
+	if err := runRestore(restoreOptions{passFile: passFile(t, testPass), file: file, yes: true}); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if v := schemaOf(t, dir); v != store.SchemaVersion() {
+		t.Errorf("schema version %d", v)
+	}
+	copies, err := filepath.Glob(filepath.Join(dir, "backups", "wireguard-simpleui-before-restore-*"))
+	if err != nil || len(copies) != 1 {
+		t.Fatalf("copies: %v %v\n%s", copies, err, out)
+	}
+	c, err := backup.ReadFile(copies[0], testPass)
+	if err != nil || len(c.Tables["clients"]) != 1 || c.Tables["clients"][0]["name"] != "renamed" {
+		t.Errorf("the copy: %v %v", c, err)
+	}
+	st, err := store.Open(context.Background(), "sqlite", "", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if cs, err := st.ListClients(context.Background(), store.ClientScope{All: true}); err != nil || len(cs) != 1 || cs[0].Name != "laptop" {
+		t.Errorf("restored clients: %v %v", cs, err)
+	}
+}
+
+// A database of a later version is not touched, and a new server gets none
+// until the restore is confirmed.
+func TestRestoreLaterOrNoDatabase(t *testing.T) {
+	dir := t.TempDir()
+	startServer(t, dir, "laptop")
+	file := makeBackup(t, dir)
+	later := store.SchemaVersion() + 1
+	schemaOf(t, dir, fmt.Sprintf(`INSERT INTO schema_migrations (version) VALUES (%d)`, later))
+	cli(t, dir)
+	if err := runRestore(restoreOptions{passFile: passFile(t, testPass), file: file, yes: true}); err == nil || !strings.Contains(err.Error(), "newer version") {
+		t.Errorf("a database of a later version: %v", err)
+	}
+
+	dir = t.TempDir()
+	cli(t, dir)
+	isTerminal = func() bool { return true }
+	stdin = strings.NewReader("no\n")
+	if err := runRestore(restoreOptions{passFile: passFile(t, testPass), file: file}); err == nil {
+		t.Error("not cancelled")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "wireguard-simpleui.db")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a cancelled restore made a database: %v", err)
+	}
+}
+
+// What keeps the data of an earlier version from being saved is found before
+// its database is upgraded; what cannot be found before says that it was.
+func TestRestoreChecksOlderDatabase(t *testing.T) {
+	dir := t.TempDir()
+	startServer(t, dir, "laptop")
+	file := makeBackup(t, dir)
+	olderDatabase(t, dir)
+	backups := filepath.Join(dir, "backups")
+	keyFile := filepath.Join(dir, "secret.key")
+	key, err := os.ReadFile(keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyOut := ""
+	refused := func(what, want string, schema int64) {
+		t.Helper()
+		out := cli(t, dir)
+		err := runRestore(restoreOptions{passFile: passFile(t, testPass), file: file, yes: true, keyOut: keyOut})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v\n%s", what, err, out)
+		}
+		if strings.Contains(fmt.Sprint(err), "was upgraded") != (schema != 11) {
+			t.Errorf("%s: %v", what, err)
+		}
+		if v := schemaOf(t, dir); v != schema {
+			t.Errorf("%s: the schema has version %d", what, v)
+		}
+	}
+
+	other := make([]byte, 32)
+	if err := os.WriteFile(keyFile, []byte(base64.StdEncoding.EncodeToString(other)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refused("another key", "does not decrypt", 11)
+	if err := os.WriteFile(keyFile, key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.RemoveAll(backups); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(backups, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refused("no backup folder", "cannot be saved first", 11)
+	if err := os.Remove(backups); err != nil {
+		t.Fatal(err)
+	}
+
+	keyOut = filepath.Join(dir, "missing", "key")
+	refused("the key cannot be written", "-key-out", store.SchemaVersion())
+	if copies, err := filepath.Glob(filepath.Join(backups, "*before-restore*")); err != nil || len(copies) != 1 {
+		t.Errorf("copies of the data: %q, %v", copies, err)
+	}
+
+	// The check of a folder leaves nothing behind.
+	if err := os.MkdirAll(filepath.Join(dir, "none"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkFolder(filepath.Join(dir, "none", "a", "b")); err != nil {
+		t.Error(err)
+	}
+	if err := checkFolder(filepath.Join(dir, "none")); err != nil {
+		t.Error(err)
+	}
+	if left, err := filepath.Glob(filepath.Join(dir, "none", "*", "*")); err != nil || len(left) != 0 {
+		t.Errorf("left behind: %q, %v", left, err)
 	}
 }

@@ -57,8 +57,8 @@ func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
 			d.Expiring++
 		}
 		if row.HasStat {
-			d.Rx += row.Stat.RxBytes
-			d.Tx += row.Stat.TxBytes
+			d.Rx = wg.AddBytes(d.Rx, row.Stat.RxBytes)
+			d.Tx = wg.AddBytes(d.Tx, row.Stat.TxBytes)
 		}
 		if row.Connected {
 			d.Connected++
@@ -66,7 +66,8 @@ func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
 		}
 	}
 	sort.Slice(d.Live, func(i, j int) bool {
-		return d.Live[i].Stat.TxBytes+d.Live[i].Stat.RxBytes > d.Live[j].Stat.TxBytes+d.Live[j].Stat.RxBytes
+		a, b := d.Live[i].Stat, d.Live[j].Stat
+		return wg.AddBytes(a.TxBytes, a.RxBytes) > wg.AddBytes(b.TxBytes, b.RxBytes)
 	})
 	if rc.subject.IsAdmin() {
 		var syncErr error
@@ -514,7 +515,7 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		_ = s.svc.Store.UnlockUser(ctx, u.ID)
 		s.audit(r, "user.password_reset", u.Username, "")
 		if !self {
-			s.svc.NotifySecurity(ctx, u, "", core.NoticePasswordResetAdmin, getRC(r).ip)
+			s.svc.NotifySecurity(ctx, u, core.NoticePasswordResetAdmin, getRC(r).ip)
 		}
 		// Reloaded, so the form shows (and saves over) the account as it is.
 		if cur, err := s.svc.Store.GetUser(ctx, u.ID); err == nil {
@@ -532,7 +533,7 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		}
 		s.audit(r, "user.2fa_reset", u.Username, "")
 		if !self {
-			s.svc.NotifySecurity(ctx, u, "", core.Notice2FAReset, getRC(r).ip)
+			s.svc.NotifySecurity(ctx, u, core.Notice2FAReset, getRC(r).ip)
 		}
 		redirect(w, r, "/users/"+u.ID+"?flash=flash.2fa_reset")
 	case "send_link":

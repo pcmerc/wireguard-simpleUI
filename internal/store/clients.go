@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -358,6 +359,15 @@ func (s *Store) checkClientScope(ctx context.Context, tx *sql.Tx, c *Client) err
 		return ErrChanged
 	}
 	return nil
+}
+
+// Handovers returns a mark that is another one once a client was given to
+// someone else.
+func (s *Store) Handovers(ctx context.Context) (string, error) {
+	var n int64
+	var sum string // MySQL and PostgreSQL add up to a decimal number
+	err := s.queryRow(ctx, s.db, `SELECT COUNT(*), CAST(COALESCE(SUM(handed_at), 0) AS CHAR(40)) FROM clients WHERE handed_at > 0`).Scan(&n, &sum)
+	return fmt.Sprintf("%d %s", n, strings.TrimSpace(sum)), err
 }
 
 // checkGroup returns ErrNoGroup when the group id ("" for none) does not

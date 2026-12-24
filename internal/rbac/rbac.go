@@ -3,7 +3,8 @@
 // Roles are fixed (they cannot be edited, so they cannot be misconfigured):
 //
 //	admin    – everything, including users, groups, settings and the audit log.
-//	operator – manages clients that belong to the operator's groups.
+//	operator – manages clients that belong to the operator's groups, and
+//	           clients they own elsewhere as a user does.
 //	viewer   – read-only access to clients in the viewer's groups (no secrets).
 //	user     – self-service: manages only clients they own, within a quota,
 //	           and cannot change network, firewall, expiry or enabled state.
@@ -128,7 +129,16 @@ func (s Subject) CanSeeClient(c *store.Client) bool {
 
 // CanOnClient reports whether the subject may perform p on client c.
 func (s Subject) CanOnClient(p Permission, c *store.Client) bool {
-	return s.Can(p) && s.CanSeeClient(c)
+	if !s.Can(p) || !s.CanSeeClient(c) {
+		return false
+	}
+	// Owning a client that is not in one of their groups gives an operator
+	// what it gives a user: not what others decided for it, such as its
+	// group, its filters or that it is disabled.
+	if s.Role == RoleOperator && !slices.Contains(matrix[RoleUser], p) {
+		return s.InGroup(c.GroupID)
+	}
+	return true
 }
 
 // CanAssignGroup reports whether the subject may place a client in group id

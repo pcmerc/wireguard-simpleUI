@@ -8,9 +8,9 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.11.1](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.11.1)**,
-with security and reliability fixes; upgrading is recommended, above all with
-the iptables backend (see [Upgrading](#upgrading)). 0.11.0 added [keys that devices make for themselves](#keys-made-on-the-device)
+**Latest release: [v0.11.2](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.11.2)**,
+with security and reliability fixes; upgrading is recommended (see
+[Upgrading](#upgrading)). 0.11.0 added [keys that devices make for themselves](#keys-made-on-the-device)
 through a one-time link, [alerts](#alerts) by email, Slack, Microsoft Teams
 or webhook, and a [history of connections](#history-of-connections) and
 monthly usage, which is on after the upgrade.
@@ -32,7 +32,7 @@ configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.11.1`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.11.2`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -49,7 +49,7 @@ may still change.
 - Search, filter (status, group), sort and paginate; bulk enable, disable and delete.
 - Generate keys in the app, let the device make its own through a one-time link, or register its public key by hand. In the last two cases the private key never leaves the device, and a setting makes that the rule.
 - Download or copy the full configuration, or a template when the device holds the key.
-- QR code and PNG export when the app manages the private key.
+- QR code and PNG export when the app manages the private key. A configuration too large for a QR code can be downloaded; trying does not use up a one-time link.
 - Rotate key pairs; add, rotate or remove preshared keys.
 - One-time download links with expiry. Opening a link does not consume it, so link-preview bots cannot burn it. New keys or a new preshared key revoke a client's links.
 - Client expiry with date and time; expired clients are disabled automatically.
@@ -119,6 +119,7 @@ and `linux/arm64`, so you don't need to clone the repository or install Go.
 mkdir wireguard-simpleui && cd wireguard-simpleui
 curl -fsSLO https://raw.githubusercontent.com/pcmerc/wireguard-simpleUI/main/docker-compose.yml
 curl -fsSL -o .env https://raw.githubusercontent.com/pcmerc/wireguard-simpleUI/main/.env.example
+chmod 600 .env   # it can hold passwords
 ```
 
 Edit `.env`: set `WGSUI_ENDPOINT` (the public host name or IP clients connect
@@ -157,7 +158,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.11.1` in production so upgrades happen only when
+Pin a release tag such as `0.11.2` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -197,6 +198,32 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.11.2.** Security and reliability fixes. The database schema
+stays as it is, and no configuration changes are needed, unless you use one of
+the two sample secrets below.
+
+- **The sample token of `.env.example`** (`generate-with-openssl-rand-hex-24`)
+  is no longer accepted as `WGSUI_METRICS_TOKEN`: with it, the server does not
+  start. Generate one with `openssl rand -hex 24`. If you set up an account
+  with the sample password that this page showed for installing without Docker,
+  change that password.
+- With SQLite, the first start rewrites the database file once, without what
+  versions before 0.11.1 left of deleted data. That needs free space of about
+  twice the size of the file, and usually takes a few seconds. If it fails,
+  the server starts as usual, logs a warning and tries again at the next start.
+- Creating, changing and deleting a [location](#distributed-mode) needs a
+  recent sign-in.
+- **Operators** who own a client in a group that is not one of theirs, or in
+  none, can do with it what a user can: they no longer enable it, move it or
+  change its networks and rules (see [Roles and access](#roles-and-access)).
+- Users, viewers and operators can make up to 300 changes and see client
+  configurations up to 300 times an hour. Everyone can change their own email
+  address up to five times a day, and a client can have up to 20 one-time
+  links that work at a time.
+- The server's networks can no longer be changed to ones that overlap a
+  network routed to a client.
+- In distributed mode, main server and workers can be upgraded in any order.
 
 **Upgrading to 0.11.1.** Security and reliability fixes. No configuration
 changes are needed, except perhaps in the host's own firewall; the database
@@ -523,7 +550,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.11.1
+VERSION=0.11.2
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -565,9 +592,12 @@ sudoedit /etc/wireguard-simpleui/env
 ```bash
 WGSUI_ENDPOINT=vpn.example.com
 WGSUI_BASE_URL=https://vpn.example.com
-WGSUI_LISTEN=127.0.0.1:5000        # behind a reverse proxy; or use WGSUI_TLS_MODE=acme
-WGSUI_ADMIN_PASSWORD=change-me-to-a-long-password
+# Behind a reverse proxy; or use WGSUI_TLS_MODE=acme.
+WGSUI_LISTEN=127.0.0.1:5000
 ```
+
+The first start prints a random administrator password to the log, unless you
+set `WGSUI_ADMIN_PASSWORD`.
 
 To use a YAML file instead, put it in `/etc/wireguard-simpleui/config.yaml`
 and add `WGSUI_CONFIG=/etc/wireguard-simpleui/config.yaml` to the env file.
@@ -635,7 +665,7 @@ To try passkeys locally, start the dev server with
 | Edit name, email, notes | ✓ | ✓ | – | ✓ |
 | Download config, QR, keys, PSK, one-time links | ✓ | ✓ | – | ✓ |
 | Enable/disable, expiry, group, owner | ✓ | ✓ (own groups) | – | – |
-| Addresses, AllowedIPs, routes, DNS, **firewall rules** | ✓ | ✓ | – | – |
+| Addresses, AllowedIPs, routes, DNS, **firewall rules** | ✓ | ✓ (own groups) | – | – |
 | Delete clients | ✓ | ✓ | – | ✓ |
 | Import clients from CSV | ✓ | – | – | – |
 | Users, groups, resources, settings, audit log | ✓ | – | – | – |
@@ -643,6 +673,9 @@ To try passkeys locally, start the dev server with
 - **Groups** scope access. A client belongs to at most one group and may have an
   owner. Operators and viewers see their groups' clients and clients they own.
   Operators can only assign clients to groups they belong to.
+  With a client they own that is not in one of their groups, or in no group,
+  operators can do what a user can: not enable or move it, for example, which
+  an administrator does then.
   An operator in several groups can move a client from one to another, which
   also changes what it can reach when a group is
   [restricted](#access-by-group).
@@ -698,6 +731,16 @@ To try passkeys locally, start the dev server with
   attempts an hour per account. A new password that is refused, for example
   because it is too short, does not count. Lifting the lock of an account
   after wrong passwords (**Unlock** on its user page) needs a recent sign-in.
+  Attempts at sign-in and those of someone who is signed in count apart, so
+  a stranger cannot use up yours. Passwords for one name are checked one
+  after the other.
+- **Limits**: users, viewers and operators can make up to 300 changes an hour
+  and see or download client configurations up to 300 times an hour. Changes
+  to the own account, such as a new password or ending sessions, count apart:
+  up to 100 an hour in each session. A client can have up to 20 one-time
+  links that work, and everyone can change their own email address up to five
+  times a day; removing it always works. When a limit is reached, the page
+  says so. When several servers share a database, each counts for itself.
 - **Self-service users** see only clients they own. Their limit comes from the
   user, else the highest group limit, else the default (Settings, default 3).
   It is counted in the same transaction that creates the client, so it also
@@ -940,8 +983,9 @@ complete file. How long entries are kept is set on the Settings page.
 
 The entry of a change to a client, an account or the settings names the
 fields with their old and new values, and that of a bulk action all its
-clients. Notes and the mail server's user name and password are only named
-as changed. A value that is empty, could be taken for more than one or has
+clients. That of a location names its fields and groups in the same way.
+Notes and the mail server's user name and password are only named as
+changed. A value that is empty, could be taken for more than one or has
 characters that are not shown is in quotes.
 
 `WGSUI_AUDIT_FORWARD` sends a copy of the entries to another place as they
@@ -987,7 +1031,8 @@ its new owner sees only what happened since: also on the client's page, where
 the traffic is then left out, as WireGuard's counters run on. Give the client
 a new key pair when the last owner still has the old one; everything
 is counted anew then. A restored backup that gives a client back to an
-earlier owner counts as a new owner too.
+earlier owner counts as a new owner too, and so does a change of owner that
+another server with the same database makes.
 
 - **It is on after an installation or upgrade and kept for 90 days.** Change
   that on the Settings page, up to 365 days; 0 turns it off and deletes what
@@ -1029,8 +1074,9 @@ A problem is over when it is gone for 5 minutes, so one that comes and goes
 is told once. When a location is turned off or deleted, or backups or the
 forwarding of the audit log are turned off, their problems end without a
 message. When several servers share a database, each one reports its own
-problems, with its host name; those of one that stops go on when it is
-started again under the same name, and otherwise end without a message. This
+problems, with its host name, and no other says that they are solved; those
+of one that stops go on when it is started again under the same name, and
+otherwise end without a message. This
 server cannot tell you that it is down itself: watch `/healthz` from
 elsewhere for that.
 
@@ -1154,7 +1200,7 @@ AmneziaWG) live in the database and are edited on the **Settings** page.
 | `WGSUI_AUDIT_FORWARD_CA_FILE` | – | PEM CA bundle for a `tls://` server with a private certificate |
 | `WGSUI_ALERTS_ALLOW_PRIVATE_WEBHOOKS` | `false` | Let [alerts](#alerts) go to webhooks in private networks and at addresses of this server |
 | `WGSUI_METRICS_ENABLED` | `false` | Enable `/metrics` and `/api/v1/metrics` |
-| `WGSUI_METRICS_TOKEN` / `_FILE` | – | Bearer token (≥ 16 characters) |
+| `WGSUI_METRICS_TOKEN` / `_FILE` | – | Bearer token (≥ 16 characters), for example from `openssl rand -hex 24`. The server does not start with the sample of earlier versions |
 | `WGSUI_ADMIN_USERNAME` | `admin` | First administrator (first start only) |
 | `WGSUI_ADMIN_PASSWORD` / `_FILE` | random | First administrator's password |
 | `WGSUI_ENDPOINT` | – | Public `host[:port]` for client configs (first start) |
@@ -1268,8 +1314,12 @@ The restore:
   encrypted with the configured backup passphrase, or else with the
   backup's, and keeps the current key as `secret.key.replaced-<time>`. If it
   cannot (for example because the current secret key does not decrypt the
-  data), it refuses before asking; `-no-safety-copy` replaces the data
-  without saving it;
+  data, or the backup directory cannot be written), it refuses before asking;
+  `-no-safety-copy` replaces the data without saving it;
+- changes nothing before you confirm. The database of an earlier version is
+  upgraded then, to save its data, and an error after that says so, because
+  the earlier version can no longer use it. A database of a later version, or
+  one that cannot be read, is refused;
 - installs the backup's key as `secret.key` and replaces the data in one
   transaction, so a restore that fails changes nothing;
 - signs everyone out; one-time links, invitations and join tokens no longer
@@ -1355,8 +1405,11 @@ connected to each other.
   itself unhealthy until the main server sends one it can apply.
 - The dashboard, the client list and the metrics add up traffic across
   locations. The **Locations** page shows whether each worker is online and
-  up to date, and its version.
-- Only administrators manage locations.
+  up to date, and its version. When a worker cannot apply its configuration,
+  the location's page shows its error.
+- Only administrators manage locations, and creating, changing or deleting
+  one needs a recent sign-in. A location is saved together with its groups,
+  or not at all.
 
 **1. Make the server the main server.** Set `WGSUI_CLUSTER_MODE=main` and
 let the workers reach TCP port 5001: uncomment that port in
@@ -1383,9 +1436,12 @@ that sets `WGSUI_IMAGE`, and save the token in `secrets/join_token`:
 
 ```bash
 mkdir -p secrets
-(umask 077; cat > secrets/join_token)   # paste the token, then press Ctrl-D
+sudo install -m 0600 /dev/stdin secrets/join_token   # paste the token, press Enter, then Ctrl-D
 docker compose -f docker-compose.worker.yml up -d
 ```
+
+The file must belong to root, whom the container runs as: it has no right to
+read other users' files.
 
 With systemd, install the binary as in [Installing without
 Docker](#installing-without-docker), save the token in
@@ -1474,7 +1530,8 @@ WGSUI_CONFIG=/etc/wireguard-simpleui/config.yaml
 ```
 
 ```bash
-mkdir -p secrets && printf '%s' 'the-client-secret' > secrets/oidc_client_secret && chmod 600 secrets/oidc_client_secret
+mkdir -p secrets
+sudo install -m 0600 /dev/stdin secrets/oidc_client_secret   # paste the client secret, press Enter, then Ctrl-D
 docker compose up -d --no-build
 ```
 
@@ -1549,7 +1606,9 @@ wireguard-simpleUI can send email over SMTP for:
   user and 500 in total are sent per day.
 - **Security notices**: password changed or reset, 2FA enabled, disabled or
   reset, a passkey added or removed, email address changed (sent to the
-  previous address), and account lockouts.
+  previous address), and account lockouts. An account gets at most 30 an
+  hour, and 10 a day while its address is not confirmed; these name neither
+  the display name nor the new address. Lockouts count apart.
 - **Expiry warnings**: the owner of a client (or the client's own address) is
   warned a configurable number of days before it expires.
 
@@ -1598,13 +1657,26 @@ stay intact:
   the WireGuard configuration cannot be applied (for example because its
   listen port is in use), on the main server and on workers. A backend switch
   removes the old rules only after the new ones are in place. A firewall
-  command that hangs is ended after 30 seconds and counts as failed.
+  command that hangs is ended after 30 seconds and counts as failed; loading
+  the rules of many clients may take longer, up to two minutes.
   Per-client filtering and client isolation need a backend: with `none`, the
   affected clients are not connected.
+- **Switching the backend**: when the rules of the other backend cannot be
+  looked for or removed in time, the first change after 5 minutes tries it
+  again. They are no danger, but can keep clients from what they may reach;
+  the commands below remove them by hand. When you switch to iptables on a
+  host that cannot load its rules for IPv6, those of nftables stay, as they
+  still restrict IPv6.
 - **Hosts without IPv6** (iptables): when the rules for IPv6 cannot be applied
   and the VPN has no IPv6 network of its own, only the clients whose routed
   IPv6 networks need rules are not connected, and the dashboard shows the
   error.
+- **Overlapping networks**: an address belongs to the client with the smallest
+  network that has it, as in WireGuard itself. When a network routed to a
+  client has the addresses of other clients, it is cut around them, so
+  `wg show` lists its parts, and the client is disconnected for a moment when
+  one of the others comes or goes. The server's networks cannot be changed to
+  ones that overlap a routed network.
 - **Put back when removed**: when something else on the host removes the
   rules or replaces them by others, such as a firewall that is loaded again
   (`nft flush ruleset`, `iptables -F`, `iptables-restore`), they are applied
@@ -1747,7 +1819,8 @@ adds a `## [X.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md`. Once CI passes on
 1. tags the tested commit `vX.Y.Z`;
 2. creates the GitHub release from that changelog section;
 3. publishes the `X.Y.Z`, `X.Y` and `latest` images (and their `-amneziawg`
-   variants);
+   variants); running it again for an older release leaves `latest`, and `X.Y`
+   if there is a newer patch, where they are;
 4. attaches the standalone Linux binaries, `SHA256SUMS` and their signed
    build provenance to the release.
 

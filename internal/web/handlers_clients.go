@@ -553,12 +553,22 @@ func (f *clientForm) ExpiresLocal() string {
 	return time.Unix(f.In.ExpiresAt, 0).UTC().Format("2006-01-02T15:04")
 }
 
-func (s *Server) formOptions(r *http.Request, f *clientForm) {
+// formPerms tells what the sender may set on the form of the client c, or of
+// a new one (nil).
+func formPerms(r *http.Request, c *store.Client) func(rbac.Permission) bool {
+	sub := getRC(r).subject
+	if c == nil {
+		return sub.Can
+	}
+	return func(p rbac.Permission) bool { return sub.CanOnClient(p, c) }
+}
+
+func (s *Server) formOptions(r *http.Request, f *clientForm, can func(rbac.Permission) bool) {
 	rc := getRC(r)
 	ctx := r.Context()
-	f.CanState = rc.subject.Can(rbac.ClientsState)
-	f.CanNetwork = rc.subject.Can(rbac.ClientsNetwork)
-	f.CanExempt = rc.subject.Can(rbac.ResourcesManage)
+	f.CanState = can(rbac.ClientsState)
+	f.CanNetwork = can(rbac.ClientsNetwork)
+	f.CanExempt = can(rbac.ResourcesManage)
 	f.Settings, _ = s.svc.Settings(ctx)
 	if f.CanNetwork && s.svc.Distributed() {
 		f.Locations, _ = s.svc.Locations(ctx)
@@ -630,7 +640,7 @@ func (s *Server) quota(r *http.Request) (limit, used int64) {
 func (s *Server) handleClientNew(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
 	f := &clientForm{IsNew: true, KeyMode: "generate", PSK: true, In: core.ClientInput{Enabled: true, Keepalive: -1}}
-	s.formOptions(r, f)
+	s.formOptions(r, f, formPerms(r, nil))
 	if f.Settings.DeviceKeysOnly {
 		f.KeyMode = "setup"
 	}
@@ -683,13 +693,14 @@ func parseExpiry(r *http.Request) (int64, error) {
 }
 
 // applyForm overlays permitted form fields onto in.
-func (s *Server) applyForm(r *http.Request, in *core.ClientInput, errs *[]string) {
-	rc := getRC(r)
+func (s *Server) applyForm(r *http.Request, in *core.ClientInput, can func(rbac.Permission) bool, errs *[]string) {
+	// An error may name what the sender may see.
+	in.MaySee = getRC(r).subject.CanSeeClient
 	in.Name = r.PostFormValue("name")
 	in.Email = r.PostFormValue("email")
 	in.Notes = r.PostFormValue("notes")
 	group, owner := in.GroupID, in.OwnerID
-	if rc.subject.Can(rbac.ClientsState) {
+	if can(rbac.ClientsState) {
 		in.Enabled = r.PostFormValue("enabled") == "on"
 		exp, err := parseExpiry(r)
 		if err != nil {
@@ -699,13 +710,13 @@ func (s *Server) applyForm(r *http.Request, in *core.ClientInput, errs *[]string
 		in.GroupID = r.PostFormValue("group_id")
 		in.OwnerID = r.PostFormValue("owner_id")
 	}
-	if rc.subject.Can(rbac.ResourcesManage) {
+	if can(rbac.ResourcesManage) {
 		in.SignInExempt = r.PostFormValue("sign_in_exempt") == "on"
 	} else if in.GroupID != group || in.OwnerID != owner {
 		// It was allowed for the owner and the group of before.
 		in.SignInExempt = false
 	}
-	if rc.subject.Can(rbac.ClientsNetwork) {
+	if can(rbac.ClientsNetwork) {
 		in.Addresses = splitList(r.PostFormValue("addresses"))
 		in.AllowedIPs = splitList(r.PostFormValue("allowed_ips"))
 		in.RoutedIPs = splitList(r.PostFormValue("routed_ips"))
@@ -785,7 +796,7 @@ func (s *Server) handleClientCreate(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var errs []string
 	in := core.ClientInput{Enabled: true, Keepalive: -1}
-	s.applyForm(r, &in, &errs)
+	s.applyForm(r, &in, formPerms(r, nil), &errs)
 	keyMode := r.PostFormValue("key_mode")
 	switch keyMode {
 	case "device":
@@ -837,7 +848,7 @@ func (s *Server) handleClientCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(errs) > 0 {
 		f := &clientForm{IsNew: true, In: in, KeyMode: keyMode, PublicKey: in.PublicKey, PSK: in.PresharedKey}
-		s.formOptions(r, f)
+		s.formOptions(r, f, formPerms(r, nil))
 		f.Quota, f.Used = s.quota(r)
 		s.render(w, r, http.StatusUnprocessableEntity, "client_form", &Page{Title: "client.new", Active: "clients", Data: f, Errors: errs})
 		return
@@ -867,7 +878,7 @@ func (s *Server) handleClientEdit(w http.ResponseWriter, r *http.Request) {
 	}
 	f := &clientForm{ID: c.ID, In: core.InputFromClient(c), Version: store.ClientVersion(c, narrowed),
 		narrowed: narrowed, haveNarrowed: true}
-	s.formOptions(r, f)
+	s.formOptions(r, f, formPerms(r, c))
 	s.render(w, r, http.StatusOK, "client_form", &Page{Title: "client.edit", Active: "clients", Data: f})
 }
 
@@ -878,8 +889,9 @@ func (s *Server) handleClientUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	var errs []string
 	in := core.InputFromClient(c)
-	s.applyForm(r, &in, &errs)
-	if getRC(r).subject.Can(rbac.ClientsState) {
+	can := formPerms(r, c)
+	s.applyForm(r, &in, can, &errs)
+	if can(rbac.ClientsState) {
 		s.authorizeAssignment(r, &in, c, &errs)
 	}
 	// A form without a version (from before an upgrade) is refused like a
@@ -900,7 +912,7 @@ func (s *Server) handleClientUpdate(w http.ResponseWriter, r *http.Request) {
 		// As sent, with the version it was sent with: a refused stale
 		// form stays refused until it is reloaded.
 		f := &clientForm{ID: c.ID, In: in, Version: in.Version}
-		s.formOptions(r, f)
+		s.formOptions(r, f, can)
 		s.render(w, r, http.StatusUnprocessableEntity, "client_form", &Page{Title: "client.edit", Active: "clients", Data: f, Errors: errs})
 		return
 	}
@@ -1245,6 +1257,16 @@ func zipConfigs(configs []core.LocationConfig) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// configQR returns the QR code of a configuration. A long one gets a code
+// with less redundancy; one that fits in none is an error.
+func configQR(text string) ([]byte, error) {
+	png, err := qrcode.Encode(text, qrcode.Medium, 512)
+	if err != nil {
+		png, err = qrcode.Encode(text, qrcode.Low, 768)
+	}
+	return png, err
+}
+
 func (s *Server) handleClientQR(w http.ResponseWriter, r *http.Request) {
 	c, ok := s.loadClient(w, r, rbac.ClientsSecrets)
 	if !ok {
@@ -1263,9 +1285,9 @@ func (s *Server) handleClientQR(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	png, err := qrcode.Encode(text, qrcode.Medium, 512)
+	png, err := configQR(text)
 	if err != nil {
-		s.serverError(w, r, err)
+		s.errorPage(w, r, http.StatusRequestEntityTooLarge, "client.qr_too_large")
 		return
 	}
 	action := "client.qr_viewed"
@@ -1398,7 +1420,10 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_rate_limited")
 			return
 		}
-		if err := s.svc.SendClientLink(r.Context(), c, setup, rc.user, rc.ip, s.i18n.Resolve(rc.user.Language, r)); err != nil {
+		if err := s.svc.SendClientLink(r.Context(), c, setup, rc.user, rc.ip, s.i18n.Resolve(rc.user.Language, r)); errors.Is(err, store.ErrTooManyLinks) {
+			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_too_many_links")
+			return
+		} else if err != nil {
 			s.log.Warn("one-time link email not sent", "client", c.ID, "err", err)
 			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_link_not_sent")
 			return
@@ -1414,6 +1439,9 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 		return
 	case errors.Is(err, store.ErrChanged): // moved meanwhile: check access again
 		redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_client_changed")
+		return
+	case errors.Is(err, store.ErrTooManyLinks):
+		redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_too_many_links")
 		return
 	case err != nil:
 		s.serverError(w, r, err)

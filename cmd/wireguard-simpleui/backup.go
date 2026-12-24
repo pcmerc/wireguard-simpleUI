@@ -284,46 +284,77 @@ func runRestore(o restoreOptions) error {
 	}
 
 	ctx := context.Background()
-	st, err := store.Open(ctx, cfg.Database.Driver, cfg.Database.DSN, cfg.DataDir)
-	if err != nil {
+	// Nothing is created or upgraded before the confirmation: a service of an
+	// earlier version could not use the database any more.
+	st, schema, err := store.OpenAsIs(ctx, cfg.Database.Driver, cfg.Database.DSN, cfg.DataDir)
+	if err != nil && !errors.Is(err, store.ErrNoDatabase) {
 		return err
 	}
-	defer st.Close()
-	// The lock covers only a service using this data directory; any
-	// service using the database records that it does. Import checks
-	// again.
-	running, err := st.Instances(ctx)
-	if err != nil {
-		return err
+	defer func() {
+		if st != nil {
+			st.Close()
+		}
+	}()
+	if schema > store.SchemaVersion() {
+		return fmt.Errorf("the database was used by a newer version (its schema is version %d, this version uses %d): restore with that version or a newer one", schema, store.SchemaVersion())
 	}
-	if err := refuseRunning(running, o.force, true); err != nil {
-		return err
-	}
-	hasData, err := st.HasData(ctx)
-	if err != nil {
-		return err
-	}
-	users, err := st.CountUsers(ctx)
-	if err != nil {
-		return err
+	older := st != nil && schema < store.SchemaVersion()
+	hasData, users := older, 0
+	if st != nil {
+		// The lock covers only a service using this data directory; any
+		// service using the database records that it does. Import checks
+		// again.
+		running, err := st.Instances(ctx)
+		if err != nil {
+			return err
+		}
+		if err := refuseRunning(running, o.force, true); err != nil {
+			return err
+		}
+		if !older {
+			if hasData, err = st.HasData(ctx); err != nil {
+				return err
+			}
+		}
+		if users, err = st.CountUsers(ctx); err != nil {
+			return err
+		}
 	}
 
 	// The safety copy is made now, so a restore that could not save the
-	// current data stops before it asks.
+	// current data stops before it asks. That of a database of an earlier
+	// version is made once it is upgraded.
 	var safety *backup.Contents
+	saves := hasData && !o.noSafetyCopy
+	cannotSave := func(err error) error {
+		return fmt.Errorf("the current data cannot be saved first: %v; run again with -no-safety-copy to replace it without a copy", err)
+	}
+	copyCurrent := func() error {
+		if safety, err = core.MakeBackup(ctx, st, cur, version); err != nil {
+			return cannotSave(err)
+		}
+		return nil
+	}
 	safetyPass, passName := pass, "the passphrase of this backup"
 	if cfg.Backup.Passphrase != "" {
 		safetyPass, passName = cfg.Backup.Passphrase, "the configured backup passphrase"
 	}
-	if hasData && !o.noSafetyCopy {
+	if saves {
 		if keyErr != nil {
-			return fmt.Errorf("the current data cannot be saved first: its secret key cannot be read (%v); run again with -no-safety-copy to replace it without a copy", keyErr)
+			return cannotSave(fmt.Errorf("its secret key cannot be read (%v)", keyErr))
 		}
-		if safety, err = core.MakeBackup(ctx, st, cur, version); err != nil {
-			return fmt.Errorf("the current data cannot be saved first (%v); run again with -no-safety-copy to replace it without a copy", err)
+		if older {
+			if err := core.CheckKey(ctx, st, cur); err != nil {
+				return cannotSave(err)
+			}
+		} else if err := copyCurrent(); err != nil {
+			return err
 		}
 		if err := backup.CheckPassphrase(safetyPass); err != nil {
-			return fmt.Errorf("the current data cannot be saved first: %v; run again with -no-safety-copy to replace it without a copy", err)
+			return cannotSave(err)
+		}
+		if err := checkFolder(cfg.Backup.Dir); err != nil {
+			return cannotSave(err)
 		}
 	}
 	workers := joinedWorkers(&c.Dump)
@@ -337,7 +368,10 @@ func runRestore(o restoreOptions) error {
 	fmt.Fprintf(stderr, "Database: %s\n", describeDB(cfg))
 	if hasData {
 		fmt.Fprintf(stderr, "  It holds data now (%d user(s)). ALL its data will be replaced.\n", users)
-		if safety != nil {
+		if older {
+			fmt.Fprintln(stderr, "  It is of an earlier version, and is upgraded to this one first.")
+		}
+		if saves {
 			fmt.Fprintf(stderr, "  It is saved first in %s, encrypted with %s.\n", cfg.Backup.Dir, passName)
 		} else {
 			fmt.Fprintln(stderr, "  It is NOT saved first (-no-safety-copy).")
@@ -367,15 +401,49 @@ func runRestore(o restoreOptions) error {
 		}
 	}
 
+	// upgraded adds to an error that the schema is not that of before.
+	upgraded := func(err error) error { return err }
+	switch {
+	case st == nil:
+		if st, err = store.Open(ctx, cfg.Database.Driver, cfg.Database.DSN, cfg.DataDir); err != nil {
+			return err
+		}
+		// There was none a moment ago.
+		if has, err := st.HasData(ctx); err != nil {
+			return err
+		} else if has {
+			return errors.New("the database has data that was not there before; nothing was changed: run the restore again")
+		}
+	case older:
+		running, err := st.Instances(ctx)
+		if err != nil {
+			return err
+		}
+		if err := refuseRunning(running, o.force, false); err != nil {
+			return fmt.Errorf("%w; nothing was changed", err)
+		}
+		upgraded = func(err error) error {
+			return fmt.Errorf("%w (the database still has its data, but was upgraded: a service of an earlier version can no longer use it)", err)
+		}
+		if err := st.Upgrade(ctx); err != nil {
+			return fmt.Errorf("upgrading the database: %w", err)
+		}
+		if saves {
+			if err := copyCurrent(); err != nil {
+				return upgraded(err)
+			}
+		}
+	}
+
 	stamp := time.Now().UTC().Format("20060102-150405")
 	if safety != nil {
 		if err := saveSafetyCopy(cfg, safety, safetyPass, passName, stamp); err != nil {
-			return err
+			return upgraded(err)
 		}
 	}
 	if o.keyOut != "" {
 		if err := writeKey(o.keyOut, c.MasterKey); err != nil {
-			return fmt.Errorf("-key-out: %w", err)
+			return upgraded(fmt.Errorf("-key-out: %w", err))
 		}
 	}
 	var newKey string
@@ -385,13 +453,13 @@ func runRestore(o restoreOptions) error {
 			if o.keyOut != "" {
 				os.Remove(o.keyOut)
 			}
-			return fmt.Errorf("secret key: %w; nothing was changed", err)
+			return upgraded(fmt.Errorf("secret key: %w; no data was changed", err))
 		}
 		if err := writeKey(newKey, c.MasterKey); err != nil {
 			if o.keyOut != "" {
 				os.Remove(o.keyOut)
 			}
-			return fmt.Errorf("secret key: %w", err)
+			return upgraded(fmt.Errorf("secret key: %w", err))
 		}
 	}
 	// A service that started meanwhile has recorded that it runs before
@@ -403,7 +471,7 @@ func runRestore(o restoreOptions) error {
 		if o.keyOut != "" {
 			os.Remove(o.keyOut)
 		}
-		return fmt.Errorf("%w; nothing was changed", err)
+		return upgraded(fmt.Errorf("%w; no data was changed", err))
 	}
 	if o.keyOut != "" {
 		fmt.Fprintf(stderr, "The backup's secret key was written to %s.\n", o.keyOut)
@@ -471,6 +539,23 @@ func joinedWorkers(d *store.Dump) int {
 		}
 	}
 	return n
+}
+
+// checkFolder reports whether a file can be written in dir, and leaves
+// nothing behind.
+func checkFolder(dir string) error {
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		defer os.Remove(dir)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".check-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	return f.Close()
 }
 
 // saveSafetyCopy writes the current data before a restore replaces it.

@@ -128,6 +128,7 @@ var commonPasswords = map[string]bool{
 	"password1234": true, "123456789012": true, "qwertyuiop12": true, "passwordpassword": true,
 	"administrator": true, "wireguard123": true, "changemechangeme": true, "letmein123456": true,
 	"iloveyou1234": true, "welcome12345": true, "adminadmin123": true, "password123!": true,
+	"change-me-to-a-long-password": true, // of the documentation of earlier versions
 }
 
 // CheckPasswordPolicy validates a new password.

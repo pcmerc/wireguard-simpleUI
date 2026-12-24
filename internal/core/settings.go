@@ -308,7 +308,13 @@ func (svc *Service) Settings(ctx context.Context) (Settings, error) {
 	if err != nil {
 		return Settings{}, err
 	}
-	s := DefaultSettings(svc.Cfg)
+	return decodeSettings(svc.Cfg, raw, ok)
+}
+
+// decodeSettings returns the settings as they are stored (ok), over the
+// defaults.
+func decodeSettings(cfg *config.Config, raw string, ok bool) (Settings, error) {
+	s := DefaultSettings(cfg)
 	if ok {
 		if err := json.Unmarshal([]byte(raw), &s); err != nil {
 			return Settings{}, fmt.Errorf("core: decode settings: %w", err)
@@ -319,24 +325,49 @@ func (svc *Service) Settings(ctx context.Context) (Settings, error) {
 
 // UpdateSettings stores the settings as change makes them and returns them
 // as they were and are. They are read and written in one step: nothing that
-// is saved at the same time is lost, and whoever stores a key decides by the
-// settings as they are then (see storeKeys). When it returns an error,
+// is saved at the same time is lost, also not by another server that uses the
+// database, for which change can be called again with what that one saved,
+// and whoever stores a key decides by the settings as they are then (see
+// storeKeys). When it returns an error,
 // nothing was stored; a *ValidationError says that they are not valid. They
 // are not applied until Sync.
 func (svc *Service) UpdateSettings(ctx context.Context, change func(*Settings) error) (before, after Settings, err error) {
+	return svc.saveSettings(ctx, change, nil)
+}
+
+// saveSettings is UpdateSettings. With mainGroups it also stores the groups
+// that may use the main server's location, in one transaction.
+func (svc *Service) saveSettings(ctx context.Context, change func(*Settings) error, mainGroups *[]string) (before, after Settings, err error) {
 	svc.syncMu.Lock()
 	defer svc.syncMu.Unlock()
-	if before, err = svc.Settings(ctx); err != nil {
+	for range 5 {
+		before, after, err = svc.updateSettings(ctx, change, mainGroups)
+		if !errors.Is(err, store.ErrChanged) {
+			break
+		}
+	}
+	return before, after, err
+}
+
+func (svc *Service) updateSettings(ctx context.Context, change func(*Settings) error, mainGroups *[]string) (before, after Settings, err error) {
+	raw, had, err := svc.Store.GetSetting(ctx, settingsKey)
+	if err != nil {
 		return before, before, err
 	}
-	after = before
+	if before, err = decodeSettings(svc.Cfg, raw, had); err != nil {
+		return before, before, err
+	}
+	if after, err = decodeSettings(svc.Cfg, raw, had); err != nil { // sharing nothing
+		return before, before, err
+	}
 	if err := change(&after); err != nil {
 		return before, after, err
 	}
 	if err := after.Validate(); err != nil {
 		return before, after, &ValidationError{Errs: []string{err.Error()}}
 	}
-	// Changing server networks must not orphan existing client addresses.
+	// Changing server networks must not orphan existing client addresses, or
+	// take those that are routed to a client.
 	if !slices.Equal(before.Addresses, after.Addresses) {
 		clients, err := svc.Store.ListClients(ctx, storeAll)
 		if err != nil {
@@ -350,11 +381,15 @@ func (svc *Service) UpdateSettings(ctx context.Context, change func(*Settings) e
 					return before, after, &ValidationError{Errs: []string{fmt.Sprintf("client %q address %s is outside the new server networks; change it first", c.Name, a)}}
 				}
 			}
+			routed, _ := wg.ParsePrefixes(c.RoutedIPs)
+			if r, n, ok := wg.Overlaps(routed, nets); ok {
+				return before, after, &ValidationError{Errs: []string{fmt.Sprintf("network %s, which is routed to client %q, overlaps the new server network %s; change it first", r, c.Name, n.Masked())}}
+			}
 		}
 	}
 	b, err := encodeSettings(after)
 	if err != nil {
 		return before, after, &ValidationError{Errs: []string{err.Error()}}
 	}
-	return before, after, svc.Store.SetSetting(ctx, settingsKey, b)
+	return before, after, svc.Store.ReplaceSetting(ctx, settingsKey, raw, had, b, mainGroups)
 }

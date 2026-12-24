@@ -600,7 +600,7 @@ func TestForgetOld(t *testing.T) {
 	c := &conn{f: &Forwarder{confirm: 16 * time.Second}}
 	start := time.Now()
 	for i := range 40 {
-		c.forget(start.Add(time.Duration(i) * time.Second / 2))
+		c.forget(1, start.Add(time.Duration(i)*time.Second/2))
 	}
 	n := 0
 	for _, o := range c.over {
@@ -611,9 +611,9 @@ func TestForgetOld(t *testing.T) {
 	}
 	// The last entry of a count says until when it matters.
 	c.over = nil
-	c.forget(start)
-	c.forget(start.Add(900 * time.Millisecond))
-	c.forget(start.Add(16500 * time.Millisecond))
+	c.forget(1, start)
+	c.forget(1, start.Add(900*time.Millisecond))
+	c.forget(1, start.Add(16500*time.Millisecond))
 	if len(c.over) != 2 || c.over[0].n != 2 {
 		t.Errorf("%+v", c.over)
 	}
@@ -639,4 +639,38 @@ func TestKnownToWork(t *testing.T) {
 		t.Errorf("%+v", st)
 	}
 	closeNow(t, f)
+}
+
+// An entry that says that others were left out counts as those when it is
+// lost itself, whether it can be sent again or not.
+func TestLostGapCounts(t *testing.T) {
+	entry := func(n int) written { return written{message{[]byte("{}"), n}, time.Now()} }
+	newConn := func() *conn {
+		c := &conn{f: &Forwarder{confirm: time.Minute}}
+		a, b := net.Pipe()
+		t.Cleanup(func() { b.Close() })
+		c.l = &link{Conn: a, gone: make(chan struct{})}
+		return c
+	}
+	// More than can be sent again: the oldest ones are lost.
+	c := newConn()
+	c.sent = append(c.sent, entry(500), entry(1))
+	for range queueSize {
+		c.sent = append(c.sent, entry(1))
+	}
+	c.lost()
+	if n := c.f.takeDropped(); n != 501 || len(c.again) != queueSize {
+		t.Errorf("%d counted as lost, want 501; %d to send again", n, len(c.again))
+	}
+	// Written too long ago to be kept, but not yet known to have arrived.
+	c = newConn()
+	c.forget(500, time.Now())
+	c.forget(1, time.Now())
+	c.lost()
+	if n := c.f.takeDropped(); n != 501 {
+		t.Errorf("%d counted as lost, want 501", n)
+	}
+	if n := count([]message{{nil, 500}, {nil, 1}}); n != 501 {
+		t.Errorf("count: %d", n)
+	}
 }

@@ -78,6 +78,7 @@ type Service struct {
 	setups        signal // devices were set up; see applySetups
 	alerts        alertState
 	sending       alertSending
+	notices       noticeLimits
 	webhookOnce   sync.Once
 	webhookSender *webhook.Sender
 }
@@ -395,6 +396,10 @@ func (svc *Service) retrySync(ctx context.Context) {
 
 // LogRestored logs what RestoreRules did.
 func LogRestored(log *slog.Logger, err error) {
+	if errors.Is(err, firewall.ErrIPv6) {
+		log.Error("something else on this host removed the firewall rules; only those for IPv4 are in place again, and clients that need others are disconnected", "err", err)
+		return
+	}
 	if err != nil {
 		log.Error("something else on this host removed the firewall rules, and applying them again failed; clients they restrict are disconnected", "err", err)
 		return

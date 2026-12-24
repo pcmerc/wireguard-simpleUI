@@ -592,7 +592,7 @@ func TestLocationStats(t *testing.T) {
 		t.Fatalf("per location %+v", at)
 	}
 	status, ok := svc.LocationStatusOf(fra.ID)
-	if !ok || !status.Online(time.Now()) || status.Version != "0.7.0" || status.Error != "invalid error message" {
+	if !ok || !status.Online(time.Now()) || status.Version != "0.7.0" || status.Error != "bad" {
 		t.Fatalf("status %+v", status)
 	}
 	if l, _ := svc.Store.GetLocation(ctx, fra.ID); l.LastSeen == 0 {
@@ -601,6 +601,18 @@ func TestLocationStats(t *testing.T) {
 	svc.LocationReport(ctx, fra, Report{Version: "<b>", Implementation: "x"})
 	if status, _ := svc.LocationStatusOf(fra.ID); status.Version != "unknown" || status.Implementation != "unknown" {
 		t.Fatalf("unchecked report %+v", status)
+	}
+	for in, want := range map[string]string{
+		"": "", "\n": "",
+		"iptables-restore: exit status 2:\nError occurred at line: 2\r\n\tTry again": "iptables-restore: exit status 2: Error occurred at line: 2 Try again",
+		"abc\u202edef\xff":       "abcdef",
+		strings.Repeat("ü", 500): strings.Repeat("ü", 500),
+		strings.Repeat("ü", 501): strings.Repeat("ü", 499) + "…",
+	} {
+		svc.LocationReport(ctx, fra, Report{Version: "0.7.0", Implementation: "wireguard", Error: in})
+		if status, _ := svc.LocationStatusOf(fra.ID); status.Error != want {
+			t.Errorf("the error %q is shown as %q", in, status.Error)
+		}
 	}
 	// A worker's statistics count only for the clients its location serves.
 	other := mkClient(t, svc, "desktop", "")

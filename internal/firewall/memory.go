@@ -25,7 +25,7 @@ func NewMemoryRunner() Runner {
 			case stdin != "":
 				delete(loaded, name) // Cleanup
 			case strings.Contains(line, " list ") && loaded[name] == "":
-				return "", absent
+				return "Error: " + noTable, absent
 			}
 			return loaded[name], nil
 		}

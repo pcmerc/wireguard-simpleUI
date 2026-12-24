@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestParseRule(t *testing.T) {
@@ -312,13 +314,18 @@ func TestManagerRemovesOtherRules(t *testing.T) {
 	}
 }
 
+func gone(ctx context.Context, m *Manager) bool {
+	v4, v6 := m.Gone(ctx)
+	return v4 || v6
+}
+
 // The manager notices when something else has removed its rules, or put a
 // copy of earlier ones in their place.
 func TestManagerGone(t *testing.T) {
 	ctx := context.Background()
 	run := NewMemoryRunner()
 	m := NewManager(run, nil)
-	if m.Gone(ctx) {
+	if gone(ctx, m) {
 		t.Error("gone before any were applied")
 	}
 	for backend, tools := range map[string][]string{BackendNFTables: {"nft"}, BackendIPTables: {"iptables", "ip6tables"}} {
@@ -331,7 +338,7 @@ func TestManagerGone(t *testing.T) {
 			if err := m.Apply(ctx, backend, s); err != nil {
 				t.Fatal(err)
 			}
-			if m.Gone(ctx) {
+			if gone(ctx, m) {
 				t.Errorf("%s: gone although they are there", backend)
 			}
 		}
@@ -357,10 +364,10 @@ func TestManagerGone(t *testing.T) {
 			apply(func(s *Spec) { s.Clients[0].Within[0] = nil })
 			now := list(tool)
 			load(tool, saved)
-			if !m.Gone(ctx) {
+			if !gone(ctx, m) {
 				t.Errorf("%s: the copy is taken for the current rules", tool)
 			}
-			if err := m.Restore(ctx); err != nil || m.Gone(ctx) || strings.Split(list(tool), "-I ")[0] != strings.Split(now, "-I ")[0] {
+			if err := m.Restore(ctx); err != nil || gone(ctx, m) || strings.Split(list(tool), "-I ")[0] != strings.Split(now, "-I ")[0] {
 				t.Errorf("%s: not put back (%v)", tool, err)
 			}
 			for _, table := range iptTables { // or only those of one table
@@ -373,7 +380,7 @@ func TestManagerGone(t *testing.T) {
 					return p
 				}
 				load(tool, strings.Replace(now, part(now), part(saved), 1))
-				if part(now) == part(saved) || !m.Gone(ctx) {
+				if part(now) == part(saved) || !gone(ctx, m) {
 					t.Errorf("%s: the copy of %s is taken for the current rules", tool, table)
 				}
 				if err := m.Restore(ctx); err != nil {
@@ -381,7 +388,7 @@ func TestManagerGone(t *testing.T) {
 				}
 			}
 			load(tool, "nothing")
-			if !m.Gone(ctx) {
+			if !gone(ctx, m) {
 				t.Errorf("%s: the loss is not noticed", tool)
 			}
 			apply(nil)
@@ -395,7 +402,7 @@ func TestManagerGone(t *testing.T) {
 		}
 		return run(ctx, stdin, name, args...)
 	}, nil)
-	if err := n.Apply(ctx, BackendNFTables, spec(t)); err != nil || n.Gone(stopped) {
+	if err := n.Apply(ctx, BackendNFTables, spec(t)); err != nil || gone(stopped, n) {
 		t.Errorf("gone when it could not look (%v)", err)
 	}
 }
@@ -460,12 +467,12 @@ func TestManagerGoneAfterFailure(t *testing.T) {
 	}
 	broken = true
 	for range 2 {
-		if err := m.Apply(ctx, BackendIPTables, port(3)); !errors.Is(err, ErrIPv6) || m.Gone(ctx) {
-			t.Fatalf("after a failure: %v, gone %t", err, m.Gone(ctx))
+		if err := m.Apply(ctx, BackendIPTables, port(3)); !errors.Is(err, ErrIPv6) || gone(ctx, m) {
+			t.Fatalf("after a failure: %v, gone %t", err, gone(ctx, m))
 		}
 	}
 	_, _ = mem(ctx, old, "iptables-restore")
-	if !m.Gone(ctx) {
+	if !gone(ctx, m) {
 		t.Error("the copy is taken for the rules of before")
 	}
 }
@@ -482,6 +489,11 @@ func TestCommandTimeout(t *testing.T) {
 	if _, err := runFor(context.Background(), time.Minute, "", "false"); err == nil || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("a failure: %v", err)
 	}
+	// What it prints can be as long as its input.
+	out, err := runFor(context.Background(), time.Minute, strings.Repeat("ü", 1<<20), "sh", "-c", "cat; exit 2")
+	if err == nil || len(err.Error()) > 2*maxSaid || !strings.Contains(err.Error(), "exit status 2: ü") || !utf8.ValidString(err.Error()) || len(out) != 2<<20 {
+		t.Fatalf("a long failure: %d bytes printed, %d in the error", len(out), len(fmt.Sprint(err)))
+	}
 	calls := 0
 	b := &IPTables{run: func(context.Context, string, string, ...string) (string, error) {
 		calls++
@@ -489,6 +501,60 @@ func TestCommandTimeout(t *testing.T) {
 	}}
 	if err := b.Apply(context.Background(), spec(t)); !errors.Is(err, context.DeadlineExceeded) || calls != 1 {
 		t.Errorf("%v after %d commands", err, calls)
+	}
+}
+
+// Someone holds the lock of iptables from some command on: a change waits for
+// it once for each step, and not for each table and chain.
+func TestLockHeldDuringChange(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryRunner()
+	held, waited := false, 0
+	var after string // what takes the lock when it is done
+	run := func(ctx context.Context, stdin, name string, args ...string) (string, error) {
+		if strings.HasPrefix(name, "ip") && held && !strings.HasSuffix(name, "-save") {
+			if ctx.Err() == nil {
+				waited++
+			}
+			return "", fmt.Errorf("%s did not finish: %w", name, context.DeadlineExceeded)
+		}
+		out, err := mem(ctx, stdin, name, args...)
+		held = held || name == after
+		return out, err
+	}
+	m := NewManager(run, nil)
+	if err := m.Apply(ctx, BackendIPTables, spec(t)); err != nil {
+		t.Fatal(err)
+	}
+	s := spec(t)
+	s.Clients[0].Within[0][0].PortFrom = 7
+	after = "iptables-restore"
+	if err := m.Apply(ctx, BackendIPTables, s); !errors.Is(err, ErrIPv6) || waited > 4 {
+		t.Errorf("%v after waiting %d times", err, waited)
+	}
+	// The other backend is chosen: what is left of this one is tried to
+	// remove once, and then not with every change.
+	waited = 0
+	for range 5 {
+		if err := m.Apply(ctx, BackendNFTables, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if waited != 1 {
+		t.Errorf("five changes waited %d times", waited)
+	}
+	held, after = false, ""
+	m.tidyAt = time.Time{}
+	if err := m.Apply(ctx, BackendNFTables, s); err != nil || !m.alone {
+		t.Errorf("the rules of iptables stay: %v", err)
+	}
+}
+
+func TestTimeLimit(t *testing.T) {
+	for size, want := range map[int]time.Duration{0: commandTimeout, 1 << 20: commandTimeout + 1024*(30*time.Second/1024), 1 << 30: 2 * time.Minute} {
+		if got := timeLimit(size); got != want {
+			t.Errorf("%d bytes: %s, want %s", size, got, want)
+		}
 	}
 }
 
@@ -634,4 +700,80 @@ func TestIPTablesUnrestrictedInside(t *testing.T) {
 	tables := iptTablesOf(s, false, nil)
 	mustContain(t, tables[0], "-A WGSUI-FROM-0 -s 10.8.0.3/32 -m comment --comment wgsui-def456 -g WGSUI-OTHERS\n")
 	mustNotContain(t, tables[1], "10.8.0")
+}
+
+// Rules of the other backend that cannot be looked for at the moment are not
+// taken for removed.
+func TestOtherRulesNotKnown(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		from, to, looks string
+		err             error
+	}{
+		{BackendIPTables, BackendNFTables, "iptables-save", context.DeadlineExceeded},
+		{BackendIPTables, BackendNFTables, "iptables-save", errors.New("exit status 4: Resource temporarily unavailable")},
+		{BackendNFTables, BackendIPTables, "nft", context.DeadlineExceeded},
+	} {
+		mem := NewMemoryRunner()
+		fails, looked := false, 0
+		m := NewManager(func(ctx context.Context, stdin, name string, args ...string) (string, error) {
+			if name == c.looks && stdin == "" {
+				looked++
+				if fails {
+					return "", fmt.Errorf("%s: %w", name, c.err)
+				}
+			}
+			return mem(ctx, stdin, name, args...)
+		}, nil)
+		if err := m.Apply(ctx, c.from, spec(t)); err != nil {
+			t.Fatal(err)
+		}
+		fails, looked = true, 0
+		for range 9 {
+			if err := m.Apply(ctx, c.to, spec(t)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if m.alone || looked == 0 || looked > 3 { // not with every change
+			t.Errorf("%v: alone %t, looked %d times", c, m.alone, looked)
+		}
+		fails, m.tidyAt = false, time.Time{} // later
+		if err := m.Apply(ctx, c.to, spec(t)); err != nil {
+			t.Fatal(err)
+		}
+		left, _ := New(c.from, mem)
+		if there, err := left.Present(ctx); there || err != nil || !m.alone {
+			t.Errorf("%v: the rules are still there: %t, %v", c, there, err)
+		}
+	}
+}
+
+// Tools that are not on this host have left no rules on it.
+func TestToolsNotInstalled(t *testing.T) {
+	none := func(context.Context, string, string, ...string) (string, error) {
+		return "", fmt.Errorf("run: %w", exec.ErrNotFound)
+	}
+	for _, name := range []string{BackendIPTables, BackendNFTables} {
+		b, err := New(name, none)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if there, err := b.Present(context.Background()); there || err != nil {
+			t.Errorf("%s: %t, %v", name, there, err)
+		}
+	}
+}
+
+// What nft itself says of a table that is not there.
+func TestNoTable(t *testing.T) {
+	if _, err := exec.LookPath("nft"); err != nil {
+		t.Skip("nft is not installed")
+	}
+	out, err := ExecRunner(context.Background(), "", "nft", "list", "chain", "inet", "wgsui-no-such-table", "forward")
+	if err == nil || strings.Contains(out, "Operation not permitted") {
+		t.Skipf("no access to nftables: %s, %v", out, err)
+	}
+	if !strings.Contains(out, noTable) {
+		t.Errorf("%s, %v", out, err)
+	}
 }

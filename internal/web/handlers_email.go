@@ -169,7 +169,7 @@ func (s *Server) handleAccountSet(w http.ResponseWriter, r *http.Request) {
 	// the account's other links revoked, with the password.
 	s.svc.Audit(ctx, nil, getRC(r).ip, "password.set_via_link", u.Username, t.Purpose)
 	if t.Purpose == store.TokenReset {
-		s.svc.NotifySecurity(ctx, u, "", core.NoticePasswordChanged, getRC(r).ip)
+		s.svc.NotifySecurity(ctx, u, core.NoticePasswordChanged, getRC(r).ip)
 	}
 	http.Redirect(w, r, "/login?flash=flash.password_set", http.StatusSeeOther)
 }

@@ -10,6 +10,70 @@ import (
 	. "github.com/pcmerc/wireguard-simpleui/internal/store"
 )
 
+// A location and the groups that may use it are stored together or not at
+// all, the main server's with the settings.
+func TestLocationWithGroups(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	g := &Group{Name: "staff"}
+	if err := s.CreateGroup(ctx, g); err != nil {
+		t.Fatal(err)
+	}
+	groups := func(id string) (out []string) {
+		t.Helper()
+		m, err := s.LocationGroups(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for g, ids := range m {
+			if slices.Contains(ids, id) {
+				out = append(out, g)
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+	if err := s.CreateLocation(ctx, &Location{Name: "bad", Settings: "{}"}, g.ID, "missing"); !errors.Is(err, ErrNoGroup) {
+		t.Fatalf("created for a missing group: %v", err)
+	}
+	if all, err := s.ListLocations(ctx); err != nil || len(all) != 0 {
+		t.Fatalf("stored: %v %v", all, err)
+	}
+	l := &Location{Name: "fra", Settings: "{}"}
+	if err := s.CreateLocation(ctx, l, g.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := groups(l.ID); !slices.Equal(got, []string{"", g.ID}) {
+		t.Fatalf("groups %q", got)
+	}
+	l.Name, l.Settings = "ber", `{"mtu":1400}`
+	if err := s.UpdateLocation(ctx, l, []string{"missing"}); !errors.Is(err, ErrNoGroup) {
+		t.Fatalf("changed for a missing group: %v", err)
+	}
+	if got, err := s.GetLocation(ctx, l.ID); err != nil || got.Name != "fra" || got.Settings != "{}" || len(groups(l.ID)) != 2 {
+		t.Fatalf("stored: %+v %q %v", got, groups(l.ID), err)
+	}
+	if err := s.UpdateLocation(ctx, l, []string{g.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetLocation(ctx, l.ID); err != nil || got.Name != "ber" || !slices.Equal(groups(l.ID), []string{g.ID}) {
+		t.Fatalf("stored: %+v %q %v", got, groups(l.ID), err)
+	}
+
+	if err := s.ReplaceSetting(ctx, "x", "", false, "1", &[]string{"missing"}); !errors.Is(err, ErrNoGroup) {
+		t.Fatalf("setting with a missing group: %v", err)
+	}
+	if _, had, err := s.GetSetting(ctx, "x"); had || err != nil {
+		t.Fatalf("setting stored: %t %v", had, err)
+	}
+	if err := s.ReplaceSetting(ctx, "x", "", false, "1", &[]string{""}); err != nil {
+		t.Fatal(err)
+	}
+	if v, _, err := s.GetSetting(ctx, "x"); v != "1" || err != nil || !slices.Equal(groups(MainLocation), []string{""}) {
+		t.Fatalf("setting %q %v, groups %q", v, err, groups(MainLocation))
+	}
+}
+
 func TestLocations(t *testing.T) {
 	ctx := context.Background()
 	s := open(t)
@@ -25,14 +89,14 @@ func TestLocations(t *testing.T) {
 		t.Fatalf("get: %+v %v", got, err)
 	}
 	got.Name, got.Enabled, got.Settings = "FRA", false, "{}"
-	if err := s.UpdateLocation(ctx, got); err != nil {
+	if err := s.UpdateLocation(ctx, got, nil); err != nil {
 		t.Fatal(err)
 	}
 	// An update that changes nothing (MySQL then counts no rows) still works.
-	if err := s.UpdateLocation(ctx, got); err != nil {
+	if err := s.UpdateLocation(ctx, got, nil); err != nil {
 		t.Fatalf("unchanged update: %v", err)
 	}
-	if err := s.UpdateLocation(ctx, &Location{ID: "missing"}); !errors.Is(err, ErrNotFound) {
+	if err := s.UpdateLocation(ctx, &Location{ID: "missing"}, nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("update missing: %v", err)
 	}
 	list, err := s.ListLocations(ctx)

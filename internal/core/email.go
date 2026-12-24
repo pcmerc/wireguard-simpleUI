@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/i18n"
 	"github.com/pcmerc/wireguard-simpleui/internal/mail"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
@@ -268,11 +270,11 @@ func (svc *Service) SendAccountLink(ctx context.Context, u, by *store.User, lang
 	link := svc.Cfg.BaseURL + "/account/" + token
 	var m mail.Message
 	if purpose == store.TokenInvite {
-		m = svc.compose(lang, u.Email, u.Name(), svc.tr(lang, "mail.invite.subject"),
+		m = svc.compose(lang, u.Email, greetingName(u), svc.tr(lang, "mail.invite.subject"),
 			svc.tr(lang, "mail.invite.body", by.Name(), svc.Cfg.BaseURL, u.Username),
 			svc.tr(lang, "mail.link_valid", mailTime(exp)), link, svc.tr(lang, "mail.link_once"))
 	} else {
-		m = svc.compose(lang, u.Email, u.Name(), svc.tr(lang, "mail.reset.subject"),
+		m = svc.compose(lang, u.Email, greetingName(u), svc.tr(lang, "mail.reset.subject"),
 			svc.tr(lang, "mail.reset.body_admin", by.Name(), u.Username),
 			svc.tr(lang, "mail.link_valid", mailTime(exp)), link, svc.tr(lang, "mail.link_once"))
 	}
@@ -306,7 +308,7 @@ func (svc *Service) RequestPasswordReset(ctx context.Context, u *store.User, lan
 		return false
 	}
 	lang = svc.LangFor(u, lang)
-	m := svc.compose(lang, u.Email, u.Name(), svc.tr(lang, "mail.reset.subject"),
+	m := svc.compose(lang, u.Email, greetingName(u), svc.tr(lang, "mail.reset.subject"),
 		svc.tr(lang, "mail.reset.body", u.Username),
 		svc.tr(lang, "mail.link_valid", mailTime(exp)), svc.Cfg.BaseURL+"/account/"+token,
 		svc.tr(lang, "mail.link_once"), svc.tr(lang, "mail.reset.ignore"))
@@ -362,30 +364,72 @@ const (
 	Notice2FAReset           = "2fa_reset"
 	NoticePasskeyAdded       = "passkey_added"
 	NoticePasskeyRemoved     = "passkey_removed"
-	NoticeEmailChanged       = "email_changed"
+	NoticeEmailChanged       = "email_changed"  // to an address it names
+	NoticeEmailReplaced      = "email_replaced" // or removed
 	NoticeLocked             = "locked"
 	NoticeSSOLinked          = "sso_linked"
 )
 
-// NotifySecurity tells u about a security relevant change of their account.
-// to overrides the recipient (used to warn the previous address when the
-// email address changes). It is best effort and never blocks.
-func (svc *Service) NotifySecurity(ctx context.Context, u *store.User, to, event, ip string, args ...any) {
-	if to == "" {
-		to = u.Email
+// Limits of the notices about one account, so that a user can neither send
+// mail to others with them nor fill the queue: to an address that nobody
+// confirmed, which can be anyone's, few are sent.
+const (
+	noticesPerHour           = 30
+	unconfirmedNoticesPerDay = 10
+	unconfirmedLockedPerDay  = 3 // that the account was locked
+)
+
+type noticeLimits struct {
+	once                           sync.Once
+	confirmed, unconfirmed, locked *auth.RateLimiter
+}
+
+func (l *noticeLimits) allow(u *store.User, event string) bool {
+	l.once.Do(func() {
+		l.confirmed = auth.NewRateLimiterPer(noticesPerHour, time.Hour)
+		l.unconfirmed = auth.NewRateLimiterPer(unconfirmedNoticesPerDay, 24*time.Hour)
+		l.locked = auth.NewRateLimiterPer(unconfirmedLockedPerDay, 24*time.Hour)
+	})
+	switch {
+	case event == NoticeLocked:
+		// Anyone who knows the username can cause these: they must not use
+		// up what is for the changes of the account. For a confirmed address
+		// they are limited to one an hour, where they are sent.
+		return u.EmailVerified || l.locked.Allow(u.ID)
+	case !l.confirmed.Allow(u.ID):
+		return false
 	}
-	if to == "" || !svc.MailConfigured(ctx) {
+	return u.EmailVerified || l.unconfirmed.Allow(u.ID)
+}
+
+// greetingName is the name an email to u begins with. The display name is
+// text of their own, and not for an address that may be someone else's.
+func greetingName(u *store.User) string {
+	if u.EmailVerified {
+		return u.Name()
+	}
+	return u.Username
+}
+
+// NotifySecurity tells u, at u.Email, about a security relevant change of
+// their account. It is best effort and never blocks.
+func (svc *Service) NotifySecurity(ctx context.Context, u *store.User, event, ip string, args ...any) {
+	if u.Email == "" || !svc.MailConfigured(ctx) {
 		return
 	}
 	st, err := svc.Settings(ctx)
 	if err != nil || !st.SecurityNotifications {
 		return
 	}
+	if !svc.notices.allow(u, event) {
+		svc.Log.Warn("security notification not sent: too many about this account", "event", event, "user", u.Username)
+		return
+	}
 	if ip == "" {
 		ip = "-"
 	}
 	lang := svc.LangFor(u, "")
-	m := svc.compose(lang, to, u.Name(), svc.tr(lang, "mail.security.subject"),
+	m := svc.compose(lang, u.Email, greetingName(u), svc.tr(lang, "mail.security.subject"),
 		svc.tr(lang, "mail.security."+event, args...),
 		svc.tr(lang, "mail.security.details", u.Username, mailTime(time.Now()), ip),
 		svc.tr(lang, "mail.security.not_you"))
@@ -438,7 +482,7 @@ func (svc *Service) expiryWarnings(ctx context.Context) {
 		to, name, lang := c.Email, "", i18n.Fallback
 		if c.OwnerID != "" {
 			if owner, err := svc.Store.GetUser(ctx, c.OwnerID); err == nil && !owner.Disabled && owner.Email != "" {
-				to, name, lang = owner.Email, owner.Name(), svc.LangFor(owner, "")
+				to, name, lang = owner.Email, greetingName(owner), svc.LangFor(owner, "")
 			}
 		}
 		if to == "" {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"slices"
 	"strings"
 )
@@ -72,8 +73,10 @@ func (b *IPTables) Apply(ctx context.Context, s *Spec) error {
 		if err := b.applyFamily(ctx, s, f); err != nil {
 			// IPv6 may be disabled on the host. But rules of before that
 			// restrict clients do not stay without a word.
-			if f.v6 && !s.needsIPv6() && !b.hasChains(ctx, f) {
-				continue
+			if f.v6 && !s.needsIPv6() {
+				if there, lerr := b.hasChains(ctx, f); !there && !errors.Is(lerr, context.DeadlineExceeded) {
+					continue
+				}
 			}
 			if f.v6 {
 				return fmt.Errorf("%w: %w", ErrIPv6, err)
@@ -106,8 +109,12 @@ func (b *IPTables) applyFamily(ctx context.Context, s *Spec, f family) error {
 		return fmt.Errorf("firewall: %s: %w", f.restore, err)
 	}
 	marked.applied(mark)
+	ctx, cancel := context.WithTimeout(ctx, tidyTimeout+timeLimit(len(script))-commandTimeout)
+	defer cancel()
 	for i, table := range iptTables {
-		b.removeChains(ctx, f, table, tables[i])
+		if errors.Is(b.removeChains(ctx, f, table, tables[i]), context.DeadlineExceeded) {
+			break // the next would wait as long
+		}
 	}
 	return nil
 }
@@ -115,7 +122,7 @@ func (b *IPTables) applyFamily(ctx context.Context, s *Spec, f family) error {
 // removeChains removes the chains of a table that script, which was
 // applied, does not have; nothing refers to them any more. One that stays
 // is not used.
-func (b *IPTables) removeChains(ctx context.Context, f family, table, script string) {
+func (b *IPTables) removeChains(ctx context.Context, f family, table, script string) error {
 	used := map[string]bool{}
 	for line := range strings.Lines(script) {
 		if name, ok := strings.CutPrefix(line, ":"); ok {
@@ -125,7 +132,7 @@ func (b *IPTables) removeChains(ctx context.Context, f family, table, script str
 	}
 	out, err := b.run(ctx, "", f.bin, "-w", "-t", table, "-S")
 	if err != nil {
-		return
+		return err
 	}
 	var flush, remove strings.Builder
 	for line := range strings.Lines(out) {
@@ -137,31 +144,31 @@ func (b *IPTables) removeChains(ctx context.Context, f family, table, script str
 		fmt.Fprintf(&remove, "-X %s\n", name)
 	}
 	if flush.Len() > 0 {
-		_, _ = b.run(ctx, "*"+table+"\n"+flush.String()+remove.String()+"COMMIT\n", f.restore, "-w", "--noflush")
+		_, err = b.run(ctx, "*"+table+"\n"+flush.String()+remove.String()+"COMMIT\n", f.restore, "-w", "--noflush")
 	}
+	return err
 }
 
 // InPlace reports whether the jumps to the chains that restrict clients and
 // let them through are there, and the chains are those applied last.
-func (b *IPTables) InPlace(ctx context.Context, s *Spec) bool {
-	for _, f := range []family{fam4, fam6} {
-		if f.v6 && !s.needsIPv6() {
+func (b *IPTables) InPlace(ctx context.Context, s *Spec) (v4, v6 bool) {
+	return b.familyInPlace(ctx, s, fam4), !s.needsIPv6() || b.familyInPlace(ctx, s, fam6)
+}
+
+func (b *IPTables) familyInPlace(ctx context.Context, s *Spec, f family) bool {
+	for _, h := range iptHooks {
+		if h.table == iptTables[0] && !s.restricts(f.v6) {
 			continue
 		}
-		for _, h := range iptHooks {
-			if h.table == iptTables[0] && !s.restricts(f.v6) {
-				continue
-			}
-			if _, err := b.run(ctx, "", f.bin, "-w", "-t", h.table, "-C", h.chain, "-j", iptPrefix+h.chain); err != nil {
-				return false
-			}
-			if iptMarked[h.table] != h.chain {
-				continue
-			}
-			out, err := b.run(ctx, "", f.bin, "-w", "-t", h.table, "-S", iptPrefix+h.chain)
-			if err != nil || !b.marked[f.index()].in(out, "-j "+iptMark) {
-				return false
-			}
+		if _, err := b.run(ctx, "", f.bin, "-w", "-t", h.table, "-C", h.chain, "-j", iptPrefix+h.chain); err != nil {
+			return false
+		}
+		if iptMarked[h.table] != h.chain {
+			continue
+		}
+		out, err := b.run(ctx, "", f.bin, "-w", "-t", h.table, "-S", iptPrefix+h.chain)
+		if err != nil || !b.marked[f.index()].in(out, "-j "+iptMark) {
+			return false
 		}
 	}
 	return true
@@ -169,26 +176,43 @@ func (b *IPTables) InPlace(ctx context.Context, s *Spec) bool {
 
 // Present reports whether the host has chains of an earlier run. It looks
 // only at the tables that are in use, and does not make the kernel load any.
-func (b *IPTables) Present(ctx context.Context) bool {
-	return b.hasChains(ctx, fam4) || b.hasChains(ctx, fam6)
+func (b *IPTables) Present(ctx context.Context) (bool, error) {
+	var unknown error
+	for _, f := range []family{fam4, fam6} {
+		if there, err := b.hasChains(ctx, f); there {
+			return true, nil
+		} else if err != nil {
+			unknown = err
+		}
+	}
+	return false, unknown
 }
 
-func (b *IPTables) hasChains(ctx context.Context, f family) bool {
+func (b *IPTables) hasChains(ctx context.Context, f family) (bool, error) {
 	out, err := b.run(ctx, "", f.bin+"-save")
-	return err == nil && strings.Contains(out, "\n:"+iptPrefix)
+	if errors.Is(err, exec.ErrNotFound) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("firewall: %w", err)
+	}
+	return strings.Contains(out, "\n:"+iptPrefix), nil
 }
 
 func (b *IPTables) Cleanup(ctx context.Context) error {
 	for _, f := range []family{fam4, fam6} {
 		for _, h := range slices.Backward(iptHooks) { // the guard last
 			for i := 0; i < 10; i++ { // remove duplicate jumps too
-				if _, err := b.run(ctx, "", f.bin, "-w", "-t", h.table, "-D", h.chain, "-j", iptPrefix+h.chain); err != nil {
+				if _, err := b.run(ctx, "", f.bin, "-w", "-t", h.table, "-D", h.chain, "-j", iptPrefix+h.chain); errors.Is(err, context.DeadlineExceeded) {
+					return fmt.Errorf("firewall: %w", err) // the next would wait as long
+				} else if err != nil {
 					break
 				}
 			}
 		}
 		for _, table := range iptTables {
-			b.removeChains(ctx, f, table, "")
+			if err := b.removeChains(ctx, f, table, ""); errors.Is(err, context.DeadlineExceeded) {
+				return fmt.Errorf("firewall: %w", err)
+			}
 		}
 	}
 	return nil

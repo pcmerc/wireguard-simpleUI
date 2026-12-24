@@ -74,8 +74,6 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 		errs = append(errs, "email address is invalid")
 	} else if !emailChanged {
 		// Kept as stored, also when the form spells its domain the other way.
-	} else if inUse, err := s.svc.Store.EmailInUse(r.Context(), u.Email, u.ID); err != nil || inUse {
-		errs = append(errs, "user.err_email_in_use")
 	}
 	if emailChanged {
 		u.EmailVerified = false
@@ -92,6 +90,14 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 		} else if !ok {
 			s.audit(r, "profile.email_change_failed", u.Username, "re-authentication failed")
 			errs = append(errs, "profile.err_reauth_email")
+		} else if u.Email != "" && !s.addresses.Allow(u.ID) {
+			// Removing it always works: it tells nothing about other
+			// accounts, and may be how the owner gets rid of a foreign one.
+			errs = append(errs, "profile.err_email_limit")
+		} else if inUse, err := s.svc.Store.EmailInUse(r.Context(), u.Email, u.ID); err != nil || inUse {
+			// Only now: this tells that an account has the address.
+			s.audit(r, "profile.email_change_failed", u.Username, "another account has the address")
+			errs = append(errs, "user.err_email_in_use")
 		}
 	}
 	if len(errs) > 0 {
@@ -188,7 +194,7 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 	}
 	u.PasswordHash, u.MustChangePassword = h, false
 	s.audit(r, "password.changed", u.Username, "")
-	s.svc.NotifySecurity(ctx, &u, "", core.NoticePasswordChanged, rc.ip)
+	s.svc.NotifySecurity(ctx, &u, core.NoticePasswordChanged, rc.ip)
 	redirect(w, r, "/profile?flash=flash.password_changed")
 }
 
@@ -199,11 +205,15 @@ func (s *Server) notifyEmailChange(r *http.Request, before, after *store.User) {
 	if before.Email == "" || mail.SameAddress(before.Email, after.Email) {
 		return
 	}
-	newAddr := "-"
-	if after.Email != "" {
-		newAddr = core.MaskEmail(after.Email)
+	u := *after
+	u.Email, u.EmailVerified = before.Email, before.EmailVerified
+	if after.Email == "" || !before.EmailVerified {
+		// The new address is text of the user's own, and not for one that
+		// may be someone else's.
+		s.svc.NotifySecurity(r.Context(), &u, core.NoticeEmailReplaced, getRC(r).ip)
+		return
 	}
-	s.svc.NotifySecurity(r.Context(), after, before.Email, core.NoticeEmailChanged, getRC(r).ip, newAddr)
+	s.svc.NotifySecurity(r.Context(), &u, core.NoticeEmailChanged, getRC(r).ip, core.MaskEmail(after.Email))
 }
 
 // ---- 2FA ----
@@ -344,7 +354,7 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "2fa.enabled", u.Username, "")
-	s.svc.NotifySecurity(ctx, u, "", core.Notice2FAEnabled, rc.ip)
+	s.svc.NotifySecurity(ctx, u, core.Notice2FAEnabled, rc.ip)
 	if !first {
 		redirect(w, r, "/profile/2fa?flash=flash.2fa_enabled")
 		return
@@ -438,7 +448,7 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "2fa.disabled", rc.user.Username, "authenticator app")
-	s.svc.NotifySecurity(r.Context(), rc.user, "", core.Notice2FADisabled, rc.ip)
+	s.svc.NotifySecurity(r.Context(), rc.user, core.Notice2FADisabled, rc.ip)
 	if rc.user.Passkeys > 0 {
 		redirect(w, r, "/profile/2fa?flash=flash.app_disabled")
 		return
@@ -645,7 +655,11 @@ func otlLocations(configs []core.LocationConfig) []string {
 
 // consumeOTL uses up the link and returns the client's configs at all its
 // locations. A client without any keeps its link.
-func (s *Server) consumeOTL(w http.ResponseWriter, r *http.Request) (*store.Client, []core.LocationConfig, bool) {
+//
+// prepare makes the answer from the configs before the link is used up: one
+// that cannot be made must not cost the link. It returns the translation key
+// of the reason then.
+func (s *Server) consumeOTL(w http.ResponseWriter, r *http.Request, prepare func([]core.LocationConfig) (string, error)) (*store.Client, []core.LocationConfig, bool) {
 	l, c, ok := s.loadOTL(w, r, s.unusedLink(r))
 	if !ok {
 		return nil, nil, false
@@ -661,6 +675,14 @@ func (s *Server) consumeOTL(w http.ResponseWriter, r *http.Request) (*store.Clie
 	}
 	if len(configs) == 0 {
 		s.errorPage(w, r, http.StatusNotFound, "otl.no_location")
+		return nil, nil, false
+	}
+	if why, err := prepare(configs); err != nil {
+		if why == "" {
+			s.serverError(w, r, err)
+		} else {
+			s.errorPage(w, r, http.StatusRequestEntityTooLarge, why)
+		}
 		return nil, nil, false
 	}
 	details := "one-time link consumed"
@@ -682,16 +704,17 @@ func (s *Server) consumeOTL(w http.ResponseWriter, r *http.Request) (*store.Clie
 }
 
 func (s *Server) handleOTLDownload(w http.ResponseWriter, r *http.Request) {
-	c, configs, ok := s.consumeOTL(w, r)
+	var zipped []byte
+	c, configs, ok := s.consumeOTL(w, r, func(configs []core.LocationConfig) (_ string, err error) {
+		if len(configs) > 1 {
+			zipped, err = zipConfigs(configs)
+		}
+		return "", err
+	})
 	if !ok {
 		return
 	}
 	if len(configs) > 1 {
-		zipped, err := zipConfigs(configs)
-		if err != nil {
-			s.serverError(w, r, err)
-			return
-		}
 		writeZip(w, c, zipped)
 		return
 	}
@@ -709,21 +732,23 @@ func (s *Server) handleOTLQR(w http.ResponseWriter, r *http.Request) {
 		s.errorPage(w, r, http.StatusBadRequest, "client.qr_unavailable")
 		return
 	}
-	c, configs, ok := s.consumeOTL(w, r)
+	var codes []otlQR
+	c, _, ok = s.consumeOTL(w, r, func(configs []core.LocationConfig) (string, error) {
+		codes = nil
+		for _, lc := range configs {
+			png, err := configQR(lc.Text)
+			if err != nil {
+				return "client.qr_too_large", err
+			}
+			codes = append(codes, otlQR{
+				Named: len(configs) > 1, Name: lc.Location.Name,
+				Image: template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(png)),
+			})
+		}
+		return "", nil
+	})
 	if !ok {
 		return
-	}
-	var codes []otlQR
-	for _, lc := range configs {
-		png, err := qrcode.Encode(lc.Text, qrcode.Medium, 512)
-		if err != nil {
-			s.serverError(w, r, err)
-			return
-		}
-		codes = append(codes, otlQR{
-			Named: len(configs) > 1, Name: lc.Location.Name,
-			Image: template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(png)),
-		})
 	}
 	s.render(w, r, http.StatusOK, "otl", &Page{Title: "otl.title", Data: map[string]any{
 		"Name": c.Name, "QRs": codes, "Used": true,

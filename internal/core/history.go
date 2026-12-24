@@ -78,6 +78,7 @@ type historyState struct {
 	saved   time.Time
 
 	clients  map[string]*store.Client // by public key
+	handover string                   // store.Handovers as of clients
 	counters map[place]*store.Activity
 	changed  map[place]bool  // counters to save
 	handed   map[place]int64 // when a client was first seen to have another owner than when it was last connected
@@ -208,12 +209,17 @@ func (svc *Service) observe(ctx context.Context, h *historian, now time.Time) er
 		}
 	}
 	// The clients are read anew at each save, when there is a new one, and
-	// when one was given to someone else.
-	if stale := h.stale.Swap(false); stale || !fresh {
+	// when one was given to someone else, also by another server.
+	handover, err := svc.Store.Handovers(ctx)
+	if err != nil {
+		return err
+	}
+	if stale := h.stale.Swap(false); stale || !fresh || handover != h.handover {
 		if err := svc.loadClients(ctx, h); err != nil {
 			h.stale.Store(true)
 			return err
 		}
+		h.handover = handover
 	}
 	day := now.Unix() / 86400
 	if day != h.startDay {
@@ -278,9 +284,17 @@ func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, now tim
 	owner := c.OwnerID // of what this reading tells
 	if last.LastSeen == 0 || last.OwnerID == owner {
 		delete(h.handed, at)
-	} else if h.handed[at] == 0 {
-		h.handed[at] = now.Unix()
-		owner = last.OwnerID // mostly from before
+	} else {
+		first := h.handed[at] == 0
+		if first {
+			h.handed[at] = now.Unix()
+		}
+		// Mostly from before: the first reading, and those after it until
+		// the device made a new handshake, as one in use does every few
+		// minutes. Until then they can be of what its last owner's did.
+		if first || st.LatestHandshake.Unix() <= c.HandedAt {
+			owner = last.OwnerID
+		}
 	}
 	if rx > 0 || tx > 0 {
 		k := usageKey{at, owner, now.Unix() / 86400}

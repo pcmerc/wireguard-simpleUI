@@ -101,6 +101,9 @@ type ClientInput struct {
 	// all of them). Only applied with SetLocations.
 	Locations    []string `json:",omitempty"`
 	SetLocations bool     `json:"-"`
+	// MaySee tells which clients an error may name the networks of (nil:
+	// all of them).
+	MaySee func(*store.Client) bool `json:"-"`
 	// Version is ClientVersion of the client as the form showed it; an
 	// update is refused when the client changed since.
 	Version string `json:"-"`
@@ -195,7 +198,7 @@ func (svc *Service) checkNetwork(ctx context.Context, s *Settings, in *ClientInp
 	for _, n := range nets {
 		used[n.Addr()] = true
 	}
-	var otherRouted []netip.Prefix
+	var seen, hidden []netip.Prefix // what the others have
 	for _, c := range clients {
 		if c.ID == excludeID {
 			continue
@@ -205,7 +208,11 @@ func (svc *Service) checkNetwork(ctx context.Context, s *Settings, in *ClientInp
 			used[p.Addr()] = true
 		}
 		rs, _ := wg.ParsePrefixes(c.RoutedIPs)
-		otherRouted = append(otherRouted, append(rs, ps...)...)
+		if in.MaySee == nil || in.MaySee(c) {
+			seen = append(append(seen, rs...), ps...)
+		} else {
+			hidden = append(append(hidden, rs...), ps...)
+		}
 	}
 
 	if len(in.Addresses) == 0 {
@@ -248,8 +255,10 @@ func (svc *Service) checkNetwork(ctx context.Context, s *Settings, in *ClientInp
 			}
 		}
 	}
-	if a, b, ok := wg.Overlaps(routed, otherRouted); ok {
+	if a, b, ok := wg.Overlaps(routed, seen); ok {
 		v.add("routed network %s overlaps %s used by another client", a, b)
+	} else if a, _, ok := wg.Overlaps(routed, hidden); ok {
+		v.add("routed network %s overlaps a network used by another client", a)
 	}
 }
 
@@ -283,7 +292,7 @@ func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, crea
 		if !wg.ValidKey(in.PublicKey) {
 			v.add("public key is not a valid WireGuard key")
 		}
-		c.HandedAt = svc.handedAt(c, in.PublicKey)
+		c.HandedAt = svc.handedAt(ctx, c, in.PublicKey, in.GroupID)
 		c.PublicKey = in.PublicKey
 	} else {
 		kp, err := wg.GenerateKeyPair()
@@ -310,21 +319,18 @@ func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, crea
 	}
 	locs := svc.checkClientLocations(ctx, &in, v)
 	svc.syncMu.Lock() // serialize allocation with other writers
+	// Again: they can have changed while this waited, and cannot now.
+	if s, err = svc.Settings(ctx); err != nil {
+		svc.syncMu.Unlock()
+		return nil, err
+	}
 	svc.checkNetwork(ctx, &s, &in, "", v)
 	if err := v.err(); err != nil {
 		svc.syncMu.Unlock()
 		return nil, err
 	}
-	if c.PrivateKey != "" {
-		// Again: the setting can have been turned on while this waited,
-		// and it cannot change now.
-		if s, err = svc.Settings(ctx); err != nil {
-			svc.syncMu.Unlock()
-			return nil, err
-		}
-		if s.DeviceKeysOnly {
-			c.PrivateKey, c.KeyPending = "", true
-		}
+	if c.PrivateKey != "" && s.DeviceKeysOnly { // turned on while this waited
+		c.PrivateKey, c.KeyPending = "", true
 	}
 	apply(c, &in)
 	c.CreatedBy = createdBy
@@ -400,12 +406,13 @@ func InputFromClient(c *store.Client) ClientInput {
 func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in ClientInput) error {
 	v := &ValidationError{}
 	in.normalize(v)
-	s, err := svc.Settings(ctx)
-	if err != nil {
-		return err
-	}
 	locs := svc.checkClientLocations(ctx, &in, v)
 	svc.syncMu.Lock()
+	s, err := svc.Settings(ctx) // which cannot change until this is stored
+	if err != nil {
+		svc.syncMu.Unlock()
+		return err
+	}
 	svc.checkNetwork(ctx, &s, &in, c.ID, v)
 	if err := v.err(); err != nil {
 		svc.syncMu.Unlock()
@@ -548,7 +555,7 @@ func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic s
 		if newPublic == mustServerPub(ctx, svc) {
 			return &ValidationError{Errs: []string{"public key must differ from the server key"}}
 		}
-		c.HandedAt = svc.handedAt(c, newPublic)
+		c.HandedAt = svc.handedAt(ctx, c, newPublic, c.GroupID)
 		c.PublicKey, c.PrivateKey = newPublic, ""
 	} else {
 		kp, err := wg.GenerateKeyPair()
@@ -572,14 +579,14 @@ func (svc *Service) RotateKeys(ctx context.Context, c *store.Client, newPublic s
 	return svc.apply(ctx)
 }
 
-// handedAt returns the HandedAt of the client c with the key public. What
-// the statistics know of a key can be someone else's: the client's last
+// handedAt returns the HandedAt of the client c, which is in the group group,
+// with the key public. What the statistics know of a key can be someone else's: the client's last
 // owner's, also when it has another key for a moment or is made anew.
-func (svc *Service) handedAt(c *store.Client, public string) int64 {
+func (svc *Service) handedAt(ctx context.Context, c *store.Client, public, group string) int64 {
 	switch {
 	case public == c.PublicKey:
 		return c.HandedAt
-	case svc.keySeen(public):
+	case svc.keySeen(ctx, public, group):
 		return time.Now().Unix()
 	}
 	return 0
@@ -620,7 +627,7 @@ func (svc *Service) SetupClient(ctx context.Context, l *store.OneTimeLink, c *st
 		}
 		e := auditEntry(nil, ip, "otl.setup", c.Name, details)
 		as := *c
-		as.HandedAt = svc.handedAt(c, public)
+		as.HandedAt = svc.handedAt(ctx, c, public, c.GroupID)
 		done, err = svc.Store.SetupClient(ctx, l.TokenHash, time.Now().Unix(), &as, public, e)
 		if done || err != nil {
 			svc.setups.set() // also after an error: it may have been done all the same

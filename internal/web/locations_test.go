@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"context"
 	"html/template"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/cluster"
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
@@ -499,5 +501,97 @@ func TestStaleFormRefused(t *testing.T) {
 	}
 	if got := e.reload(c); got.Notes != "a note" || got.Enabled || !got.FilterEnabled {
 		t.Fatalf("after the fresh save: notes %q enabled %t filter %t", got.Notes, got.Enabled, got.FilterEnabled)
+	}
+}
+
+// Changes of a location need a recent sign-in, as those of the settings of
+// the server do, and the audit log tells what was changed.
+func TestLocationChanges(t *testing.T) {
+	e := mainEnv(t)
+	staff, guests := e.group("staff"), e.group("guests")
+	a, old := e.login("admin"), e.sessionWithoutProof("admin")
+	form := func(dns string, groups ...string) url.Values {
+		return url.Values{"name": {"Frankfurt"}, "endpoint": {"fra.example.com"}, "listen_port": {"51820"}, "enabled": {"on"},
+			"firewall_backend": {"nftables"}, "nat": {"on"}, "client_isolation": {"on"}, "dns": {dns}, "groups": groups}
+	}
+	refused := func(path, next string, v url.Values) {
+		t.Helper()
+		want := "/reauth?next=" + url.QueryEscape(next)
+		if r := old.post(path, v); r.StatusCode != http.StatusSeeOther || !strings.HasPrefix(r.Header.Get("Location"), want) {
+			t.Errorf("%s: %d %s, want %s", path, r.StatusCode, r.Header.Get("Location"), want)
+		}
+	}
+	refused("/locations", "/locations/new", form("10.0.0.1", staff.ID))
+	// The form asks for it before it is filled in.
+	if r := old.get("/locations/new"); r.StatusCode != http.StatusSeeOther || !strings.HasPrefix(r.Header.Get("Location"), "/reauth?") {
+		t.Errorf("the form of a new location: %d %s", r.StatusCode, r.Header.Get("Location"))
+	}
+	if ls, err := e.svc.Store.ListLocations(context.Background()); err != nil || slices.ContainsFunc(ls, func(l *store.Location) bool { return l.Name == "Frankfurt" }) {
+		t.Fatalf("created without a recent sign-in: %v", err)
+	}
+	if r := a.post("/locations", form("10.0.0.1", staff.ID)); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("create: %d", r.StatusCode)
+	}
+	fra := e.location("Frankfurt")
+	path := "/locations/" + fra.ID
+	refused(path, path, form("203.0.113.66", staff.ID))
+	refused(path+"/delete", path, nil)
+	if got := e.location("Frankfurt"); !strings.Contains(got.Settings, "10.0.0.1") {
+		t.Errorf("changed without a recent sign-in: %s", got.Settings)
+	}
+	v := form("10.0.0.2", staff.ID, guests.ID)
+	v.Del("client_isolation")
+	if r := a.post(path, v); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("save: %d %s", r.StatusCode, r.Body)
+	}
+	if r := a.post(path+"/delete", nil); r.StatusCode != http.StatusSeeOther {
+		t.Errorf("delete: %d", r.StatusCode)
+	}
+	all, _, err := e.svc.Store.ListAudit(context.Background(), store.AuditFilter{}, 1000, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for action, want := range map[string][]string{
+		"location.created": {"fra.example.com", "10.0.0.1", "staff", "client_isolation"},
+		"location.updated": {"[10.0.0.1] -> [10.0.0.2]", "guests", "client_isolation: true -> false"},
+	} {
+		i := slices.IndexFunc(all, func(a *store.AuditEntry) bool { return a.Action == action })
+		if i < 0 {
+			t.Errorf("no %s", action)
+			continue
+		}
+		for _, w := range want {
+			if !strings.Contains(all[i].Details, w) {
+				t.Errorf("%s: %q does not have %q", action, all[i].Details, w)
+			}
+		}
+	}
+}
+
+// Counters of workers cannot make the totals wrap around.
+func TestTotalsDoNotWrap(t *testing.T) {
+	e := mainEnv(t)
+	staff := e.group("staff")
+	a := e.login("admin")
+	a.post("/locations", url.Values{"name": {"berlin"}, "enabled": {"on"}, "endpoint": {"b.example.com"}, "listen_port": {"51820"},
+		"firewall_backend": {"nftables"}, "groups": {staff.ID}})
+	e.joinLocation(a, e.location("berlin"))
+	l := e.location("berlin")
+	c1, c2 := e.client("one", staff.ID, ""), e.client("two", staff.ID, "")
+	now := time.Now()
+	if err := e.svc.LocationReport(context.Background(), l, core.Report{Version: "1", Implementation: "wireguard", Peers: []wg.PeerStat{
+		{PublicKey: c1.PublicKey, RxBytes: math.MaxInt64, TxBytes: math.MaxInt64, LatestHandshake: now},
+		{PublicKey: c2.PublicKey, RxBytes: math.MaxInt64, TxBytes: 5, LatestHandshake: now},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if r := a.get("/"); r.StatusCode != http.StatusOK || regexp.MustCompile(`-[0-9.]+ [KMGTPE]?i?B`).MatchString(r.Body) {
+		t.Errorf("dashboard: %d with a negative total", r.StatusCode)
+	}
+	req, _ := http.NewRequest("GET", e.ts.URL+"/api/v1/metrics", nil)
+	req.Header.Set("Authorization", "Bearer metrics-token-0123456789")
+	r := a.do(req)
+	if got := regexp.MustCompile(`"[rt]x_bytes_total":-?[0-9]+`).FindAllString(r.Body, -1); !slices.Equal(got, []string{`"rx_bytes_total":9223372036854775807`, `"tx_bytes_total":9223372036854775807`}) {
+		t.Errorf("metrics %d: %v", r.StatusCode, got)
 	}
 }

@@ -400,3 +400,14 @@ func TestAuditTarget(t *testing.T) {
 		t.Errorf("a bad target: %v", err)
 	}
 }
+
+// A token that everyone can read in the example is not one.
+func TestSampleMetricsToken(t *testing.T) {
+	for token, ok := range map[string]bool{"": true, "0123456789abcdef0123456789abcdef": true, "short": false, "generate-with-openssl-rand-hex-24": false} {
+		c := Default()
+		c.Metrics.Token = token
+		if err := c.Validate(); (err == nil) != ok {
+			t.Errorf("%q: %v", token, err)
+		}
+	}
+}

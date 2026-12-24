@@ -8,42 +8,15 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.13.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.13.0)**:
-[limits of data and speed](#limits-of-data-and-speed) for groups, users and
-clients, and a [notice when there is a new version](#new-versions), if you
-want one.
-0.12.0 changed that disabling an account
-[cuts off its VPN clients](#when-someone-leaves),
-and added that clients nobody uses can be
-[disabled automatically](#unused-clients) and that
-[administration can be limited](#administration-from-some-networks-only)
-to some networks, such as the VPN itself. Coming from 0.11 or earlier, read
-the [upgrade notes](#upgrading) first when you have disabled accounts.
-0.11.0 added [keys that devices make for themselves](#keys-made-on-the-device)
-through a one-time link, [alerts](#alerts) by email, Slack, Microsoft Teams
-or webhook, and a [history of connections](#history-of-connections) and
-monthly usage, which is on after the upgrade.
-0.10.0 added [VPN access that needs a regular sign-in](#regular-sign-in): the
-clients of the groups you choose connect only for some hours after their
-owner signed in and unlocked them. 0.9.0 added
-[access by group](#access-by-group) (choose which servers and networks
-each group's clients can reach), a list of
-[active sessions](#roles-and-access), and export and forwarding of the
-[audit log](#audit-log). 0.8.0 added
-[passkeys](#two-factor-authentication-and-passkeys): sign in without a
-password, or use a passkey as the second factor, and require passkeys per
-role. Passkeys need `WGSUI_BASE_URL` set to an `https://` address with a
-host name. 0.7.13 changed the license to the GNU General Public License
-v3.0 or later (see [License](#license)).
-0.7.0 added distributed mode: one
-main server manages WireGuard servers in other locations, and clients get a
-configuration for each location they may use.
-Upgrading from 0.1.x?
-Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
-container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.13.0`. See the [changelog](CHANGELOG.md)
-for what's new. This is a 0.x release, so configuration and the database schema
-may still change.
+**Latest release: [v0.14.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.0)**:
+an existing WireGuard server can be
+[taken over](#taking-over-a-wireguard-server) with its clients from its
+`wg0.conf`, and the devices go on without a change. The server can also make
+the routes to [networks behind clients](#networks-behind-clients), and it
+leaves the interfaces of other WireGuard servers on the host alone. No
+configuration changes are needed to upgrade. Coming from 0.11.2 or earlier,
+read the [notes](#upgrading) first: since 0.12.0, **clients of disabled
+accounts stop working**.
 
 ![Dashboard](docs/screenshots/dashboard.png)
 
@@ -63,11 +36,11 @@ may still change.
 - One-time download links with expiry. Opening a link does not consume it, so link-preview bots cannot burn it. New keys or a new preshared key revoke a client's links.
 - Client expiry with date and time; expired clients are disabled automatically.
 - **Unused clients** are disabled automatically after a number of days you choose, with a warning to their owners before.
-- IPv4 and IPv6 dual stack, CIDR addressing with automatic allocation, site-to-site routed networks.
+- IPv4 and IPv6 dual stack, CIDR addressing with automatic allocation, site-to-site with
+  [networks behind clients](#networks-behind-clients).
 - **Per-client firewall filtering**: allowed destinations by CIDR, protocol and port.
 - **Access by group**: name what is behind the VPN ("NAS", "Git server") and tick which groups reach it. A change applies to all their clients at once, and each client's page says what it can reach and why.
 - **Regular sign-in**: the clients of a group work only for some hours after their owner signed in and unlocked them, so a lost laptop or a copied configuration stops working by itself.
-
 - **When someone leaves**: disabling an account cuts off its clients at once, everywhere, and deleting it disables them.
 
 **Monitoring**
@@ -80,6 +53,7 @@ may still change.
 - Users and groups with RBAC: admin, operator, viewer and self-service user roles; access scoped by group.
 - CSV import of users, with email invitations or single sign-on, and an optional first client per user.
 - CSV import of clients, with or without an owner, and optional emailed one-time links.
+- [Taking over an existing WireGuard server](#taking-over-a-wireguard-server) from its `wg0.conf`: the devices go on without a change.
 - Local accounts (Argon2id), two-factor authentication with passkeys (WebAuthn) or an authenticator app (TOTP), recovery codes, and mandatory 2FA or passkeys per role.
 - Limits of data per day, week or month and of speed, per group, user or client: when the data is used up, the clients are cut off, slowed down or only told.
 - Administration only from networks you choose, such as the VPN: a stolen password is not enough from elsewhere.
@@ -172,7 +146,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.13.0` in production so upgrades happen only when
+Pin a release tag such as `0.14.0` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -212,6 +186,30 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.14.0.** Adds the way to
+[take over an existing WireGuard server](#taking-over-a-wireguard-server). No
+configuration changes are needed, and the database schema stays as it is: you
+can go back to 0.13.0, and backups can be exchanged with it. In distributed
+mode, main server and workers can be upgraded in any order. Coming from
+0.12.0 or earlier, read the notes below too.
+
+- If you made routes to networks behind clients yourself, they go on to
+  work. The server can now [make them](#networks-behind-clients); 0.13.0
+  does not.
+- An interface with the name in `WGSUI_WG_INTERFACE` that belongs to another
+  WireGuard server on the host is now left alone, instead of being used.
+  The server's own interface has the alias `wireguard-simpleui`
+  (`ip link show wg0`). One that 0.13.0 left there is known by its key. If
+  the server's key has changed since, for example with a restored backup of
+  another server, remove the interface before you start 0.14.0
+  (`sudo ip link del wg0`).
+- Run only one installation of wireguard-simpleUI on a host, unless each has a
+  network of its own, as in a container: their firewall rules have the same
+  names, so that each replaces those of the other. A server that finds the
+  interface of another installation, with clients, now says so on the
+  dashboard and changes nothing until that interface is removed. This
+  includes one left over from an earlier installation with another key.
 
 **Upgrading to 0.13.0.** Adds limits of data and speed and a notice about new
 versions. Both are off until you turn them on, and no configuration changes
@@ -624,7 +622,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.13.0
+VERSION=0.14.0
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -899,6 +897,133 @@ lobby-kiosk,,,,Front desk,
   in the audit log. The import checks its sender again before each row and
   stops, keeping what it created, once they are signed out or disabled or
   given another role or groups; the audit log says so.
+
+### Taking over a WireGuard server
+
+If you run a WireGuard server already, set up with `wg-quick`, a script such
+as angristan's or Nyr's, PiVPN or wg-easy, this server can take its place.
+The devices keep their configuration and do not notice, provided that this
+server answers at the old one's address and port.
+
+An administrator uploads or pastes the old server's configuration, usually
+`/etc/wireguard/wg0.conf`, on **Settings → Take over a WireGuard server**
+(256 KiB, up to 1000 peers). A preview shows what will happen; nothing is
+stored until you confirm it, for which you have an hour. If the file has
+`SaveConfig = true`, run `sudo wg-quick save wg0` first, so that it has every
+peer.
+
+- **The server**: its private key, address and network, port and MTU, and the
+  obfuscation parameters of AmneziaWG, replace those of this server. This is
+  possible only while this server has no clients: they know it by its key.
+- **The peers** you tick become clients without an owner, with their public
+  and preshared keys, their addresses in the VPN and the
+  [networks behind them](#networks-behind-clients). Names, and email
+  addresses, come from the comments that the tools above write. You can
+  change the names in the preview. All of them get the group you choose, and
+  its rules hold at once.
+- **The devices' private keys** are only on the devices. The configuration of
+  such a client has a placeholder where its key belongs; give it
+  [new keys](#keys-made-on-the-device) if you need a complete one.
+- **Left out** are DNS servers and `PostUp` or `PostDown` commands, which are
+  never run. This server lets clients through and hides their addresses with
+  its [own rules](#firewall). It does not answer DNS queries: if the devices
+  use the old server's VPN address for DNS, as with PiVPN and Pi-hole, a DNS
+  server has to answer there.
+
+Then switch over:
+
+1. Copy the old server's configuration to a safe place: with
+   `SaveConfig = true`, stopping the server writes the file again, without
+   the comments and the peers that you left out. Then stop the old server and
+   keep it from starting again, for example with
+   `sudo systemctl disable --now wg-quick@wg0`.
+2. Make sure that the UDP port in the devices' `Endpoint` reaches this
+   server. It is usually the `ListenPort` of the old configuration; with
+   wg-easy or another container it is the port that the container was
+   published on. In the Compose setup this server's container goes on to
+   listen on port 51820: tick *Keep listening on port 51820* in the preview,
+   set `WGSUI_WG_PORT` in `.env` to the port of the devices and run
+   `docker compose up -d`. On another host, change the DNS name or the port
+   forwarding.
+3. In the settings, check the public address for new clients, with that port,
+   and their DNS servers.
+4. See on the dashboard whether the devices connect. If this server is on
+   another host, nothing has changed for them until the first two steps, and
+   starting the old server again brings them back.
+5. Delete the old configuration and its copies: whoever has its private key
+   can pretend to be your server.
+
+**On the old server's own host** ([without Docker](#installing-without-docker)),
+the switch happens as soon as you confirm:
+
+- Install this server while the old one runs. An interface `wg0` that belongs
+  to the old server is left alone, and the dashboard says so until you take
+  the server over. While both are installed, the name is free only when the
+  old server is stopped: this server takes it after 5 minutes, or at once
+  when it starts. The [systemd unit](#installing-without-docker) starts after
+  `wg-quick@wg0`. To keep both for longer, give this server another name in
+  `WGSUI_WG_INTERFACE`.
+- When you confirm, this server goes on with that interface, and the devices
+  stay connected. The first step above then removes it together with the
+  rules of `PostDown`, and this server makes it again within about 10
+  seconds. The devices connect again by themselves, which takes up to half a
+  minute for one that sends something, and up to about two for an idle one.
+- With another name in `WGSUI_WG_INTERFACE`, the old interface is removed as
+  soon as you confirm, since two interfaces cannot share a key and a port. The
+  firewall rules of `PostUp` then stay until you remove them or restart the
+  host.
+- To go back, stop this server, remove its interface and its firewall rules,
+  which would go on to restrict the devices (see
+  [*To remove everything*](#firewall)), put the copy of the old configuration
+  back and start the old server.
+
+The same file can be uploaded again later, for example to add peers that you
+left out: this server has its key then, and only clients that are not here yet
+can be added. If anything in the file cannot be taken over as it is, such as
+an address that two peers have, the page lists it by line and changes
+nothing. Uploading needs a recent sign-in, and the audit log records the
+settings and every client, but no secret keys.
+
+In [distributed mode](#distributed-mode) this is about the main server's own
+location, which the group you choose must be allowed to use. Workers keep
+their keys.
+
+### Networks behind clients
+
+A client can connect a whole network, such as the one of a branch office
+(site-to-site). Two settings belong together:
+
+- On the client, *Routed networks* lists the networks behind it. Its peer may
+  then use their addresses.
+- In **Settings → Networks behind clients**, an administrator lists the
+  networks that this server sends into the VPN, up to 256. One larger network
+  can stand for several, such as `192.168.0.0/16`. Without a route, neither
+  this host nor other clients reach anything behind a client.
+
+The routes are made on the VPN interface and removed with the setting. Only
+administrators can choose these networks, because traffic of the host and of
+all clients follows them. The device at the other end has to forward packets,
+and the devices behind it need a route back to the VPN's network. Other
+clients also need the network in their *Allowed IPs*, unless they send
+everything into the tunnel.
+
+As always with routes, the smaller network goes first:
+
+- Routes that the host has to the same network or to one in it go before
+  those of this server. A network inside one that the host is in gets no
+  route, and the dashboard names it; nothing else is affected.
+- A network that you list goes before the host's default route, and before
+  its routes to larger networks. Do not list one with something in it that
+  the host has to reach otherwise, such as a mail server, workers, or the
+  public address of a client, whose connection would end. A network that
+  contains the address you are connected from, or that of the database, is
+  refused, and taking over a server leaves it out. The same goes for the
+  VPN's own networks. When the name of the database's host cannot be
+  resolved, no network can be added.
+
+If the interface is not managed here (`WGSUI_WG_MANAGE_INTERFACE=false`), and
+on [workers](#distributed-mode), no routes are made: add them to the host
+yourself.
 
 ### Keys made on the device
 
@@ -1429,7 +1554,7 @@ administration, where keys are made, email, AmneziaWG) live in the database and 
 | `WGSUI_DB_DSN` / `_FILE` | – | DSN for MySQL/PostgreSQL. MySQL and MariaDB sessions use a strict `sql_mode`: leave `sql_mode` out of the DSN, or include `STRICT_ALL_TABLES` or `STRICT_TRANS_TABLES` |
 | `WGSUI_SESSION_IDLE_TIMEOUT` | `30m` | Idle session timeout. A page that updates itself, such as an open dashboard, does not count as use |
 | `WGSUI_SESSION_ABSOLUTE_TIMEOUT` | `12h` | Maximum session lifetime |
-| `WGSUI_WG_INTERFACE` | `wg0` | Interface name. After a change, the interface with the old name is removed at the next start |
+| `WGSUI_WG_INTERFACE` | `wg0` | Interface name. After a change, the interface with the old name is removed at the next start. One that belongs to another WireGuard server is left alone |
 | `WGSUI_WG_IMPLEMENTATION` | `wireguard` | `wireguard`, `amneziawg`, `mock` |
 | `WGSUI_WG_MANAGE_INTERFACE` | `true` | Create and address the interface |
 | `WGSUI_WG_ENABLE_IP_FORWARDING` | `true` | Enable forwarding sysctls at start |
@@ -1922,6 +2047,9 @@ stay intact:
   `wg show` lists its parts, and the client is disconnected for a moment when
   one of the others comes or goes. The server's networks cannot be changed to
   ones that overlap a routed network.
+- **The interface too**: when something else on the host removes the VPN
+  interface, such as `wg-quick down`, it is made again within about 10
+  seconds.
 - **Put back when removed**: when something else on the host removes the
   rules or replaces them by others, such as a firewall that is loaded again
   (`nft flush ruleset`, `iptables -F`, `iptables-restore`), they are applied

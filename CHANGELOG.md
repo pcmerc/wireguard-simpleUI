@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-24
+
+Takes over an existing WireGuard server with its clients. The database schema stays as it is, and backups can be exchanged with 0.13.0.
+
+### Added
+- **Take over a WireGuard server**: upload its configuration (`wg0.conf`) and this server gets its key, port and networks, and its peers become clients with their addresses, keys and names. The devices go on without a change. A preview shows what will happen, and everything is stored in one step or not at all.
+- **Networks behind clients**: administrators can list the networks behind clients in the settings, and the server makes the routes to them, so that the host and other clients reach them. Until now, the host needed routes of its own. A client's page names the networks that have none. A network that would cut the server off from the administrator or its database is refused. Taking over a server adds the networks of its peers.
+
+### Changed
+- **Interfaces of other servers**: when the VPN interface's name is already taken by another WireGuard server on the host, that interface is left alone and the dashboard says so. Before, it was used, and its peers were removed.
+- **Lost interface**: when something else on the host removes, replaces or sets down the VPN interface, it is made again within about 10 seconds, instead of only after a restart.
+- **Leftover interfaces**: when an earlier or second installation of wireguard-simpleUI left another interface with clients on the host, the dashboard says so, and nothing is changed until it is removed. One host can run one installation, unless each has a network of its own.
+- **VPN network**: a new network for the VPN that contains the administrator's own address or that of the database is refused.
+- **Changed implementation**: after a change between WireGuard and AmneziaWG, the interface of the other one is replaced at the next start.
+- **systemd unit**: the service starts after `wg-quick@wg0`, if there is one.
+
 ## [0.13.0] - 2026-12-24
 
 Limits how much and how fast clients and users can send and receive, and tells administrators about new versions if they want. Both are off until you turn them on. The database gains five columns and a table, created automatically at start; a backup made by 0.13.0 can be restored only by 0.13.0 or later. When several servers share a database, stop all of them before starting the first on the new version.

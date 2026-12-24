@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-24
+
+Changes of what groups can reach ask you to confirm your identity. The database does not change.
+
 ### Security
 - **Access by group**: creating or deleting a group or a resource, and changing what a group's clients can reach or how often they need to sign in, needs a recent sign-in, as the settings do. The same goes for the clients without a group. Names, members and the limits of data and speed can be changed without it.
 

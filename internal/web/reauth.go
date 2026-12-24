@@ -111,9 +111,9 @@ func (s *Server) handleReauthPage(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleReauth(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
 	d := s.reauthData(r)
-	if !s.reauth(r, rc.user) {
+	if failed := s.reauth(r, rc.user); failed != "" {
 		s.audit(r, "reauth.failed", rc.user.Username, "")
-		s.render(w, r, http.StatusUnprocessableEntity, "reauth", &Page{Title: "reauth.title", Data: d, Errors: []string{"flash.err_reauth"}})
+		s.render(w, r, http.StatusUnprocessableEntity, "reauth", &Page{Title: "reauth.title", Data: d, Errors: []string{failed}})
 		return
 	}
 	s.markRecentAuth(r)

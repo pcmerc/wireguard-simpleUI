@@ -83,6 +83,7 @@
   {{if not $b.Before}}<progress max="100" value="{{$b.Percent}}" aria-label="{{$b.Title}}"{{if $b.Over}} class="over"{{end}}></progress>{{end}}
   <p>{{if $b.Before}}{{$p.T "bandwidth.before" (bytes $b.Bytes)}}{{else}}{{$p.T "bandwidth.used" (bytes $b.Moved) (bytes $b.Bytes)}}{{end}} <span class="muted">{{$p.T (printf "bandwidth.per_%s" $b.Period)}} · {{$p.T "bandwidth.anew"}} <time datetime="{{$p.ISO $b.Ends}}" data-local>{{$p.When $b.Ends}}</time> · {{if eq $b.Action "slow"}}{{$p.T "bandwidth.then_slow" ($b.SpeedText $b.Slow)}}{{else}}{{$p.T (printf "bandwidth.then_%s" $b.Action)}}{{end}}</span></p>
   {{end}}
+  {{with $b.By}}<p class="muted">{{$p.T "bandwidth.by"}} {{range $i, $c := .}}{{if $i}}, {{end}}{{if $b.Linked}}<a href="/clients/{{$c.ID}}">{{$c.Name}}</a>{{else}}{{$c.Name}}{{end}} ({{bytes $c.Bytes}}){{end}}</p>{{end}}
   {{if or $b.DownNow $b.UpNow}}<p class="muted">{{if $b.DownNow}}{{$p.T "bandwidth.down_now" $b.DownNow}}{{end}}{{if and $b.DownNow $b.UpNow}} · {{end}}{{if $b.UpNow}}{{$p.T "bandwidth.up_now" $b.UpNow}}{{end}}</p>{{end}}
   {{if and $b.Reset $b.Bytes $b.Moved}}<form method="post" action="{{$b.Reset}}" data-confirm="{{$p.T "bandwidth.reset_confirm" $b.Title}}">{{template "csrf" $p}}<input type="hidden" name="action" value="reset_data"><button class="btn btn-sm" type="submit">{{$p.T "bandwidth.reset"}}</button></form>{{end}}
 </div>

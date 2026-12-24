@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/mail"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -189,15 +190,35 @@ func (in *ClientInput) normalize(v *ValidationError) {
 	}
 }
 
+// place returns what completes c, a new client or one as it was loaded, with
+// in at the moment it is stored, when no server that uses the database can
+// change the settings or another client. Its addresses are chosen then. What
+// is wrong is added to v, by checks too, and then nothing is stored.
+func (svc *Service) place(c *store.Client, in ClientInput, v *ValidationError, checks func(s *Settings)) store.Place {
+	was, before := *c, slices.Clip(v.Errs)
+	return func(all []*store.Client, setting func(string) (string, bool, error)) error {
+		raw, had, err := setting(settingsKey)
+		if err != nil {
+			return err
+		}
+		s, err := decodeSettings(svc.Cfg, raw, had)
+		if err != nil {
+			return err
+		}
+		in := in
+		*c, v.Errs = was, before
+		s.checkBandwidth(v, in.Bandwidth.Bandwidth)
+		checkNetwork(&s, &in, all, c.ID, v)
+		apply(c, &in)
+		checks(&s)
+		return v.err()
+	}
+}
+
 // checkNetwork validates addresses and routed networks against the server
 // networks and every other client. excludeID is the client being updated.
-func (svc *Service) checkNetwork(ctx context.Context, s *Settings, in *ClientInput, excludeID string, v *ValidationError) {
+func checkNetwork(s *Settings, in *ClientInput, clients []*store.Client, excludeID string, v *ValidationError) {
 	nets := s.ServerNetworks()
-	clients, err := svc.Store.ListClients(ctx, storeAll)
-	if err != nil {
-		v.add("internal error")
-		return
-	}
 	used := map[netip.Addr]bool{}
 	for _, n := range nets {
 		used[n.Addr()] = true
@@ -290,7 +311,6 @@ func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, crea
 	if err != nil {
 		return nil, err
 	}
-	s.checkBandwidth(v, in.Bandwidth.Bandwidth)
 	c := &store.Client{ID: secure.RandomID()}
 	in.PublicKey = strings.TrimSpace(in.PublicKey)
 	if in.PublicKey != "" {
@@ -323,29 +343,20 @@ func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, crea
 		}
 	}
 	locs := svc.checkClientLocations(ctx, &in, v)
-	svc.syncMu.Lock() // serialize allocation with other writers
-	// Again: they can have changed while this waited, and cannot now.
-	if s, err = svc.Settings(ctx); err != nil {
-		svc.syncMu.Unlock()
-		return nil, err
-	}
-	svc.checkNetwork(ctx, &s, &in, "", v)
-	if err := v.err(); err != nil {
-		svc.syncMu.Unlock()
-		return nil, err
-	}
-	if c.PrivateKey != "" && s.DeviceKeysOnly { // turned on while this waited
-		c.PrivateKey, c.KeyPending = "", true
-	}
-	apply(c, &in)
 	c.CreatedBy = createdBy
+	place := svc.place(c, in, v, func(s *Settings) {
+		if c.PrivateKey != "" && s.DeviceKeysOnly { // turned on meanwhile
+			c.PrivateKey, c.KeyPending = "", true
+		}
+	})
 	// The client and its locations are written in one transaction: never
 	// with all of its group's locations for a moment.
 	limit := int64(-1)
 	if in.OwnerLimit != nil {
 		limit = *in.OwnerLimit
 	}
-	err = svc.Store.CreateClientWithin(ctx, c, limit, locs...)
+	svc.syncMu.Lock() // one after the other, with what else changes clients
+	err = svc.Store.PlaceClient(ctx, c, limit, place, locs...)
 	svc.syncMu.Unlock()
 	if err != nil {
 		return nil, saveErr(err)
@@ -413,37 +424,22 @@ func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in Client
 	v := &ValidationError{}
 	in.normalize(v)
 	locs := svc.checkClientLocations(ctx, &in, v)
-	svc.syncMu.Lock()
-	s, err := svc.Settings(ctx) // which cannot change until this is stored
-	if err != nil {
-		svc.syncMu.Unlock()
-		return err
-	}
-	s.checkBandwidth(v, in.Bandwidth.Bandwidth)
-	svc.checkNetwork(ctx, &s, &in, c.ID, v)
-	if err := v.err(); err != nil {
-		svc.syncMu.Unlock()
-		return err
-	}
+	prev := *c
+	place := svc.place(c, in, v, func(*Settings) {
+		// Re-enabling an expired client requires moving the expiry forward.
+		if c.Enabled && c.Expired(time.Now()) {
+			v.add("the expiry date is in the past; change it to enable the client")
+		}
+	})
 	// The fields the input leaves as they were are written back too, so
 	// the store refuses the update when the client changed since the form
 	// showed it, rather than undo that change.
-	prev := *c
-	apply(c, &in)
-	// Re-enabling an expired client requires moving the expiry forward.
-	if c.Enabled && c.Expired(time.Now()) {
+	err := store.ErrChanged
+	if in.Version != "" {
+		svc.syncMu.Lock()
+		err = svc.Store.UpdatePlacedClient(ctx, c, in.Version, place, in.SetLocations, locs)
 		svc.syncMu.Unlock()
-		*c = prev
-		return &ValidationError{Errs: []string{"the expiry date is in the past; change it to enable the client"}}
 	}
-	if in.Version == "" {
-		err = store.ErrChanged
-	} else if in.SetLocations {
-		err = svc.Store.UpdateClientLocations(ctx, c, in.Version, locs)
-	} else {
-		err = svc.Store.UpdateClient(ctx, c, in.Version)
-	}
-	svc.syncMu.Unlock()
 	if err != nil {
 		*c = prev
 		return saveErr(err)

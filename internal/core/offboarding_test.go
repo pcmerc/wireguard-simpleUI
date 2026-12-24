@@ -55,7 +55,7 @@ func TestDisabledAccountsClients(t *testing.T) {
 		if err != nil {
 			t.Fatal(when, err)
 		}
-		keys, err := svc.servedKeys(ctx, loc)
+		keys, _, err := svc.servedKeys(ctx, loc)
 		if err != nil {
 			t.Fatal(when, err)
 		}
@@ -275,7 +275,7 @@ func TestUnusedWarning(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _, laptop := handedClient(t, svc)
-	storetest.Exec(t, svc.Store, "UPDATE app_users SET email = 'alice@example.test' WHERE username = 'alice'")
+	storetest.Exec(t, svc.Store, "UPDATE app_users SET email = 'alice@example.test', email_verified = TRUE WHERE username = 'alice'")
 	tr := newTracker(t, svc)
 	tr.restart(true)
 	unusedAfter(t, svc, 30, 7)

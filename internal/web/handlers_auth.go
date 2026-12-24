@@ -111,7 +111,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ok = auth.VerifyPassword(ctx, u.PasswordHash, password)
-	locked := u.LockedUntil > time.Now().Unix()
+	locked := u.Locked(time.Now())
 	if !ok || locked || u.Disabled {
 		reason := "bad password"
 		switch {

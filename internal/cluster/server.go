@@ -58,6 +58,14 @@ type peerStat struct {
 	Handshake int64  `json:"handshake,omitempty"`
 	Rx        int64  `json:"rx"`
 	Tx        int64  `json:"tx"`
+	// Added is when the worker added the peer; 0: that is not known.
+	Added int64 `json:"added,omitempty"`
+}
+
+// removedStat is what a peer had moved when the worker removed it.
+type removedStat struct {
+	peerStat
+	N int64 `json:"n"` // they are counted
 }
 
 // statusRequest is what a worker reports. This server reads it with
@@ -72,6 +80,11 @@ type statusRequest struct {
 	// Time is when Peers was read, by the worker's clock, as its handshakes
 	// are; 0 from versions before 0.11.1.
 	Time int64 `json:"time,omitempty"`
+	// Removed are the peers removed since the last report that this server
+	// answered. Run is another one with each start of the worker, which
+	// counts them from 1 then.
+	Removed []removedStat `json:"removed,omitempty"`
+	Run     string        `json:"run,omitempty"`
 }
 
 // clockSlack is how many seconds a worker's clock can differ from this
@@ -499,6 +512,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request, l *store.L
 			writeJSON(w, http.StatusInternalServerError, errorResponse{"internal error"})
 			return
 		}
+		s.Svc.NoteGiven(l.ID, snap)
 		var cut []string
 		if !r.URL.Query().Has(paramLists) {
 			snap, cut = snap.Flat()
@@ -539,6 +553,40 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request, l *store.L
 	}
 }
 
+// report returns what req says, read at the time now.
+func (req *statusRequest) report(now time.Time) core.Report {
+	rep := core.Report{Version: req.Version, Implementation: req.Implementation, Applied: req.Applied, Error: req.Error, LimitsError: req.LimitsError}
+	// By this server's clock, which other times are compared by. What was
+	// cannot be in the future; an earlier version whose clock is ahead
+	// reports it as now.
+	at := func(t int64) time.Time {
+		if t <= 0 {
+			return time.Time{}
+		}
+		if d := now.Unix() - req.Time; req.Time > 0 && (d < -clockSlack || d > clockSlack) {
+			t = now.Unix() - max(req.Time-t, 0)
+		}
+		return time.Unix(max(min(t, now.Unix()), 1), 0)
+	}
+	stat := func(p peerStat) wg.PeerStat {
+		st := wg.PeerStat{PublicKey: p.PublicKey, RxBytes: p.Rx, TxBytes: p.Tx, LatestHandshake: at(p.Handshake), Added: at(p.Added)}
+		// A client's address as the worker sees it: no zone, which only
+		// a link-local address on the worker's own network would have.
+		if ap, err := netip.ParseAddrPort(p.Endpoint); err == nil && ap.Addr().Zone() == "" && ap.Port() != 0 {
+			st.Endpoint = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
+		}
+		return st
+	}
+	for _, p := range req.Peers {
+		rep.Peers = append(rep.Peers, stat(p))
+	}
+	rep.Run = req.Run
+	for _, p := range req.Removed {
+		rep.Removed = append(rep.Removed, core.RemovedPeer{PeerStat: stat(p.peerStat), N: p.N})
+	}
+	return rep
+}
+
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, l *store.Location) {
 	body := http.MaxBytesReader(w, r.Body, maxStatusBody)
 	req, err := readStatus(body, core.MaxReportPeers)
@@ -549,29 +597,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, l *store.L
 		writeJSON(w, http.StatusBadRequest, errorResponse{"invalid request"})
 		return
 	}
-	rep := core.Report{Version: req.Version, Implementation: req.Implementation, Applied: req.Applied, Error: req.Error, LimitsError: req.LimitsError}
-	now := time.Now()
-	for _, p := range req.Peers {
-		st := wg.PeerStat{PublicKey: p.PublicKey, RxBytes: p.Rx, TxBytes: p.Tx}
-		// A client's address as the worker sees it: no zone, which only
-		// a link-local address on the worker's own network would have.
-		if ap, err := netip.ParseAddrPort(p.Endpoint); err == nil && ap.Addr().Zone() == "" && ap.Port() != 0 {
-			st.Endpoint = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
-		}
-		// By this server's clock, which other times are compared by. A
-		// handshake cannot be in the future; an earlier version whose clock
-		// is ahead reports it as now.
-		if h := p.Handshake; h > 0 {
-			if d := now.Unix() - req.Time; req.Time > 0 && (d < -clockSlack || d > clockSlack) {
-				h = now.Unix() - max(req.Time-h, 0)
-			}
-			st.LatestHandshake = time.Unix(max(min(h, now.Unix()), 1), 0)
-		}
-		rep.Peers = append(rep.Peers, st)
-	}
 	// A worker replaced or removed while its report was read is not the
 	// location's worker any more: its report is not recorded.
-	err = s.Svc.LocationReport(r.Context(), l, rep)
+	err = s.Svc.LocationReport(r.Context(), l, req.report(time.Now()))
 	if errors.Is(err, core.ErrWorkerReplaced) {
 		closeConn(w)
 		writeJSON(w, http.StatusUnauthorized, errNotPart)

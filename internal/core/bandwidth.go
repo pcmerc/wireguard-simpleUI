@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"strings"
 	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -195,8 +196,9 @@ func (svc *Service) noteBandwidth(ctx context.Context, clients []*store.Client, 
 				svc.Audit(ctx, nil, "", "client.data_used", c.Name, usedUp(u))
 			}
 			if is > 0 {
-				to, name, lang := svc.clientRecipient(ctx, c)
-				svc.mailBandwidth(ctx, to, name, lang, "client", c.Name, is, u)
+				if r, err := svc.clientRecipient(ctx, c); err == nil {
+					svc.mailBandwidth(ctx, r, "client", is, u, u.Before(c))
+				}
 			}
 		}
 		if c.OwnerID == "" || users[c.OwnerID] {
@@ -216,10 +218,10 @@ func (svc *Service) noteBandwidth(ctx context.Context, clients []*store.Client, 
 			continue // deleted meanwhile
 		}
 		if is == 100 {
-			svc.Audit(ctx, nil, "", "user.data_used", owner.Username, usedUp(u))
+			svc.Audit(ctx, nil, "", "user.data_used", owner.Username, usedUp(u)+svc.usedBy(ctx, owner.ID, u))
 		}
 		if !owner.Disabled {
-			svc.mailBandwidth(ctx, owner.Email, greetingName(owner), svc.LangFor(owner, ""), "user", owner.Username, is, u)
+			svc.mailBandwidth(ctx, svc.ownerRecipient(owner, owner.Username), "user", is, u, false)
 		}
 	}
 	return nil
@@ -231,10 +233,25 @@ func usedUp(u store.BandwidthUse) string {
 	return fmt.Sprintf("the data for this %s is used up (%d bytes): %s until %s", u.Period, u.Bytes, then, time.Unix(u.Ends, 0).UTC().Format(time.RFC3339))
 }
 
-// mailBandwidth tells the recipient how much of the data of a client or a
-// user (kind) is used: level is 100 when all of it is.
-func (svc *Service) mailBandwidth(ctx context.Context, to, name, lang, kind, subject string, level int64, u store.BandwidthUse) {
-	if to == "" || !svc.MailConfigured(ctx) {
+// usedBy names the clients that moved the most of u, the data of the user id,
+// for the audit log: those who make clients for others can use it up too.
+func (svc *Service) usedBy(ctx context.Context, id string, u store.BandwidthUse) string {
+	by, err := svc.Store.UsedBy(ctx, id, u, false, 5)
+	if err != nil || len(by) == 0 {
+		return ""
+	}
+	list := make([]string, len(by))
+	for i, c := range by {
+		list[i] = fmt.Sprintf("%q %d", c.Name, c.Bytes)
+	}
+	return "; bytes by client: " + strings.Join(list, ", ")
+}
+
+// mailBandwidth tells r how much of the data of a client or a user (kind) is
+// used: level is 100 when all of it is. With before it does not say how much:
+// see store.BandwidthUse.Before.
+func (svc *Service) mailBandwidth(ctx context.Context, r recipient, kind string, level int64, u store.BandwidthUse, before bool) {
+	if r.to == "" || !svc.MailConfigured(ctx) {
 		return
 	}
 	what := "soon"
@@ -246,9 +263,13 @@ func (svc *Service) mailBandwidth(ctx context.Context, to, name, lang, kind, sub
 	if u.Action == store.ActionSlow {
 		args = []any{FormatSpeed(u.Slow)}
 	}
-	m := svc.compose(lang, to, name, svc.tr(lang, "mail.bandwidth."+kind+"_"+what, subject),
-		svc.tr(lang, "mail.bandwidth.used", FormatBytes(u.Moved), FormatBytes(u.Bytes), mailTime(time.Unix(u.Ends, 0))), svc.tr(lang, then, args...))
-	if err := svc.enqueue(ctx, m); err != nil {
+	limit, ends := FormatBytes(u.Bytes), mailTime(time.Unix(u.Ends, 0))
+	used := svc.tr(r.lang, "mail.bandwidth.used", FormatBytes(u.Moved), limit, ends)
+	if before {
+		used = svc.tr(r.lang, "mail.bandwidth.before", limit, ends)
+	}
+	m := svc.compose(r.lang, r.to, r.name, svc.tr(r.lang, "mail.bandwidth."+kind+"_"+what, r.about), used, svc.tr(r.lang, then, args...))
+	if err := svc.enqueueAbout(ctx, r, m); err != nil {
 		svc.Log.Warn("telling about a limit of data failed", "subject", u.Subject, "err", err)
 	}
 }

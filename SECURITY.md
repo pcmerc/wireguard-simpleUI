@@ -18,11 +18,12 @@ private keys, so the web UI is treated as a high-value target.
 - Policy: at least 12 characters from three character classes, or a passphrase
   of 20+ characters; common passwords and passwords containing the username are
   rejected.
-- Second-factor and re-authentication attempts, also on the page for changing
-  the password, are limited per account
-  (10 per hour), so guesses cannot be spread over sessions or addresses.
-  Attempts at sign-in count apart from those of sessions that are signed in:
-  someone who knows only the password cannot use up the owner's.
+- Second-factor attempts at sign-in are limited per account (10 per hour), so
+  guesses cannot be spread over addresses. Attempts of sessions that are signed
+  in, to confirm an identity or change the password, count apart: 10 per hour
+  for each session and 30 for all of an account. So neither someone who knows
+  only the password nor someone who has one of the sessions can use up what
+  the owner needs to change the password.
   Per-address limits treat an IPv6 /64 as one client.
 - Failed logins are rate-limited per IP and per username, and accounts lock
   with exponential backoff (1 minute up to 1 hour). The passwords for one
@@ -174,13 +175,17 @@ private keys, so the web UI is treated as a high-value target.
   read the account just before 2FA was enabled gets none. After 2FA the
   pending session is replaced in the same step, and only if it still
   exists, so one ended meanwhile (by a password reset, for example) does
-  not become a full session. A user's own change of their email address,
+  not become a full session. A session, a one-time link or a lock dated more
+  than five minutes in the future, made while the clock was wrong, does not
+  count and is removed, so servers that share a database need clocks that
+  agree. A user's own change of their email address,
   password, second factors or recovery codes is saved only while the
   session that asked for it exists. A sign-in through SSO gets a session only
   while its identity is still linked to the account, checked in the same
   step, so one that runs while an administrator unlinks it starts none.
 - The body of a request that changes something is read in full before its
-  session is checked, so the change is made with the account and session
+  session is checked (up to 1 MiB, and up to 64 KiB without a session, so that
+  nobody can fill the memory from outside), so the change is made with the account and session
   as they are once it has arrived: a request held back while its sender
   was disabled, demoted or signed out is not carried out. A request that
   writes many times (a users or clients import, a bulk action on clients)
@@ -264,7 +269,10 @@ private keys, so the web UI is treated as a high-value target.
   cannot be read, nobody has more than that. Networks set with
   `WGSUI_ADMIN_NETWORKS` cannot be changed in the UI. The limit is as good as
   the address: it relies on `WGSUI_TRUSTED_PROXIES`, and does not help against
-  someone who already is in one of the networks.
+  someone who already is in one of the networks. A request through a trusted
+  proxy whose `X-Forwarded-For` names an address that cannot be read counts as
+  one from elsewhere, and the limit cannot be set through a proxy that does not
+  send the header.
 - **Unused clients** can be disabled automatically. Only days count on which
   every location the client may use reported its connections, so a server or
   worker that was off makes no client look unused. The client is disabled in
@@ -274,11 +282,17 @@ private keys, so the web UI is treated as a high-value target.
   its owner's, is used up is left out of the interface like one whose owner is
   disabled, on workers too. What all clients of an owner moved is shown only
   to the owner and to administrators, and who gets a client is not shown what
-  it moved before; the count itself goes on, so that giving a client away and
-  back does not lift its limit. The limits share out a connection; they
+  it moved before, in emails neither; the count itself goes on, so that giving a
+  client away and back does not lift its limit, and neither do new keys,
+  another address or a change of location: the last reading of a peer that is
+  removed is counted, for its owner also when the client was deleted. Who gives
+  a client to a user adds what it moves to that user's limit, so the audit log
+  and the user's page name the clients that moved the most. The limits share out a connection; they
   are no protection against floods. The counts lag by about a minute and come
   from the workers in distributed mode, so a worker that lies can use up the
-  data of the clients it serves. When speed limits cannot be applied, the
+  data of the clients it serves, but not make a count too large for the
+  database, which would keep the limits from being applied. The counts are in
+  backups. When speed limits cannot be applied, the
   clients stay connected without them and the server reports it, unlike the
   rules that restrict clients, which fail closed.
 - A client whose group does not exist counts as one without a group.
@@ -318,7 +332,9 @@ private keys, so the web UI is treated as a high-value target.
   link-local address names a host only with its interface, so a link-local
   proxy is trusted only when given with one (`fe80::1%eth0`), and a
   link-local range, or a link-local address forwarded without an interface,
-  trusts nobody. An IPv4 network written as IPv6 (`::ffff:10.0.0.0/104`) is
+  trusts nobody. An entry of the header that is no address, with or without a
+  port, ends the reading: what comes before it is what the client may have
+  written. An IPv4 network written as IPv6 (`::ffff:10.0.0.0/104`) is
   the IPv4 network, and one shorter than `/96` is refused. No other entry may have an interface, and a forwarded
   address with one is never a trusted proxy. A warning at start names an
   entry whose interface the host does not have by that name, which trusts
@@ -365,7 +381,9 @@ private keys, so the web UI is treated as a high-value target.
 - The configuration of a server that is taken over holds its private key. It
   is read in memory, never written to disk or shown, and travels between the
   preview and the confirmation only encrypted, bound to the session that
-  uploaded it, which needs a recent sign-in, and valid for one hour. Its
+  uploaded it, which needs a recent sign-in, valid for one hour and to be
+  confirmed once. What is confirmed is what the preview showed: a peer or a
+  network that could not be taken over then is not taken over later. Its
   commands (`PostUp` and the like)
   are never run, and messages about mistakes name the line, not its content.
 - With *Private keys are only made and kept on the devices*, no path stores
@@ -445,7 +463,8 @@ private keys, so the web UI is treated as a high-value target.
   one location's preshared key reveals neither the client's nor another
   location's. A worker generates its own WireGuard key, which never leaves
   it. The statistics a worker reports count only for the clients its
-  location serves.
+  location serves, and once more for one that it served until 15 minutes
+  before.
 - No change gives a client more locations than it may use: a location
   cannot be deleted while clients are narrowed to it alone, and deleting a
   group narrows its clients to the locations they had. Changes that decide
@@ -493,7 +512,7 @@ private keys, so the web UI is treated as a high-value target.
   so is one refused for too many requests; status from a worker that was
   replaced is refused, and there are read, write and idle timeouts. Status reports are
   checked: endpoints must be plain addresses with a port, handshake times
-  cannot lie in the future, traffic totals cannot overflow, and control and
+  cannot lie in the future, traffic totals cannot overflow, nor can their sums, and control and
   formatting characters are removed from error messages, which are cut to 500
   characters. A report is read one
   client at a time, and those without a valid key, or beyond 65,536
@@ -572,6 +591,16 @@ private keys, so the web UI is treated as a high-value target.
   `unhealthy`.
 
 ### Email
+- Emails about a client (it expires, is unused, or its data is used up) go to
+  its owner, not to the address that the owner wrote down for the client, which
+  can be anyone's. That address is used only for a client without an owner or
+  whose owner's account is disabled, and for an owner without an address who may
+  send emails to any address: administrators, and operators for the clients of
+  their groups. To an address that nobody confirmed, or that belongs to a
+  disabled account's client, the client is called by its VPN address, not by
+  its name, which users choose. At most 10 a day go to an unconfirmed address. When
+  an account with the role user or viewer is deleted, the addresses of its
+  clients are removed.
 - SMTP uses STARTTLS by default and never falls back to plaintext; implicit
   TLS is also supported. Unencrypted delivery is allowed only to a server on
   localhost. Certificates are always verified (TLS 1.2+), and credentials are
@@ -679,19 +708,31 @@ private keys, so the web UI is treated as a high-value target.
   change. Once another server had the name, it stays that server's while the
   interface is there, also without clients, and is left free for 5 minutes
   after that.
-- An interface that another installation of this program left on the host, with
-  another key and clients, cannot be told from that of a second one that runs.
+- Only one process of this program serves an interface name on a host (more
+  exactly, in a network namespace). The first one holds a socket with an
+  abstract name, which ends with it; another one leaves the interface alone,
+  serves no clients and says so. It waits for 5 minutes after the first one is
+  gone, which may only be restarting. A process of another user that takes the
+  name, other than root, does not keep the server from working. If the
+  interface has this server's own key, it still removes the clients that may
+  no longer connect.
+- An interface of another name that another installation of this program left on
+  the host, with another key and clients, cannot be told from that of a second
+  one that runs.
   The server changes nothing while it is there, so that the rules that
   restrict those clients stay, and the dashboard and the log name it. An
   administrator has to remove it.
 - An interface with this server's key that it did not make itself, such as one
   that the service of a server that was taken over brought up again, is made
-  this server's within about 10 seconds, and has only its clients then.
+  this server's within about 10 seconds, and has only its clients then. The
+  same holds while the database cannot be reached: the server then applies what
+  it applied last, without the clients whose time ended meanwhile.
 - The host has routes only to the networks behind clients that an
   administrator listed in the settings. Who may edit the networks of a client
   cannot draw traffic for others into the VPN with that right alone. A network
-  that contains the administrator's own address or the database's is refused,
-  so that a route does not cut the server off. This also holds for the
+  that contains the administrator's own address, also behind a proxy on the same
+  host, or the database's is refused, so that a route does not cut the server
+  off. This also holds for the
   networks of the VPN itself.
 - An address belongs to the client with the longest matching network, as in
   WireGuard itself: a client inside a network routed to another one has its
@@ -772,8 +813,10 @@ off rather than ended as if it were complete.
 - When a client was last connected, and its last traffic counters, stay until
   the client is deleted or the history is turned off.
 - Counters reported by a worker are bounded, and a worker can only report
-  about its own location. The history is not in backups.
-- With SQLite, what is deleted is overwritten in the database file, which is
+  about its own location. The history is not in backups; the counts for the
+  limits of data are.
+- With SQLite, what is deleted is overwritten in the database file, and gone
+  from its write-ahead log within about an hour. The file is
   rewritten once to remove what versions before 0.11.1 left in it. MySQL and
   PostgreSQL reuse the space over time, and copies of the file or the volume
   keep what was in it when they were made.

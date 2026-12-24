@@ -66,7 +66,7 @@ func TestAppCodeConfirmsLikeItSignsIn(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := passkeyEnv(t)
-			e.srv.mfa, e.srv.mfaUser = auth.NewRateLimiter(1000), auth.NewRateLimiter(1000)
+			e.srv.mfa, e.srv.mfaUser, e.srv.mfaSession = auth.NewRateLimiter(1000), auth.NewRateLimiter(1000), auth.NewRateLimiter(1000)
 			ctx := context.Background()
 			admin := e.users["admin"]
 			if c.passkey {
@@ -276,7 +276,7 @@ func TestPasskeysOfAnotherHostName(t *testing.T) {
 func TestFactorChangesInFlight(t *testing.T) {
 	ctx := context.Background()
 	e := passkeyEnv(t)
-	e.srv.mfa, e.srv.mfaUser = auth.NewRateLimiter(1000), auth.NewRateLimiter(1000)
+	e.srv.mfa, e.srv.mfaUser, e.srv.mfaSession = auth.NewRateLimiter(1000), auth.NewRateLimiter(1000), auth.NewRateLimiter(1000)
 	dave := e.user("dave", rbac.RoleUser)
 	d := e.login("dave")
 	d.addPasskey(webauthntest.New(pkOrigin), "Key")

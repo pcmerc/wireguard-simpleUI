@@ -21,6 +21,11 @@ const backupPass = "scheduled passphrase"
 
 func backupService(t *testing.T) *Service {
 	t.Helper()
+	return serviceWith(t, storetest.Open(t))
+}
+
+func serviceWith(t *testing.T, st *store.Store) *Service {
+	t.Helper()
 	master := secure.RandomBytes(secure.MasterKeySize)
 	box, err := secure.NewBox(master)
 	if err != nil {
@@ -32,7 +37,7 @@ func backupService(t *testing.T) *Service {
 	cfg.Backup.Passphrase = backupPass
 	cfg.Backup.Dir = filepath.Join(t.TempDir(), "backups")
 	cfg.Backup.Keep = 3
-	svc := &Service{Cfg: cfg, Store: storetest.Open(t), Box: box, Master: master, Version: "test", Log: slog.New(slog.DiscardHandler)}
+	svc := &Service{Cfg: cfg, Store: st, Box: box, Master: master, Version: "test", Log: slog.New(slog.DiscardHandler)}
 	if err := svc.Init(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -306,5 +311,30 @@ func TestScheduledBackupsWithLinksElsewhere(t *testing.T) {
 	}
 	if st := svc.BackupStatus(); !st.Last.Equal(start.Add(72 * time.Hour)) {
 		t.Fatalf("status: %+v", st)
+	}
+}
+
+// Each run of the regular deletions leaves nothing in SQLite's log.
+func TestPurgeEmptiesLog(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, "sqlite", "", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := serviceWith(t, st)
+	size := func() int64 {
+		fi, err := os.Stat(filepath.Join(dir, "wireguard-simpleui.db-wal"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.Size()
+	}
+	if size() == 0 {
+		t.Fatal("nothing in the log")
+	}
+	if svc.purge(ctx); size() != 0 {
+		t.Errorf("%d bytes left in the log", size())
 	}
 }

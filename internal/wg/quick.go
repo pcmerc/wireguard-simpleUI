@@ -28,6 +28,9 @@ type QuickConfig struct {
 	// Saved: SaveConfig is on, so WireGuard itself wrote the file. The
 	// Endpoint of a peer is where it was last then.
 	Saved bool
+	// Table is where wg-quick put the routes to what is behind the peers:
+	// "off" (nowhere) or a table of its own. "" is the usual one, main.
+	Table string
 }
 
 // QuickPeer is a [Peer] of a QuickConfig.
@@ -273,7 +276,12 @@ func (p *quickParser) interfaceSetting(n int, key, value string) {
 		}
 	case "saveconfig":
 		c.Saved = strings.EqualFold(value, "true")
-	case "dns", "table", "fwmark", "preup", "postup", "predown", "postdown":
+	case "table":
+		c.Ignored = appendNew(c.Ignored, key)
+		if c.Table = cleanName(value, 32); slices.Contains([]string{"auto", "main", "254"}, strings.ToLower(value)) {
+			c.Table = ""
+		}
+	case "dns", "fwmark", "preup", "postup", "predown", "postdown":
 		c.Ignored = appendNew(c.Ignored, key)
 	default:
 		p.unknown(n, QuickSetting, key, value)

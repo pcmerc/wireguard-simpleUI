@@ -11,6 +11,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/i18n"
 	"github.com/pcmerc/wireguard-simpleui/internal/mail"
+	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
@@ -60,7 +61,7 @@ func waitMessages(t *testing.T, rec *mail.Recorder, n int) []mail.Message {
 func TestExpiryWarnings(t *testing.T) {
 	svc, rec := mailService(t)
 	ctx := context.Background()
-	owner := &store.User{Username: "owner", Role: "user", Email: "owner@example.test", Language: "de"}
+	owner := &store.User{Username: "owner", Role: "user", Email: "owner@example.test", EmailVerified: true, Language: "de"}
 	if err := svc.Store.CreateUser(ctx, owner); err != nil {
 		t.Fatal(err)
 	}
@@ -209,4 +210,148 @@ func TestSendClientLinkFailureRevokesOnlyItsLink(t *testing.T) {
 	if revoked != 1 {
 		t.Errorf("%d client.links_revoked entries, want 1", revoked)
 	}
+}
+
+// Users choose the name of their clients, and the addresses of these and of
+// their account: the emails about clients do not take their words to others.
+func TestClientMailsToOthers(t *testing.T) {
+	svc, rec := mailService(t)
+	ctx := context.Background()
+	const words = "Your parcel waits: evil.example/x"
+	n := 0
+	client := func(owner *store.User, email, group string) *store.Client {
+		t.Helper()
+		n++
+		c := &store.Client{Name: words, OwnerID: owner.ID, Email: email, Enabled: true, GroupID: group, PublicKey: fmt.Sprintf("pk%d", n),
+			Addresses: []string{fmt.Sprintf("10.8.0.%d/32", n+1)}, ExpiresAt: time.Now().Add(24 * time.Hour).Unix()}
+		if err := svc.Store.CreateClient(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	user := func(name, role, email string, confirmed bool) *store.User {
+		t.Helper()
+		u := &store.User{Username: name, Role: role, Email: email, EmailVerified: confirmed}
+		if err := svc.Store.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	g := &store.Group{Name: "staff"}
+	if err := svc.Store.CreateGroup(ctx, g); err != nil {
+		t.Fatal(err)
+	}
+	op := user("op", rbac.RoleOperator, "", false)
+	if err := svc.Store.SetUserGroups(ctx, op.ID, []string{g.ID}); err != nil {
+		t.Fatal(err)
+	}
+	gone := user("gone", rbac.RoleUser, "gone@example.test", true)
+	gone.Disabled = true
+	storetest.Exec(t, svc.Store, `UPDATE app_users SET disabled = TRUE WHERE username = 'gone'`)
+	bob := user("bob", rbac.RoleUser, "stranger@elsewhere.example", false)
+	last := client(bob, "", "")
+	// The clients of a deleted account keep only an address that its owner
+	// was allowed to choose.
+	keep := func(role string) *store.Client {
+		u := user("deleted-"+role, role, "", false)
+		c := client(u, "phone@example.test", "")
+		if _, err := svc.Store.DeleteUser(ctx, u.ID); err != nil {
+			t.Fatal(err)
+		}
+		c, err := svc.Store.GetClient(ctx, c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	kept, keptOp := keep(rbac.RoleUser), keep(rbac.RoleOperator)
+	for _, tt := range []struct {
+		name  string
+		c     *store.Client
+		to    string
+		words bool
+	}{
+		{"no address", client(user("alice", rbac.RoleUser, "", false), "stranger@elsewhere.example", ""), "", false},
+		{"viewer", client(user("viewer", rbac.RoleViewer, "", false), "stranger@elsewhere.example", ""), "", false},
+		{"not confirmed", last, "stranger@elsewhere.example", false},
+		{"confirmed", client(user("carol", rbac.RoleUser, "carol@example.test", true), "x@example.test", ""), "carol@example.test", true},
+		{"operator", client(op, "phone@example.test", g.ID), "phone@example.test", true},
+		{"operator elsewhere", client(op, "phone@example.test", ""), "", false},
+		{"administrator", client(user("root", rbac.RoleAdmin, "", false), "phone@example.test", ""), "phone@example.test", true},
+		{"account disabled", client(gone, "team@example.test", ""), "team@example.test", false},
+		{"without an owner", client(&store.User{}, "phone@example.test", ""), "phone@example.test", true},
+		{"account deleted", kept, "", true},
+		{"operator's account deleted", keptOp, "phone@example.test", true},
+	} {
+		r, err := svc.clientRecipient(ctx, tt.c)
+		want := ""
+		if tt.to != "" {
+			want = strings.TrimSuffix(tt.c.Addresses[0], "/32")
+			if tt.words {
+				want = words
+			}
+		}
+		if err != nil || r.to != tt.to || r.to != "" && r.about != want {
+			t.Errorf("%s: %+v, %v; want %q about %q", tt.name, r, err, tt.to, want)
+		}
+	}
+	if _, err := svc.clientRecipient(ctx, &store.Client{OwnerID: "nobody", Email: "stranger@elsewhere.example"}); err == nil {
+		t.Error("an owner that cannot be read")
+	}
+	// All kinds of emails.
+	use := store.BandwidthUse{Bandwidth: store.Bandwidth{Bytes: 1000, Period: store.PeriodDay, Action: store.ActionCut}, Moved: 1000}
+	all := func(c *store.Client) {
+		t.Helper()
+		svc.warnUnused(ctx, c, Unused{Noted: 86400, Left: 7})
+		r, err := svc.clientRecipient(ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.mailBandwidth(ctx, r, "client", 100, use, false)
+	}
+	all(last)
+	for _, m := range waitMessages(t, rec, 2) {
+		if m.To != "stranger@elsewhere.example" || strings.Contains(m.Subject+m.Body, "parcel") || !strings.Contains(m.Subject, "10.8.0.2") {
+			t.Errorf("to %s: %s\n%s", m.To, m.Subject, m.Body)
+		}
+	}
+	// No more than a few a day, which do not use up those about the account.
+	for range unconfirmedClientsPerDay {
+		all(client(bob, "", ""))
+	}
+	waitMessages(t, rec, unconfirmedClientsPerDay)
+	svc.NotifySecurity(ctx, bob, NoticePasswordChanged, "192.0.2.1")
+	waitMessages(t, rec, unconfirmedClientsPerDay+1)
+	// Who is given a client is not told how much it moved before.
+	for _, before := range []bool{false, true} {
+		svc.mailBandwidth(ctx, recipient{to: "new@example.test", lang: "en", about: "x"}, "client", 100, use, before)
+	}
+	msgs := waitMessages(t, rec, unconfirmedClientsPerDay+3)
+	said := msgs[len(msgs)-2].Body + msgs[len(msgs)-1].Body
+	if strings.Count(said, "of 1000 B are used") != 1 || strings.Count(said, "before you got this client") != 1 {
+		t.Error(said)
+	}
+}
+
+// A warning that finds the queue full is sent later, not never.
+func TestWarningsSentLater(t *testing.T) {
+	svc, rec := mailService(t)
+	ctx := context.Background()
+	c := &store.Client{Name: "laptop", Email: "phone@example.test", Enabled: true, PublicKey: "pk", Addresses: []string{"10.8.0.2/32"}, ExpiresAt: time.Now().Add(24 * time.Hour).Unix()}
+	if err := svc.Store.CreateClient(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	working := svc.Mailer
+	svc.Mailer = mail.NewMailer(svc.MailConfig, rec, svc.Log) // sends nothing
+	for svc.Mailer.Enqueue(ctx, mail.Message{To: "x@example.test"}) {
+	}
+	warn := func() {
+		svc.expiryWarnings(ctx)
+		svc.warnUnused(ctx, c, Unused{Noted: 86400, Left: 7})
+	}
+	warn()
+	svc.Mailer = working
+	warn()
+	warn() // once
+	waitMessages(t, rec, 2)
 }

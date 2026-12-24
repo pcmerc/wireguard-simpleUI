@@ -2,10 +2,12 @@ package store_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	. "github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 func dayOf(y int, m time.Month, d int) int64 {
@@ -335,5 +337,89 @@ func TestBandwidthClockAhead(t *testing.T) {
 	save(today, 30)
 	if m := moved(today + 1); m.Day != 7 {
 		t.Errorf("%+v", m)
+	}
+}
+
+// A worker reports its own counters: their sum ends before it is out of the
+// range of the database, which could then neither save nor read it.
+func TestBandwidthCountEnds(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	u := newUser(t, s, &User{Username: "alice", Role: "user", PasswordHash: "x",
+		Bandwidth: OwnBandwidth{Set: true, Bandwidth: Bandwidth{Bytes: 1000, Period: PeriodMonth, Action: ActionCut}}})
+	const most = 1 << 62
+	today := time.Now().Unix() / 86400
+	c := &Client{Name: "laptop", PublicKey: "k1", Enabled: true, OwnerID: u.ID}
+	if err := s.CreateClient(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	save := func(mark, n int64) {
+		t.Helper()
+		if err := s.SaveHistory(ctx, &HistoryBatch{Mark: mark, Usage: []Usage{
+			{ClientID: c.ID, OwnerID: u.ID, LocationID: MainLocation, Day: today, RxBytes: n, TxBytes: n}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	counted := func() int64 {
+		t.Helper()
+		a, err := s.ReadAccess(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := a.UserBandwidth(u.ID); !got.Cut() {
+			t.Fatal(got)
+		}
+		return a.UserBandwidth(u.ID).Moved
+	}
+	save(1, 1<<40)
+	if got := counted(); got != 1<<41 {
+		t.Fatal(got)
+	}
+	for _, before := range []string{"4611686018427387000", "4611686018427387904"} {
+		storetest.Exec(t, s, `UPDATE bandwidth_usage SET month_bytes = `+before)
+		storetest.Exec(t, s, `UPDATE client_usage SET rx_bytes = 9223372036854775800, tx_bytes = 1`)
+		if got := counted(); got > most {
+			t.Fatal(before, got)
+		}
+		save(2, 1<<40)
+		if got := counted(); got != most {
+			t.Fatal(before, got)
+		}
+	}
+	if got, err := s.ListUsage(ctx, HistoryFilter{Scope: ClientScope{All: true}}, UsageByDay, today, today); err != nil || len(got) != 1 || got[0].RxBytes != most || got[0].TxBytes != 1<<40+1 {
+		t.Error(got, err)
+	}
+	usedBy := func() []ClientUse {
+		t.Helper()
+		a, err := s.ReadAccess(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		by, err := s.UsedBy(ctx, u.ID, a.UserBandwidth(u.ID), false, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return by
+	}
+	if by := usedBy(); len(by) != 1 || by[0].Bytes != most {
+		t.Error(by)
+	}
+	if _, err := s.ResetBandwidth(ctx, UserSubject(u.ID)); err != nil {
+		t.Fatal(err)
+	}
+	// What it moved before is not of what is counted anew.
+	if save(3, 1000); len(usedBy()) != 0 {
+		t.Error(usedBy())
+	}
+	// The sums over many clients and days are not in whole numbers.
+	for i := range 5 {
+		storetest.Exec(t, s, fmt.Sprintf(`INSERT INTO client_usage (client_id, owner_id, location_id, day, rx_bytes, tx_bytes) VALUES ('%s', '%s', 'l%d', %d, %d, 7)`,
+			c.ID, u.ID, i, today-1, int64(1)<<62))
+	}
+	for _, by := range []UsageBy{UsageByClient, UsageByDay} {
+		got, err := s.ListUsage(ctx, HistoryFilter{Scope: ClientScope{All: true}}, by, today-1, today-1)
+		if err != nil || len(got) != 1 || got[0].RxBytes != most || got[0].TxBytes != 35 {
+			t.Fatal(got, err)
+		}
 	}
 }

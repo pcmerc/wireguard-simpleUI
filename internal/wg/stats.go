@@ -34,6 +34,7 @@ type Collector struct {
 
 	mu      sync.RWMutex
 	peers   map[string]*peerHistory
+	removed []PeerStat // since Take
 	updated time.Time
 	lastErr error
 }
@@ -64,7 +65,7 @@ func (c *Collector) Run(ctx context.Context) {
 
 // Poll fetches statistics once.
 func (c *Collector) Poll(ctx context.Context) {
-	stats, err := c.dev.Peers(ctx)
+	stats, removed, err := Stats(ctx, c.dev)
 	if err != nil {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -74,14 +75,19 @@ func (c *Collector) Poll(ctx context.Context) {
 		c.lastErr = err
 		return
 	}
-	c.Ingest(stats, time.Now())
+	c.IngestAll(stats, removed, time.Now())
 }
 
 // Ingest records statistics read at time now: from the device, or as a
 // worker reported them (a collector made with a nil device).
-func (c *Collector) Ingest(stats []PeerStat, now time.Time) {
+func (c *Collector) Ingest(stats []PeerStat, now time.Time) { c.IngestAll(stats, nil, now) }
+
+// IngestAll is Ingest that also takes the last statistics of the peers removed
+// since the time before.
+func (c *Collector) IngestAll(stats, removed []PeerStat, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.removed = lastOf(append(c.removed, removed...), maxRemoved)
 	c.lastErr = nil
 	seen := make(map[string]bool, len(stats))
 	for _, s := range stats {
@@ -122,6 +128,19 @@ func (c *Collector) Stat(pub string) (PeerStat, bool) {
 		return PeerStat{}, false
 	}
 	return h.last, true
+}
+
+// Take returns the latest statistics of all peers, and the last ones of those
+// removed since it was called before.
+func (c *Collector) Take() (peers map[string]PeerStat, removed []PeerStat) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	peers = make(map[string]PeerStat, len(c.peers))
+	for k, h := range c.peers {
+		peers[k] = h.last
+	}
+	removed, c.removed = c.removed, nil
+	return peers, removed
 }
 
 // Connected reports whether a peer completed a handshake recently.

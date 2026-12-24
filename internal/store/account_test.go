@@ -94,6 +94,27 @@ func TestPurgeAccountTokens(t *testing.T) {
 	if at, _ := s.LatestAccountToken(ctx, a.ID); at != 0 {
 		t.Fatal("expired token not purged")
 	}
+	// One made while the clock was ahead would be valid again then, and does
+	// not keep anyone from asking for another.
+	ahead := now + 30*86400
+	if err := s.CreateAccountToken(ctx, &AccountToken{TokenHash: "ahead", UserID: a.ID, Purpose: TokenReset, CreatedAt: ahead, ExpiresAt: ahead + 60}, LinkFor{}); err != nil {
+		t.Fatal(err)
+	}
+	if at, err := s.LatestAccountToken(ctx, a.ID); at != 0 || err != nil {
+		t.Errorf("%d %v", at, err)
+	}
+	if err := s.CreateAccountToken(ctx, &AccountToken{TokenHash: "again", UserID: a.ID, Purpose: TokenReset, CreatedAt: now, ExpiresAt: now + 60, UsedAt: 0}, LinkFor{Cooldown: 300}); err != nil {
+		t.Error(err)
+	}
+	if err := s.CreateAccountToken(ctx, &AccountToken{TokenHash: "ahead", UserID: a.ID, Purpose: TokenReset, CreatedAt: ahead, ExpiresAt: ahead + 60}, LinkFor{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PurgeAccountTokens(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetAccountToken(ctx, "ahead", ahead); !errors.Is(err, ErrNotFound) {
+		t.Errorf("valid again later: %v", err)
+	}
 	if _, err := s.GetAccountToken(ctx, "live", now); err != nil {
 		t.Fatal("live token purged")
 	}

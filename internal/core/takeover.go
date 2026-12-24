@@ -26,6 +26,17 @@ type Note struct {
 	Args []any
 }
 
+// TakeOverFile is the configuration of a server to take over, and what an
+// administrator was shown of it.
+type TakeOverFile struct {
+	Data []byte
+	// ID names what was shown: it can be confirmed once ("": nothing was).
+	ID string
+	// NoRoute are the networks that it said get no route, and get none then
+	// even if they could have one by now.
+	NoRoute []netip.Prefix
+}
+
 // TakeOverPlan is what taking over an existing WireGuard server does: its
 // key, port and networks become those of this server and its peers clients,
 // so that the devices go on without a change.
@@ -44,6 +55,13 @@ type TakeOverPlan struct {
 	OwnAddress []string
 	Peers      []TakeOverPeer
 	Ignored    []string // settings of the file that are left out
+	// Table is the routing table that the file names instead of the usual
+	// one, or "off": then no routes are made for it here either.
+	Table string
+	// Warnings are what is to be known before it is taken over.
+	Warnings []Note
+	// Used: this was confirmed before, and clients are gone since.
+	Used bool
 	// Problems are why it cannot be taken over (none: it can).
 	Problems []Note
 
@@ -51,7 +69,9 @@ type TakeOverPlan struct {
 	raw      string // the stored settings, and whether there are any
 	had      bool
 	ownKey   string
+	once     string
 	used     map[netip.Addr]bool
+	noRoute  map[netip.Prefix]bool
 	existing []*store.Client
 	routing  *Routing
 }
@@ -66,6 +86,9 @@ type TakeOverPeer struct {
 	Routed        []netip.Prefix
 	NoRoute       []netip.Prefix // those of Routed that this server makes no route to
 	Known         bool           // there is a client with this key already
+	// Taken says which of its addresses or networks a client that is here
+	// already has: it cannot be taken over.
+	Taken *Note
 
 	psk string
 }
@@ -95,14 +118,26 @@ func (p *TakeOverPlan) problem(key string, args ...any) {
 	}
 }
 
-// PlanTakeOver reads data, the configuration of a WireGuard server
-// (wg0.conf), and says what taking it over would do. It changes nothing. With
+// NoRoute returns the networks of the plan that get no route.
+func (p *TakeOverPlan) NoRoute() []netip.Prefix {
+	var out []netip.Prefix
+	for _, peer := range p.Peers {
+		out = append(out, peer.NoRoute...)
+	}
+	return out
+}
+
+// PlanTakeOver reads the configuration of a WireGuard server (wg0.conf), and
+// says what taking it over would do. It changes nothing. With
 // keepPort this server goes on to listen on its own port, as in a container
 // whose ports are published. from is the address the administrator is
 // connected from, which no route may cut off.
-func (svc *Service) PlanTakeOver(ctx context.Context, data []byte, keepPort bool, from netip.Addr) (*TakeOverPlan, error) {
-	p := &TakeOverPlan{KeepPort: keepPort, used: map[netip.Addr]bool{}}
-	q, errs := wg.ParseQuick(data)
+func (svc *Service) PlanTakeOver(ctx context.Context, f *TakeOverFile, keepPort bool, from []netip.Addr) (*TakeOverPlan, error) {
+	p := &TakeOverPlan{KeepPort: keepPort, once: f.ID, used: map[netip.Addr]bool{}, noRoute: map[netip.Prefix]bool{}}
+	for _, n := range f.NoRoute {
+		p.noRoute[n] = true
+	}
+	q, errs := wg.ParseQuick(f.Data)
 	for _, e := range errs {
 		n := Note{Key: quickNotes[e.Kind]}
 		if e.Line > 0 {
@@ -116,7 +151,7 @@ func (svc *Service) PlanTakeOver(ctx context.Context, data []byte, keepPort bool
 	if len(errs) > 0 {
 		return p, nil
 	}
-	p.private, p.Ignored = q.PrivateKey, q.Ignored
+	p.private, p.Ignored, p.Table = q.PrivateKey, q.Ignored, q.Table
 	var err error
 	if p.PublicKey, err = wg.PublicKey(q.PrivateKey); err != nil {
 		return nil, err
@@ -221,8 +256,12 @@ func (svc *Service) planSettings(p *TakeOverPlan, q *wg.QuickConfig) {
 		p.OwnAddress = append(p.OwnAddress, a.Addr().String())
 	}
 	for _, a := range q.Addresses {
-		if addr, cut := p.routing.CutsOffVPN(a); cut {
+		if !wg.Routable(a) {
+			p.problem("takeover.err_address_large", a.Masked().String())
+		} else if addr, cut := p.routing.CutsOffVPN(a); cut {
 			p.problem("settings.err_routed_cut", a.Masked().String(), addr.String())
+		} else if own, ok := p.routing.Shares(a); ok {
+			p.Warnings = append(p.Warnings, Note{"takeover.warn_shared", []any{a.Masked().String(), own.String()}})
 		}
 	}
 	p.After.Addresses = wg.Strings(q.Addresses)
@@ -248,8 +287,11 @@ func (svc *Service) planSettings(p *TakeOverPlan, q *wg.QuickConfig) {
 // two peers have to the last one; here that is a mistake to be corrected.
 func (p *TakeOverPlan) planPeers(q *wg.QuickConfig) {
 	nets := p.After.ServerNetworks()
+	// What a client or the server has here. A peer that has it too was a
+	// client that has another key now, or it changed here.
+	here := map[netip.Addr]bool{}
 	for _, n := range nets {
-		p.used[n.Addr()] = true
+		p.used[n.Addr()], here[n.Addr()] = true, !p.NewKey
 	}
 	known := map[string]bool{}
 	var routes []routedNet
@@ -258,7 +300,7 @@ func (p *TakeOverPlan) planPeers(q *wg.QuickConfig) {
 		known[c.PublicKey] = true
 		addrs, _ := wg.ParsePrefixes(c.Addresses)
 		for _, a := range addrs {
-			p.used[a.Addr()] = true
+			p.used[a.Addr()], here[a.Addr()] = true, true
 		}
 		rs, _ := wg.ParsePrefixes(c.RoutedIPs)
 		for _, r := range rs {
@@ -293,6 +335,8 @@ func (p *TakeOverPlan) planPeers(q *wg.QuickConfig) {
 			case wg.ContainedIn(a, nets) && a.IsSingleIP():
 				switch {
 				case slices.Contains(t.Addresses, a):
+				case here[a.Addr()]:
+					t.Taken = &Note{"takeover.err_address_taken", []any{qp.Line, a.Addr().String()}}
 				case p.used[a.Addr()]:
 					p.problem("takeover.err_address_taken", qp.Line, a.Addr().String())
 				case family[a.Addr().Is4()]:
@@ -315,7 +359,7 @@ func (p *TakeOverPlan) planPeers(q *wg.QuickConfig) {
 		}
 		for _, r := range t.Routed {
 			routes = append(routes, routedNet{r, qp.Line})
-			if !p.routing.can(r) || len(p.Before.RoutedNetworks)+len(added) >= maxRoutedNetworks {
+			if p.Table != "" || p.noRoute[r] || !p.routing.can(r) || len(p.Before.RoutedNetworks)+len(added) >= maxRoutedNetworks {
 				t.NoRoute = append(t.NoRoute, r)
 			} else {
 				added[r] = true
@@ -337,48 +381,72 @@ type routedNet struct {
 	line int
 }
 
-// checkOverlaps names the networks that are behind two peers, or behind a
-// peer and a client.
+// checkOverlaps names the networks that are behind two peers. A peer with one
+// that is behind a client too cannot be taken over.
 func (p *TakeOverPlan) checkOverlaps(routes []routedNet) {
 	// A network comes before those in it.
 	slices.SortFunc(routes, func(a, b routedNet) int {
 		return cmp.Or(a.net.Addr().Compare(b.net.Addr()), a.net.Bits()-b.net.Bits(), a.line-b.line)
 	})
-	var found []Note
+	type pair struct{ a, b routedNet }
+	var found []pair
+	taken := map[int]*Note{}
+	take := func(peer, client routedNet) {
+		if taken[peer.line] == nil {
+			taken[peer.line] = &Note{"takeover.err_network_taken", []any{peer.line, peer.net.String(), client.net.String()}}
+		}
+	}
 	var around []routedNet // the networks that the last one is in
 	for _, r := range routes {
 		for len(around) > 0 && !around[len(around)-1].net.Overlaps(r.net) {
 			around = around[:len(around)-1]
 		}
-		if i := slices.IndexFunc(around, func(o routedNet) bool { return o.line != r.line }); i >= 0 {
+		if r.line == 0 {
+			for _, o := range around {
+				if o.line != 0 {
+					take(o, r)
+				}
+			}
+		} else if i := slices.IndexFunc(around, func(o routedNet) bool { return o.line == 0 }); i >= 0 {
+			take(r, around[i])
+		} else if i := slices.IndexFunc(around, func(o routedNet) bool { return o.line != r.line }); i >= 0 {
 			if o := around[i]; o.line > r.line {
-				found = append(found, Note{"takeover.err_network_taken", []any{o.line, o.net.String(), r.net.String()}})
+				found = append(found, pair{o, r})
 			} else {
-				found = append(found, Note{"takeover.err_network_taken", []any{r.line, r.net.String(), o.net.String()}})
+				found = append(found, pair{r, o})
 			}
 		}
 		around = append(around, r)
 	}
-	slices.SortStableFunc(found, func(a, b Note) int { return a.Args[0].(int) - b.Args[0].(int) })
-	for _, n := range found {
-		p.problem(n.Key, n.Args...)
+	for i := range p.Peers {
+		if t := &p.Peers[i]; t.Taken == nil {
+			t.Taken = taken[t.Line]
+		} else {
+			taken[t.Line] = t.Taken
+		}
+	}
+	slices.SortStableFunc(found, func(x, y pair) int { return x.a.line - y.a.line })
+	for _, f := range found {
+		if taken[f.a.line] == nil && taken[f.b.line] == nil {
+			p.problem("takeover.err_network_taken", f.a.line, f.a.net.String(), f.b.net.String())
+		}
 	}
 }
 
 // ErrTakeOver is returned with the plan that has the problems.
 var ErrTakeOver = errors.New("core: the server cannot be taken over")
 
-// TakeOver takes over the server with the configuration data: the peers that
+// TakeOver takes over the server with the configuration f: the peers that
 // choices, one for each of PlanTakeOver's, takes become clients in group, and
 // everything is stored in one step or not at all. It is not applied until
 // Sync. ErrTakeOver says that the plan it returns has problems, such as a
 // client that was made since it was shown. Without clients and an error, all
 // that choices takes are clients already.
-func (svc *Service) TakeOver(ctx context.Context, data []byte, choices []TakeOverChoice, keepPort bool, from netip.Addr, group, by string) (*TakeOverPlan, []*store.Client, error) {
+func (svc *Service) TakeOver(ctx context.Context, f *TakeOverFile, choices []TakeOverChoice, keepPort bool, from []netip.Addr, group, by string) (*TakeOverPlan, []*store.Client, error) {
 	svc.syncMu.Lock()
 	defer svc.syncMu.Unlock()
 	for try := 0; ; try++ {
-		p, err := svc.PlanTakeOver(ctx, data, keepPort, from)
+		p, err := svc.PlanTakeOver(ctx, f, keepPort, from)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -395,6 +463,9 @@ func (svc *Service) TakeOver(ctx context.Context, data []byte, choices []TakeOve
 			p.problem("takeover.err_changed")
 		case errors.Is(err, store.ErrNoGroup):
 			p.problem("takeover.err_group")
+		case errors.Is(err, store.ErrOnce):
+			p.Used = true
+			p.problem("takeover.err_used")
 		case err != nil:
 			return nil, nil, err
 		}
@@ -425,7 +496,7 @@ func (svc *Service) takeOver(ctx context.Context, p *TakeOverPlan, choices []Tak
 	}
 	nets := p.After.ServerNetworks()
 	v := &ValidationError{}
-	t := &store.TakeOver{Name: settingsKey, Old: p.raw, Had: p.had, KeyName: settingServerPublic, KeyWas: p.ownKey, Known: p.existing}
+	t := &store.TakeOver{Once: p.once, Name: settingsKey, Old: p.raw, Had: p.had, KeyName: settingServerPublic, KeyWas: p.ownKey, Known: p.existing}
 	routes, err := wg.ParsePrefixes(p.Before.RoutedNetworks)
 	if err != nil {
 		return nil, err
@@ -435,6 +506,10 @@ func (svc *Service) takeOver(ctx context.Context, p *TakeOverPlan, choices []Tak
 		if !choices[i].Take || peer.Known {
 			again = again || choices[i].Take
 			continue
+		}
+		if peer.Taken != nil { // since it was shown
+			p.problem(peer.Taken.Key, peer.Taken.Args...)
+			return nil, nil
 		}
 		if len(peer.Addresses) == 0 {
 			// Not an address that another peer of the file has, whether

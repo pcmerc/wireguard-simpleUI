@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	. "github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 // A link is created and used up only together with its audit entry.
@@ -215,7 +216,8 @@ func TestPurgeOneTimeLinks(t *testing.T) {
 	for i := range 30 {
 		h := fmt.Sprintf("usedold%02d", i)
 		add(h, now+3600)
-		use(h, before-10)
+		use(h, now)
+		storetest.Exec(t, s, fmt.Sprintf("UPDATE one_time_links SET used_at = %d WHERE token_hash = '%s'", before-10, h))
 	}
 	for i := range 10 {
 		h := fmt.Sprintf("usednew%02d", i)
@@ -224,6 +226,15 @@ func TestPurgeOneTimeLinks(t *testing.T) {
 	}
 	for i := range 5 {
 		add(fmt.Sprintf("expirednew%d", i), now-10) // expired after the purge time
+	}
+	// Made while the clock was 30 days ahead: refused now, but not then.
+	add("ahead", now+31*86400)
+	storetest.Exec(t, s, fmt.Sprintf("UPDATE one_time_links SET created_at = %d WHERE token_hash = 'ahead'", now+30*86400))
+	if _, err := s.GetOneTimeLink(ctx, "ahead", now); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a link made while the clock was ahead: %v", err)
+	}
+	if ok, err := s.ConsumeOneTimeLink(ctx, "ahead", now, nil); ok || err != nil {
+		t.Errorf("a link made while the clock was ahead is used: %v", err)
 	}
 	var active []string
 	for i := range MaxActiveLinks {

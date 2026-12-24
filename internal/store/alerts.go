@@ -424,10 +424,11 @@ func (s *Store) PurgeAlerts(ctx context.Context, before int64) error {
 // time at because of failed sign-ins, at most n, and how many there are.
 func (s *Store) LockedUsernames(ctx context.Context, at int64, n int) ([]string, int, error) {
 	var total int
-	if err := s.queryRow(ctx, s.db, `SELECT COUNT(*) FROM app_users WHERE locked_until > ?`, at).Scan(&total); err != nil || total == 0 {
+	until := notAhead(at + int64(MaxLockout.Seconds())) // see User.Locked
+	if err := s.queryRow(ctx, s.db, `SELECT COUNT(*) FROM app_users WHERE locked_until > ? AND locked_until <= ?`, at, until).Scan(&total); err != nil || total == 0 {
 		return nil, 0, err
 	}
-	rows, err := s.query(ctx, s.db, `SELECT username FROM app_users WHERE locked_until > ? ORDER BY username LIMIT ?`, at, n)
+	rows, err := s.query(ctx, s.db, `SELECT username FROM app_users WHERE locked_until > ? AND locked_until <= ? ORDER BY username LIMIT ?`, at, until, n)
 	if err != nil {
 		return nil, 0, err
 	}

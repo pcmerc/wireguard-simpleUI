@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"slices"
@@ -183,6 +184,28 @@ func TestTakeOver(t *testing.T) {
 	if r := admin.post("/settings/takeover/confirm", v); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, "Clients taken over: 1") {
 		t.Errorf("the other one: %d", r.StatusCode)
 	}
+	// The same again, once a client was deleted, does not bring it back.
+	if cs, err = e.svc.Store.ListClients(ctx, store.ClientScope{All: true}); err != nil || len(cs) != 2 {
+		t.Fatalf("%v, %d clients", err, len(cs))
+	}
+	if _, err := e.svc.DeleteClients(ctx, cs[1:], nil); err != nil {
+		t.Fatal(err)
+	}
+	if r := admin.post("/settings/takeover/confirm", v); r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "was confirmed before") || !strings.Contains(r.Body, "Configuration file") {
+		t.Errorf("sent again: %d", r.StatusCode)
+	}
+	if n, _ := e.svc.Store.ListClients(ctx, store.ClientScope{All: true}); len(n) != 1 {
+		t.Fatalf("the deleted client is back: %d clients", len(n))
+	}
+	r = admin.post("/settings/takeover", url.Values{"config": {conf}})
+	if !strings.Contains(r.Body, `name="take_1" data-check  aria`) || !strings.Contains(r.Body, "None is chosen yet") {
+		t.Error("a deleted client is chosen")
+	}
+	v = form()
+	v.Set("take_1", "on")
+	if r := admin.post("/settings/takeover/confirm", v); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, "Clients taken over: 1") {
+		t.Errorf("a new preview: %d", r.StatusCode)
+	}
 	// The network behind it has a route, and an administrator can take it
 	// back.
 	st, err := e.svc.Settings(ctx)
@@ -231,5 +254,118 @@ func TestTakeOver(t *testing.T) {
 	e.svc.Cfg.Database.DSN = "postgres://u:p@198.51.100.7/db"
 	if r := admin.saveSettings("/settings", v); r.StatusCode != http.StatusSeeOther {
 		t.Errorf("another network: %d", r.StatusCode)
+	}
+	// Nor from the administrator, who comes through a proxy on this host.
+	e.trustProxy()
+	admin.c.Transport = forwarded("203.0.113.50")
+	v = settingsForm(t, admin)
+	v.Set("routed_networks", "192.168.9.0/24, 203.0.113.0/24")
+	if r := admin.saveSettings("/settings", v); r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "The network 203.0.113.0/24 contains 203.0.113.50") {
+		t.Errorf("a network with the administrator: %d", r.StatusCode)
+	}
+}
+
+// What a proxy elsewhere says is not an address that this host reaches.
+func TestAdminAddrs(t *testing.T) {
+	for _, tc := range []struct {
+		from, ip string
+		unsure   bool
+		want     string
+	}{
+		{"127.0.0.1:5", "203.0.113.50", false, "[127.0.0.1 203.0.113.50]"},
+		{"[::1]:5", "2001:db8::5", false, "[::1 2001:db8::5]"},
+		{"127.0.0.1:5", "127.0.0.1", true, "[127.0.0.1]"},
+		{"127.0.0.1:5", "127.0.0.1", false, "[127.0.0.1]"},
+		{"198.51.100.4:5", "203.0.113.50", false, "[198.51.100.4]"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.RemoteAddr = tc.from
+		r = r.WithContext(context.WithValue(r.Context(), ctxKey{}, &reqCtx{ip: tc.ip, unsure: tc.unsure}))
+		if got := fmt.Sprint(adminAddrs(r)); got != tc.want {
+			t.Errorf("from %s, %s: %s, want %s", tc.from, tc.ip, got, tc.want)
+		}
+	}
+}
+
+// The preview shows what else changes, and what this server cannot do.
+func TestTakeOverPreview(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	admin := e.login("admin")
+	e.svc.Cfg.WireGuard.Implementation = "amneziawg"
+	if _, _, err := e.svc.UpdateSettings(ctx, func(s *core.Settings) error {
+		s.Endpoint = "vpn.example.com:443"
+		s.Amnezia = wg.Amnezia{Jc: 4, Jmin: 8, Jmax: 80}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	alice := testKeys(t)
+	conf := fmt.Sprintf("[Interface]\nAddress = 10.7.0.1/24\nPrivateKey = %s\nListenPort = 51821\nTable = off\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.7.0.2/32, 192.168.9.0/24\n",
+		testKeys(t).Private, alice.Public)
+	r := admin.post("/settings/takeover", url.Values{"config": {conf}})
+	for want, there := range map[string]bool{
+		"<code>vpn.example.com:51821</code>":    true,
+		"before: vpn.example.com:443":           true,
+		"turned off, as the configuration has":  true,
+		"The file has Table = off":              true,
+		"as the old one did":                    false,
+		"Gets no route from this server":        false,
+		`data-check-all checked aria`:           true,
+		`name="take_0" data-check checked aria`: true,
+	} {
+		if strings.Contains(r.Body, want) != there {
+			t.Errorf("%q in the preview: %t", want, !there)
+		}
+	}
+	v := url.Values{"config": {strings.ReplaceAll(hidden(t, r.Body, "config"), "&#43;", "+")}, "at": {hidden(t, r.Body, "at")}, "peers": {"1"}, "take_0": {"on"}, "name_0": {"alice"}}
+	if r := admin.post("/settings/takeover/confirm", v); r.StatusCode != http.StatusOK {
+		t.Fatalf("%d %s", r.StatusCode, r.Body)
+	}
+	cs, err := e.svc.Store.ListClients(ctx, store.ClientScope{All: true})
+	st, _ := e.svc.Settings(ctx)
+	if err != nil || len(cs) != 1 || len(st.RoutedNetworks) != 0 || !slices.Equal(cs[0].RoutedIPs, []string{"192.168.9.0/24"}) {
+		t.Fatalf("%v %+v, routes %v", err, cs, st.RoutedNetworks)
+	}
+	// It got another key: its old peer in the file cannot be taken, and
+	// the others can.
+	if err := e.svc.RotateKeys(ctx, cs[0], ""); err != nil {
+		t.Fatal(err)
+	}
+	conf += fmt.Sprintf("[Peer]\nPublicKey = %s\nAllowedIPs = 10.7.0.3/32\n", testKeys(t).Public)
+	r = admin.post("/settings/takeover", url.Values{"config": {conf}})
+	if r.StatusCode != http.StatusOK || strings.Contains(r.Body, `name="take_0"`) || !strings.Contains(r.Body, "Cannot be taken over. Line 6: the address 10.7.0.2 is already used") || !strings.Contains(r.Body, `name="take_1"`) {
+		t.Errorf("after new keys: %d %s", r.StatusCode, r.Body)
+	}
+}
+
+// A network that contains the administrator gets no route, from wherever the
+// file was uploaded or confirmed.
+func TestTakeOverKeepsAdministrator(t *testing.T) {
+	const near, far = "203.0.113.50", "198.51.100.9"
+	for _, tt := range []struct{ upload, confirm string }{{near, far}, {far, near}, {far, far}} {
+		e := newEnv(t)
+		e.trustProxy()
+		e.svc.Cfg.WireGuard.Implementation = "wireguard"
+		admin := e.login("admin")
+		conf := fmt.Sprintf("[Interface]\nAddress = 10.7.0.1/24\nPrivateKey = %s\nListenPort = 51821\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.7.0.2/32, 203.0.113.0/24, 192.168.9.0/24\n",
+			testKeys(t).Private, testKeys(t).Public)
+		r := admin.from(tt.upload).post("/settings/takeover", url.Values{"config": {conf}})
+		if shown := strings.Contains(r.Body, "this server needs it itself): 203.0.113.0/24"); r.StatusCode != http.StatusOK || shown != (tt.upload == near) {
+			t.Errorf("uploaded from %s: %d, shown %t", tt.upload, r.StatusCode, shown)
+		}
+		v := url.Values{"config": {strings.ReplaceAll(hidden(t, r.Body, "config"), "&#43;", "+")}, "at": {hidden(t, r.Body, "at")}, "peers": {"1"}, "take_0": {"on"}, "name_0": {"alice"}}
+		if r := admin.from(tt.confirm).post("/settings/takeover/confirm", v); r.StatusCode != http.StatusOK {
+			t.Fatalf("%d %s", r.StatusCode, r.Body)
+		}
+		st, err := e.svc.Settings(context.Background())
+		want := []string{"192.168.9.0/24"}
+		if tt.upload == far && tt.confirm == far {
+			want = []string{"192.168.9.0/24", "203.0.113.0/24"}
+		}
+		slices.Sort(st.RoutedNetworks)
+		if err != nil || !slices.Equal(st.RoutedNetworks, want) {
+			t.Errorf("uploaded from %s, confirmed from %s: routes %v, want %v (%v)", tt.upload, tt.confirm, st.RoutedNetworks, want, err)
+		}
 	}
 }

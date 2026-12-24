@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -59,7 +60,9 @@ type Server struct {
 	mfa        *auth.RateLimiter
 	mfaSignIn  *auth.RateLimiter // second-factor attempts per account, at sign-in
 	mfaUser    *auth.RateLimiter // attempts of a signed-in account to confirm its identity
+	mfaSession *auth.RateLimiter // those of each of its sessions
 	signIns    auth.KeyLock      // the password being checked, per name
+	unnamed    sync.Once         // the warning of mayWorkFrom
 	otl        *auth.RateLimiter
 
 	resetIP    *auth.RateLimiter // forgot-password requests per IP
@@ -101,18 +104,19 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{
-		svc:       svc,
-		cfg:       svc.Cfg,
-		log:       log,
-		i18n:      bundle,
-		static:    static,
-		providers: map[string]*auth.Provider{},
-		loginIP:   auth.NewRateLimiter(svc.Cfg.Auth.LoginRateLimit),
-		loginUser: auth.NewRateLimiter(svc.Cfg.Auth.LoginRateLimit),
-		mfa:       auth.NewRateLimiter(6),
-		mfaSignIn: auth.NewRateLimiterPer(mfaAttemptsPerHour, time.Hour),
-		mfaUser:   auth.NewRateLimiterPer(mfaAttemptsPerHour, time.Hour),
-		otl:       auth.NewRateLimiter(20),
+		svc:        svc,
+		cfg:        svc.Cfg,
+		log:        log,
+		i18n:       bundle,
+		static:     static,
+		providers:  map[string]*auth.Provider{},
+		loginIP:    auth.NewRateLimiter(svc.Cfg.Auth.LoginRateLimit),
+		loginUser:  auth.NewRateLimiter(svc.Cfg.Auth.LoginRateLimit),
+		mfa:        auth.NewRateLimiter(6),
+		mfaSignIn:  auth.NewRateLimiterPer(mfaAttemptsPerHour, time.Hour),
+		mfaUser:    auth.NewRateLimiterPer(confirmsPerHour, time.Hour),
+		mfaSession: auth.NewRateLimiterPer(mfaAttemptsPerHour, time.Hour),
+		otl:        auth.NewRateLimiter(20),
 
 		resetIP:    auth.NewRateLimiter(5),
 		resetIdent: auth.NewRateLimiter(3),

@@ -49,7 +49,7 @@ func TestBackupSchemaMatchesDatabase(t *testing.T) {
 			left = append(left, tbl)
 		}
 	}
-	if !slices.Equal(sorted(left), []string{"account_tokens", "alert_messages", "alerts", "bandwidth_usage", "client_activity", "client_connections", "client_unlocks", "client_usage", "one_time_links", "sessions", "watched_days"}) {
+	if !slices.Equal(sorted(left), []string{"account_tokens", "alert_messages", "alerts", "client_activity", "client_connections", "client_unlocks", "client_usage", "one_time_links", "sessions", "watched_days"}) {
 		t.Fatalf("tables left out of a backup: %v", left)
 	}
 	for _, tbl := range all {
@@ -117,6 +117,7 @@ func seedBackup(t *testing.T, s *Store, tag string) {
 	_, err = s.MarkNotified(ctx, "expiry", c.ID)
 	must(err)
 	must(s.AddAudit(ctx, &AuditEntry{ActorID: u.ID, Actor: u.Username, Action: "client.create", Target: c.Name, Details: "x", IP: "192.0.2.1"}))
+	storetest.Exec(t, s, fmt.Sprintf("INSERT INTO bandwidth_usage VALUES ('%s', 1, 2, 3, 4, 5, 4611686018427387904, 80, 5)", ClientSubject(c.ID)))
 	must(s.SetSetting(ctx, "server"+tag, `{"endpoint":"vpn.example.com"}`))
 	now := time.Now().Unix()
 	// Through the second step, as u has 2FA on.
@@ -188,7 +189,7 @@ func TestExportImportRoundTrip(t *testing.T) {
 		t.Fatalf("schema version %d", before.SchemaVersion)
 	}
 	for _, tbl := range []string{"app_users", "app_groups", "group_members", "sso_identities", "clients", "notifications_sent", "audit_log", "app_settings",
-		"locations", "group_locations", "client_locations"} {
+		"locations", "group_locations", "client_locations", "bandwidth_usage"} {
 		if len(before.Tables[tbl]) == 0 {
 			t.Errorf("%s was not exported", tbl)
 		}
@@ -228,14 +229,14 @@ func TestExportImportRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range clients {
-		if c.HandedAt > 0 {
+		if c.HandedAt > 0 && c.OwnedFrom > 0 {
 			handed++
 		}
 	}
 	if handed != 1 {
 		t.Errorf("%d clients changed hands", handed)
 	}
-	storetest.Exec(t, s, "UPDATE clients SET handed_at = 0")
+	storetest.Exec(t, s, "UPDATE clients SET handed_at = 0, owned_from = 0")
 	_, after := exportJSON(t, s)
 	if got, want := canonical(t, after), canonical(t, reload(t, raw)); got != want {
 		t.Fatalf("restored data differs:\n%s\nwant:\n%s", got, want)

@@ -129,8 +129,8 @@ func (s *Store) DeleteSession(ctx context.Context, idHash string) error {
 // expired, and active since idleBefore.
 func (s *Store) ListSessions(ctx context.Context, userID string, at, idleBefore int64) ([]*Session, error) {
 	rows, err := s.query(ctx, s.db, `SELECT id_hash, user_id, mfa_pending, created_at, last_seen, expires_at, ip, user_agent
-		FROM sessions WHERE user_id = ? AND mfa_pending = ? AND expires_at > ? AND last_seen >= ?
-		ORDER BY last_seen DESC, created_at DESC, id_hash`, userID, false, at, idleBefore)
+		FROM sessions WHERE user_id = ? AND mfa_pending = ? AND expires_at > ? AND last_seen >= ? AND created_at <= ? AND last_seen <= ?
+		ORDER BY last_seen DESC, created_at DESC, id_hash`, userID, false, at, idleBefore, notAhead(at), notAhead(at))
 	if err != nil {
 		return nil, err
 	}
@@ -204,9 +204,9 @@ func (s *Store) ownSession(ctx context.Context, tx *sql.Tx, userID, session stri
 	return err
 }
 
-// PurgeSessions deletes expired and idle sessions.
+// PurgeSessions deletes expired and idle sessions, and those of Ahead.
 func (s *Store) PurgeSessions(ctx context.Context, at int64, idleBefore int64) error {
-	_, err := s.exec(ctx, s.db, `DELETE FROM sessions WHERE expires_at <= ? OR last_seen < ?`, at, idleBefore)
+	_, err := s.exec(ctx, s.db, `DELETE FROM sessions WHERE expires_at <= ? OR last_seen < ? OR created_at > ? OR last_seen > ?`, at, idleBefore, notAhead(at), notAhead(at))
 	return err
 }
 
@@ -244,7 +244,7 @@ func (s *Store) CreateOneTimeLink(ctx context.Context, l *OneTimeLink, c *Client
 			}
 		}
 		var n int
-		if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM one_time_links WHERE client_id = ? AND used_at = 0 AND expires_at > ?`, c.ID, l.CreatedAt).Scan(&n); err != nil {
+		if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM one_time_links WHERE client_id = ? AND used_at = 0 AND expires_at > ? AND created_at <= ?`, c.ID, l.CreatedAt, notAhead(l.CreatedAt)).Scan(&n); err != nil {
 			return err
 		}
 		if n >= MaxActiveLinks {
@@ -263,7 +263,7 @@ func (s *Store) CreateOneTimeLink(ctx context.Context, l *OneTimeLink, c *Client
 func (s *Store) GetOneTimeLink(ctx context.Context, tokenHash string, at int64) (*OneTimeLink, error) {
 	l := &OneTimeLink{}
 	err := s.queryRow(ctx, s.db, `SELECT token_hash, client_id, kind, created_by, created_at, expires_at, used_at FROM one_time_links
-		WHERE token_hash = ? AND used_at = 0 AND expires_at > ?`, tokenHash, at).
+		WHERE token_hash = ? AND used_at = 0 AND expires_at > ? AND created_at <= ?`, tokenHash, at, notAhead(at)).
 		Scan(&l.TokenHash, &l.ClientID, &l.Kind, &l.CreatedBy, &l.CreatedAt, &l.ExpiresAt, &l.UsedAt)
 	if err != nil {
 		return nil, wrapErr(err)
@@ -277,7 +277,7 @@ func (s *Store) GetOneTimeLink(ctx context.Context, tokenHash string, at int64) 
 func (s *Store) GetSetupLink(ctx context.Context, tokenHash string, at, again int64) (*OneTimeLink, error) {
 	l := &OneTimeLink{}
 	err := s.queryRow(ctx, s.db, `SELECT token_hash, client_id, kind, created_by, created_at, expires_at, used_at FROM one_time_links
-		WHERE token_hash = ? AND kind = ? AND ((used_at = 0 AND expires_at > ?) OR (used_at > 0 AND used_at >= ?))`, tokenHash, LinkSetup, at, again).
+		WHERE token_hash = ? AND kind = ? AND created_at <= ? AND ((used_at = 0 AND expires_at > ?) OR (used_at > 0 AND used_at >= ?))`, tokenHash, LinkSetup, notAhead(at), at, again).
 		Scan(&l.TokenHash, &l.ClientID, &l.Kind, &l.CreatedBy, &l.CreatedAt, &l.ExpiresAt, &l.UsedAt)
 	if err != nil {
 		return nil, wrapErr(err)
@@ -292,7 +292,7 @@ func (s *Store) GetSetupLink(ctx context.Context, tokenHash string, at, again in
 func (s *Store) ConsumeOneTimeLink(ctx context.Context, tokenHash string, at int64, e *AuditEntry) (bool, error) {
 	used := false
 	err := s.retryTx(ctx, func(tx *sql.Tx) error {
-		res, err := s.exec(ctx, tx, `UPDATE one_time_links SET used_at = ? WHERE token_hash = ? AND kind = ? AND used_at = 0 AND expires_at > ?`, at, tokenHash, LinkConfig, at)
+		res, err := s.exec(ctx, tx, `UPDATE one_time_links SET used_at = ? WHERE token_hash = ? AND kind = ? AND used_at = 0 AND expires_at > ? AND created_at <= ?`, at, tokenHash, LinkConfig, at, notAhead(at))
 		if err != nil {
 			return err
 		}
@@ -314,7 +314,7 @@ func (s *Store) ConsumeOneTimeLink(ctx context.Context, tokenHash string, at int
 // ListActiveOneTimeLinks returns the number of active links for a client.
 func (s *Store) CountActiveOneTimeLinks(ctx context.Context, clientID string, at int64) (int, error) {
 	var n int
-	err := s.queryRow(ctx, s.db, `SELECT COUNT(*) FROM one_time_links WHERE client_id = ? AND used_at = 0 AND expires_at > ?`, clientID, at).Scan(&n)
+	err := s.queryRow(ctx, s.db, `SELECT COUNT(*) FROM one_time_links WHERE client_id = ? AND used_at = 0 AND expires_at > ? AND created_at <= ?`, clientID, at, notAhead(at)).Scan(&n)
 	return n, err
 }
 
@@ -368,14 +368,16 @@ func (s *Store) DeleteOneTimeLink(ctx context.Context, tokenHash string) error {
 // purgeBatch bounds how many links PurgeOneTimeLinks deletes at once.
 const purgeBatch = 500
 
-// PurgeOneTimeLinks deletes used or expired links older than before. The
+// PurgeOneTimeLinks deletes used or expired links older than before, and those
+// made while the clock was ahead, which would be valid again later. The
 // links are found without locks and deleted by their key, the condition
 // checked again: a delete that scans the table would lock every link on
 // MySQL, and deadlock with their creation and use.
 func (s *Store) PurgeOneTimeLinks(ctx context.Context, before int64) error {
-	const cond = `(expires_at < ? OR (used_at > 0 AND used_at < ?))`
+	const cond = `(expires_at < ? OR (used_at > 0 AND used_at < ?) OR created_at > ?)`
+	ahead := notAhead(now())
 	for {
-		rows, err := s.query(ctx, s.db, `SELECT token_hash FROM one_time_links WHERE `+cond+` ORDER BY token_hash LIMIT `+strconv.Itoa(purgeBatch), before, before)
+		rows, err := s.query(ctx, s.db, `SELECT token_hash FROM one_time_links WHERE `+cond+` ORDER BY token_hash LIMIT `+strconv.Itoa(purgeBatch), before, before, ahead)
 		if err != nil {
 			return err
 		}
@@ -396,7 +398,7 @@ func (s *Store) PurgeOneTimeLinks(ctx context.Context, before int64) error {
 		}
 		var n int64
 		err = s.retryTx(ctx, func(tx *sql.Tx) error {
-			res, err := s.exec(ctx, tx, `DELETE FROM one_time_links WHERE token_hash IN (`+placeholders(len(args))+`) AND `+cond, append(args, before, before)...)
+			res, err := s.exec(ctx, tx, `DELETE FROM one_time_links WHERE token_hash IN (`+placeholders(len(args))+`) AND `+cond, append(args, before, before, ahead)...)
 			if err != nil {
 				return err
 			}
@@ -560,8 +562,12 @@ func escapeLike(s string) string {
 
 // GetSetting returns a setting value; ok is false when it is not set.
 func (s *Store) GetSetting(ctx context.Context, name string) (string, bool, error) {
+	return s.getSetting(ctx, s.db, name)
+}
+
+func (s *Store) getSetting(ctx context.Context, q querier, name string) (string, bool, error) {
 	var v string
-	err := s.queryRow(ctx, s.db, `SELECT val FROM app_settings WHERE name = ?`, name).Scan(&v)
+	err := s.queryRow(ctx, q, `SELECT val FROM app_settings WHERE name = ?`, name).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -579,9 +585,19 @@ func (s *Store) SetSetting(ctx context.Context, name, val string) error {
 // ReplaceSetting sets a setting to val if it still is what the caller read:
 // old, or not there (had is false). Otherwise it returns ErrChanged. With
 // mainGroups it also replaces the groups that may use the main server's
-// location (see SetLocationGroups), in the same transaction.
-func (s *Store) ReplaceSetting(ctx context.Context, name, old string, had bool, val string, mainGroups *[]string) error {
+// location (see SetLocationGroups), in the same transaction, and with check
+// it stores nothing when that returns an error for the clients there are.
+func (s *Store) ReplaceSetting(ctx context.Context, name, old string, had bool, val string, mainGroups *[]string, check func(all []*Client) error) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		if check != nil {
+			all, err := s.listClients(ctx, tx, ClientScope{All: true})
+			if err != nil {
+				return err
+			}
+			if err := check(all); err != nil {
+				return err
+			}
+		}
 		var cur string
 		err := s.queryRow(ctx, tx, `SELECT val FROM app_settings WHERE name = ?`, name).Scan(&cur)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {

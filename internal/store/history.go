@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -45,7 +47,7 @@ type Connection struct {
 
 // Usage is what a client moved at a location on one day.
 type Usage struct {
-	ClientID   string
+	ClientID   string // "": of one that was deleted, which counts for its owner only
 	OwnerID    string
 	LocationID string
 	Day        int64 // days since 1970-01-01, in UTC
@@ -76,15 +78,24 @@ type HistoryBatch struct {
 	New, Connections []*Connection
 	Usage            []Usage // moved since, to be added
 	Activity         []Activity
-	// Mark tells this batch from the others; see HistoryMark.
-	Mark int64
+	// Mark tells this batch from the others of Server; see HistoryMark.
+	Mark   int64
+	Server string
 }
 
 // historyBegan is the client and location ID of the row of client_activity
 // whose last_seen is when the history began, and whose rx_bytes is the Mark
 // of the last batch. It is there and not in the settings because it ends
 // with the history, also when a backup is restored.
+//
+// Each server has a row more, with markRow as its location ID, for the Mark
+// of its own last batch.
 const historyBegan = ""
+
+func markRow(server string) string {
+	sum := sha256.Sum256([]byte(server))
+	return "mark" + hex.EncodeToString(sum[:14]) // as long as an ID
+}
 
 // HistoryBegan returns since when the history is kept, or 0.
 func (s *Store) HistoryBegan(ctx context.Context) (int64, error) {
@@ -93,12 +104,21 @@ func (s *Store) HistoryBegan(ctx context.Context) (int64, error) {
 	return at, err
 }
 
-// HistoryMark returns the Mark of the last batch that was saved, or 0. When
-// the connection to the database breaks, SaveHistory can fail although the
-// batch was saved: this tells.
-func (s *Store) HistoryMark(ctx context.Context) (int64, error) {
+// HistorySaved returns the Mark of the last batch that any server saved, or 0.
+func (s *Store) HistorySaved(ctx context.Context) (int64, error) {
+	return s.historyMark(ctx, historyBegan)
+}
+
+// HistoryMark returns the Mark of the last batch that server saved, or 0.
+// When the connection to the database breaks, SaveHistory can fail although
+// the batch was saved: this tells, also when another server saved one since.
+func (s *Store) HistoryMark(ctx context.Context, server string) (int64, error) {
+	return s.historyMark(ctx, markRow(server))
+}
+
+func (s *Store) historyMark(ctx context.Context, row string) (int64, error) {
 	var mark int64
-	err := s.queryRow(ctx, s.db, `SELECT COALESCE(MAX(rx_bytes), 0) FROM client_activity WHERE client_id = ?`, historyBegan).Scan(&mark)
+	err := s.queryRow(ctx, s.db, `SELECT COALESCE(MAX(rx_bytes), 0) FROM client_activity WHERE client_id = ? AND location_id = ?`, historyBegan, row).Scan(&mark)
 	return mark, err
 }
 
@@ -137,6 +157,11 @@ func (s *Store) SaveHistory(ctx context.Context, b *HistoryBatch) error {
 		if _, err := s.exec(ctx, tx, `UPDATE client_activity SET rx_bytes = ? WHERE client_id = ? AND location_id = ?`, b.Mark, historyBegan, historyBegan); err != nil {
 			return err
 		}
+		if err := s.putRow(ctx, tx, `client_activity WHERE client_id = ? AND location_id = ?`, []any{historyBegan, markRow(b.Server)},
+			`UPDATE client_activity SET rx_bytes = ? WHERE client_id = ? AND location_id = ?`, []any{b.Mark},
+			`INSERT INTO client_activity (client_id, location_id, rx_bytes, tx_bytes, last_seen, owner_id) VALUES (?, ?, ?, 0, 0, '')`, []any{historyBegan, markRow(b.Server), b.Mark}); err != nil {
+			return err
+		}
 		for _, c := range b.New {
 			if c.ID == "" {
 				c.ID = secure.RandomID()
@@ -165,10 +190,15 @@ func (s *Store) SaveHistory(ctx context.Context, b *HistoryBatch) error {
 			}
 		}
 		for _, u := range b.Usage {
+			if u.ClientID == "" {
+				continue
+			}
 			key := []any{u.ClientID, u.OwnerID, u.LocationID, u.Day}
+			in, out := addCounted(u.RxBytes, 0), addCounted(u.TxBytes, 0)
 			if err := s.putRow(ctx, tx, `client_usage WHERE client_id = ? AND owner_id = ? AND location_id = ? AND day = ?`, key,
-				`UPDATE client_usage SET rx_bytes = rx_bytes + ?, tx_bytes = tx_bytes + ? WHERE client_id = ? AND owner_id = ? AND location_id = ? AND day = ?`, []any{u.RxBytes, u.TxBytes},
-				`INSERT INTO client_usage (client_id, owner_id, location_id, day, rx_bytes, tx_bytes) VALUES (?, ?, ?, ?, ?, ?)`, append(key[:4:4], u.RxBytes, u.TxBytes)); err != nil {
+				`UPDATE client_usage SET rx_bytes = CASE WHEN rx_bytes > ? THEN ? ELSE rx_bytes + ? END, tx_bytes = CASE WHEN tx_bytes > ? THEN ? ELSE tx_bytes + ? END WHERE client_id = ? AND owner_id = ? AND location_id = ? AND day = ?`,
+				[]any{maxCounted - in, int64(maxCounted), in, maxCounted - out, int64(maxCounted), out},
+				`INSERT INTO client_usage (client_id, owner_id, location_id, day, rx_bytes, tx_bytes) VALUES (?, ?, ?, ?, ?, ?)`, append(key[:4:4], in, out)); err != nil {
 				return err
 			}
 		}
@@ -489,7 +519,9 @@ func (s *Store) ListUsage(ctx context.Context, f HistoryFilter, by UsageBy, from
 	if by == UsageByDay {
 		col = "h.day"
 	}
-	rows, err := s.query(ctx, s.db, `SELECT `+col+`, SUM(h.rx_bytes), SUM(h.tx_bytes) FROM client_usage`+historyFrom+where+` AND h.day >= ? AND h.day <= ? GROUP BY `+col+` ORDER BY `+col, append(args, from, to)...) //nolint:gosec // fixed columns
+	// Not in whole numbers: their sum can be too large for the database, or
+	// for an int64.
+	rows, err := s.query(ctx, s.db, `SELECT `+col+`, SUM(h.rx_bytes * 1.0), SUM(h.tx_bytes * 1.0) FROM client_usage`+historyFrom+where+` AND h.day >= ? AND h.day <= ? GROUP BY `+col+` ORDER BY `+col, append(args, from, to)...) //nolint:gosec // fixed columns
 	if err != nil {
 		return nil, fmt.Errorf("store: usage: %w", err)
 	}
@@ -501,10 +533,51 @@ func (s *Store) ListUsage(ctx context.Context, f HistoryFilter, by UsageBy, from
 		if by == UsageByDay {
 			key = &u.Day
 		}
-		if err := rows.Scan(key, &u.RxBytes, &u.TxBytes); err != nil {
+		var rx, tx float64
+		if err := rows.Scan(key, &rx, &tx); err != nil {
 			return nil, err
 		}
+		u.RxBytes, u.TxBytes = int64(min(rx, maxCounted)), int64(min(tx, maxCounted))
 		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// ClientUse is how much a client moved.
+type ClientUse struct {
+	ID, Name string
+	Bytes    int64
+}
+
+// UsedBy returns the clients that moved the most of u, the data of the user
+// owner, while they were the user's, at most limit of them. Those that were
+// deleted since are not among them. With own, only those that still are the
+// user's. It returns none when they moved more in the period than u has.
+func (s *Store) UsedBy(ctx context.Context, owner string, u BandwidthUse, own bool, limit int) ([]ClientUse, error) {
+	still := ``
+	if own {
+		still = ` AND c.owner_id = h.owner_id`
+	}
+	rows, err := s.query(ctx, s.db, `SELECT c.id, c.name, SUM(h.rx_bytes * 1.0 + h.tx_bytes) AS moved FROM client_usage h JOIN clients c ON c.id = h.client_id
+		WHERE h.owner_id = ? AND h.day >= ?`+still+` GROUP BY c.id, c.name ORDER BY moved DESC, c.name LIMIT ?`, owner, u.Start, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: usage of an owner: %w", err)
+	}
+	defer rows.Close()
+	var out []ClientUse
+	var sum int64
+	for rows.Next() {
+		var c ClientUse
+		var n float64
+		if err := rows.Scan(&c.ID, &c.Name, &n); err != nil {
+			return nil, err
+		}
+		c.Bytes = int64(min(n, maxCounted))
+		sum = addCounted(sum, c.Bytes)
+		out = append(out, c)
+	}
+	if sum > u.Moved {
+		out = nil // counted anew since, or by another backup: not of u alone
 	}
 	return out, rows.Err()
 }

@@ -1,6 +1,8 @@
 package web
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 )
 
 // takeOverTime is for how long a preview can be confirmed.
@@ -28,17 +31,57 @@ type takeOverForm struct {
 	Done   bool
 	Made   int // clients made
 	Steps  bool
+	Notes  []string // what is to be known before it is confirmed
+}
+
+// AllTaken reports whether all that can be taken over is chosen.
+func (f *takeOverForm) AllTaken() bool {
+	return !slices.ContainsFunc(f.Rows, func(r takeOverRow) bool { return !r.Take && !r.Known && r.Taken == nil })
 }
 
 // HasRouted reports whether there are networks behind the clients.
 func (f *takeOverForm) HasRouted() bool {
-	return slices.ContainsFunc(f.Rows, func(r takeOverRow) bool { return !r.Known && len(r.Routed) > len(r.NoRoute) })
+	return slices.ContainsFunc(f.Rows, func(r takeOverRow) bool { return !r.Known && r.Taken == nil && len(r.Routed) > len(r.NoRoute) })
 }
 
 type takeOverRow struct {
 	core.TakeOverPeer
 	Take bool
 	As   string
+	Why  string // it cannot be taken over
+}
+
+// takeOverRow returns the row of a peer of the plan.
+func (s *Server) takeOverRow(r *http.Request, peer core.TakeOverPeer, take bool, as string) takeOverRow {
+	row := takeOverRow{TakeOverPeer: peer, Take: take && !peer.Known && peer.Taken == nil, As: as}
+	if peer.Taken != nil {
+		row.Why = s.notes(r, []core.Note{*peer.Taken})[0]
+	}
+	return row
+}
+
+// sealTakeOver and openTakeOver keep an uploaded file, with what the preview
+// said of it, in the form that confirms it.
+func (s *Server) sealTakeOver(f *core.TakeOverFile, aad string) (string, error) {
+	shown, err := json.Marshal(core.TakeOverFile{ID: f.ID, NoRoute: f.NoRoute})
+	if err != nil {
+		return "", err
+	}
+	return s.svc.Box.Seal(slices.Concat(shown, []byte("\n"), f.Data), aad)
+}
+
+func (s *Server) openTakeOver(sealed, aad string) (*core.TakeOverFile, error) {
+	b, err := s.svc.Box.Open(sealed, aad)
+	if err != nil {
+		return nil, err
+	}
+	shown, data, _ := bytes.Cut(b, []byte("\n"))
+	f := &core.TakeOverFile{}
+	if err := json.Unmarshal(shown, f); err != nil {
+		return nil, err
+	}
+	f.Data = data
+	return f, nil
 }
 
 // takeOverAAD binds an uploaded file to the account, session and time of the
@@ -51,6 +94,7 @@ func takeOverAAD(rc *reqCtx, at int64) string {
 func (s *Server) takeOverPage(w http.ResponseWriter, r *http.Request, status int, f *takeOverForm, errs []string) {
 	f.MaxPeers = core.MaxTakeOverPeers
 	if f.Plan != nil && !f.Done {
+		f.Notes = s.notes(r, f.Plan.Warnings)
 		groups, err := s.svc.Store.ListGroups(r.Context())
 		if err != nil {
 			s.serverError(w, r, err)
@@ -100,7 +144,8 @@ func (s *Server) handleTakeOverPreview(w http.ResponseWriter, r *http.Request) {
 		s.takeOverPage(w, r, http.StatusUnprocessableEntity, &takeOverForm{}, errs)
 		return
 	}
-	p, err := s.svc.PlanTakeOver(r.Context(), data, false, sentFrom(r))
+	file := &core.TakeOverFile{Data: data, ID: secure.RandomID()}
+	p, err := s.svc.PlanTakeOver(r.Context(), file, false, adminAddrs(r))
 	if err != nil {
 		s.serverError(w, r, err)
 		return
@@ -111,9 +156,11 @@ func (s *Server) handleTakeOverPreview(w http.ResponseWriter, r *http.Request) {
 	}
 	f := &takeOverForm{Plan: p, At: time.Now().Unix()}
 	for _, peer := range p.Peers {
-		f.Rows = append(f.Rows, takeOverRow{TakeOverPeer: peer, Take: !peer.Known, As: peer.Name})
+		// Later on, those that were deleted here are not to come back unseen.
+		f.Rows = append(f.Rows, s.takeOverRow(r, peer, p.NewKey, peer.Name))
 	}
-	if f.Sealed, err = s.svc.Box.Seal(data, takeOverAAD(rc, f.At)); err != nil {
+	file.NoRoute = p.NoRoute()
+	if f.Sealed, err = s.sealTakeOver(file, takeOverAAD(rc, f.At)); err != nil {
 		s.serverError(w, r, err)
 		return
 	}
@@ -125,7 +172,7 @@ func (s *Server) handleTakeOverPost(w http.ResponseWriter, r *http.Request) {
 	ctx, rc := r.Context(), getRC(r)
 	f := &takeOverForm{GroupID: r.PostFormValue("group_id"), Sealed: r.PostFormValue("config")}
 	f.At, _ = strconv.ParseInt(r.PostFormValue("at"), 10, 64)
-	data, err := s.svc.Box.Open(f.Sealed, takeOverAAD(rc, f.At))
+	file, err := s.openTakeOver(f.Sealed, takeOverAAD(rc, f.At))
 	if age := time.Since(time.Unix(f.At, 0)); err != nil || age < 0 || age > takeOverTime {
 		s.takeOverPage(w, r, http.StatusUnprocessableEntity, &takeOverForm{}, []string{"takeover.err_expired"})
 		return
@@ -138,16 +185,16 @@ func (s *Server) handleTakeOverPost(w http.ResponseWriter, r *http.Request) {
 	for i := range n {
 		choices = append(choices, core.TakeOverChoice{Take: r.PostFormValue(fmt.Sprintf("take_%d", i)) == "on", Name: r.PostFormValue(fmt.Sprintf("name_%d", i))})
 	}
-	p, clients, err := s.svc.TakeOver(ctx, data, choices, r.PostFormValue("keep_port") == "on", sentFrom(r), f.GroupID, rc.user.ID)
+	p, clients, err := s.svc.TakeOver(ctx, file, choices, r.PostFormValue("keep_port") == "on", adminAddrs(r), f.GroupID, rc.user.ID)
 	if errors.Is(err, core.ErrTakeOver) {
 		errs := s.notes(r, p.Problems)
-		if len(choices) != len(p.Peers) { // no longer what was shown
+		if len(choices) != len(p.Peers) || p.Used { // no longer what was shown
 			s.takeOverPage(w, r, http.StatusUnprocessableEntity, &takeOverForm{}, errs)
 			return
 		}
 		f.Plan = p
 		for i, peer := range p.Peers {
-			f.Rows = append(f.Rows, takeOverRow{TakeOverPeer: peer, Take: choices[i].Take && !peer.Known, As: choices[i].Name})
+			f.Rows = append(f.Rows, s.takeOverRow(r, peer, choices[i].Take, choices[i].Name))
 		}
 		s.takeOverPage(w, r, http.StatusUnprocessableEntity, f, errs)
 		return

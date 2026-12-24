@@ -18,6 +18,7 @@ import (
 
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
@@ -50,9 +51,10 @@ type Snapshot struct {
 
 	index  map[string]int // of Lists, by content
 	limits map[string]int // of Limits, by whose they are
-	// unlocked is what the main server watches: it is no part of the
-	// snapshot.
+	// unlocked is what the main server watches, and served are the clients
+	// of Peers: they are no part of the snapshot.
 	unlocked unlockState
+	served   []*store.Client
 }
 
 // SnapshotPeer is a client as one location's server sees it.
@@ -410,8 +412,11 @@ type Applier struct {
 	// foreign: the interface belongs to another server, or belonged to one
 	// a moment ago, and stays as it is. It was seen at foreignSeen, when
 	// this server had the public key foreignKey. told is whether the last
-	// Apply said so.
+	// Apply said so. sameKey: it has this server's key, and another process
+	// says that it serves it. That can be a copy of this server, or none at
+	// all, so clients that must go are removed also from there.
 	foreign     atomic.Bool
+	sameKey     bool
 	foreignSeen time.Time
 	foreignKey  string
 	told        bool
@@ -553,8 +558,11 @@ const foreignWait = 5 * time.Minute
 // inspect says whose the interface is, for a server with the key public, and
 // sets a.foreign (a.mu held).
 func (a *Applier) inspect(ctx context.Context, public string) (wg.Presence, error) {
-	a.public = public
+	a.public, a.sameKey = public, false
 	at, err := a.Device.Check(ctx, public)
+	if other := (*wg.ForeignError)(nil); errors.As(err, &other) {
+		a.sameKey = public != "" && other.PublicKey == public
+	}
 	switch {
 	case err != nil && at == wg.Vacant: // another server's, or not readable and not made by this one
 		a.own = false
@@ -800,7 +808,7 @@ func (a *Applier) KeepPeers(ctx context.Context, keep []wg.ServerPeer) error {
 // the same addresses, without adding or changing any (a.mu held). If the
 // peers cannot be listed or removed one by one, all of them are removed.
 func (a *Applier) prune(ctx context.Context, keep []wg.ServerPeer) error {
-	if a.foreign.Load() {
+	if a.foreign.Load() && !a.sameKey {
 		return nil
 	}
 	current, err := a.Device.Peers(ctx)
@@ -838,7 +846,7 @@ func prefixesKey(ps []netip.Prefix) string {
 
 // clearPeers removes every peer and checks that none is left (a.mu held).
 func (a *Applier) clearPeers(ctx context.Context) error {
-	if a.foreign.Load() {
+	if a.foreign.Load() && !a.sameKey {
 		return nil
 	}
 	if err := a.Device.ClearPeers(ctx); err != nil {

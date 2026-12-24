@@ -124,7 +124,7 @@ func TestDataUsedUp(t *testing.T) {
 			if got != wants[i] {
 				t.Errorf("%s: %s is limited to %q, not %q", when, c.Name, got, wants[i])
 			}
-			keys, err := svc.servedKeys(ctx, loc)
+			keys, _, err := svc.servedKeys(ctx, loc)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -318,7 +318,7 @@ func TestBandwidthMails(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _, laptop := handedClient(t, svc)
-	storetest.Exec(t, svc.Store, `UPDATE app_users SET email = 'alice@example.test' WHERE username = 'alice'`)
+	storetest.Exec(t, svc.Store, `UPDATE app_users SET email = 'alice@example.test', email_verified = TRUE WHERE username = 'alice'`)
 	limitGroup(t, svc, "", store.Bandwidth{}, dataLimit(1<<30, store.ActionSlow, 512))
 	is := func(m mail.Message, to string, parts ...string) {
 		t.Helper()
@@ -607,5 +607,71 @@ func TestUnusedAndOutOfData(t *testing.T) {
 	}
 	if got, err := svc.Store.GetClient(ctx, c.ID); err != nil || !got.Enabled || got.IdleFrom != now.Unix() {
 		t.Errorf("%+v %v", got, err)
+	}
+}
+
+// Two servers with one database: that a batch was saved, although the answer
+// was lost, is known also when the other server saved one since.
+func TestSavedBeforeAnotherServer(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	c := mkClient(t, svc, "laptop", "")
+	limitClient(t, svc, c, dataLimit(1<<30, store.ActionCut, 0))
+	tr := newTracker(t, svc)
+	tr.at(c, "192.0.2.1:1", 0, 0)
+	tr.step(10 * time.Second)
+	tr.at(c, "192.0.2.1:1", 1000, 0)
+	tr.step(10 * time.Second)
+	h := &svc.history
+	b := &store.HistoryBatch{Mark: h.mark + 1, Server: h.host}
+	for _, u := range h.usage {
+		b.Usage = append(b.Usage, *u)
+	}
+	for at := range h.changed {
+		b.Activity = append(b.Activity, *h.counters[at])
+	}
+	other := &store.HistoryBatch{Mark: b.Mark + 5, Server: h.host + "-2"}
+	for _, x := range []*store.HistoryBatch{b, other} {
+		if err := svc.Store.SaveHistory(ctx, x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.mark, h.unsure = b.Mark, true
+	for range 2 {
+		if err := svc.recordHistory(ctx, tr.now, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := movedBy(t, svc, store.ClientSubject(c.ID)); got != 1000 {
+		t.Errorf("moved 1000, counted %d", got)
+	}
+	if at, err := svc.Store.HistoryMark(ctx, other.Server); err != nil || at != other.Mark {
+		t.Error(at, err)
+	}
+	if n, err := svc.Store.HistoryBegan(ctx); err != nil || n == 0 {
+		t.Error(n, err)
+	}
+}
+
+// A restore does not begin the count of data anew: that would connect those
+// again whose data is used up.
+func TestDataCountRestored(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	c := mkClient(t, svc, "laptop", "")
+	limitClient(t, svc, c, dataLimit(1000, store.ActionCut, 0))
+	move(t, svc, c, 1000)
+	if err := svc.Sync(ctx); err != nil || connected(t, svc, c) {
+		t.Fatal(err)
+	}
+	d, err := svc.Store.Export(ctx, store.ExportLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Store.Import(ctx, d, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Sync(ctx); err != nil || connected(t, svc, c) {
+		t.Error("connected again after a restore", err)
 	}
 }

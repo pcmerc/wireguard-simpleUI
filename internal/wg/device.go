@@ -28,6 +28,9 @@ type PeerStat struct {
 	LatestHandshake time.Time
 	RxBytes         int64 // bytes received from the peer
 	TxBytes         int64 // bytes sent to the peer
+	// Added is when this program added the peer, so its counters began at 0
+	// then; zero: it was there before, or that is not known.
+	Added time.Time
 }
 
 // AddBytes adds traffic counters, stopping at the largest int64: a worker
@@ -46,8 +49,9 @@ type Device interface {
 	Kind() string
 	// Check says whose the interface is. The error is a *ForeignError when
 	// it belongs to another WireGuard server: one with clients, a key other
-	// than publicKey, and no mark of Up. One that is not managed here is
-	// always the right one.
+	// than publicKey, and no mark of Up, or another installation of this
+	// program that runs. One that is not managed here is otherwise always the
+	// right one.
 	Check(ctx context.Context, publicKey string) (Presence, error)
 	// Up ensures the interface exists with the given addresses and MTU, and
 	// marks it as one of this program.
@@ -87,6 +91,14 @@ type Device interface {
 // NewDevice returns the device for implementation (wireguard, amneziawg or
 // mock). runDir holds short-lived configuration files (mode 0600).
 func NewDevice(implementation, name, runDir string, manage bool, log *slog.Logger) (Device, error) {
+	dev, err := newDevice(implementation, name, runDir, manage, log)
+	if err != nil {
+		return nil, err
+	}
+	return Counted(dev), nil
+}
+
+func newDevice(implementation, name, runDir string, manage bool, log *slog.Logger) (Device, error) {
 	switch implementation {
 	case "wireguard":
 		return &cliDevice{name: name, tool: "wg", linkType: "wireguard", userspace: "wireguard-go", runDir: runDir, manage: manage, log: log}, nil
@@ -110,9 +122,12 @@ type cliDevice struct {
 	manage    bool
 	log       *slog.Logger
 	mu        sync.Mutex
-	absent    bool // there was no interface when Check looked last
-	readable  bool // the interface is one of tool
-	noMark    bool // marking it failed
+	absent    bool   // there was no interface when Check looked last
+	usable    bool   // the tool can read the interface that is there
+	unmarked  string // the number of the interface, if marking it failed
+	claimed   bool   // no other process of this program serves the interface
+	other     string // the one that did
+	otherSeen time.Time
 }
 
 func (d *cliDevice) Name() string { return d.name }
@@ -149,9 +164,16 @@ const (
 type ForeignError struct {
 	Interface, PublicKey string
 	Peers                int
+	// Process is set when the server is another installation of this program,
+	// and says which. PublicKey is only set then if it can be read.
+	Process string
 }
 
 func (e *ForeignError) Error() string {
+	if e.Process != "" {
+		return fmt.Sprintf("the interface %s belongs to another installation of wireguard-simpleui on this host (%s) and was left alone; choose another name for the interface of this server (WGSUI_WG_INTERFACE) or stop the other one, then restart this one",
+			e.Interface, e.Process)
+	}
 	return fmt.Sprintf("the interface %s belongs to another WireGuard server on this host (public key %s, peers: %d) and was left alone; choose another name for the interface of this server (WGSUI_WG_INTERFACE) or, if it is no longer used, remove it (ip link del %s)",
 		e.Interface, e.PublicKey, e.Peers, e.Interface)
 }
@@ -162,16 +184,57 @@ func noDevice(err error) bool {
 	return err != nil && (strings.Contains(err.Error(), "does not exist") || strings.Contains(err.Error(), "Cannot find device"))
 }
 
+// otherWait is for how long an interface that another installation served is
+// left to it once that is gone: it may only be restarting.
+const otherWait = 5 * time.Minute
+
+// claim makes sure that no other installation of this program on the host
+// serves the interface, also one with another key (d.mu held). Two would take
+// it from each other all the time, and the rules of one say nothing of the
+// clients of the other.
+func (d *cliDevice) claim() *ForeignError {
+	if d.claimed {
+		return nil
+	}
+	var by string
+	var err error
+	if d.other != "" && time.Since(d.otherSeen) < otherWait {
+		// Only looked at, so that the other one can have it again.
+		if by, err = claimant(d.name); by != "" {
+			d.otherSeen = time.Now()
+		} else {
+			by = d.other
+		}
+	} else if by, err = claim(d.name); by != "" {
+		d.otherSeen = time.Now()
+	}
+	if by != "" {
+		d.other = by
+		return &ForeignError{Interface: d.name, Process: by}
+	}
+	if err != nil {
+		d.log.Warn("whether another installation of this program serves the interface is not known", "interface", d.name, "err", err)
+	}
+	d.claimed = true
+	return nil
+}
+
 func (d *cliDevice) Check(ctx context.Context, publicKey string) (Presence, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if err := d.claim(); err != nil {
+		if out, rerr := run(ctx, d.tool, "show", d.name, "public-key"); rerr == nil {
+			err.PublicKey = strings.TrimSpace(string(out))
+		}
+		return Vacant, err
+	}
 	if !d.manage {
 		return Present, nil
 	}
 	d.absent = false
 	out, err := run(ctx, "ip", "-d", "link", "show", "dev", d.name)
 	if noDevice(err) {
-		d.absent, d.readable = true, false
+		d.absent, d.usable = true, false
 		return Absent, nil
 	} else if err != nil {
 		return Absent, fmt.Errorf("wg: looking for the interface %s: %w", d.name, err)
@@ -190,16 +253,18 @@ func (d *cliDevice) Check(ctx context.Context, publicKey string) (Presence, erro
 		marked = marked || line == "alias "+ownerMark
 		sameType = sameType || line == d.linkType || strings.HasPrefix(line, d.linkType+" ")
 	}
-	if marked && d.readable {
-		return present, nil
-	}
+	number, _, _ := strings.Cut(string(out), ":")
+	noMark := d.unmarked != "" && d.unmarked == number
 	key, err := run(ctx, d.tool, "show", d.name, "public-key")
+	var exit *exec.ExitError
 	switch {
 	case err == nil:
-		d.readable = true
-	case marked && !sameType && ctx.Err() == nil:
+		d.usable = true
+	case marked && !sameType && !d.usable && errors.As(err, &exit) && exit.Exited():
 		// The other implementation made it, before the setting was
-		// changed. Its clients could not be removed any more.
+		// changed. Its clients could not be removed any more. One that
+		// could be read before is not of those, and a tool that could not
+		// run, or not to its end, says nothing of the interface.
 		d.log.Warn("removing the interface that this server made with another implementation", "interface", d.name, "err", err)
 		if _, err := run(ctx, "ip", "link", "del", "dev", d.name); err != nil {
 			return Present, err
@@ -207,17 +272,23 @@ func (d *cliDevice) Check(ctx context.Context, publicKey string) (Presence, erro
 		d.absent = true
 		return Absent, nil
 	default:
-		if !marked && !d.noMark {
+		if !marked && !noMark {
 			present = Vacant // not known to be of this server
 		}
 		return present, fmt.Errorf("wg: the interface %s exists, but is not one of %s, or cannot be read: %w", d.name, d.linkType, err)
 	}
+	k := strings.TrimSpace(string(key))
 	if marked {
+		// With another key it was made by an earlier installation, or the key
+		// is new, or something else changed it.
+		if ValidKey(k) && k != publicKey {
+			return Stale, nil
+		}
 		return present, nil
 	}
 	// One that a version without the mark brought up has the key, or no peers.
-	switch k := strings.TrimSpace(string(key)); {
-	case k == publicKey && d.noMark:
+	switch {
+	case k == publicKey && noMark:
 		return present, nil
 	case k == publicKey:
 		return Stale, nil
@@ -261,7 +332,7 @@ func (d *cliDevice) Up(ctx context.Context, addrs []netip.Prefix, mtu int) error
 				return fmt.Errorf("wg: create interface: %w", err)
 			}
 		}
-		d.absent = false
+		d.absent, d.usable = false, true
 	}
 	if _, err := run(ctx, "ip", "address", "flush", "dev", d.name); err != nil {
 		return err
@@ -277,8 +348,12 @@ func (d *cliDevice) Up(ctx context.Context, addrs []netip.Prefix, mtu int) error
 		}
 	}
 	_, err := run(ctx, "ip", "link", "set", "dev", d.name, "alias", ownerMark)
-	if d.noMark = err != nil; d.noMark {
+	if d.unmarked = ""; err != nil {
 		d.log.Warn("marking the interface failed", "interface", d.name, "err", err)
+		// One that is there later is this one if it has the same number.
+		if out, err := run(ctx, "ip", "link", "show", "dev", d.name); err == nil {
+			d.unmarked, _, _ = strings.Cut(string(out), ":")
+		}
 	}
 	_, err = run(ctx, "ip", "link", "set", "dev", d.name, "up")
 	return err
@@ -347,7 +422,7 @@ func (d *cliDevice) Route(ctx context.Context, nets []netip.Prefix) error {
 	var failed routeErrors
 	want := map[netip.Prefix]bool{}
 	if len(nets) > 0 {
-		own, err := HostNetworks(d.name)
+		own, err := HostNetworks(d.name, "")
 		if err != nil {
 			return fmt.Errorf("wg: reading the networks of the host: %w", err)
 		}
@@ -471,15 +546,29 @@ func Tunnelled(ctx context.Context, a netip.Addr, name, publicKey string) bool {
 	return false
 }
 
-// HostNetworks returns the networks of the host's interfaces but name.
-func HostNetworks(name string) ([]netip.Prefix, error) {
+// HostNetworks returns the networks of the host's interfaces but name, and
+// but a WireGuard interface with the key publicKey, if that is one.
+func HostNetworks(name, publicKey string) ([]netip.Prefix, error) {
+	skip := map[string]bool{name: true}
+	if ValidKey(publicKey) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for _, tool := range []string{"wg", "awg"} {
+			out, _ := run(ctx, tool, "show", "all", "public-key")
+			for line := range strings.Lines(string(out)) {
+				if f := strings.Fields(line); len(f) == 2 && f[1] == publicKey {
+					skip[f[0]] = true
+				}
+			}
+		}
+	}
 	ifs, err := net.Interfaces()
 	if err != nil {
 		return nil, err
 	}
 	var out []netip.Prefix
 	for _, i := range ifs {
-		if i.Name == name {
+		if skip[i.Name] {
 			continue
 		}
 		addrs, err := i.Addrs()

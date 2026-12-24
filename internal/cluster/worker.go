@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -99,6 +100,12 @@ type Worker struct {
 	lastLog     time.Time
 	// kick asks for a status report now, after a change was applied.
 	kick chan struct{}
+
+	// removed are the last statistics of removed peers that the main server
+	// has not confirmed yet, numbered by removals since the start, run.
+	removed  []removedStat
+	removals int64
+	run      string
 }
 
 type workerState struct {
@@ -417,6 +424,7 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 		w.StatsInterval = 10 * time.Second
 	}
 	w.kick = make(chan struct{}, 1)
+	w.run = secure.RandomID()
 	st, err := w.load()
 	if err != nil {
 		return err
@@ -1079,17 +1087,22 @@ func (w *Worker) statusLoop(ctx context.Context) {
 func (w *Worker) report(ctx context.Context) {
 	var peers []peerStat
 	at := time.Now().Unix()
-	if stats, err := w.Device.Peers(ctx); err == nil && !w.Applier.Foreign() {
+	stats, removed, err := wg.Stats(ctx, w.Device)
+	if err == nil && !w.Applier.Foreign() {
 		for _, s := range stats {
-			p := peerStat{PublicKey: s.PublicKey, Endpoint: s.Endpoint, Rx: s.RxBytes, Tx: s.TxBytes}
-			if !s.LatestHandshake.IsZero() {
-				p.Handshake = s.LatestHandshake.Unix()
-			}
-			peers = append(peers, p)
+			peers = append(peers, statOf(s))
 		}
+	} else {
+		removed = nil
 	}
 	w.mu.Lock()
-	sr := statusRequest{Version: w.Version, Implementation: w.Implementation, Applied: w.applied, Peers: peers, Time: at}
+	for _, s := range removed {
+		w.removals++
+		w.removed = append(w.removed, removedStat{statOf(s), w.removals})
+	}
+	w.removed = w.removed[max(len(w.removed)-core.MaxReportRemoved, 0):]
+	last := w.removals
+	sr := statusRequest{Version: w.Version, Implementation: w.Implementation, Applied: w.applied, Peers: peers, Time: at, Removed: w.removed, Run: w.run}
 	short := func(err error) string {
 		if s := errText(err); len(s) > maxReportError {
 			return strings.ToValidUTF8(s[:maxReportError], "")
@@ -1124,12 +1137,25 @@ func (w *Worker) report(ctx context.Context) {
 	defer w.mu.Unlock()
 	switch a.code {
 	case http.StatusNoContent:
+		w.removed = slices.DeleteFunc(w.removed, func(r removedStat) bool { return r.N <= last })
 		w.contact(ctx, false, stamp{})
 	case http.StatusUnauthorized:
 		w.revoke(ctx)
 	default:
 		w.failed(errors.New(a.errorText()))
 	}
+}
+
+// statOf returns the statistics s as they are reported.
+func statOf(s wg.PeerStat) peerStat {
+	p := peerStat{PublicKey: s.PublicKey, Endpoint: s.Endpoint, Rx: s.RxBytes, Tx: s.TxBytes}
+	if !s.LatestHandshake.IsZero() {
+		p.Handshake = s.LatestHandshake.Unix()
+	}
+	if !s.Added.IsZero() {
+		p.Added = s.Added.Unix()
+	}
+	return p
 }
 
 // watchdog applies the offline limit and client expiry, and re-asserts the

@@ -94,12 +94,12 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 	// Changing the address that receives password reset links requires
 	// re-authentication, so a hijacked session cannot take over the account.
 	if len(errs) == 0 && emailChanged {
-		if ok, handled := s.confirmChange(w, r, "/profile"); handled {
+		if failed, handled := s.confirmChange(w, r, "/profile", "profile.err_reauth_email"); handled {
 			// SSO-only accounts confirm by signing in again.
 			return
-		} else if !ok {
+		} else if failed != "" {
 			s.audit(r, "profile.email_change_failed", u.Username, "re-authentication failed")
-			errs = append(errs, "profile.err_reauth_email")
+			errs = append(errs, failed)
 		} else if u.Email != "" && !s.addresses.Allow(u.ID) {
 			// Removing it always works: it tells nothing about other
 			// accounts, and may be how the owner gets rid of a foreign one.
@@ -172,8 +172,8 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Guesses of the password count as those of a confirmation do.
-	if !s.mfa.Allow("pw:"+u.ID) || u.PasswordHash != "" && !s.mfaUser.Allow(u.ID) {
-		fail("login.err_rate_limited")
+	if u.PasswordHash != "" && !s.mayConfirm(rc) {
+		fail(errReauthLimited)
 		return
 	}
 	// Accounts without a password (SSO only) may set one after a recent
@@ -286,6 +286,10 @@ func (s *Server) handle2FAPage(w http.ResponseWriter, r *http.Request) {
 	setup := appOK && (r.URL.Query().Get("setup") == "app" || (!d.PasskeysOn && !u.Usable2FA()))
 	d.OfferApp = appOK && !setup
 	if setup {
+		// This changes the account, although it is only a link.
+		if !s.mayWrite(w, r) {
+			return
+		}
 		// Enrolling a second factor needs a recent sign-in: with a stolen
 		// session alone, an attacker could otherwise add their own
 		// authenticator and use it to pass every identity confirmation.
@@ -382,16 +386,17 @@ func (s *Server) confirmsOnForm(r *http.Request, u *store.User) bool {
 // confirmChange confirms the identity of the signed-in user for a sensitive
 // change made from page: on the form where they can (confirmsOnForm),
 // otherwise with a recent sign-in, or a passkey (it then sends them to
-// confirm first and returns false, with handled true).
-func (s *Server) confirmChange(w http.ResponseWriter, r *http.Request, page string) (ok, handled bool) {
+// confirm first, with handled true). failed is "" or the text that says why
+// not, which is wrong when that is what they gave on the form.
+func (s *Server) confirmChange(w http.ResponseWriter, r *http.Request, page, wrong string) (failed string, handled bool) {
 	u := getRC(r).user
 	if s.confirmsOnForm(r, u) {
-		return s.reauth(r, u), false
+		if failed = s.reauth(r, u); failed == errReauth {
+			failed = wrong
+		}
+		return failed, false
 	}
-	if !s.requireRecentAuth(w, r, page) {
-		return false, true
-	}
-	return true, false
+	return "", !s.requireRecentAuth(w, r, page)
 }
 
 // newRecoveryCodes returns new recovery codes for the account userID and
@@ -405,14 +410,28 @@ func (s *Server) newRecoveryCodes(userID string) (codes, hashes []string) {
 	return codes, hashes
 }
 
+// The texts that say why a confirmation was refused.
+const (
+	errReauth        = "flash.err_reauth"
+	errReauthLimited = "flash.err_reauth_limited"
+)
+
 // reauth confirms the identity of u with the password or the app code of
-// the request's form. A code is no proof for an account that must use its
-// passkey, as at sign-in (totpAccepted): a fake page can ask for one.
-func (s *Server) reauth(r *http.Request, u *store.User) bool {
-	ctx := r.Context()
-	if !s.mfa.Allow("reauth:"+u.ID) || !s.mfaUser.Allow(u.ID) {
-		return false
+// the request's form, or returns the text that says why not. A code is no
+// proof for an account that must use its passkey, as at sign-in
+// (totpAccepted): a fake page can ask for one.
+func (s *Server) reauth(r *http.Request, u *store.User) (failed string) {
+	if !s.mayConfirm(getRC(r)) {
+		return errReauthLimited
 	}
+	if !s.proven(r, u) {
+		return errReauth
+	}
+	return ""
+}
+
+func (s *Server) proven(r *http.Request, u *store.User) bool {
+	ctx := r.Context()
 	if pw := r.PostFormValue("password"); pw != "" && u.PasswordHash != "" {
 		return auth.VerifyPassword(ctx, u.PasswordHash, pw)
 	}
@@ -436,11 +455,11 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_required")
 		return
 	}
-	if ok, handled := s.confirmChange(w, r, "/profile/2fa"); handled {
+	if failed, handled := s.confirmChange(w, r, "/profile/2fa", errReauth); handled {
 		return
-	} else if !ok {
+	} else if failed != "" {
 		s.audit(r, "2fa.disable_failed", rc.user.Username, "re-authentication failed")
-		redirect(w, r, "/profile/2fa?flash=flash.err_reauth")
+		redirect(w, r, "/profile/2fa?flash="+failed)
 		return
 	}
 	// Only the app: the passkeys stay, and with them the recovery codes.
@@ -481,10 +500,10 @@ func (s *Server) handle2FARecovery(w http.ResponseWriter, r *http.Request) {
 		redirect(w, r, "/profile/2fa")
 		return
 	}
-	if ok, handled := s.confirmChange(w, r, "/profile/2fa"); handled {
+	if failed, handled := s.confirmChange(w, r, "/profile/2fa", errReauth); handled {
 		return
-	} else if !ok {
-		redirect(w, r, "/profile/2fa?flash=flash.err_reauth")
+	} else if failed != "" {
+		redirect(w, r, "/profile/2fa?flash="+failed)
 		return
 	}
 	codes, hashes := s.newRecoveryCodes(rc.user.ID)

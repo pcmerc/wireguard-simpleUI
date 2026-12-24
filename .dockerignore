@@ -9,6 +9,11 @@ dev-data
 *.test
 *.out
 config.yaml
+secrets
+dev-data-root
+**/*.key
+**/*.pem
+**/*.wgsbk
 .env
 .env.*
 Dockerfile*

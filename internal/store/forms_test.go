@@ -233,7 +233,7 @@ func newTokenUnchecked(t *testing.T, s *Store, userID, hash string) {
 }
 
 func tokenLeft(s *Store, hash string) bool {
-	_, err := s.GetAccountToken(context.Background(), hash, 1)
+	_, err := s.GetAccountToken(context.Background(), hash, time.Now().Unix())
 	return err == nil
 }
 
@@ -321,7 +321,7 @@ func TestSetPasswordWithToken(t *testing.T) {
 	if err := s.SetPassword(ctx, u.ID, "admin-reset", true, ""); err != nil {
 		t.Fatal(err)
 	}
-	if set, err := s.SetPasswordWithToken(ctx, "h1", u.ID, "from-link", 10); err != nil || set {
+	if set, err := s.SetPasswordWithToken(ctx, "h1", u.ID, "from-link", time.Now().Unix()); err != nil || set {
 		t.Fatalf("revoked link: %t %v", set, err)
 	}
 	if got := reloadUser(t, s, u.ID); got.PasswordHash != "admin-reset" || !got.MustChangePassword {
@@ -329,13 +329,13 @@ func TestSetPasswordWithToken(t *testing.T) {
 	}
 
 	newToken(t, s, u.ID, "h2")
-	if set, err := s.SetPasswordWithToken(ctx, "h2", other.ID, "x", 10); err != nil || set {
+	if set, err := s.SetPasswordWithToken(ctx, "h2", other.ID, "x", time.Now().Unix()); err != nil || set {
 		t.Fatalf("another account's link: %t %v", set, err)
 	}
 	if set, err := s.SetPasswordWithToken(ctx, "h2", u.ID, "x", 1<<41); err != nil || set {
 		t.Fatalf("expired link: %t %v", set, err)
 	}
-	if set, err := s.SetPasswordWithToken(ctx, "h2", u.ID, "from-link", 10); err != nil || !set {
+	if set, err := s.SetPasswordWithToken(ctx, "h2", u.ID, "from-link", time.Now().Unix()); err != nil || !set {
 		t.Fatalf("link: %t %v", set, err)
 	}
 	if got := reloadUser(t, s, u.ID); got.PasswordHash != "from-link" || got.MustChangePassword {
@@ -344,7 +344,7 @@ func TestSetPasswordWithToken(t *testing.T) {
 	if got := reloadUser(t, s, other.ID); got.PasswordHash != "eve" {
 		t.Fatalf("other account: %+v", got)
 	}
-	if set, err := s.SetPasswordWithToken(ctx, "h2", u.ID, "again", 11); err != nil || set {
+	if set, err := s.SetPasswordWithToken(ctx, "h2", u.ID, "again", time.Now().Unix()); err != nil || set {
 		t.Fatalf("used link: %t %v", set, err)
 	}
 
@@ -377,7 +377,10 @@ func TestSetPasswordWithToken(t *testing.T) {
 		newToken(t, s, u.ID, hash)
 		errs := at(
 			func() error { return s.SetPassword(ctx, u.ID, "admin-reset", true, "") },
-			func() error { _, err := s.SetPasswordWithToken(ctx, hash, u.ID, "from-link", 10); return err },
+			func() error {
+				_, err := s.SetPasswordWithToken(ctx, hash, u.ID, "from-link", time.Now().Unix())
+				return err
+			},
 		)
 		if errs[0] != nil || errs[1] != nil {
 			t.Fatalf("round %d: %v", i, errs)

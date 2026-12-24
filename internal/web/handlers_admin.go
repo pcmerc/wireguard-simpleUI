@@ -156,10 +156,10 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	gm, _, _ := s.nameMaps(r)
-	now := time.Now().Unix()
+	now := time.Now()
 	var rows []userRow
 	for _, u := range users {
-		row := userRow{User: u, Locked: u.LockedUntil > now}
+		row := userRow{User: u, Locked: u.Locked(now)}
 		ids, _ := s.svc.Store.UserGroupIDs(ctx, u.ID)
 		for _, id := range ids {
 			row.Groups = append(row.Groups, gm[id])
@@ -203,7 +203,7 @@ func (s *Server) userFormPage(w http.ResponseWriter, r *http.Request, status int
 		f.SSO, _ = s.svc.Store.ListSSOIdentities(r.Context(), f.U.ID)
 		f.Recovery, _ = s.svc.Store.CountRecoveryCodes(r.Context(), f.U.ID)
 		f.Self = f.U.ID == getRC(r).user.ID
-		f.Locked = f.U.LockedUntil > time.Now().Unix()
+		f.Locked = f.U.Locked(time.Now())
 		var err error
 		if f.Sessions, err = s.sessionRows(r, f.U.ID); err != nil {
 			s.serverError(w, r, err)
@@ -1125,7 +1125,7 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		}
 		*dst = n
 	}
-	rt, lang := s.svc.Routing(r.Context(), sentFrom(r), ""), s.i18n.Resolve(getRC(r).user.Language, r)
+	rt, lang := s.svc.Routing(r.Context(), adminAddrs(r), ""), s.i18n.Resolve(getRC(r).user.Language, r)
 	fill := func(st *core.Settings) {
 		had := *st
 		st.Endpoint = r.PostFormValue("endpoint")

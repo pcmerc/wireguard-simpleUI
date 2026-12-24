@@ -164,3 +164,41 @@ func TestAccountChangesNeedRecentAuth(t *testing.T) {
 		t.Fatalf("display name change: %d %s", r.StatusCode, r.Header.Get("Location"))
 	}
 }
+
+// Starting to set up an app changes the account and is recorded, also by a
+// link: it counts like the other changes to it.
+func TestEnrolmentLimited(t *testing.T) {
+	e := newEnv(t)
+	e.user("us", rbac.RoleUser)
+	recent := e.srv.now
+	for _, later := range []time.Duration{0, time.Hour} { // with a recent sign-in, and without
+		b, other := e.login("us"), e.login("us")
+		e.srv.now = func() time.Time { return recent().Add(later) }
+		done := 0
+		for range ownWritesPerHour + 20 {
+			switch r := b.get("/profile/2fa?setup=app"); r.StatusCode {
+			case http.StatusOK, http.StatusSeeOther:
+				done++
+			case http.StatusTooManyRequests:
+			default:
+				t.Fatal(r.StatusCode)
+			}
+		}
+		if done > ownWritesPerHour+1 {
+			t.Errorf("%d times", done)
+		}
+		if n := e.auditCount("reauth.required", "/profile/2fa"); later == 0 && n != 0 || n > ownWritesPerHour+1 {
+			t.Errorf("%d entries", n)
+		}
+		if r := other.get("/profile/2fa?setup=app"); r.StatusCode == http.StatusTooManyRequests {
+			t.Error("the limit of one session is that of another")
+		}
+		e.srv.now = recent
+	}
+	admin := e.login("admin")
+	for range ownWritesPerHour + 5 {
+		if r := admin.get("/profile/2fa?setup=app"); r.StatusCode != http.StatusOK {
+			t.Fatal("administrators are not limited", r.StatusCode)
+		}
+	}
+}

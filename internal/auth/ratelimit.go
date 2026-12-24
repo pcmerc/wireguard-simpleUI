@@ -3,6 +3,8 @@ package auth
 import (
 	"sync"
 	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
 )
 
 // RateLimiter is a simple in-memory token bucket keyed by string (for
@@ -69,11 +71,11 @@ func (r *RateLimiter) Allow(key string) bool {
 }
 
 // LockoutDuration returns how long an account is locked after the given
-// number of consecutive failures (exponential backoff, capped at 1 hour).
+// number of consecutive failures (exponential backoff, at most store.MaxLockout).
 func LockoutDuration(failures, threshold int64) time.Duration {
 	if failures < threshold {
 		return 0
 	}
 	d := time.Minute << min(failures-threshold, 6)
-	return min(d, time.Hour)
+	return min(d, store.MaxLockout)
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
@@ -44,8 +45,8 @@ func readStatus(r io.Reader, maxPeers int) (*statusRequest, error) {
 		return nil, errStatus
 	}
 	var (
-		req   statusRequest
-		peers int
+		req            statusRequest
+		peers, removed int
 	)
 	for dec.More() {
 		v.next()
@@ -66,31 +67,20 @@ func readStatus(r io.Reader, maxPeers int) (*statusRequest, error) {
 			err = dec.Decode(&req.LimitsError)
 		case "time":
 			err = dec.Decode(&req.Time)
+		case "run":
+			err = dec.Decode(&req.Run)
 		case "peers":
-			var t json.Token
-			if t, err = dec.Token(); err != nil || t == nil { // null
-				break
-			}
-			if t != json.Delim('[') {
-				return nil, errStatus
-			}
-			for dec.More() {
-				if peers++; peers > maxPeers {
-					if err := skipValue(dec, v); err != nil {
-						return nil, err
-					}
-					continue
-				}
-				v.next()
-				var p peerStat
-				if err := dec.Decode(&p); err != nil {
-					return nil, err
-				}
-				if wg.ValidKey(p.PublicKey) && p.Rx >= 0 && p.Tx >= 0 {
+			err = readList(dec, v, &peers, maxPeers, func(p peerStat) {
+				if p.valid() {
 					req.Peers = append(req.Peers, p)
 				}
-			}
-			_, err = dec.Token() // ]
+			})
+		case "removed":
+			err = readList(dec, v, &removed, core.MaxReportRemoved, func(p removedStat) {
+				if p.valid() {
+					req.Removed = append(req.Removed, p)
+				}
+			})
 		default: // of a later version
 			err = skipValue(dec, v)
 		}
@@ -102,6 +92,36 @@ func readStatus(r io.Reader, maxPeers int) (*statusRequest, error) {
 		return nil, err
 	}
 	return &req, nil
+}
+
+func (p *peerStat) valid() bool { return wg.ValidKey(p.PublicKey) && p.Rx >= 0 && p.Tx >= 0 }
+
+// readList reads a list, or null, and calls add with each entry up to the
+// limit, which n counts.
+func readList[T any](dec *json.Decoder, v *valueReader, n *int, limit int, add func(T)) error {
+	t, err := dec.Token()
+	if err != nil || t == nil { // null
+		return err
+	}
+	if t != json.Delim('[') {
+		return errStatus
+	}
+	for dec.More() {
+		if *n++; *n > limit {
+			if err := skipValue(dec, v); err != nil {
+				return err
+			}
+			continue
+		}
+		v.next()
+		var e T
+		if err := dec.Decode(&e); err != nil {
+			return err
+		}
+		add(e)
+	}
+	_, err = dec.Token() // ]
+	return err
 }
 
 // skipValue reads over the next value of dec without keeping it.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -384,6 +385,17 @@ var migrations = [][]string{
 			noted_from BIGINT NOT NULL
 		)`,
 	},
+	// 15: since when a client is its owner's, whatever key it has. Since
+	// then backups hold bandwidth_usage.
+	{
+		`ALTER TABLE clients ADD COLUMN owned_from BIGINT NOT NULL DEFAULT 0`,
+		`UPDATE clients SET owned_from = handed_at`,
+		// SQLite made a number with a fraction of a count that was out of
+		// range, which a backup cannot hold. See maxCounted.
+		`UPDATE bandwidth_usage SET day_bytes = 4611686018427387904 WHERE day_bytes > 4611686018427387904`,
+		`UPDATE bandwidth_usage SET week_bytes = 4611686018427387904 WHERE week_bytes > 4611686018427387904`,
+		`UPDATE bandwidth_usage SET month_bytes = 4611686018427387904 WHERE month_bytes > 4611686018427387904`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -401,6 +413,15 @@ func (s *Store) migrate(ctx context.Context) error {
 		stmts := migrations[v-1]
 		err := s.tx(ctx, func(tx *sql.Tx) error {
 			for _, stmt := range stmts {
+				// MySQL commits each change of the schema at once: what is
+				// left of an upgrade that was interrupted is there already.
+				if s.d == dialectMySQL && current > 0 {
+					if done, err := s.hasMade(ctx, tx, stmt); err != nil {
+						return fmt.Errorf("migration %d: %w\n%s", v, err, stmt)
+					} else if done {
+						continue
+					}
+				}
 				if _, err := tx.ExecContext(ctx, s.adapt(stmt)); err != nil {
 					return fmt.Errorf("migration %d: %w\n%s", v, err, stmt)
 				}
@@ -419,6 +440,31 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// indexRe matches the statements that make an index; createRe and alterRe
+// those that make a table and a column.
+var indexRe = regexp.MustCompile(`^\s*CREATE (?:UNIQUE )?INDEX (\w+) ON (\w+) `)
+
+// hasMade reports whether what the statement of a migration makes, a table, a
+// column or an index, is in the MySQL database already. The others change the
+// data. They come after the changes of the schema that they need, and do the
+// same when they are done again.
+func (s *Store) hasMade(ctx context.Context, tx *sql.Tx, stmt string) (bool, error) {
+	var q string
+	var args []any
+	if m := createRe.FindStringSubmatch(stmt); m != nil {
+		q, args = `tables WHERE table_name = ?`, []any{m[1]}
+	} else if m := alterRe.FindStringSubmatch(stmt); m != nil {
+		q, args = `columns WHERE table_name = ? AND column_name = ?`, []any{m[1], m[2]}
+	} else if m := indexRe.FindStringSubmatch(stmt); m != nil {
+		q, args = `statistics WHERE index_name = ? AND table_name = ?`, []any{m[1], m[2]}
+	} else {
+		return false, nil
+	}
+	var n int
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.`+q+` AND table_schema = DATABASE()`, args...).Scan(&n)
+	return n > 0, err
 }
 
 // adapt applies the few per-dialect tweaks the DDL needs.

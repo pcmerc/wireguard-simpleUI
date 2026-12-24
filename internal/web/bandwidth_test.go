@@ -198,7 +198,13 @@ func TestBandwidthAccess(t *testing.T) {
 			}
 		}
 	}
-	storetest.Exec(t, e.svc.Store, "UPDATE clients SET handed_at = 0")
+	// Also with a new key, for which there is nothing from before.
+	if owner := e.login("bob"); owner.post("/clients/"+laptop.ID+"/keys", url.Values{"action": {"generate"}}).StatusCode != http.StatusSeeOther || e.reload(laptop).HandedAt != 0 {
+		t.Fatal("no new key")
+	} else if body := owner.get("/clients/" + laptop.ID).Body; !strings.Contains(body, "Up to 1.0 GiB") {
+		t.Error("the owner sees what was moved before")
+	}
+	storetest.Exec(t, e.svc.Store, "UPDATE clients SET owned_from = 0")
 
 	// The data is used up.
 	e.moved(laptop, 2, 512<<20)
@@ -280,5 +286,60 @@ func TestGroupBandwidth(t *testing.T) {
 	}
 	if set, err := e.svc.Settings(context.Background()); err != nil || set.HistoryDays == 0 {
 		t.Error("turned off", err)
+	}
+}
+
+// An operator can make clients for someone, which count for that user's
+// limit: who used it up is written down, and shown.
+func TestDataUsedBy(t *testing.T) {
+	e := newEnv(t)
+	staff, board := e.group("staff"), e.group("board")
+	bob := e.user("bob", rbac.RoleUser, "staff", "board")
+	e.user("op", rbac.RoleOperator, "staff")
+	laptop := e.client("bobs-laptop", board.ID, bob.ID)
+	admin, op, owner := e.login("admin"), e.login("op"), e.login("bob")
+	if r := admin.saveUser(bob.ID, merged(userValues(bob, "groups", staff.ID), url.Values{"groups": {staff.ID, board.ID}, "bandwidth_own": {"on"}}, limitValues("bandwidth", "data", "1"))); r.StatusCode != http.StatusSeeOther {
+		t.Fatal(r.StatusCode)
+	}
+	if r := op.post("/clients", url.Values{"name": {"spare"}, "enabled": {"on"}, "group_id": {staff.ID}, "owner_id": {bob.ID}}); r.StatusCode != http.StatusSeeOther {
+		t.Fatal(r.StatusCode)
+	}
+	spare := e.clientsByName(t)["spare"]
+	e.moved(laptop, 1, 10<<20)
+	e.moved(spare, 2, 2<<30)
+	page := admin.get("/users/" + bob.ID).Body
+	first, second := strings.Index(page, `<a href="/clients/`+spare.ID+`">spare</a> (2.0 GiB)`), strings.Index(page, `<a href="/clients/`+laptop.ID+`">bobs-laptop</a> (10.0 MiB)`)
+	if first < 0 || second < first {
+		t.Errorf("the user's page does not say which clients moved it: %d %d", first, second)
+	}
+	if body := owner.get("/profile").Body; !strings.Contains(body, "spare (2.0 GiB)") || !strings.Contains(body, "bobs-laptop (10.0 MiB)") {
+		t.Error("nor does the profile")
+	}
+	if strings.Contains(op.get("/clients/"+spare.ID).Body, "bobs-laptop") {
+		t.Error("the operator sees a client of another group")
+	}
+	run, stop := context.WithTimeout(context.Background(), 14*time.Second)
+	defer stop()
+	go e.svc.RunBackground(run)
+	for run.Err() == nil && lastAudit(t, e, "user.data_used") == nil {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if a := lastAudit(t, e, "user.data_used"); a == nil || !strings.Contains(a.Details, `; bytes by client: "spare" 2147483648, "bobs-laptop" 10485760`) {
+		t.Errorf("%+v", a)
+	}
+
+	// What was moved for someone else is not shown to who has the client now.
+	carol := e.user("carol", rbac.RoleUser)
+	cur := e.reload(spare)
+	version := store.ClientVersion(cur, nil)
+	cur.OwnerID = carol.ID
+	if err := e.svc.Store.UpdateClient(context.Background(), cur, version); err != nil {
+		t.Fatal(err)
+	}
+	if body := owner.get("/profile").Body; strings.Contains(body, "spare") || !strings.Contains(body, "bobs-laptop (10.0 MiB)") {
+		t.Error("the profile names a client of someone else")
+	}
+	if body := e.login("carol").get("/profile").Body; strings.Contains(body, "2.0 GiB") {
+		t.Error("the new owner sees what it moved before")
 	}
 }

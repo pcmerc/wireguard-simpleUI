@@ -166,7 +166,7 @@ smtp:
 
 alerts:
   # Channels are added on the Alerts page. Their webhooks go only to public
-  # addresses unless this is true.
+  # addresses other than this server's unless this is true.
   allow_private_webhooks: false
 
 metrics:

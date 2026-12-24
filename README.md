@@ -8,11 +8,12 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.11.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.11.0)**.
-It adds [keys that devices make for themselves](#keys-made-on-the-device)
+**Latest release: [v0.11.1](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.11.1)**,
+with security and reliability fixes; upgrading is recommended, above all with
+the iptables backend (see [Upgrading](#upgrading)). 0.11.0 added [keys that devices make for themselves](#keys-made-on-the-device)
 through a one-time link, [alerts](#alerts) by email, Slack, Microsoft Teams
 or webhook, and a [history of connections](#history-of-connections) and
-monthly usage, which is on after the upgrade (see [Upgrading](#upgrading)).
+monthly usage, which is on after the upgrade.
 0.10.0 added [VPN access that needs a regular sign-in](#regular-sign-in): the
 clients of the groups you choose connect only for some hours after their
 owner signed in and unlocked them. 0.9.0 added
@@ -31,7 +32,7 @@ configuration for each location they may use.
 Upgrading from 0.1.x?
 Read the [0.2.0 upgrade notes](CHANGELOG.md#020---2026-12-11) first. Prebuilt
 container images for `linux/amd64` and `linux/arm64` are at
-`ghcr.io/pcmerc/wireguard-simpleui:0.11.0`. See the [changelog](CHANGELOG.md)
+`ghcr.io/pcmerc/wireguard-simpleui:0.11.1`. See the [changelog](CHANGELOG.md)
 for what's new. This is a 0.x release, so configuration and the database schema
 may still change.
 
@@ -156,7 +157,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.11.0` in production so upgrades happen only when
+Pin a release tag such as `0.11.1` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -196,6 +197,33 @@ published image, so compose never builds one in its place.
 The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
+
+**Upgrading to 0.11.1.** Security and reliability fixes. No configuration
+changes are needed, except perhaps in the host's own firewall; the database
+gains two columns and an index, created automatically at start.
+
+- **With the iptables backend, check what restricted clients use on the
+  server itself**, such as a DNS server at its tunnel address or a web page.
+  Their own rules, or those of their group, no longer let them past the
+  host's `INPUT` chain. If that blocks connections by default, as with ufw or
+  firewalld, allow them there as you do for other clients, for example
+  `ufw allow in on wg0 to any port 53`. Nothing changes for forwarded traffic, for
+  clients that are not restricted, or with nftables.
+- Webhooks to an address of the server itself, also a public one, need
+  `WGSUI_ALERTS_ALLOW_PRIVATE_WEBHOOKS=true`.
+- An open dashboard no longer keeps you signed in past the idle timeout
+  (30 minutes unless `WGSUI_SESSION_IDLE_TIMEOUT` says otherwise).
+- For clients that got another owner before the upgrade it is not known when.
+  What their live statistics show from before then can be seen until the
+  device connects again; give the client a new key pair to be sure.
+- If several servers share a MySQL or PostgreSQL database, stop all of them
+  before you start the first one on the new version.
+- To go back to 0.11.0, restore a backup made before the upgrade: 0.11.0 does
+  not start on a database that 0.11.1 has used.
+- A backup made by 0.11.1 can be restored only by 0.11.1 or later; backups
+  from earlier versions restore as before.
+- Update the main server and the [workers](#distributed-mode) in any order;
+  the firewall fixes work on a worker once it is updated.
 
 **Upgrading to 0.11.0.** Adds keys made on the device, alerts, and a history
 of connections. No configuration changes are needed; the database gains
@@ -494,7 +522,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.11.0
+VERSION=0.11.1
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -879,7 +907,8 @@ A few things to know:
   change of the role. Ending a single session, signing out and an idle session do
   not.
 - A new key pair or another owner locks the client. A new preshared key does
-  not.
+  not. An exemption ends when someone who is not an administrator gives the
+  client another group or owner.
 - Fewer hours count at once, also for a client that moves to a group with
   fewer; more hours count from the next unlock on.
 - A group with sign-in hours that still has clients is deleted only when
@@ -933,7 +962,10 @@ and has a page for the data per client and month and one for enabled clients
 that have not connected for a while. Each client's page shows its own.
 Everybody sees the clients they may see otherwise: users their own,
 operators those of their groups. Of a client that had another owner before,
-its new owner sees only what happened since.
+its new owner sees only what happened since: also on the client's page, where
+the traffic is then left out, as WireGuard's counters run on. Give the client
+a new key pair when the last owner still has the old one; everything
+is counted anew then.
 
 - **It is on after an installation or upgrade and kept for 90 days.** Change
   that on the Settings page, up to 365 days; 0 turns it off and deletes what
@@ -974,7 +1006,8 @@ something stops working, and another one when it works again:
 A problem is over when it is gone for 5 minutes, so one that comes and goes
 is told once. When a location is turned off or deleted, or backups or the
 forwarding of the audit log are turned off, their problems end without a
-message. This server cannot tell you that it is down itself: watch
+message. When several servers share a database, each one reports its own
+problems, with its host name. This server cannot tell you that it is down itself: watch
 `/healthz` from elsewhere for that.
 
 A channel is an email address (this needs [email](#email)), a Slack incoming
@@ -1009,6 +1042,7 @@ refuse old timestamps. The same `webhook-id` means the same message.
 
 Webhooks need `https://` with a valid certificate and go only to public
 addresses; redirects are not followed. For a receiver in your own network,
+or on this server, also at a public address,
 set `WGSUI_ALERTS_ALLOW_PRIVATE_WEBHOOKS=true`. Loopback and link-local
 addresses and the metadata services of cloud providers, which hand out
 credentials, are refused also then.
@@ -1083,7 +1117,7 @@ AmneziaWG) live in the database and are edited on the **Settings** page.
 | `WGSUI_HTTP_REDIRECT_LISTEN` | – | e.g. `:80` for HTTP→HTTPS redirects and ACME HTTP-01 |
 | `WGSUI_DB_DRIVER` | `sqlite` | `sqlite`, `mysql`, `postgres` |
 | `WGSUI_DB_DSN` / `_FILE` | – | DSN for MySQL/PostgreSQL. MySQL and MariaDB sessions use a strict `sql_mode`: leave `sql_mode` out of the DSN, or include `STRICT_ALL_TABLES` or `STRICT_TRANS_TABLES` |
-| `WGSUI_SESSION_IDLE_TIMEOUT` | `30m` | Idle session timeout |
+| `WGSUI_SESSION_IDLE_TIMEOUT` | `30m` | Idle session timeout. A page that updates itself, such as an open dashboard, does not count as use |
 | `WGSUI_SESSION_ABSOLUTE_TIMEOUT` | `12h` | Maximum session lifetime |
 | `WGSUI_WG_INTERFACE` | `wg0` | Interface name. After a change, the interface with the old name is removed at the next start |
 | `WGSUI_WG_IMPLEMENTATION` | `wireguard` | `wireguard`, `amneziawg`, `mock` |
@@ -1094,7 +1128,7 @@ AmneziaWG) live in the database and are edited on the **Settings** page.
 | `WGSUI_LOCAL_LOGIN` | `true` | Allow username/password login |
 | `WGSUI_AUDIT_FORWARD` | – | Copy every audit log entry to `stdout` or a syslog server, `tls://`, `tcp://` or `udp://host[:port]` (see [Audit log](#audit-log)) |
 | `WGSUI_AUDIT_FORWARD_CA_FILE` | – | PEM CA bundle for a `tls://` server with a private certificate |
-| `WGSUI_ALERTS_ALLOW_PRIVATE_WEBHOOKS` | `false` | Let [alerts](#alerts) go to webhooks in private networks |
+| `WGSUI_ALERTS_ALLOW_PRIVATE_WEBHOOKS` | `false` | Let [alerts](#alerts) go to webhooks in private networks and at addresses of this server |
 | `WGSUI_METRICS_ENABLED` | `false` | Enable `/metrics` and `/api/v1/metrics` |
 | `WGSUI_METRICS_TOKEN` / `_FILE` | – | Bearer token (≥ 16 characters) |
 | `WGSUI_ADMIN_USERNAME` | `admin` | First administrator (first start only) |
@@ -1541,8 +1575,9 @@ stay intact:
   isolation need a backend: with `none`, the affected clients are not
   connected.
 - **Put back when removed**: when something else on the host removes the
-  rules, such as a firewall that is loaded again (`nft flush ruleset`,
-  `iptables -F`), they are applied again within about 10 seconds, also while the
+  rules or replaces them by others, such as a firewall that is loaded again
+  (`nft flush ruleset`, `iptables -F`, `iptables-restore`), they are applied
+  again within about 10 seconds, also while the
   database does not answer. Until then clients can reach what the rest of the
   host's firewall allows. If the rules cannot be applied, the clients they
   restrict are disconnected until they can.
@@ -1568,8 +1603,10 @@ fd00::/8 icmp
 To give many clients the same access, use
 [resources and groups](#access-by-group) instead. Everything else from that client is dropped, including traffic to the VPN
 server itself (web UI, SSH and other services on the host). DNS to a server
-tunnel address that the client uses as its resolver stays allowed; other
-services on the server need a rule (for example `10.8.0.1 tcp 443`). A client
+tunnel address that the client uses as its resolver is not dropped; other
+services on the server need a rule (for example `10.8.0.1 tcp 443`). What
+these rules allow must still be allowed by the host's own firewall, such as
+its `INPUT` chain. A client
 that is not restricted stays so when its address is inside a network routed to
 one that is. Rules are
 validated and rendered from typed values, so user input never reaches the

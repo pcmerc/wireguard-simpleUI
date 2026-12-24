@@ -18,7 +18,8 @@ private keys, so the web UI is treated as a high-value target.
 - Policy: at least 12 characters from three character classes, or a passphrase
   of 20+ characters; common passwords and passwords containing the username are
   rejected.
-- Second-factor and re-authentication attempts are also limited per account
+- Second-factor and re-authentication attempts, also on the page for changing
+  the password, are limited per account
   (10 per hour), so guesses cannot be spread over sessions or addresses.
   Per-address limits treat an IPv6 /64 as one client.
 - Failed logins are rate-limited per IP and per username, and accounts lock
@@ -148,11 +149,12 @@ private keys, so the web UI is treated as a high-value target.
   database leak does not leak sessions.
 - Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` with the `__Host-`
   prefix when served over HTTPS.
-- Idle (30 min) and absolute (12 h) timeouts. The session ID is rotated at
+- Idle (30 min) and absolute (12 h) timeouts. The requests of a page that
+  updates itself are not use. The session ID is rotated at
   login and after 2FA.
 - Every new password (a change, an administrator's reset, also of their
   own account, or a link), every 2FA change (enabling, turning off, adding
-  or removing a passkey, new recovery codes, an administrator's reset), a role change, a disable and
+  or removing a passkey, new recovery codes, an administrator's reset), a role change, also by single sign-on, a disable and
   unlinking the account's SSO identities end the account's sessions in the
   same transaction as the change. The session of the account's own user
   making the change stays; all others end. A sign-out whose session cannot
@@ -183,7 +185,7 @@ private keys, so the web UI is treated as a high-value target.
   changed, not those that were selected.
 - **Step-up authentication**: creating users, changes to administrator
   accounts, changing or confirming another user's email address, password
-  and 2FA resets, account links, SSO unlinking, user deletion, audit log
+  and 2FA resets, unlocking an account, account links, SSO unlinking, user deletion, audit log
   exports and settings need proof of identity within the last 10 minutes. So do enrolling a second
   factor, and, for SSO-only accounts, setting a first password or changing
   their email address. Proof is a password, an authenticator code (not
@@ -222,9 +224,12 @@ private keys, so the web UI is treated as a high-value target.
   Backups contain no unlocks. Workers are sent the end of each unlock and
   enforce it without the main server; the main server does without the
   database, also while one that hangs holds up everything else. Neither
-  does while the service is stopped: the interface then stays as it was. Only
+  does while the service is stopped: the interface then stays as it was. The
+  main server needs the database once after a restart: until it can be
+  reached, clients whose time ended meanwhile stay connected. Only
   administrators exempt a client or change the hours, and the audit log
-  records both.
+  records both. An exemption ends when anyone else gives the client another
+  group or owner.
 - A client whose group does not exist counts as one without a group.
 - Users see and end only their own sessions; administrators see those of any
   account. Sessions are named by a public ID, never by their token.
@@ -580,12 +585,16 @@ private keys, so the web UI is treated as a high-value target.
   sends them, and only to the other side of it. A client whose access was
   taken away can still send errors about a connection until that is forgotten.
 - The rules that restrict clients only drop packets or leave them to the
-  host's own rules. With iptables they are in the `mangle` table, which comes
+  host's own rules: what a client sends to the server itself is never
+  accepted ahead of those. With iptables they are in the `mangle` table, which comes
   before the `filter` table, so rules that others put on top there, such as
   Docker's, cannot let through what they drop.
-- Something on the host with the right to do so can remove the rules, for
-  example a firewall that is loaded again. The service looks every 10 seconds
-  whether they are there and applies them again. If it cannot, it disconnects
+- Something on the host with the right to do so can remove the rules or put
+  others in their place, for example a firewall that is loaded again, or
+  rules that were saved before. The service looks every 10 seconds
+  whether those it applied last are there and applies them again. This notices
+  accidents, not someone who changes single rules on purpose and has
+  the rights to do more. If it cannot, it disconnects
   the clients that they restrict. Load other firewalls before this service,
   and do not flush the whole ruleset while it runs.
 - When the interface gets another name, the one with the old name, which has
@@ -654,7 +663,11 @@ off rather than ended as if it were complete.
   Setting it to 0 deletes everything recorded. It does not record what
   clients connect to.
 - The history follows the access to its client, checked on every request, and
-  its owner sees nothing from before the client was theirs.
+  its owner sees nothing from before the client was theirs. The same goes for
+  the address, handshake and traffic of the live statistics. A new owner's
+  history begins once the device sent something after they got it. Whoever
+  still has the client's key, such as its last owner, can go on using it:
+  only a new key pair ends that.
 - Whoever has a client's key can change its address with every packet. New
   connections of a client at a location are kept apart up to 100 a day;
   beyond that they count as one without an address, so nobody can fill the
@@ -663,6 +676,9 @@ off rather than ended as if it were complete.
   the client is deleted or the history is turned off.
 - Counters reported by a worker are bounded, and a worker can only report
   about its own location. The history is not in backups.
+- With SQLite, what is deleted is overwritten in the database file. MySQL and
+  PostgreSQL reuse the space over time, and copies of the file or the volume
+  keep what was in it when they were made.
 
 ### Alerts and webhooks
 - Only administrators manage channels, after a recent sign-in, and every
@@ -673,7 +689,7 @@ off rather than ended as if it were complete.
   connection is made, so a name that resolves elsewhere later does not help;
   loopback, link-local (cloud metadata, also the other addresses that clouds
   have for it), multicast and reserved addresses are refused always, private
-  networks unless `alerts.allow_private_webhooks` is set in the
+  networks and the addresses of this server, where a firewall may not see the connection, unless `alerts.allow_private_webhooks` is set in the
   configuration, not in the UI. They need HTTPS with a valid certificate,
   follow no redirects, use no proxy, and nothing of the answer but its
   status is shown; when there is none, only the kind of failure.

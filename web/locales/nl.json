@@ -776,6 +776,7 @@
   "settings.email_test_hint": "Stuurt een testbericht naar uw eigen e-mailadres",
   "settings.endpoint": "Publiek endpoint",
   "settings.endpoint_hint": "Hostnaam of IP waarmee clients verbinden (optioneel host:poort).",
+  "settings.err_changed": "De instellingen zijn gewijzigd terwijl u ze bewerkte. Het formulier toont nu de huidige. Breng uw wijzigingen opnieuw aan.",
   "settings.err_mail_not_configured": "E-mail is niet ingesteld.",
   "settings.err_own_passkey": "Voeg een passkey toe aan uw eigen account voordat u die voor uw rol verplicht.",
   "settings.err_reauth": "Opnieuw aanmelden mislukt. Voer uw huidige wachtwoord of een verificatiecode in.",

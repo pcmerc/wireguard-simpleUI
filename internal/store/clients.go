@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 
@@ -15,7 +16,7 @@ import (
 
 const clientColumns = `id, name, email, notes, enabled, public_key, private_key, preshared_key, addresses,
 	allowed_ips, routed_ips, dns, mtu, keepalive, filter_enabled, filter_rules, group_id, owner_id,
-	expires_at, sign_in_exempt, key_pending, created_by, created_at, updated_at`
+	expires_at, sign_in_exempt, key_pending, handed_at, created_by, created_at, updated_at`
 
 func encodeList(v []string) string {
 	if v == nil {
@@ -39,7 +40,7 @@ func scanClient(r scanner) (*Client, error) {
 	var addrs, allowed, routed, dns, rules string
 	err := r.Scan(&c.ID, &c.Name, &c.Email, &c.Notes, &c.Enabled, &c.PublicKey, &c.PrivateKey, &c.PresharedKey,
 		&addrs, &allowed, &routed, &dns, &c.MTU, &c.Keepalive, &c.FilterEnabled, &rules, &c.GroupID, &c.OwnerID,
-		&c.ExpiresAt, &c.SignInExempt, &c.KeyPending, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt)
+		&c.ExpiresAt, &c.SignInExempt, &c.KeyPending, &c.HandedAt, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return nil, wrapErr(err)
 	}
@@ -86,11 +87,11 @@ func (s *Store) CreateClientWithin(ctx context.Context, c *Client, maxOwned int6
 				return ErrQuota
 			}
 		}
-		_, err := s.exec(ctx, tx, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(24)+`)`,
+		_, err := s.exec(ctx, tx, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(25)+`)`,
 			c.ID, c.Name, c.Email, c.Notes, c.Enabled, c.PublicKey, c.PrivateKey, c.PresharedKey,
 			encodeList(c.Addresses), encodeList(c.AllowedIPs), encodeList(c.RoutedIPs), encodeList(c.DNS),
 			c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID,
-			c.ExpiresAt, c.SignInExempt, c.KeyPending, c.CreatedBy, c.CreatedAt, c.UpdatedAt)
+			c.ExpiresAt, c.SignInExempt, c.KeyPending, c.HandedAt, c.CreatedBy, c.CreatedAt, c.UpdatedAt)
 		if err != nil {
 			return wrapErr(err)
 		}
@@ -167,8 +168,13 @@ func (s *Store) updateClient(ctx context.Context, c *Client, version string, set
 		if err != nil {
 			return wrapErr(err)
 		}
+		c.HandedAt = cur.HandedAt
 		if c.OwnerID != cur.OwnerID {
 			if err := s.lockClient(ctx, tx, c.ID); err != nil {
+				return err
+			}
+			c.HandedAt = t
+			if _, err := s.exec(ctx, tx, `UPDATE clients SET handed_at = ? WHERE id = ?`, t, c.ID); err != nil {
 				return err
 			}
 		}
@@ -211,14 +217,15 @@ func (s *Store) forUpdate() string {
 }
 
 // SetClientKeys replaces the key pair of the client c (private is "" when
-// the device holds it), which is no longer awaited then, and nothing else, and revokes its one-time links in
-// the same transaction: they would hand out the new key. It returns
+// the device holds it), which is no longer awaited then, and nothing else, and
+// revokes its one-time links in the same transaction: they would hand out the
+// new key. Nothing is known of that from before. It returns
 // ErrNotFound when the client does not exist, ErrChanged when its group or
 // owner, which decide who may change it, are no longer those of c, and
 // ErrConflict when the public key is in use.
 func (s *Store) SetClientKeys(ctx context.Context, c *Client, public, private string) error {
 	return s.setClientColumns(ctx, c, true, func(tx *sql.Tx) error { return s.lockClient(ctx, tx, c.ID) },
-		`public_key = ?, private_key = ?, key_pending = ?`, public, private, false)
+		`public_key = ?, private_key = ?, key_pending = ?, handed_at = 0`, public, private, false)
 }
 
 // SetupClient uses up the setup link with tokenHash to the client c and
@@ -252,7 +259,7 @@ func (s *Store) SetupClient(ctx context.Context, tokenHash string, at int64, c *
 		if err != nil || n != 1 {
 			return err
 		}
-		if _, err := s.exec(ctx, tx, `UPDATE clients SET public_key = ?, private_key = '', key_pending = ?, updated_at = ? WHERE id = ?`, public, false, at, c.ID); err != nil {
+		if _, err := s.exec(ctx, tx, `UPDATE clients SET public_key = ?, private_key = '', key_pending = ?, handed_at = 0, updated_at = ? WHERE id = ?`, public, false, at, c.ID); err != nil {
 			return wrapErr(err)
 		}
 		if err := s.lockClient(ctx, tx, c.ID); err != nil {
@@ -376,6 +383,13 @@ type ClientScope struct {
 	All      bool     // every client (administrators, internal use)
 	GroupIDs []string // clients assigned to these groups
 	OwnerID  string   // clients owned by this user
+}
+
+// OnlyAsOwner reports whether the client c, which is in the scope, is so only
+// because of its owner: then nothing from before it was given to them (see
+// Client.HandedAt) is shown.
+func (sc ClientScope) OnlyAsOwner(c *Client) bool {
+	return !sc.All && !slices.Contains(sc.GroupIDs, c.GroupID)
 }
 
 // ListClients returns the clients visible within scope, ordered by name.

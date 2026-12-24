@@ -776,6 +776,7 @@
   "settings.email_test_hint": "Invia un messaggio di prova al tuo indirizzo e-mail",
   "settings.endpoint": "Endpoint pubblico",
   "settings.endpoint_hint": "Nome host o IP a cui si connettono i client (facoltativamente host:porta).",
+  "settings.err_changed": "Le impostazioni sono state modificate mentre le stavi modificando. Il modulo mostra ora quelle attuali. Ripeti le modifiche.",
   "settings.err_mail_not_configured": "L'e-mail non è configurata.",
   "settings.err_own_passkey": "Aggiungi una passkey al tuo account prima di richiederla per il tuo ruolo.",
   "settings.err_reauth": "Riautenticazione non riuscita. Inserisci la password attuale o un codice di autenticazione.",

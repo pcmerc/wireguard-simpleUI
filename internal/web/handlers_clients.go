@@ -29,6 +29,7 @@ type clientRow struct {
 	*store.Client
 	Stat      wg.PeerStat
 	HasStat   bool
+	NoTotals  bool // Stat's traffic is partly from before the viewer had the client
 	Connected bool
 	Expired   bool
 	Expiring  bool // within 7 days
@@ -126,6 +127,29 @@ func (s *Server) nameMaps(r *http.Request) (map[string]string, map[string]string
 	return gm, um, groups
 }
 
+// shownFrom returns since when the viewer may see what the client c did: when
+// it is in their scope only as its owner's, from when it was given to them (0:
+// always).
+func shownFrom(r *http.Request, c *store.Client) int64 {
+	if getRC(r).subject.Scope().OnlyAsOwner(c) {
+		return c.HandedAt
+	}
+	return 0
+}
+
+// statSince returns what st tells of the time after from (0: all of it): not
+// the traffic, which is counted since before; noTotals says that.
+func statSince(st wg.PeerStat, from int64) (_ wg.PeerStat, noTotals bool) {
+	if from == 0 {
+		return st, false
+	}
+	st.RxBytes, st.TxBytes = 0, 0
+	if st.LatestHandshake.Unix() <= from {
+		st.LatestHandshake, st.Endpoint = time.Time{}, ""
+	}
+	return st, true
+}
+
 func (s *Server) rows(r *http.Request, clients []*store.Client) []clientRow {
 	gm, um, _ := s.nameMaps(r)
 	stats := s.svc.PeerStats()
@@ -140,6 +164,8 @@ func (s *Server) rows(r *http.Request, clients []*store.Client) []clientRow {
 			row.UnlockedUntil, row.Locked = access.UnlockedUntil(c, now), access.Locked(c, now)
 		}
 		row.Stat, row.HasStat = stats[c.PublicKey]
+		row.Stat, row.NoTotals = statSince(row.Stat, shownFrom(r, c))
+		row.HasStat = row.HasStat && !(row.NoTotals && row.Stat.LatestHandshake.IsZero())
 		row.Connected = row.HasStat && c.Enabled && wg.IsConnected(row.Stat, now)
 		row.Expired = c.Expired(now)
 		row.Expiring = !row.Expired && c.ExpiresAt > 0 && time.Unix(c.ExpiresAt, 0).Sub(now) < 7*24*time.Hour
@@ -398,6 +424,7 @@ type clientLocationRow struct {
 	core.LocationInfo
 	Stat      wg.PeerStat
 	HasStat   bool
+	NoTotals  bool // as in clientRow
 	Connected bool
 }
 
@@ -468,6 +495,8 @@ func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *sto
 		for _, li := range locs {
 			row := clientLocationRow{LocationInfo: li}
 			row.Stat, row.HasStat = stats[li.ID]
+			row.Stat, row.NoTotals = statSince(row.Stat, shownFrom(r, c))
+			row.HasStat = row.HasStat && !(row.NoTotals && row.Stat.LatestHandshake.IsZero())
 			row.Connected = row.HasStat && c.Enabled && wg.IsConnected(row.Stat, now)
 			d.Locations = append(d.Locations, row)
 		}
@@ -1407,11 +1436,17 @@ func (s *Server) handleClientStats(w http.ResponseWriter, r *http.Request) {
 	if samples == nil {
 		samples = []wg.Sample{} // encode as [], not null
 	}
+	from := shownFrom(r, c)
+	st, noTotals := statSince(st, from)
+	if noTotals {
+		samples = slices.DeleteFunc(slices.Clone(samples), func(x wg.Sample) bool { return x.T <= from*1000 })
+	}
 	resp := map[string]any{
 		"connected": has && c.Enabled && wg.IsConnected(st, time.Now()),
-		"rx":        st.RxBytes,
-		"tx":        st.TxBytes,
 		"samples":   samples,
+	}
+	if !noTotals {
+		resp["rx"], resp["tx"] = st.RxBytes, st.TxBytes
 	}
 	if !st.LatestHandshake.IsZero() {
 		resp["handshake"] = st.LatestHandshake.Unix()

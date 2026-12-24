@@ -776,6 +776,7 @@
   "settings.email_test_hint": "向您自己的邮箱地址发送一条测试消息",
   "settings.endpoint": "公网端点",
   "settings.endpoint_hint": "客户端连接的主机名或 IP(可选 host:port 格式)。",
+  "settings.err_changed": "您编辑期间设置已被更改。表单现在显示当前设置。请重新进行更改。",
   "settings.err_mail_not_configured": "尚未配置邮件。",
   "settings.err_own_passkey": "请先为您自己的账户添加通行密钥,然后再对您的角色作此要求。",
   "settings.err_reauth": "重新验证失败。请输入您当前的密码或验证码。",

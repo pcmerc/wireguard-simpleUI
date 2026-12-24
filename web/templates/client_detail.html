@@ -43,8 +43,8 @@
   <section class="card">
     <h3>{{.T "client.traffic"}}</h3>
     <div class="mini-stats">
-      <div><span class="stat-label">{{.T "client.rx"}}</span><b data-stat="rx">{{bytes $c.Stat.RxBytes}}</b></div>
-      <div><span class="stat-label">{{.T "client.tx"}}</span><b data-stat="tx">{{bytes $c.Stat.TxBytes}}</b></div>
+      <div><span class="stat-label">{{.T "client.rx"}}</span><b data-stat="rx">{{if $c.NoTotals}}—{{else}}{{bytes $c.Stat.RxBytes}}{{end}}</b></div>
+      <div><span class="stat-label">{{.T "client.tx"}}</span><b data-stat="tx">{{if $c.NoTotals}}—{{else}}{{bytes $c.Stat.TxBytes}}{{end}}</b></div>
       <div><span class="stat-label">{{.T "client.handshake"}}</span><b>{{if $c.HasStat}}{{.Ago $c.Stat.LatestHandshake}}{{else}}{{.T "time.never"}}{{end}}</b></div>
     </div>
     <div class="chart-box">
@@ -106,7 +106,7 @@
       <td><b>{{if .Name}}{{.Name}}{{else}}{{$.T "location.main"}}{{end}}</b></td>
       <td class="nowrap"><code>{{.Endpoint}}</code></td>
       <td>{{if not .Ready}}<span class="badge badge-warn">{{$.T "location.waiting"}}</span>{{else if .Connected}}<span class="badge badge-ok"><span class="dot"></span>{{$.T "status.connected"}}</span>{{else if .HasStat}}{{if .Stat.LatestHandshake.IsZero}}{{$.T "time.never"}}{{else}}{{$.Ago .Stat.LatestHandshake}}{{end}}{{else}}—{{end}}</td>
-      <td class="num">{{if .HasStat}}{{bytes .Stat.RxBytes}} / {{bytes .Stat.TxBytes}}{{else}}—{{end}}</td>
+      <td class="num">{{if and .HasStat (not .NoTotals)}}{{bytes .Stat.RxBytes}} / {{bytes .Stat.TxBytes}}{{else}}—{{end}}</td>
       <td><div class="btn-row">{{if .Ready}}
         <a class="btn btn-sm" href="/clients/{{$c.ID}}/config?location={{.ID}}" title="{{$.T "client.download"}}"><span class="ico ico-download"></span>{{$.T "client.download_short"}}</a>
         <button type="button" class="btn btn-sm" hx-get="/clients/{{$c.ID}}/config?view=1&amp;location={{.ID}}" hx-target="#config-view" hx-swap="innerHTML">{{$.T "client.show_config"}}</button>

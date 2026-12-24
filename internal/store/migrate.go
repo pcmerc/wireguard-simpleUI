@@ -336,9 +336,12 @@ var migrations = [][]string{
 		`ALTER TABLE clients ADD COLUMN key_pending BOOLEAN NOT NULL DEFAULT FALSE`,
 		`ALTER TABLE one_time_links ADD COLUMN kind VARCHAR(16) NOT NULL DEFAULT ''`,
 	},
-	// 12: which server sees the problem of an alert.
+	// 12: which server sees the problem of an alert, since when a client is
+	// its owner's, and an index to tell new networks in the history by.
 	{
 		`ALTER TABLE alerts ADD COLUMN server VARCHAR(64) NOT NULL DEFAULT ''`,
+		`ALTER TABLE clients ADD COLUMN handed_at BIGINT NOT NULL DEFAULT 0`,
+		`CREATE INDEX idx_client_connections_network ON client_connections (client_id, owner_id, network)`,
 	},
 }
 

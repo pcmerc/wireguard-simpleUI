@@ -776,6 +776,7 @@
   "settings.email_test_hint": "Sends a test message to your own email address",
   "settings.endpoint": "Public endpoint",
   "settings.endpoint_hint": "Hostname or IP clients connect to (optionally host:port).",
+  "settings.err_changed": "The settings were changed while you were editing them. The form now shows the current ones. Make your changes again.",
   "settings.err_mail_not_configured": "Email is not configured.",
   "settings.err_own_passkey": "Add a passkey to your own account before you require one for your role.",
   "settings.err_reauth": "Re-authentication failed. Enter your current password or authentication code.",

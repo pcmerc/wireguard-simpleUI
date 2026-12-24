@@ -776,6 +776,7 @@
   "settings.email_test_hint": "Envoie un message de test à votre propre adresse e-mail",
   "settings.endpoint": "Point de terminaison public",
   "settings.endpoint_hint": "Nom d'hôte ou IP auquel les clients se connectent (éventuellement hôte:port).",
+  "settings.err_changed": "Les paramètres ont été modifiés pendant que vous les modifiiez. Le formulaire affiche maintenant les paramètres actuels. Refaites vos modifications.",
   "settings.err_mail_not_configured": "L'e-mail n'est pas configuré.",
   "settings.err_own_passkey": "Ajoutez une clé d'accès à votre propre compte avant d'en exiger une pour votre rôle.",
   "settings.err_reauth": "La réauthentification a échoué. Saisissez votre mot de passe actuel ou un code d'authentification.",

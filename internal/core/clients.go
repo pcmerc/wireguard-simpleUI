@@ -433,6 +433,9 @@ func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in Client
 		*c = prev
 		return saveErr(err)
 	}
+	if c.OwnerID != prev.OwnerID {
+		svc.history.stale.Store(true)
+	}
 	_ = svc.Sync(ctx)
 	return nil
 }

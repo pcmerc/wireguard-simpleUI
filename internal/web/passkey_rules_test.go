@@ -102,7 +102,7 @@ func TestAppCodeConfirmsLikeItSignsIn(t *testing.T) {
 			r = e.sessionWithoutProof("admin").post("/profile/2fa/recovery", withCode(nil))
 			check("recovery codes", len(shownCodes(r.Body)) == 10)
 			before := e.auditCount("settings.smtp_failed", "")
-			e.sessionWithoutProof("admin").post("/settings/mail", withCode(url.Values{"smtp_host": {"mail.example.com"}, "smtp_port": {"587"},
+			e.sessionWithoutProof("admin").saveSettings("/settings/mail", withCode(url.Values{"smtp_host": {"mail.example.com"}, "smtp_port": {"587"},
 				"smtp_from": {"vpn@example.com"}, "smtp_security": {"starttls"}}))
 			check("mail settings", e.auditCount("settings.smtp_failed", "") == before)
 			e.sessionWithoutProof("admin").post("/profile", withCode(url.Values{"email": {"new@example.com"}, "display_name": {"A"}}))
@@ -417,7 +417,7 @@ func TestPasskeyRuleForOwnRole(t *testing.T) {
 	save := func(roles ...string) result {
 		v := settingsForm(t, admin)
 		v["require_passkey"] = roles
-		return admin.post("/settings", v)
+		return admin.saveSettings("/settings", v)
 	}
 	stored := func() string {
 		st, err := e.svc.Settings(ctx)

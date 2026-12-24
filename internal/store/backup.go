@@ -195,8 +195,14 @@ var dumpUpgrades = map[int64]func(*Dump) error{
 		}
 		return nil
 	},
-	// 12: the server of an alert, which no backup holds.
-	12: func(*Dump) error { return nil },
+	// 12: since when a client is its owner's. For one from before it is not
+	// known.
+	12: func(d *Dump) error {
+		for _, c := range d.Tables["clients"] {
+			c["handed_at"] = int64(0)
+		}
+		return nil
+	},
 }
 
 // ExportLimits bound the audit log entries Export holds: once it has read

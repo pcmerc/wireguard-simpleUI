@@ -776,6 +776,7 @@
   "settings.email_test_hint": "ご自身のメールアドレスにテストメッセージを送信します",
   "settings.endpoint": "公開エンドポイント",
   "settings.endpoint_hint": "クライアントが接続するホスト名または IP(host:port 形式も可)。",
+  "settings.err_changed": "編集中に設定が変更されました。フォームには現在の設定が表示されています。もう一度変更してください。",
   "settings.err_mail_not_configured": "メールが設定されていません。",
   "settings.err_own_passkey": "ご自身のロールにパスキーを必須とする前に、ご自身のアカウントにパスキーを追加してください。",
   "settings.err_reauth": "再認証に失敗しました。現在のパスワードまたは認証コードを入力してください。",

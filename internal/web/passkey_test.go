@@ -568,7 +568,7 @@ func TestPasskeysOff(t *testing.T) {
 	if e.srv.requiresPasskey(httptestRequest(), rbac.RoleUser) {
 		t.Fatal("passkey rule applies")
 	}
-	if r := admin.post("/settings", settingsForm(t, admin)); r.StatusCode != http.StatusSeeOther {
+	if r := admin.saveSettings("/settings", settingsForm(t, admin)); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("save: %d", r.StatusCode)
 	}
 	if st, _ := e.svc.Settings(ctx); len(st.RequirePasskeyRoles) != 1 {
@@ -606,7 +606,7 @@ func TestSettingsSavePasskeyRule(t *testing.T) {
 	}
 	v := settingsForm(t, admin)
 	v["require_passkey"] = []string{rbac.RoleOperator, "nope"}
-	if r := admin.post("/settings", v); r.StatusCode != http.StatusSeeOther {
+	if r := admin.saveSettings("/settings", v); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("save: %d", r.StatusCode)
 	}
 	st, _ := e.svc.Settings(ctx)
@@ -628,12 +628,23 @@ func settingsForm(t *testing.T, b *browser) url.Values {
 		"dns":                  {strings.Join(st.DNS, ", ")},
 		"persistent_keepalive": {strconv.Itoa(st.PersistentKeepalive)},
 		"firewall_backend":     {st.FirewallBackend}, "one_time_link_hours": {strconv.Itoa(st.OneTimeLinkHours)},
-		"audit_retention_days": {strconv.Itoa(st.AuditRetentionDays)},
+		"audit_retention_days": {strconv.Itoa(st.AuditRetentionDays)}, "history_days": {strconv.Itoa(st.HistoryDays)},
 	}
 	if st.NAT {
 		v.Set("nat", "on")
 	}
 	return v
+}
+
+// saveSettings saves a form of the settings page as it shows them now.
+func (b *browser) saveSettings(path string, v url.Values) result {
+	b.e.t.Helper()
+	st, err := b.e.svc.Settings(context.Background())
+	if err != nil {
+		b.e.t.Fatal(err)
+	}
+	v.Set("version", settingsVersion(st))
+	return b.post(path, v)
 }
 
 func httptestRequest() *http.Request { return httptest.NewRequest(http.MethodGet, "/", nil) }

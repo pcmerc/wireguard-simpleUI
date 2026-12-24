@@ -56,8 +56,8 @@
           chart.data.datasets[1].data = d.samples.map(function (s) { return s.tx; });
           chart.update();
           var rx = document.querySelector('[data-stat="rx"]'), tx = document.querySelector('[data-stat="tx"]');
-          if (rx) rx.textContent = fmtBytes(d.rx);
-          if (tx) tx.textContent = fmtBytes(d.tx);
+          if (rx && d.rx !== undefined) rx.textContent = fmtBytes(d.rx);
+          if (tx && d.tx !== undefined) tx.textContent = fmtBytes(d.tx);
         })
         .catch(function () { /* transient */ });
     }

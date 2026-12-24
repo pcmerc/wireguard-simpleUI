@@ -776,6 +776,7 @@
   "settings.email_test_hint": "Envía un mensaje de prueba a su propia dirección de correo",
   "settings.endpoint": "Endpoint público",
   "settings.endpoint_hint": "Nombre de host o IP al que se conectan los clientes (opcionalmente host:puerto).",
+  "settings.err_changed": "La configuración se modificó mientras la editaba. El formulario muestra ahora la actual. Vuelva a hacer sus cambios.",
   "settings.err_mail_not_configured": "El correo no está configurado.",
   "settings.err_own_passkey": "Añada una llave de acceso a su propia cuenta antes de exigirla para su rol.",
   "settings.err_reauth": "La reautenticación ha fallado. Introduzca su contraseña actual o un código de autenticación.",

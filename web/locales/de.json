@@ -776,6 +776,7 @@
   "settings.email_test_hint": "Sendet eine Testnachricht an Ihre eigene E-Mail-Adresse",
   "settings.endpoint": "Öffentlicher Endpunkt",
   "settings.endpoint_hint": "Hostname oder IP, mit dem sich Clients verbinden (optional host:port).",
+  "settings.err_changed": "Die Einstellungen wurden geändert, während Sie sie bearbeitet haben. Das Formular zeigt jetzt die aktuellen. Nehmen Sie Ihre Änderungen erneut vor.",
   "settings.err_mail_not_configured": "E-Mail ist nicht eingerichtet.",
   "settings.err_own_passkey": "Fügen Sie Ihrem eigenen Konto einen Passkey hinzu, bevor Sie ihn für Ihre Rolle verlangen.",
   "settings.err_reauth": "Erneute Anmeldung fehlgeschlagen. Geben Sie Ihr aktuelles Passwort oder einen Authentifizierungscode ein.",

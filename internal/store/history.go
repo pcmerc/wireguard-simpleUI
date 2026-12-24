@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -138,12 +139,15 @@ func (s *Store) SaveHistory(ctx context.Context, b *HistoryBatch) error {
 			}
 			c.NewNetwork = false
 			if c.Network != "" {
-				var before, same int
-				if err := s.queryRow(ctx, tx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN network = ? THEN 1 ELSE 0 END), 0) FROM client_connections WHERE client_id = ? AND owner_id = ? AND network <> ''`,
-					c.Network, c.ClientID, c.OwnerID).Scan(&before, &same); err != nil {
+				same, err := s.connectedFrom(ctx, tx, c, `network = ?`, c.Network)
+				if err != nil {
 					return err
 				}
-				c.NewNetwork = before > 0 && same == 0
+				if !same {
+					if c.NewNetwork, err = s.connectedFrom(ctx, tx, c, `network > ''`); err != nil {
+						return err
+					}
+				}
 			}
 			if _, err := s.exec(ctx, tx, `INSERT INTO client_connections (id, client_id, owner_id, location_id, address, network, started_at, last_seen, rx_bytes, tx_bytes, new_network) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				c.ID, c.ClientID, c.OwnerID, c.LocationID, c.Address, c.Network, c.StartedAt, c.LastSeen, c.RxBytes, c.TxBytes, c.NewNetwork); err != nil {
@@ -179,6 +183,19 @@ func (s *Store) SaveHistory(ctx context.Context, b *HistoryBatch) error {
 		}
 		return nil
 	})
+}
+
+// connectedFrom reports whether the client of c, with its owner, connected
+// before from a network that cond selects. It reads one entry of an index: a
+// client can have thousands of connections.
+func (s *Store) connectedFrom(ctx context.Context, tx *sql.Tx, c *Connection, cond string, args ...any) (bool, error) {
+	var one int
+	err := s.queryRow(ctx, tx, `SELECT 1 FROM client_connections WHERE client_id = ? AND owner_id = ? AND `+cond+` LIMIT 1`,
+		append([]any{c.ClientID, c.OwnerID}, args...)...).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // PurgeHistory deletes the history before the time before and that of

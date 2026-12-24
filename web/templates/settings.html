@@ -2,6 +2,7 @@
 {{$d := .Data}}{{$s := $d.S}}
 <form method="post" action="/settings" class="form form-wide">
   {{template "csrf" .}}
+  <input type="hidden" name="version" value="{{$d.Version}}">
   <section class="card">
     <h2>{{.T "settings.server"}}</h2>
     <dl class="kv">
@@ -88,6 +89,7 @@
 {{$m := $d.Mail}}{{$l := $d.Locks}}
 <form method="post" action="/settings/mail" class="form form-wide" id="email" autocomplete="off">
   {{template "csrf" .}}
+  <input type="hidden" name="version" value="{{$d.Version}}">
   <section class="card">
     <div class="card-head">
       <h2>{{.T "settings.email"}}</h2>

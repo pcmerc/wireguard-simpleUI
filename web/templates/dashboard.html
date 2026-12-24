@@ -64,8 +64,8 @@
       <td><code>{{index .Addresses 0}}</code></td>
       <td><code class="muted">{{.Stat.Endpoint}}</code></td>
       <td>{{$.Ago .Stat.LatestHandshake}}</td>
-      <td class="num">{{bytes .Stat.RxBytes}}</td>
-      <td class="num">{{bytes .Stat.TxBytes}}</td>
+      <td class="num">{{if .NoTotals}}—{{else}}{{bytes .Stat.RxBytes}}{{end}}</td>
+      <td class="num">{{if .NoTotals}}—{{else}}{{bytes .Stat.TxBytes}}{{end}}</td>
     </tr>
     {{end}}
     </tbody>

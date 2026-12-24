@@ -255,7 +255,7 @@ func TestSettingsAudit(t *testing.T) {
 	}
 
 	admin := e.login("admin")
-	if r := admin.post("/settings", url.Values{"endpoint": {"vpn.example.com"}, "listen_port": {"51820"}, "addresses": {"10.8.0.1/24"}, "mtu": {"1420"},
+	if r := admin.saveSettings("/settings", url.Values{"endpoint": {"vpn.example.com"}, "listen_port": {"51820"}, "addresses": {"10.8.0.1/24"}, "mtu": {"1420"},
 		"one_time_link_hours": {"24"}, "audit_retention_days": {"365"}, "firewall_backend": {"none"}, "device_keys_only": {"on"}, "history_days": {"30"},
 		"invite_link_hours": {"72"}, "worker_offline_hours": {"24"}}); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("%d", r.StatusCode)
@@ -268,7 +268,7 @@ func TestSettingsAudit(t *testing.T) {
 	form := url.Values{"smtp_host": {"mail.example.com"}, "smtp_port": {"587"}, "smtp_security": {"starttls"}, "smtp_from": {"vpn@example.com"},
 		"smtp_username": {"t0ken"}, "smtp_password": {"Secret-9"}, "invite_link_hours": {"48"}, "expiry_warning_days": {"7"}, "self_service_reset": {"on"},
 		"password": {testPassword}}
-	if r := admin.post("/settings/mail", form); r.StatusCode != http.StatusSeeOther {
+	if r := admin.saveSettings("/settings/mail", form); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("%d %s", r.StatusCode, r.Body)
 	}
 	d := lastAudit(t, e, "settings.smtp_updated").Details
@@ -283,7 +283,7 @@ func TestSettingsAudit(t *testing.T) {
 	// The form is saved as a whole or not at all.
 	form.Set("smtp_host", "other.example.com")
 	form.Set("invite_link_hours", "-1")
-	if r := admin.post("/settings/mail", form); r.StatusCode != http.StatusUnprocessableEntity {
+	if r := admin.saveSettings("/settings/mail", form); r.StatusCode != http.StatusUnprocessableEntity {
 		t.Fatalf("%d", r.StatusCode)
 	}
 	if st, err := e.svc.Settings(context.Background()); err != nil || st.SMTP.Host != "mail.example.com" || st.InviteLinkHours != 48 {
@@ -302,7 +302,7 @@ func TestAuditNotApplied(t *testing.T) {
 	admin := e.login("admin")
 	c := e.client("laptop", "", "")
 	e.svc.Device = failingDevice{e.svc.Device}
-	if r := admin.post("/settings", url.Values{"endpoint": {"vpn.example.com"}, "listen_port": {"51820"}, "addresses": {"10.8.0.1/24, fd42:42:42::1/64"}, "mtu": {"1420"},
+	if r := admin.saveSettings("/settings", url.Values{"endpoint": {"vpn.example.com"}, "listen_port": {"51820"}, "addresses": {"10.8.0.1/24, fd42:42:42::1/64"}, "mtu": {"1420"},
 		"one_time_link_hours": {"24"}, "audit_retention_days": {"365"}, "firewall_backend": {"none"}, "history_days": {"30"}}); r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "no device") {
 		t.Fatalf("%d %s", r.StatusCode, regexp.MustCompile(`(?s)class="alert.*?</div>`).FindString(r.Body))
 	}

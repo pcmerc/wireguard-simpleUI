@@ -1,6 +1,9 @@
 package web
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -904,10 +907,23 @@ type settingsData struct {
 	PasswordSet    bool
 	BaseURL        string
 	Securities     []string
+	Version        string // see settingsVersion
 }
 
-func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request, status int, st core.Settings, errs []string, flash string) {
-	d := settingsData{S: st, Implementation: s.cfg.WireGuard.Implementation, Interface: s.svc.Device.Name(), Roles: rbac.Roles,
+// settingsVersion identifies what the settings page shows and saves of st. A
+// form is saved only while the settings are still those it was made from:
+// it writes all its fields, and would undo what someone else changed since.
+func settingsVersion(st core.Settings) string {
+	// The password is not shown; the others are the locations page's.
+	st.SMTP.Password, st.LocationName, st.MainLocationOff, st.WorkerOfflineHours = "", "", false, 0
+	b, _ := json.Marshal(st)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16])
+}
+
+// settingsPage shows st, made from the settings stored.
+func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request, status int, stored, st core.Settings, errs []string, flash string) {
+	d := settingsData{S: st, Version: settingsVersion(stored), Implementation: s.cfg.WireGuard.Implementation, Interface: s.svc.Device.Name(), Roles: rbac.Roles,
 		LocalLogin: s.cfg.Auth.LocalLogin, Providers: ssoProviderViews(s.cfg.Auth.Providers, s.cfg.BaseURL), Passkeys: s.passkeys != nil}
 	d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
 	d.Locks, d.BaseURL = s.svc.SMTPLocks(), s.cfg.BaseURL
@@ -940,7 +956,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	s.settingsPage(w, r, http.StatusOK, st, nil, "")
+	s.settingsPage(w, r, http.StatusOK, st, st, nil, "")
 }
 
 func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
@@ -983,7 +999,9 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		st.DefaultUserQuota = int64(quota)
 		st.Gravatar = r.PostFormValue("gravatar") == "on"
 		atoi("audit_retention_days", &st.AuditRetentionDays)
-		atoi("history_days", &st.HistoryDays)
+		if atoi("history_days", &st.HistoryDays); r.PostFormValue("history_days") == "" {
+			errs = append(errs, "history_days must be a number") // 0 deletes the history
+		}
 		st.Require2FARoles = nil
 		for _, role := range r.PostForm["require_2fa"] {
 			if rbac.ValidRole(role) {
@@ -1028,6 +1046,10 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	before, st, err := s.svc.UpdateSettings(r.Context(), func(st *core.Settings) error {
+		if r.PostFormValue("version") != settingsVersion(*st) {
+			errs = []string{"settings.err_changed"}
+			return errFormInvalid
+		}
 		if fill(st); len(errs) > 0 {
 			return errFormInvalid
 		}
@@ -1040,7 +1062,7 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(errs) > 0 {
-		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, errs, "")
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, before, st, errs, "")
 		return
 	}
 	d := &auditDetails{}
@@ -1050,7 +1072,7 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 	s.auditAll(r, "settings.updated", "server", d)
 	// They are saved, and tried again, whether or not they work now.
 	if err := s.svc.Sync(r.Context()); err != nil {
-		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, strings.Split(err.Error(), "\n"), "")
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, st, strings.Split(err.Error(), "\n"), "")
 		return
 	}
 	redirect(w, r, "/settings?flash=flash.settings_saved")
@@ -1087,6 +1109,7 @@ func (s *Server) handleAmneziaRandomize(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
+	stored := st
 	st.Amnezia = a
-	s.settingsPage(w, r, http.StatusOK, st, nil, "flash.amnezia_generated")
+	s.settingsPage(w, r, http.StatusOK, stored, st, nil, "flash.amnezia_generated")
 }

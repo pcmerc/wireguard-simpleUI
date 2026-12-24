@@ -34,7 +34,9 @@ func mailService(t *testing.T) (*Service, *mail.Recorder) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go svc.Mailer.Run(ctx)
-	if err := svc.SaveSMTP(ctx, SMTPSettings{Host: "localhost", Security: mail.SecurityNone, From: "vpn@example.test"}, "", false); err != nil {
+	if _, _, err := svc.UpdateSettings(ctx, func(st *Settings) error {
+		return svc.SetSMTP(st, SMTPSettings{Host: "localhost", Security: mail.SecurityNone, From: "vpn@example.test"}, "", false)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	return svc, rec
@@ -155,15 +157,15 @@ func TestSendClientLinkFailureRevokesOnlyItsLink(t *testing.T) {
 	if err := svc.Store.CreateClient(ctx, c); err != nil {
 		t.Fatal(err)
 	}
-	tok, _, err := svc.CreateOneTimeLink(ctx, c, by, "")
+	link, err := svc.CreateOneTimeLink(ctx, c, false, by, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.SendClientLink(ctx, c, by, "", "en"); err == nil {
+	if err := svc.SendClientLink(ctx, c, false, by, "", "en"); err == nil {
 		t.Fatal("the link was sent")
 	}
 	now := time.Now().Unix()
-	if _, err := svc.Store.GetOneTimeLink(ctx, secure.HashToken(tok), now); err != nil {
+	if _, err := svc.Store.GetOneTimeLink(ctx, secure.HashToken(link.Token), now); err != nil {
 		t.Errorf("the client's other link was revoked: %v", err)
 	}
 	if n, err := svc.Store.CountActiveOneTimeLinks(ctx, c.ID, now); err != nil || n != 1 {

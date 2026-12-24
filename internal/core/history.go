@@ -1,0 +1,420 @@
+package core
+
+import (
+	"context"
+	"net/netip"
+	"sync"
+	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
+)
+
+// The history (see store/history.go) is made from the statistics that the
+// main server reads from its interface and that the workers report: every
+// historyTick they are compared with the ones before, and every historySave
+// what happened is written.
+
+const (
+	historyTick = 10 * time.Second
+	historySave = time.Minute
+	// historyGap is how long a client can be gone and still continue its
+	// connection when it is back at the same address, as a phone that
+	// sleeps is.
+	historyGap = 15 * time.Minute
+	// historyLive is how old the last sign of a client that is connected
+	// can be in the database: it is written every historySave, and its
+	// handshakes are up to wg.ConnectedWindow apart.
+	historyLive = wg.ConnectedWindow + 2*historySave
+	// maxNewConnections is how many connections of a client to a location
+	// are kept apart each day. Whoever has its key can change its address
+	// with every packet; beyond this they are one, without an address.
+	maxNewConnections = 100
+	// maxMoved bounds what a client can have moved between two readings,
+	// more than any interface carries: a worker reports its own counters,
+	// and their sums must stay in range.
+	maxMoved = 1 << 40
+)
+
+// Live reports whether the connection c of the history goes on at time now.
+func Live(c *store.Connection, now time.Time) bool {
+	return now.Sub(time.Unix(c.LastSeen, 0)) < historyLive
+}
+
+// place is a client at a location.
+type place struct{ client, location string }
+
+// connKey is what tells the connections of the clients apart.
+type connKey struct {
+	place
+	owner, address string
+}
+
+type usageKey struct {
+	place
+	owner string
+	day   int64
+}
+
+type openConn struct {
+	store.Connection
+	saved, changed bool
+}
+
+// historian makes the history. Its state is what was seen since it was
+// last saved, and what is needed to go on after that.
+type historian struct {
+	mu sync.Mutex
+	historyState
+}
+
+type historyState struct {
+	days    int  // for how long it is kept, as of the last tick; 0: off
+	loaded  bool // the state continues what is in the database
+	cleared bool // the database holds no history
+	saved   time.Time
+
+	clients  map[string]*store.Client // by public key
+	counters map[place]*store.Activity
+	changed  map[place]bool // counters to save
+	open     map[connKey]*openConn
+	usage    map[usageKey]*store.Usage
+	started  map[place]int // connections on startDay
+	startDay int64
+	mark     int64 // of the last batch
+	unsure   bool  // whether that was saved is not known
+}
+
+func (h *historian) reset() {
+	h.historyState = historyState{
+		counters: map[place]*store.Activity{}, changed: map[place]bool{}, open: map[connKey]*openConn{},
+		usage: map[usageKey]*store.Usage{}, started: map[place]int{}, mark: h.mark,
+	}
+}
+
+func (svc *Service) watchHistory(ctx context.Context) {
+	t := time.NewTicker(historyTick)
+	defer t.Stop()
+	failing := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		err := svc.recordHistory(ctx, time.Now(), false)
+		if err != nil && !failing && ctx.Err() == nil {
+			svc.Log.Error("recording the history of connections failed", "err", err)
+		}
+		failing = err != nil
+	}
+}
+
+// recordHistory compares the statistics at time now with those before, and
+// writes what happened when it is due, or asked to.
+func (svc *Service) recordHistory(ctx context.Context, now time.Time, save bool) error {
+	h := &svc.history
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s, err := svc.Settings(ctx)
+	if err != nil {
+		return err
+	}
+	if s.HistoryDays == 0 {
+		// Off: what there is goes.
+		if h.cleared {
+			return nil
+		}
+		if err := svc.Store.ClearHistory(ctx); err != nil {
+			return err
+		}
+		h.reset()
+		h.cleared = true
+		return nil
+	}
+	if !h.loaded {
+		if err := svc.loadHistory(ctx, h, now); err != nil {
+			return err
+		}
+	}
+	if h.days != s.HistoryDays {
+		if err := svc.Store.PurgeHistory(ctx, historyStart(now, s.HistoryDays)); err != nil {
+			return err
+		}
+		h.days = s.HistoryDays
+	}
+	if err := svc.observe(ctx, h, now); err != nil {
+		return err
+	}
+	if !save && now.Sub(h.saved) < historySave && !now.Before(h.saved) {
+		return nil
+	}
+	return svc.saveHistory(ctx, h, now)
+}
+
+// historyStart returns since when the history is kept at time now.
+func historyStart(now time.Time, days int) int64 { return now.AddDate(0, 0, -days).Unix() }
+
+// loadHistory continues the history in the database, for example after a
+// restart, or begins it.
+func (svc *Service) loadHistory(ctx context.Context, h *historian, now time.Time) error {
+	if err := svc.Store.BeginHistory(ctx, now.Unix()); err != nil {
+		return err
+	}
+	activity, err := svc.Store.ClientActivity(ctx)
+	if err != nil {
+		return err
+	}
+	open, err := svc.Store.OpenConnections(ctx, now.Add(-historyGap).Unix())
+	if err != nil {
+		return err
+	}
+	day := now.Unix() / 86400
+	started, err := svc.Store.StartedConnections(ctx, day*86400)
+	if err != nil {
+		return err
+	}
+	h.reset()
+	h.loaded, h.saved, h.startDay = true, now, day
+	for at, n := range started {
+		h.started[place{at[0], at[1]}] = n
+	}
+	for _, a := range activity {
+		h.counters[place{a.ClientID, a.LocationID}] = &a
+	}
+	for _, c := range open {
+		k := connKey{place{c.ClientID, c.LocationID}, c.OwnerID, c.Address}
+		if h.open[k] == nil { // the first is the latest
+			h.open[k] = &openConn{Connection: *c, saved: true}
+		}
+	}
+	return nil
+}
+
+// observe takes in the statistics at time now.
+func (svc *Service) observe(ctx context.Context, h *historian, now time.Time) error {
+	stats := map[string]map[string]wg.PeerStat{}
+	fresh := h.clients != nil
+	for loc, c := range svc.collectors() {
+		stats[loc] = c.All()
+		for pub := range stats[loc] {
+			if h.clients[pub] == nil {
+				fresh = false
+			}
+		}
+	}
+	// The clients are read anew at each save, and when there is a new one.
+	if !fresh {
+		if err := svc.loadClients(ctx, h); err != nil {
+			return err
+		}
+	}
+	day := now.Unix() / 86400
+	if day != h.startDay {
+		h.started, h.startDay = map[place]int{}, day
+	}
+	for loc, peers := range stats {
+		for pub, st := range peers {
+			if c := h.clients[pub]; c != nil {
+				h.observe(c, loc, st, now)
+			}
+		}
+	}
+	for k, c := range h.open {
+		if c.saved && !c.changed && now.Sub(time.Unix(c.LastSeen, 0)) > historyGap {
+			delete(h.open, k)
+		}
+	}
+	return nil
+}
+
+func (svc *Service) loadClients(ctx context.Context, h *historian) error {
+	clients, err := svc.Store.ListClients(ctx, storeAll)
+	if err != nil {
+		return err
+	}
+	h.clients = make(map[string]*store.Client, len(clients))
+	for _, c := range clients {
+		h.clients[c.PublicKey] = c
+	}
+	return nil
+}
+
+// moved returns what was moved from the counter reading last to cur. A
+// reading that is lower means that the counters began anew.
+func moved(last, cur int64) int64 {
+	if cur < last {
+		last = 0
+	}
+	return min(max(cur-last, 0), maxMoved)
+}
+
+// observe takes in the reading st of the client c at location loc.
+func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, now time.Time) {
+	at := place{c.ID, loc}
+	st.RxBytes, st.TxBytes = max(st.RxBytes, 0), max(st.TxBytes, 0)
+	last := h.counters[at]
+	var rx, tx int64
+	switch {
+	case last == nil:
+		// Nothing is known of what it moved until now: count from here.
+		last = &store.Activity{ClientID: c.ID, LocationID: loc}
+		h.counters[at], h.changed[at] = last, true
+	case st.RxBytes < last.RxBytes || st.TxBytes < last.TxBytes:
+		rx, tx = moved(0, st.RxBytes), moved(0, st.TxBytes)
+	default:
+		rx, tx = moved(last.RxBytes, st.RxBytes), moved(last.TxBytes, st.TxBytes)
+	}
+	if last.RxBytes != st.RxBytes || last.TxBytes != st.TxBytes {
+		last.RxBytes, last.TxBytes = st.RxBytes, st.TxBytes
+		h.changed[at] = true
+	}
+	if rx > 0 || tx > 0 {
+		k := usageKey{at, c.OwnerID, now.Unix() / 86400}
+		u := h.usage[k]
+		if u == nil {
+			u = &store.Usage{ClientID: c.ID, OwnerID: c.OwnerID, LocationID: loc, Day: k.day}
+			h.usage[k] = u
+		}
+		u.RxBytes += rx
+		u.TxBytes += tx
+	}
+	if !wg.IsConnected(st, now) {
+		return
+	}
+	// It was there at its last handshake, or now if it moved something. A
+	// worker's clock may be ahead.
+	seen := min(st.LatestHandshake.Unix(), now.Unix())
+	begin := seen
+	if rx > 0 || tx > 0 {
+		seen = now.Unix()
+	}
+	if seen > last.LastSeen {
+		last.LastSeen, last.OwnerID = seen, c.OwnerID
+		h.changed[at] = true
+	}
+
+	address, network := endpointAddress(st.Endpoint)
+	k := connKey{at, c.OwnerID, address}
+	// One that is not saved yet goes on, however long ago it was: the
+	// database cannot be reached.
+	over := func(conn *openConn) bool {
+		return conn == nil || (conn.saved && !conn.changed && seen-conn.LastSeen > int64(historyGap/time.Second))
+	}
+	conn := h.open[k]
+	if over(conn) && h.started[at] >= maxNewConnections {
+		k.address, network = "", ""
+		conn = h.open[k]
+	}
+	if over(conn) {
+		for o, other := range h.open {
+			if o.place == at && other.LastSeen >= begin {
+				begin = now.Unix() // it was at another address until just now
+			}
+		}
+		h.started[at]++
+		conn = &openConn{Connection: store.Connection{ClientID: c.ID, OwnerID: c.OwnerID, LocationID: loc,
+			Address: k.address, Network: network, StartedAt: begin}}
+		h.open[k] = conn
+	}
+	conn.changed = conn.changed || rx > 0 || tx > 0 || seen > conn.LastSeen
+	conn.LastSeen = max(conn.LastSeen, conn.StartedAt, seen)
+	conn.RxBytes += rx
+	conn.TxBytes += tx
+}
+
+// endpointAddress returns the address of a peer's endpoint and the network
+// that new ones are told apart by: its /24 or, for IPv6, its /48.
+func endpointAddress(endpoint string) (address, network string) {
+	ap, err := netip.ParseAddrPort(endpoint)
+	if err != nil {
+		return "", ""
+	}
+	a := ap.Addr().Unmap().WithZone("")
+	bits := 48
+	if a.Is4() {
+		bits = 24
+	}
+	return a.String(), netip.PrefixFrom(a, bits).Masked().String()
+}
+
+// saveHistory writes what happened since the last time. When that fails it
+// is kept for the next.
+func (svc *Service) saveHistory(ctx context.Context, h *historian, now time.Time) error {
+	if h.unsure {
+		last, err := svc.Store.HistoryMark(ctx)
+		if err != nil {
+			return err
+		}
+		if h.unsure = false; last == h.mark {
+			// It was saved after all. Go on from there: what was moved
+			// since then is what the counters say.
+			h.loaded = false
+			return nil
+		}
+	}
+	h.mark = max(h.mark+1, now.UnixNano())
+	b := &store.HistoryBatch{Mark: h.mark}
+	var conns []*openConn
+	for _, c := range h.open {
+		switch {
+		case !c.saved:
+			b.New = append(b.New, &c.Connection)
+		case c.changed:
+			b.Connections = append(b.Connections, &c.Connection)
+		default:
+			continue
+		}
+		conns = append(conns, c)
+	}
+	for _, u := range h.usage {
+		b.Usage = append(b.Usage, *u)
+	}
+	for at := range h.changed {
+		b.Activity = append(b.Activity, *h.counters[at])
+	}
+	if len(conns)+len(b.Usage)+len(b.Activity) > 0 {
+		if err := svc.Store.SaveHistory(ctx, b); err != nil {
+			h.unsure = true
+			return err
+		}
+	}
+	for _, c := range conns {
+		c.saved, c.changed = true, false
+	}
+	h.usage, h.changed, h.saved = map[usageKey]*store.Usage{}, map[place]bool{}, now
+	return svc.loadClients(ctx, h)
+}
+
+// purgeHistory deletes what is older than the settings s say.
+func (svc *Service) purgeHistory(ctx context.Context, s *Settings, now time.Time) {
+	if s.HistoryDays == 0 {
+		return // recordHistory deletes it
+	}
+	if err := svc.Store.PurgeHistory(ctx, historyStart(now, s.HistoryDays)); err != nil {
+		svc.Log.Error("purging the history of connections failed", "err", err)
+	}
+}
+
+// LastConnected returns when each client in scope was last connected, as far
+// as the history knows, and since when it is kept (0: it is not).
+func (svc *Service) LastConnected(ctx context.Context, scope store.ClientScope) (map[string]int64, int64, error) {
+	began, err := svc.Store.HistoryBegan(ctx)
+	if err != nil || began == 0 {
+		return nil, 0, err
+	}
+	last, err := svc.Store.LastSeen(ctx, scope)
+	if err != nil {
+		return nil, 0, err
+	}
+	return last, began, nil
+}
+
+// UnusedSince returns since when a client was not connected, as far as is
+// known, given the results of LastConnected; 0: that is not known.
+func UnusedSince(c *store.Client, last map[string]int64, began int64) int64 {
+	if began == 0 {
+		return 0
+	}
+	return max(last[c.ID], c.CreatedAt, began)
+}

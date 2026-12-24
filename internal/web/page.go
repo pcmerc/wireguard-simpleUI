@@ -197,6 +197,20 @@ func (p *Page) AgoUnix(u int64) string {
 	return p.Ago(time.Unix(u, 0))
 }
 
+// Took renders a duration in seconds ("2 h 5 min").
+func (p *Page) Took(seconds int64) string {
+	d := time.Duration(seconds) * time.Second
+	switch {
+	case d < time.Minute:
+		return p.T("time.below_minute")
+	case d < time.Hour:
+		return p.T("time.minutes", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return p.T("time.hours_minutes", int(d.Hours()), int(d.Minutes())%60)
+	}
+	return p.T("time.days_hours", int(d.Hours()/24), int(d.Hours())%24)
+}
+
 // Query returns a query parameter.
 func (p *Page) Query(k string) string { return p.r.URL.Query().Get(k) }
 

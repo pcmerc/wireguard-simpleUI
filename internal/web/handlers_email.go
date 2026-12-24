@@ -203,30 +203,35 @@ func (s *Server) handleSMTPSave(w http.ResponseWriter, r *http.Request) {
 		Host: r.PostFormValue("smtp_host"), Port: port, Username: r.PostFormValue("smtp_username"),
 		From: r.PostFormValue("smtp_from"), FromName: r.PostFormValue("smtp_from_name"), Security: r.PostFormValue("smtp_security"),
 	}
-	if err := s.svc.SaveSMTP(ctx, in, r.PostFormValue("smtp_password"), r.PostFormValue("smtp_clear_password") == "on"); err != nil {
-		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, strings.Split(err.Error(), "\n"), "")
+	hours, hoursErr := strconv.Atoi(strings.TrimSpace(r.PostFormValue("invite_link_hours")))
+	days, daysErr := strconv.Atoi(strings.TrimSpace(r.PostFormValue("expiry_warning_days")))
+	before, after, err := s.svc.UpdateSettings(ctx, func(st *core.Settings) error {
+		if err := s.svc.SetSMTP(st, in, r.PostFormValue("smtp_password"), r.PostFormValue("smtp_clear_password") == "on"); err != nil {
+			return err
+		}
+		// Email behaviour settings live in the same form.
+		if hoursErr == nil {
+			st.InviteLinkHours = hours
+		}
+		if daysErr == nil {
+			st.ExpiryWarningDays = days
+		}
+		st.SelfServiceReset = r.PostFormValue("self_service_reset") == "on"
+		st.SecurityNotifications = r.PostFormValue("security_notifications") == "on"
+		return nil
+	})
+	if errs := validationErrs(err); errs != nil {
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, after, errs, "")
 		return
-	}
-	// Email behaviour settings live in the same form.
-	st, _ = s.svc.Settings(ctx)
-	if n, err := strconv.Atoi(strings.TrimSpace(r.PostFormValue("invite_link_hours"))); err == nil {
-		st.InviteLinkHours = n
-	}
-	if n, err := strconv.Atoi(strings.TrimSpace(r.PostFormValue("expiry_warning_days"))); err == nil {
-		st.ExpiryWarningDays = n
-	}
-	st.SelfServiceReset = r.PostFormValue("self_service_reset") == "on"
-	st.SecurityNotifications = r.PostFormValue("security_notifications") == "on"
-	if err := st.Validate(); err != nil {
-		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, strings.Split(err.Error(), "\n"), "")
-		return
-	}
-	if err := s.svc.SaveSettingsRaw(ctx, st); err != nil {
+	} else if err != nil {
 		s.serverError(w, r, err)
 		return
 	}
 	mc, _ := s.svc.MailConfig(ctx)
-	s.audit(r, "settings.smtp_updated", "smtp", "host="+mc.Host+" port="+strconv.Itoa(mc.Port)+" security="+mc.Security+" from="+mc.From)
+	d := &auditDetails{}
+	d.text("host=" + mc.Host + " port=" + strconv.Itoa(mc.Port) + " security=" + mc.Security + " from=" + mc.From)
+	d.settings(&before, &after)
+	s.auditAll(r, "settings.smtp_updated", "smtp", d)
 	redirect(w, r, "/settings?flash=flash.settings_saved#email")
 }
 

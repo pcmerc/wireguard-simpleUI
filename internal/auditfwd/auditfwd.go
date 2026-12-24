@@ -81,6 +81,7 @@ type Forwarder struct {
 	dropped int   // entries left out since the last one that was sent
 	err     error // of the last attempt, nil when it succeeded
 	errAt   time.Time
+	known   bool // there was an attempt
 }
 
 // New returns a running Forwarder to t; Close ends it. caFile, when set, is a
@@ -184,13 +185,15 @@ type Status struct {
 	// when attempts began to fail.
 	Err   string
 	Since time.Time
+	// Known is false until there was something to send since the start.
+	Known bool
 }
 
 // Status returns the state of the forwarding.
 func (f *Forwarder) Status() Status {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	s := Status{Target: f.target.String()}
+	s := Status{Target: f.target.String(), Known: f.known}
 	if f.err != nil {
 		s.Err, s.Since = f.err.Error(), f.errAt
 	}
@@ -301,7 +304,7 @@ func (f *Forwarder) deliver(ctx context.Context, c *conn, b []byte) bool {
 func (f *Forwarder) result(err error) {
 	f.mu.Lock()
 	was := f.err
-	f.err = err
+	f.err, f.known = err, true
 	if err != nil && was == nil {
 		f.errAt = time.Now()
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -221,8 +222,8 @@ func (s *Store) CreateOneTimeLink(ctx context.Context, l *OneTimeLink, c *Client
 		if err := s.checkClientScope(ctx, tx, c); err != nil {
 			return err
 		}
-		_, err := s.exec(ctx, tx, `INSERT INTO one_time_links (token_hash, client_id, created_by, created_at, expires_at, used_at)
-		VALUES (?, ?, ?, ?, ?, 0)`, l.TokenHash, l.ClientID, l.CreatedBy, l.CreatedAt, l.ExpiresAt)
+		_, err := s.exec(ctx, tx, `INSERT INTO one_time_links (token_hash, client_id, kind, created_by, created_at, expires_at, used_at)
+		VALUES (?, ?, ?, ?, ?, ?, 0)`, l.TokenHash, l.ClientID, l.Kind, l.CreatedBy, l.CreatedAt, l.ExpiresAt)
 		if err != nil {
 			return wrapErr(err)
 		}
@@ -233,23 +234,37 @@ func (s *Store) CreateOneTimeLink(ctx context.Context, l *OneTimeLink, c *Client
 // GetOneTimeLink returns an unused, unexpired link.
 func (s *Store) GetOneTimeLink(ctx context.Context, tokenHash string, at int64) (*OneTimeLink, error) {
 	l := &OneTimeLink{}
-	err := s.queryRow(ctx, s.db, `SELECT token_hash, client_id, created_by, created_at, expires_at, used_at FROM one_time_links
+	err := s.queryRow(ctx, s.db, `SELECT token_hash, client_id, kind, created_by, created_at, expires_at, used_at FROM one_time_links
 		WHERE token_hash = ? AND used_at = 0 AND expires_at > ?`, tokenHash, at).
-		Scan(&l.TokenHash, &l.ClientID, &l.CreatedBy, &l.CreatedAt, &l.ExpiresAt, &l.UsedAt)
+		Scan(&l.TokenHash, &l.ClientID, &l.Kind, &l.CreatedBy, &l.CreatedAt, &l.ExpiresAt, &l.UsedAt)
 	if err != nil {
 		return nil, wrapErr(err)
 	}
 	return l, nil
 }
 
-// ConsumeOneTimeLink atomically marks a link as used, and writes e (when
-// not nil) in the same transaction: a link whose use cannot be recorded
-// stays unused. It returns false when the link was already used or has
-// expired.
+// GetSetupLink returns a setup link that works at the time at: an unused,
+// unexpired one, or one used since again, whose user may not have got the
+// answer.
+func (s *Store) GetSetupLink(ctx context.Context, tokenHash string, at, again int64) (*OneTimeLink, error) {
+	l := &OneTimeLink{}
+	err := s.queryRow(ctx, s.db, `SELECT token_hash, client_id, kind, created_by, created_at, expires_at, used_at FROM one_time_links
+		WHERE token_hash = ? AND kind = ? AND ((used_at = 0 AND expires_at > ?) OR (used_at > 0 AND used_at >= ?))`, tokenHash, LinkSetup, at, again).
+		Scan(&l.TokenHash, &l.ClientID, &l.Kind, &l.CreatedBy, &l.CreatedAt, &l.ExpiresAt, &l.UsedAt)
+	if err != nil {
+		return nil, wrapErr(err)
+	}
+	return l, nil
+}
+
+// ConsumeOneTimeLink atomically marks a link to a configuration as used,
+// and writes e (when not nil) in the same transaction: a link whose use
+// cannot be recorded stays unused. It returns false when the link was
+// already used, has expired or is of another kind.
 func (s *Store) ConsumeOneTimeLink(ctx context.Context, tokenHash string, at int64, e *AuditEntry) (bool, error) {
 	used := false
 	err := s.retryTx(ctx, func(tx *sql.Tx) error {
-		res, err := s.exec(ctx, tx, `UPDATE one_time_links SET used_at = ? WHERE token_hash = ? AND used_at = 0 AND expires_at > ?`, at, tokenHash, at)
+		res, err := s.exec(ctx, tx, `UPDATE one_time_links SET used_at = ? WHERE token_hash = ? AND kind = ? AND used_at = 0 AND expires_at > ?`, at, tokenHash, LinkConfig, at)
 		if err != nil {
 			return err
 		}
@@ -289,6 +304,31 @@ func (s *Store) RevokeOneTimeLinks(ctx context.Context, clientID string) error {
 		_, err = s.exec(ctx, tx, `DELETE FROM one_time_links WHERE client_id = ?`, clientID)
 		return err
 	})
+}
+
+// revokeLinksOf deletes the links of the clients that where (a condition on
+// clients) selects: those that move to another owner or group. Whoever has
+// a link to one got it from people who may have nothing to do with it any
+// more. The clients are locked first, as everywhere.
+func (s *Store) revokeLinksOf(ctx context.Context, tx *sql.Tx, where string, args ...any) error {
+	rows, err := s.query(ctx, tx, `SELECT id FROM clients WHERE `+where+` ORDER BY id`+s.forUpdate(), args...)
+	if err != nil {
+		return err
+	}
+	ids, err := scanStrings(rows)
+	if err != nil {
+		return err
+	}
+	for batch := range slices.Chunk(ids, purgeBatch) {
+		var in []any
+		for _, id := range batch {
+			in = append(in, id)
+		}
+		if _, err := s.exec(ctx, tx, `DELETE FROM one_time_links WHERE client_id IN (`+placeholders(len(in))+`)`, in...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DeleteOneTimeLink deletes the link with tokenHash, used or not.

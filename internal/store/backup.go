@@ -40,6 +40,7 @@ var backupTables = []string{
 	"resources",
 	"group_resources",
 	"group_policies",
+	"alert_channels",
 }
 
 // voidColumns are columns a backup does not keep, with the values it
@@ -61,7 +62,8 @@ func voidRow(table string, row map[string]any) {
 
 // wipeTables are emptied by a restore: every table of the schema.
 var wipeTables = []string{
-	"client_unlocks", "group_policies", "group_resources", "resources",
+	"alert_messages", "alerts", "alert_channels",
+	"client_connections", "client_usage", "client_activity", "client_unlocks", "group_policies", "group_resources", "resources",
 	"client_locations", "group_locations", "locations",
 	"sessions", "one_time_links", "account_tokens",
 	"audit_log", "notifications_sent", "clients", "passkeys", "recovery_codes",
@@ -176,6 +178,20 @@ var dumpUpgrades = map[int64]func(*Dump) error{
 		}
 		for _, c := range d.Tables["clients"] {
 			c["sign_in_exempt"] = false
+		}
+		return nil
+	},
+	// 9: the history, which no backup holds.
+	9: func(*Dump) error { return nil },
+	// 10: channels for alerts. A backup from before has none.
+	10: func(d *Dump) error {
+		d.Tables["alert_channels"] = []map[string]any{}
+		return nil
+	},
+	// 11: keys made on the device. In a backup from before none is awaited.
+	11: func(d *Dump) error {
+		for _, c := range d.Tables["clients"] {
+			c["key_pending"] = false
 		}
 		return nil
 	},

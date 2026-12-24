@@ -14,6 +14,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
@@ -35,7 +36,11 @@ type Settings struct {
 
 	Amnezia wg.Amnezia `json:"amnezia"`
 
-	OneTimeLinkHours int      `json:"one_time_link_hours"`
+	OneTimeLinkHours int `json:"one_time_link_hours"`
+	// DeviceKeysOnly keeps private keys off the server: devices make their
+	// own, through a setup link or by themselves. Keys stored before stay
+	// until their client gets a new one.
+	DeviceKeysOnly   bool     `json:"device_keys_only"`
 	DefaultUserQuota int64    `json:"default_user_quota"`
 	Gravatar         bool     `json:"gravatar"`
 	Require2FARoles  []string `json:"require_2fa_roles"`
@@ -44,6 +49,9 @@ type Settings struct {
 	// signs them in. It implies Require2FARoles.
 	RequirePasskeyRoles []string `json:"require_passkey_roles"`
 	AuditRetentionDays  int      `json:"audit_retention_days"`
+	// HistoryDays is for how long it is kept when and from where clients
+	// connected and what they moved; 0: it is not recorded.
+	HistoryDays int `json:"history_days"`
 
 	// Email. SMTP fields set in the configuration file override these.
 	SMTP                  SMTPSettings `json:"smtp"`
@@ -92,6 +100,7 @@ func DefaultSettings(cfg *config.Config) Settings {
 		Gravatar:            false,
 		Require2FARoles:     []string{rbac.RoleAdmin},
 		AuditRetentionDays:  365,
+		HistoryDays:         90,
 
 		InviteLinkHours:       72,
 		SelfServiceReset:      true,
@@ -261,6 +270,9 @@ func (s *Settings) Validate() error {
 	if s.AuditRetentionDays < 1 {
 		s.AuditRetentionDays = 365
 	}
+	if s.HistoryDays < 0 || s.HistoryDays > store.MaxHistoryDays {
+		add("the history of connections must be kept between 0 (off) and %d days", store.MaxHistoryDays)
+	}
 	if s.InviteLinkHours < 1 || s.InviteLinkHours > 24*30 {
 		add("invitation link lifetime must be between 1 and 720 hours")
 	}
@@ -305,31 +317,44 @@ func (svc *Service) Settings(ctx context.Context) (Settings, error) {
 	return s, nil
 }
 
-// SaveSettings validates, stores and applies settings.
-func (svc *Service) SaveSettings(ctx context.Context, s Settings) error {
-	if err := s.Validate(); err != nil {
-		return err
+// UpdateSettings stores the settings as change makes them and returns them
+// as they were and are. They are read and written in one step: nothing that
+// is saved at the same time is lost, and whoever stores a key decides by the
+// settings as they are then (see storeKeys). When it returns an error,
+// nothing was stored; a *ValidationError says that they are not valid. They
+// are not applied until Sync.
+func (svc *Service) UpdateSettings(ctx context.Context, change func(*Settings) error) (before, after Settings, err error) {
+	svc.syncMu.Lock()
+	defer svc.syncMu.Unlock()
+	if before, err = svc.Settings(ctx); err != nil {
+		return before, before, err
+	}
+	after = before
+	if err := change(&after); err != nil {
+		return before, after, err
+	}
+	if err := after.Validate(); err != nil {
+		return before, after, &ValidationError{Errs: []string{err.Error()}}
 	}
 	// Changing server networks must not orphan existing client addresses.
-	clients, err := svc.Store.ListClients(ctx, storeAll)
-	if err != nil {
-		return err
-	}
-	nets := s.ServerNetworks()
-	for _, c := range clients {
-		addrs, _ := wg.ParsePrefixes(c.Addresses)
-		for _, a := range addrs {
-			if !wg.ContainedIn(a, nets) {
-				return fmt.Errorf("client %q address %s is outside the new server networks; change it first", c.Name, a)
+	if !slices.Equal(before.Addresses, after.Addresses) {
+		clients, err := svc.Store.ListClients(ctx, storeAll)
+		if err != nil {
+			return before, after, err
+		}
+		nets := after.ServerNetworks()
+		for _, c := range clients {
+			addrs, _ := wg.ParsePrefixes(c.Addresses)
+			for _, a := range addrs {
+				if !wg.ContainedIn(a, nets) {
+					return before, after, &ValidationError{Errs: []string{fmt.Sprintf("client %q address %s is outside the new server networks; change it first", c.Name, a)}}
+				}
 			}
 		}
 	}
-	b, err := encodeSettings(s)
+	b, err := encodeSettings(after)
 	if err != nil {
-		return err
+		return before, after, &ValidationError{Errs: []string{err.Error()}}
 	}
-	if err := svc.Store.SetSetting(ctx, settingsKey, b); err != nil {
-		return err
-	}
-	return svc.Sync(ctx)
+	return before, after, svc.Store.SetSetting(ctx, settingsKey, b)
 }

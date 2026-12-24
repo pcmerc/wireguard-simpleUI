@@ -25,11 +25,11 @@ func TestOneTimeLinkNeedsItsAuditEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	admin := e.login("admin")
-	tok, _, err := e.svc.CreateOneTimeLink(ctx, c, e.users["admin"], "")
+	link, err := e.svc.CreateOneTimeLink(ctx, c, false, e.users["admin"], "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := "/l/" + tok
+	path := "/l/" + link.Token
 	a := e.anon()
 	if r := a.get(path); r.StatusCode != http.StatusOK {
 		t.Fatalf("link page: %d", r.StatusCode)
@@ -141,7 +141,7 @@ func TestRevokeFailureNotReported(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	c := e.client("laptop", "", "")
-	if _, _, err := e.svc.CreateOneTimeLink(ctx, c, e.users["admin"], ""); err != nil {
+	if _, err := e.svc.CreateOneTimeLink(ctx, c, false, e.users["admin"], ""); err != nil {
 		t.Fatal(err)
 	}
 	admin := e.login("admin")

@@ -559,6 +559,9 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 		if err := s.keepAnAdmin(ctx, tx, cur, "", true); err != nil {
 			return err
 		}
+		if err := s.revokeLinksOf(ctx, tx, `owner_id = ?`, id); err != nil {
+			return err
+		}
 		for _, q := range []string{
 			`DELETE FROM group_members WHERE user_id = ?`,
 			`DELETE FROM sso_identities WHERE user_id = ?`,

@@ -25,6 +25,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/webhook"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
@@ -71,6 +72,14 @@ type Service struct {
 
 	unlockOnce  sync.Once
 	unlockCheck chan struct{}
+
+	history historian
+
+	setups        signal // devices were set up; see applySetups
+	alerts        alertState
+	sending       alertSending
+	webhookOnce   sync.Once
+	webhookSender *webhook.Sender
 }
 
 const (
@@ -204,6 +213,24 @@ func (svc *Service) Sync(ctx context.Context) error {
 	return err
 }
 
+// NotAppliedError is returned for a change that was stored, but could not
+// be applied. It is tried again (see retrySync).
+type NotAppliedError struct{ Err error }
+
+func (e *NotAppliedError) Error() string {
+	return "core: the change was saved, but not applied: " + e.Err.Error()
+}
+
+func (e *NotAppliedError) Unwrap() error { return e.Err }
+
+// apply applies a change that was stored.
+func (svc *Service) apply(ctx context.Context) error {
+	if err := svc.Sync(ctx); err != nil {
+		return &NotAppliedError{err}
+	}
+	return nil
+}
+
 // Status returns the result of the last synchronisation.
 func (svc *Service) Status() (time.Time, error) {
 	svc.statusMu.RLock()
@@ -317,6 +344,9 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.Collector.Run(ctx)
 	go svc.watchUnlocks(ctx)
 	go svc.watchApplied(ctx)
+	go svc.applySetups(ctx, setupGrace)
+	go svc.watchHistory(ctx)
+	go svc.watchAlerts(ctx)
 	if svc.Mailer != nil {
 		go svc.Mailer.Run(ctx)
 	}
@@ -409,10 +439,12 @@ func (svc *Service) purge(ctx context.Context) {
 	_ = svc.Store.PurgeSessions(ctx, t.Unix(), t.Add(-svc.Cfg.Session.IdleTimeout).Unix())
 	_ = svc.Store.PurgeOneTimeLinks(ctx, t.Add(-24*time.Hour).Unix())
 	_ = svc.Store.PurgeUnlocks(ctx, t)
+	_ = svc.Store.PurgeAlerts(ctx, t.Add(-alertKeep).Unix())
 	_ = svc.Store.PurgeAccountTokens(ctx, t.Add(-24*time.Hour).Unix())
 	_ = svc.Store.PurgeNotifications(ctx, t.AddDate(0, 0, -180).Unix())
 	if s, err := svc.Settings(ctx); err == nil {
 		_ = svc.Store.PurgeAudit(ctx, t.AddDate(0, 0, -s.AuditRetentionDays).UnixNano())
+		svc.purgeHistory(ctx, &s, t)
 	}
 	svc.expiryWarnings(ctx)
 }
@@ -423,6 +455,13 @@ func (svc *Service) purge(ctx context.Context) {
 // interface stays up would fail open). The rules are replaced atomically on
 // the next start.
 func (svc *Service) Shutdown(ctx context.Context) {
+	hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	if err := svc.recordHistory(hctx, time.Now(), true); err != nil {
+		svc.Log.Warn("saving the history of connections failed", "err", err)
+	}
+	cancel()
+	// The rules stay in place: a key that was replaced must not stay too.
+	svc.syncSetups(ctx)
 	svc.markStopped(ctx)
 	svc.Log.Info("shutting down; WireGuard interface and firewall rules are left in place")
 }

@@ -285,10 +285,32 @@ private keys, so the web UI is treated as a high-value target.
   cannot be written, no link is created or sent, and using one fails and
   leaves it working. A link whose email cannot be queued is deleted. New
   keys or a new preshared key revoke the client's links in the same
-  transaction, and a revocation that fails is reported as an error, never
-  as done.
-- Devices can keep their own private key (*register device key*); the server
-  then never sees it.
+  transaction, and so does another owner or group, also when the old one is
+  deleted. A revocation that fails is reported as an error, never as done.
+  A link does not work while the account that made it is disabled or may not
+  make links for that client, and works again once it may.
+- A link through which a device registers its own key is used up by the first
+  key. For 15 minutes that same key, and no other, gets the configuration
+  again, in case the answer was lost, unless the client changed its keys or
+  moved since or is disabled. Each time is audited.
+- Devices can keep their own private key; the server then never sees it.
+  Either its public key is registered by hand, or a setup link lets the
+  browser on the device make the pair (X25519 from the Web Crypto API) and
+  send only the public half. The page has no form field for the private key,
+  stores it nowhere, and the server neither asks for nor accepts one. Using
+  the link registers the key, deletes a private key stored before, locks a
+  client that needs a sign-in and revokes the client's other links in one
+  transaction with the audit entry; a link to a configuration cannot
+  register a key, and a setup link hands out no stored key. A client that
+  waits for its key has a random public key whose private half is discarded.
+  The page and its script come from the server, so this protects the keys
+  from whoever gets the database, a backup or an account later, not from a
+  server that is compromised while a device is set up.
+- With *Private keys are only made and kept on the devices*, no path stores
+  a new private key: the forms, imports and key rotation all leave the
+  client waiting for its device, or refuse.
+- Webhook addresses, which often contain a token, and the signing secrets of
+  alert channels are encrypted like the keys and never shown again.
 - MySQL and MariaDB connections use a strict SQL mode, so a value too long
   for its column is refused instead of cut; the server does not start with
   a DSN that turns strict mode off.
@@ -625,6 +647,46 @@ for administrators with a recent sign-in, are recorded before anything is
 sent, and escape text that a spreadsheet would run as a formula, wherever
 in a value a cell could begin. An export that cannot be finished is broken
 off rather than ended as if it were complete.
+
+### History of connections
+- For each client the server records when and from which address it connected
+  and how much it moved, for 90 days unless the settings say otherwise.
+  Setting it to 0 deletes everything recorded. It does not record what
+  clients connect to.
+- The history follows the access to its client, checked on every request, and
+  its owner sees nothing from before the client was theirs.
+- Whoever has a client's key can change its address with every packet. New
+  connections of a client at a location are kept apart up to 100 a day;
+  beyond that they count as one without an address, so nobody can fill the
+  database.
+- When a client was last connected, and its last traffic counters, stay until
+  the client is deleted or the history is turned off.
+- Counters reported by a worker are bounded, and a worker can only report
+  about its own location. The history is not in backups.
+
+### Alerts and webhooks
+- Only administrators manage channels, after a recent sign-in, and every
+  change is audited: the address of an email channel, and of a webhook only
+  the host, never its path or secret.
+- Webhooks are requests from inside the server's network to an address that
+  someone typed in. They go only to public addresses, checked when the
+  connection is made, so a name that resolves elsewhere later does not help;
+  loopback, link-local (cloud metadata, also the other addresses that clouds
+  have for it), multicast and reserved addresses are refused always, private
+  networks unless `alerts.allow_private_webhooks` is set in the
+  configuration, not in the UI. They need HTTPS with a valid certificate,
+  follow no redirects, use no proxy, and nothing of the answer but its
+  status is shown; when there is none, only the kind of failure.
+- Messages contain the kind of problem, the location or account names and
+  the time, never error texts, addresses or keys. Names are escaped for
+  Slack and sent as plain text to Teams, so they cannot mention anybody or
+  hide where a link goes.
+- Webhooks other than those of Slack and Teams are signed (Standard Webhooks, HMAC-SHA256) with a random
+  256-bit secret per channel.
+
+### Logs
+- The service's log names a request to a one-time, invitation or reset link
+  without its token, since a link that failed may still work.
 
 ## Hardening checklist
 

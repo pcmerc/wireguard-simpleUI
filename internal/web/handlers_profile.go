@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -15,8 +16,10 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/mail"
+	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
 func totpAAD(userID string) string { return "user:" + userID + ":totp" }
@@ -474,7 +477,8 @@ func (s *Server) handle2FARecovery(w http.ResponseWriter, r *http.Request) {
 
 // ---- one-time links (public) ----
 
-func (s *Server) loadOTL(w http.ResponseWriter, r *http.Request) (*store.OneTimeLink, *store.Client, bool) {
+// loadOTL returns the link of the request, found by get, and its client.
+func (s *Server) loadOTL(w http.ResponseWriter, r *http.Request, get func(tokenHash string, at time.Time) (*store.OneTimeLink, error)) (*store.OneTimeLink, *store.Client, bool) {
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 	if !s.otl.Allow(ipKey(getRC(r).ip)) {
 		s.errorPage(w, r, http.StatusTooManyRequests, "error.rate_limited")
@@ -485,12 +489,20 @@ func (s *Server) loadOTL(w http.ResponseWriter, r *http.Request) (*store.OneTime
 		s.errorPage(w, r, http.StatusNotFound, "otl.invalid")
 		return nil, nil, false
 	}
-	l, err := s.svc.Store.GetOneTimeLink(r.Context(), secure.HashToken(token), time.Now().Unix())
-	if err != nil {
-		s.errorPage(w, r, http.StatusNotFound, "otl.invalid")
+	l, err := get(secure.HashToken(token), time.Now())
+	var c *store.Client
+	if err == nil {
+		c, err = s.svc.Store.GetClient(r.Context(), l.ClientID)
+	}
+	if err == nil {
+		err = s.mayStillLink(r.Context(), l.CreatedBy, c)
+	}
+	// A failure is not a link that does not work: whoever has it would
+	// give it up.
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.serverError(w, r, err)
 		return nil, nil, false
 	}
-	c, err := s.svc.Store.GetClient(r.Context(), l.ClientID)
 	if err != nil || !c.Enabled || c.Expired(time.Now()) {
 		s.errorPage(w, r, http.StatusNotFound, "otl.invalid")
 		return nil, nil, false
@@ -498,8 +510,33 @@ func (s *Server) loadOTL(w http.ResponseWriter, r *http.Request) (*store.OneTime
 	return l, c, true
 }
 
+// unusedLink finds a link that was not used yet.
+func (s *Server) unusedLink(r *http.Request) func(string, time.Time) (*store.OneTimeLink, error) {
+	return func(hash string, at time.Time) (*store.OneTimeLink, error) {
+		return s.svc.Store.GetOneTimeLink(r.Context(), hash, at.Unix())
+	}
+}
+
+// mayStillLink returns nil if the account id, which made a link to c, could
+// make one now, and store.ErrNotFound if not: a link works only as long as
+// whoever made it has access to the client.
+func (s *Server) mayStillLink(ctx context.Context, id string, c *store.Client) error {
+	u, err := s.svc.Store.GetUser(ctx, id)
+	if err != nil {
+		return err
+	}
+	groups, err := s.svc.Store.UserGroupIDs(ctx, u.ID)
+	if err != nil {
+		return err
+	}
+	if u.Disabled || !(rbac.Subject{UserID: u.ID, Role: u.Role, GroupIDs: groups}).CanOnClient(rbac.ClientsSecrets, c) {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
 func (s *Server) handleOTLPage(w http.ResponseWriter, r *http.Request) {
-	l, c, ok := s.loadOTL(w, r)
+	l, c, ok := s.loadOTL(w, r, s.unusedLink(r))
 	if !ok {
 		return
 	}
@@ -518,10 +555,63 @@ func (s *Server) handleOTLPage(w http.ResponseWriter, r *http.Request) {
 	}
 	// Viewing the page does not consume the link (link previews would
 	// otherwise burn it); only the POST actions do.
-	s.render(w, r, http.StatusOK, "otl", &Page{Title: "otl.title", Data: map[string]any{
+	page := "otl"
+	if l.Kind == store.LinkSetup {
+		page = "setup"
+	}
+	s.render(w, r, http.StatusOK, page, &Page{Title: "otl.title", Data: map[string]any{
 		"Name": c.Name, "Managed": c.Managed(), "Expires": l.ExpiresAt, "Token": r.PathValue("token"),
 		"Locations": otlLocations(configs), "UnlockURL": unlock,
+		"HasKey": !c.KeyPending, "Placeholder": wg.PrivateKeyPlaceholder,
 	}})
+}
+
+// setupConfig is a configuration as the setup page receives it: the browser
+// puts the device's private key in the place of the placeholder.
+type setupConfig struct {
+	Name string `json:"name"` // of the location; "" when there is only one
+	File string `json:"file"`
+	Text string `json:"text"`
+}
+
+// handleOTLSetup registers the public key that the browser made for the
+// device behind a setup link, and returns the configuration for it. The
+// private key never leaves the browser; it is not even asked for here. The
+// browser may ask again with the same key when it got no answer.
+func (s *Server) handleOTLSetup(w http.ResponseWriter, r *http.Request) {
+	l, c, ok := s.loadOTL(w, r, func(hash string, at time.Time) (*store.OneTimeLink, error) {
+		return s.svc.Store.GetSetupLink(r.Context(), hash, at.Unix(), at.Add(-core.SetupAgain).Unix())
+	})
+	if !ok {
+		return
+	}
+	configs, ok, err := s.svc.SetupClient(r.Context(), l, c, r.PostFormValue("public_key"), getRC(r).ip)
+	var ve *core.ValidationError
+	switch {
+	case errors.As(err, &ve): // the link keeps working
+		s.errorPage(w, r, http.StatusBadRequest, "flash.err_key_invalid")
+		return
+	case err != nil:
+		s.serverError(w, r, err)
+		return
+	case !ok:
+		s.errorPage(w, r, http.StatusGone, "otl.invalid")
+		return
+	case len(configs) == 0:
+		s.errorPage(w, r, http.StatusNotFound, "otl.no_location")
+		return
+	}
+	out := make([]setupConfig, len(configs))
+	lang := s.i18n.Resolve("", r)
+	for i, lc := range configs {
+		out[i] = setupConfig{File: lc.Filename, Text: lc.Text}
+		if len(configs) > 1 {
+			if out[i].Name = lc.Location.Name; out[i].Name == "" {
+				out[i].Name = s.i18n.T(lang, "location.main")
+			}
+		}
+	}
+	writeJSON(w, map[string]any{"configs": out})
 }
 
 // otlQR is one QR code on the one-time link page; Named when the client
@@ -548,8 +638,12 @@ func otlLocations(configs []core.LocationConfig) []string {
 // consumeOTL uses up the link and returns the client's configs at all its
 // locations. A client without any keeps its link.
 func (s *Server) consumeOTL(w http.ResponseWriter, r *http.Request) (*store.Client, []core.LocationConfig, bool) {
-	l, c, ok := s.loadOTL(w, r)
+	l, c, ok := s.loadOTL(w, r, s.unusedLink(r))
 	if !ok {
+		return nil, nil, false
+	}
+	if l.Kind != store.LinkConfig {
+		s.errorPage(w, r, http.StatusNotFound, "otl.invalid")
 		return nil, nil, false
 	}
 	configs, err := s.svc.ClientConfigs(r.Context(), c)
@@ -599,7 +693,7 @@ func (s *Server) handleOTLDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOTLQR(w http.ResponseWriter, r *http.Request) {
-	_, c, ok := s.loadOTL(w, r)
+	_, c, ok := s.loadOTL(w, r, s.unusedLink(r))
 	if !ok {
 		return
 	}

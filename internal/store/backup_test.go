@@ -49,7 +49,7 @@ func TestBackupSchemaMatchesDatabase(t *testing.T) {
 			left = append(left, tbl)
 		}
 	}
-	if !slices.Equal(sorted(left), []string{"account_tokens", "client_unlocks", "one_time_links", "sessions"}) {
+	if !slices.Equal(sorted(left), []string{"account_tokens", "alert_messages", "alerts", "client_activity", "client_connections", "client_unlocks", "client_usage", "one_time_links", "sessions"}) {
 		t.Fatalf("tables left out of a backup: %v", left)
 	}
 	for _, tbl := range all {

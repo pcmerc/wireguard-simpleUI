@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-24
+
+Keys made on the device, alerts, and a history of connections. The database schema gains the tables `client_connections`, `client_usage`, `client_activity`, `alert_channels`, `alerts` and `alert_messages` and the columns `clients.key_pending` and `one_time_links.kind`, added automatically at start; a backup made by 0.11.0 can be restored only by 0.11.0 or later. **The history is on after the upgrade and kept for 90 days. It holds the addresses clients connect from: tell your users, or change or turn it off on the Settings page.**
+
+### Added
+- **Keys made on the device**: a one-time link lets the browser on the device make the key pair, sends only the public half to the server and shows the configuration as a file and QR code. It works for new clients (**Set up on the device**) and existing ones, whose stored private key is then deleted. A client whose device has not made its key yet is marked **Key pending**.
+- **Settings**: *Private keys are only made and kept on the devices* stops the server from making keys, also for imported clients.
+- **Activity**: when, from which address and at which location each client connected, first connections from a new network, data moved per day and month, and enabled clients that nobody uses. Users see their own clients, operators those of their groups.
+- **Alerts**: a message by email, Slack, Microsoft Teams or signed webhook when a location has no contact, settings cannot be applied, a scheduled backup fails, the audit log is not forwarded or accounts are locked, and another one when it is over. Webhooks go only to public addresses unless `WGSUI_ALERTS_ALLOW_PRIVATE_WEBHOOKS` is set.
+
+### Changed
+- The buttons for one-time links on a client's page are one form, with a choice to let the device make its own key.
+- A one-time link ends when its client gets another owner or group or the account that made it is deleted, and does not work while that account is disabled or may not make links for that client.
+- The audit log names every setting that a save changed, with its old and new value; of the mail server's credentials only that they changed. A change that was saved but could not be applied is recorded too.
+- Settings that are saved on two pages at the same time no longer undo each other, and the **Email** form is saved as a whole or not at all.
+- The service's log no longer contains the tokens of one-time, invitation and reset links.
+
 ## [0.10.0] - 2026-12-24
 
 VPN access that needs a regular sign-in. The database schema gains the table `client_unlocks` and the columns `group_policies.sign_in_hours` and `clients.sign_in_exempt`, added automatically at start; a backup made by 0.10.0 can be restored only by 0.10.0 or later. Nothing changes until an administrator turns it on for a group.

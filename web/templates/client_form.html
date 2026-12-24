@@ -24,8 +24,12 @@
   <section class="card">
     <h2>{{.T "client.section_keys"}}</h2>
     <div class="radio-cards" data-key-mode>
-      <label class="radio-card"><input type="radio" name="key_mode" value="generate" {{if ne $f.KeyMode "device"}}checked{{end}}>
+      {{if not $f.Settings.DeviceKeysOnly}}
+      <label class="radio-card"><input type="radio" name="key_mode" value="generate" {{if eq $f.KeyMode "generate"}}checked{{end}}>
         <span><b>{{.T "client.key_generate"}}</b><small>{{.T "client.key_generate_hint"}}</small></span></label>
+      {{end}}
+      <label class="radio-card"><input type="radio" name="key_mode" value="setup" {{if or (eq $f.KeyMode "setup") (and $f.Settings.DeviceKeysOnly (ne $f.KeyMode "device"))}}checked{{end}}>
+        <span><b>{{.T "client.key_setup"}}</b><small>{{.T "client.key_setup_hint"}}</small></span></label>
       <label class="radio-card"><input type="radio" name="key_mode" value="device" {{if eq $f.KeyMode "device"}}checked{{end}}>
         <span><b>{{.T "client.key_device"}}</b><small>{{.T "client.key_device_hint"}}</small></span></label>
     </div>

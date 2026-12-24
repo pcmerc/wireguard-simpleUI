@@ -251,6 +251,91 @@ var migrations = [][]string{
 		)`,
 		`CREATE INDEX idx_client_unlocks_user ON client_unlocks (user_id)`,
 	},
+	// 9: when and from where clients connected and what they moved (see
+	// history.go).
+	{
+		`CREATE TABLE client_connections (
+			id VARCHAR(64) NOT NULL PRIMARY KEY,
+			client_id VARCHAR(64) NOT NULL,
+			owner_id VARCHAR(64) NOT NULL,
+			location_id VARCHAR(64) NOT NULL,
+			address VARCHAR(64) NOT NULL,
+			network VARCHAR(64) NOT NULL,
+			started_at BIGINT NOT NULL,
+			last_seen BIGINT NOT NULL,
+			rx_bytes BIGINT NOT NULL,
+			tx_bytes BIGINT NOT NULL,
+			new_network BOOLEAN NOT NULL
+		)`,
+		`CREATE INDEX idx_client_connections_client ON client_connections (client_id, last_seen)`,
+		`CREATE INDEX idx_client_connections_seen ON client_connections (last_seen)`,
+		`CREATE TABLE client_usage (
+			client_id VARCHAR(64) NOT NULL,
+			owner_id VARCHAR(64) NOT NULL,
+			location_id VARCHAR(64) NOT NULL,
+			day BIGINT NOT NULL,
+			rx_bytes BIGINT NOT NULL,
+			tx_bytes BIGINT NOT NULL,
+			PRIMARY KEY (client_id, owner_id, location_id, day)
+		)`,
+		`CREATE INDEX idx_client_usage_day ON client_usage (day)`,
+		`CREATE TABLE client_activity (
+			client_id VARCHAR(64) NOT NULL,
+			location_id VARCHAR(64) NOT NULL,
+			rx_bytes BIGINT NOT NULL,
+			tx_bytes BIGINT NOT NULL,
+			last_seen BIGINT NOT NULL,
+			owner_id VARCHAR(64) NOT NULL,
+			PRIMARY KEY (client_id, location_id)
+		)`,
+	},
+	// 10: alerts, the channels they are sent to and the messages to them.
+	{
+		`CREATE TABLE alert_channels (
+			id VARCHAR(64) NOT NULL PRIMARY KEY,
+			name VARCHAR(255) NOT NULL,
+			format VARCHAR(16) NOT NULL,
+			target TEXT NOT NULL,
+			host VARCHAR(255) NOT NULL,
+			secret TEXT NOT NULL,
+			language VARCHAR(16) NOT NULL,
+			kinds TEXT NOT NULL,
+			enabled BOOLEAN NOT NULL,
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL,
+			sent_at BIGINT NOT NULL,
+			failed_at BIGINT NOT NULL,
+			error TEXT NOT NULL
+		)`,
+		`CREATE TABLE alerts (
+			id VARCHAR(64) NOT NULL PRIMARY KEY,
+			kind VARCHAR(64) NOT NULL,
+			subject VARCHAR(64) NOT NULL,
+			name TEXT NOT NULL,
+			detail TEXT NOT NULL,
+			raised_at BIGINT NOT NULL,
+			resolved_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX idx_alerts_resolved ON alerts (resolved_at)`,
+		`CREATE TABLE alert_messages (
+			id VARCHAR(64) NOT NULL PRIMARY KEY,
+			channel_id VARCHAR(64) NOT NULL,
+			alert_id VARCHAR(64) NOT NULL,
+			resolved BOOLEAN NOT NULL,
+			created_at BIGINT NOT NULL,
+			attempts BIGINT NOT NULL,
+			next_at BIGINT NOT NULL,
+			done_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX idx_alert_messages_channel ON alert_messages (channel_id, done_at)`,
+		`CREATE INDEX idx_alert_messages_alert ON alert_messages (alert_id)`,
+	},
+	// 11: keys that devices make for themselves through a one-time link
+	// (see SetupClient).
+	{
+		`ALTER TABLE clients ADD COLUMN key_pending BOOLEAN NOT NULL DEFAULT FALSE`,
+		`ALTER TABLE one_time_links ADD COLUMN kind VARCHAR(16) NOT NULL DEFAULT ''`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

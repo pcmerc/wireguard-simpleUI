@@ -78,7 +78,7 @@
           </a>
           <div class="tags">
             {{if .GroupName}}<span class="tag">{{.GroupName}}</span>{{end}}
-            {{if not .Managed}}<span class="tag tag-info" title="{{$.T "client.device_key_hint"}}">{{$.T "client.device_key"}}</span>{{end}}
+            {{if .KeyPending}}<span class="tag tag-warn" title="{{$.T "client.key_pending_hint"}}">{{$.T "client.key_pending"}}</span>{{else if not .Managed}}<span class="tag tag-info" title="{{$.T "client.device_key_hint"}}">{{$.T "client.device_key"}}</span>{{end}}
             {{if .Restricted}}<span class="tag tag-warn">{{$.T "client.filtered"}}</span>{{end}}
           </div>
         </td>

@@ -1,9 +1,11 @@
 package web
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,6 +37,7 @@ type dashboard struct {
 	ServerKey                           string
 	Locations                           []locationRow
 	Gated                               []clientRow // the user's own clients that need a sign-in
+	Alerts                              int         // problems that last
 }
 
 func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
@@ -79,6 +82,13 @@ func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
 			d.Endpoint = wg.FormatEndpoint(st.Endpoint, st.ListenPort)
 		}
 		d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
+	}
+	if rc.subject.Can(rbac.SettingsManage) {
+		open, err := s.svc.Store.OpenAlerts(r.Context())
+		if err != nil {
+			return nil, err
+		}
+		d.Alerts = len(open)
 	}
 	if s.svc.Distributed() && rc.subject.Can(rbac.LocationsManage) {
 		if d.Locations, err = s.locationRows(r); err != nil {
@@ -934,12 +944,6 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 	if !s.requireRecentAuth(w, r, "/settings") {
 		return
 	}
-	st, err := s.svc.Settings(r.Context())
-	if err != nil {
-		s.serverError(w, r, err)
-		return
-	}
-	had := st
 	_ = r.ParseForm()
 	var errs []string
 	atoi := func(name string, dst *int) {
@@ -954,78 +958,154 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		}
 		*dst = n
 	}
-	st.Endpoint = r.PostFormValue("endpoint")
-	atoi("listen_port", &st.ListenPort)
-	st.Addresses = splitList(r.PostFormValue("addresses"))
-	st.DNS = splitList(r.PostFormValue("dns"))
-	atoi("mtu", &st.MTU)
-	atoi("persistent_keepalive", &st.PersistentKeepalive)
-	st.AllowedIPs = splitList(r.PostFormValue("allowed_ips"))
-	st.FirewallBackend = r.PostFormValue("firewall_backend")
-	st.WANInterface = strings.TrimSpace(r.PostFormValue("wan_interface"))
-	st.NAT = r.PostFormValue("nat") == "on"
-	st.ClientIsolation = r.PostFormValue("client_isolation") == "on"
-	st.OpenListenPort = r.PostFormValue("open_listen_port") == "on"
-	atoi("one_time_link_hours", &st.OneTimeLinkHours)
-	var quota int
-	atoi("default_user_quota", &quota)
-	st.DefaultUserQuota = int64(quota)
-	st.Gravatar = r.PostFormValue("gravatar") == "on"
-	atoi("audit_retention_days", &st.AuditRetentionDays)
-	st.Require2FARoles = nil
-	for _, role := range r.PostForm["require_2fa"] {
-		if rbac.ValidRole(role) {
-			st.Require2FARoles = append(st.Require2FARoles, role)
-		}
-	}
-	// Without passkeys on this site (see auth.NewPasskeys) the form has no
-	// such field, and the stored rule is kept for when they are back; it
-	// does not apply meanwhile.
-	if s.passkeys != nil {
-		st.RequirePasskeyRoles = nil
-		for _, role := range r.PostForm["require_passkey"] {
+	fill := func(st *core.Settings) {
+		had := *st
+		st.Endpoint = r.PostFormValue("endpoint")
+		atoi("listen_port", &st.ListenPort)
+		st.Addresses = splitList(r.PostFormValue("addresses"))
+		st.DNS = splitList(r.PostFormValue("dns"))
+		atoi("mtu", &st.MTU)
+		atoi("persistent_keepalive", &st.PersistentKeepalive)
+		st.AllowedIPs = splitList(r.PostFormValue("allowed_ips"))
+		st.FirewallBackend = r.PostFormValue("firewall_backend")
+		st.WANInterface = strings.TrimSpace(r.PostFormValue("wan_interface"))
+		st.NAT = r.PostFormValue("nat") == "on"
+		st.ClientIsolation = r.PostFormValue("client_isolation") == "on"
+		st.OpenListenPort = r.PostFormValue("open_listen_port") == "on"
+		atoi("one_time_link_hours", &st.OneTimeLinkHours)
+		st.DeviceKeysOnly = r.PostFormValue("device_keys_only") == "on"
+		var quota int
+		atoi("default_user_quota", &quota)
+		st.DefaultUserQuota = int64(quota)
+		st.Gravatar = r.PostFormValue("gravatar") == "on"
+		atoi("audit_retention_days", &st.AuditRetentionDays)
+		atoi("history_days", &st.HistoryDays)
+		st.Require2FARoles = nil
+		for _, role := range r.PostForm["require_2fa"] {
 			if rbac.ValidRole(role) {
-				st.RequirePasskeyRoles = append(st.RequirePasskeyRoles, role)
+				st.Require2FARoles = append(st.Require2FARoles, role)
 			}
 		}
-		// Whoever makes the rule for their own role shows first that
-		// passkeys work here: otherwise it could shut every administrator
-		// out of this page.
-		if u := getRC(r).user; st.RequiresPasskey(u.Role) && !had.RequiresPasskey(u.Role) && !s.usesPasskey(u) {
-			errs = append(errs, "settings.err_own_passkey")
+		// Without passkeys on this site (see auth.NewPasskeys) the form has no
+		// such field, and the stored rule is kept for when they are back; it
+		// does not apply meanwhile.
+		if s.passkeys != nil {
+			st.RequirePasskeyRoles = nil
+			for _, role := range r.PostForm["require_passkey"] {
+				if rbac.ValidRole(role) {
+					st.RequirePasskeyRoles = append(st.RequirePasskeyRoles, role)
+				}
+			}
+			// Whoever makes the rule for their own role shows first that
+			// passkeys work here: otherwise it could shut every administrator
+			// out of this page.
+			if u := getRC(r).user; st.RequiresPasskey(u.Role) && !had.RequiresPasskey(u.Role) && !s.usesPasskey(u) {
+				errs = append(errs, "settings.err_own_passkey")
+			}
+		}
+		if s.cfg.WireGuard.Implementation == "amneziawg" {
+			atoi("awg_jc", &st.Amnezia.Jc)
+			atoi("awg_jmin", &st.Amnezia.Jmin)
+			atoi("awg_jmax", &st.Amnezia.Jmax)
+			atoi("awg_s1", &st.Amnezia.S1)
+			atoi("awg_s2", &st.Amnezia.S2)
+			for i, dst := range []*uint32{&st.Amnezia.H1, &st.Amnezia.H2, &st.Amnezia.H3, &st.Amnezia.H4} {
+				v := strings.TrimSpace(r.PostFormValue(fmt.Sprintf("awg_h%d", i+1)))
+				if v == "" {
+					*dst = 0
+					continue
+				}
+				n, err := strconv.ParseUint(v, 10, 32)
+				if err != nil {
+					errs = append(errs, fmt.Sprintf("H%d must be a 32-bit number", i+1))
+				}
+				*dst = uint32(n)
+			}
 		}
 	}
-	if s.cfg.WireGuard.Implementation == "amneziawg" {
-		atoi("awg_jc", &st.Amnezia.Jc)
-		atoi("awg_jmin", &st.Amnezia.Jmin)
-		atoi("awg_jmax", &st.Amnezia.Jmax)
-		atoi("awg_s1", &st.Amnezia.S1)
-		atoi("awg_s2", &st.Amnezia.S2)
-		for i, dst := range []*uint32{&st.Amnezia.H1, &st.Amnezia.H2, &st.Amnezia.H3, &st.Amnezia.H4} {
-			v := strings.TrimSpace(r.PostFormValue(fmt.Sprintf("awg_h%d", i+1)))
-			if v == "" {
-				*dst = 0
-				continue
-			}
-			n, err := strconv.ParseUint(v, 10, 32)
-			if err != nil {
-				errs = append(errs, fmt.Sprintf("H%d must be a 32-bit number", i+1))
-			}
-			*dst = uint32(n)
+	before, st, err := s.svc.UpdateSettings(r.Context(), func(st *core.Settings) error {
+		if fill(st); len(errs) > 0 {
+			return errFormInvalid
 		}
-	}
-	if len(errs) == 0 {
-		if err := s.svc.SaveSettings(r.Context(), st); err != nil {
-			errs = append(errs, strings.Split(err.Error(), "\n")...)
+		return nil
+	})
+	if err != nil && len(errs) == 0 {
+		if errs = validationErrs(err); errs == nil {
+			s.serverError(w, r, err)
+			return
 		}
 	}
 	if len(errs) > 0 {
 		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, errs, "")
 		return
 	}
-	s.audit(r, "settings.updated", "server", fmt.Sprintf("endpoint=%s port=%d firewall=%s nat=%t isolation=%t",
+	d := &auditDetails{}
+	d.text(fmt.Sprintf("endpoint=%s port=%d firewall=%s nat=%t isolation=%t",
 		st.Endpoint, st.ListenPort, st.FirewallBackend, st.NAT, st.ClientIsolation))
+	d.settings(&before, &st)
+	s.auditAll(r, "settings.updated", "server", d)
+	// They are saved, and tried again, whether or not they work now.
+	if err := s.svc.Sync(r.Context()); err != nil {
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, strings.Split(err.Error(), "\n"), "")
+		return
+	}
 	redirect(w, r, "/settings?flash=flash.settings_saved")
+}
+
+// errFormInvalid ends saving a form with mistakes.
+var errFormInvalid = errors.New("web: the form has mistakes")
+
+// settings adds what changedSettings finds.
+func (d *auditDetails) settings(before, after *core.Settings) {
+	for _, c := range changedSettings(before, after) {
+		d.text(c)
+	}
+}
+
+// changedSettings describes each setting that differs between before and
+// after, for the audit log: under its name there, with both values. The
+// credentials of the mail server are only named: with some providers the
+// username is as secret as the password.
+func changedSettings(before, after *core.Settings) []string {
+	var out []string
+	var walk func(name string, a, b reflect.Value)
+	walk = func(name string, a, b reflect.Value) {
+		if a.Kind() == reflect.Struct {
+			if name != "" {
+				name += "."
+			}
+			for i := range a.NumField() {
+				f := a.Type().Field(i)
+				walk(name+cmp.Or(f.Tag.Get("json"), strings.ToLower(f.Name)), a.Field(i), b.Field(i))
+			}
+			return
+		}
+		x, y := auditValue(a), auditValue(b)
+		switch {
+		case x == y:
+		case name == "smtp.password" || name == "smtp.username":
+			out = append(out, name+" changed")
+		default:
+			out = append(out, fmt.Sprintf("%s: %s -> %s", name, x, y))
+		}
+	}
+	walk("", reflect.ValueOf(*before), reflect.ValueOf(*after))
+	return out
+}
+
+// auditValue is a setting as changedSettings writes it.
+func auditValue(v reflect.Value) string {
+	if v.Kind() == reflect.Slice {
+		var items []string
+		for i := range v.Len() {
+			items = append(items, fmt.Sprint(v.Index(i)))
+		}
+		return "[" + strings.Join(items, ", ") + "]"
+	}
+	if s := fmt.Sprint(v); s != "" {
+		return s
+	}
+	return `""`
 }
 
 func (s *Server) handleAmneziaRandomize(w http.ResponseWriter, r *http.Request) {

@@ -190,9 +190,13 @@ func (s *Server) loadTemplates() error {
 			return map[string]any{"P": p, "Rows": rows, "From": ""}
 		},
 		"some": someNames,
+		"conns": func(p *Page, rows []connectionRow, client, location bool) map[string]any {
+			return map[string]any{"P": p, "Rows": rows, "Client": client, "Location": location}
+		},
 		"unlock": func(p *Page, r clientRow, from string) map[string]any {
 			return map[string]any{"P": p, "R": r, "From": from}
 		},
+		"alertRow": func(p *Page, x any) map[string]any { return map[string]any{"P": p, "X": x} },
 		"locBadge": func(p *Page, l locationRow) map[string]any {
 			return map[string]any{"P": p, "L": l}
 		},
@@ -276,6 +280,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /l/{token}", s.handleOTLPage)
 	mux.HandleFunc("POST /l/{token}/download", s.handleOTLDownload)
 	mux.HandleFunc("POST /l/{token}/qr", s.handleOTLQR)
+	mux.HandleFunc("POST /l/{token}/setup", s.handleOTLSetup)
 
 	// Dashboard.
 	mux.Handle("GET /{$}", s.perm(rbac.ClientsView, s.handleDashboard))
@@ -300,6 +305,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("POST /clients/{id}/psk", s.perm(rbac.ClientsSecrets, s.handleClientPSK))
 	mux.Handle("POST /clients/{id}/otl", s.perm(rbac.ClientsSecrets, s.handleClientOTL))
 	mux.Handle("GET /clients/{id}/stats.json", s.perm(rbac.ClientsView, s.handleClientStats))
+	mux.Handle("GET /clients/{id}/usage.json", s.perm(rbac.ClientsView, s.handleClientUsage))
+	mux.Handle("GET /activity", s.perm(rbac.ClientsView, s.handleActivity))
 
 	// Users and groups (admin).
 	mux.Handle("GET /users", s.perm(rbac.UsersManage, s.handleUsers))
@@ -325,6 +332,13 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("POST /resources/{id}/delete", s.perm(rbac.ResourcesManage, s.handleResourceDelete))
 
 	// Settings and audit (admin).
+	mux.Handle("GET /alerts", s.perm(rbac.SettingsManage, s.handleAlerts))
+	mux.Handle("GET /alerts/channels/new", s.perm(rbac.SettingsManage, s.handleChannelNew))
+	mux.Handle("POST /alerts/channels", s.perm(rbac.SettingsManage, s.handleChannelCreate))
+	mux.Handle("GET /alerts/channels/{id}", s.perm(rbac.SettingsManage, s.handleChannelEdit))
+	mux.Handle("POST /alerts/channels/{id}", s.perm(rbac.SettingsManage, s.handleChannelUpdate))
+	mux.Handle("POST /alerts/channels/{id}/test", s.perm(rbac.SettingsManage, s.handleChannelTest))
+	mux.Handle("POST /alerts/channels/{id}/delete", s.perm(rbac.SettingsManage, s.handleChannelDelete))
 	mux.Handle("GET /settings", s.perm(rbac.SettingsManage, s.handleSettings))
 	mux.Handle("POST /settings", s.perm(rbac.SettingsManage, s.handleSettingsSave))
 	mux.Handle("POST /settings/amnezia/randomize", s.perm(rbac.SettingsManage, s.handleAmneziaRandomize))
@@ -428,8 +442,25 @@ func (s *Server) forbidden(w http.ResponseWriter, r *http.Request) {
 	s.errorPage(w, r, http.StatusForbidden, "error.forbidden")
 }
 
+// logPath is the path of r for the log, without the secret token of a link:
+// one that was not used up still works.
+func logPath(r *http.Request) string {
+	// The router redirects "//l/…" to the cleaned path, token and all.
+	p := path.Clean("/" + r.URL.Path)
+	for _, prefix := range []string{"/l/", "/account/"} {
+		if rest, ok := strings.CutPrefix(p, prefix); ok {
+			_, after, more := strings.Cut(rest, "/")
+			if more {
+				after = "/" + after
+			}
+			return prefix + "[token]" + after
+		}
+	}
+	return r.URL.Path
+}
+
 func (s *Server) serverError(w http.ResponseWriter, r *http.Request, err error) {
-	s.log.Error("request failed", "path", r.URL.Path, "err", err)
+	s.log.Error("request failed", "path", logPath(r), "err", err)
 	s.errorPage(w, r, http.StatusInternalServerError, "error.internal")
 }
 

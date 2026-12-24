@@ -8,7 +8,7 @@
       <div class="tags">
         {{template "status_badge" (badge $ $c)}}
         {{if $c.GroupName}}<span class="tag">{{$c.GroupName}}</span>{{end}}
-        {{if not $c.Managed}}<span class="tag tag-info">{{.T "client.device_key"}}</span>{{end}}
+        {{if $c.KeyPending}}<span class="tag tag-warn">{{.T "client.key_pending"}}</span>{{else if not $c.Managed}}<span class="tag tag-info">{{.T "client.device_key"}}</span>{{end}}
         {{if $c.HasPSK}}<span class="tag">PSK</span>{{end}}
         {{if $c.Restricted}}<span class="tag tag-warn">{{.T "client.filtered"}}</span>{{end}}
       </div>
@@ -34,6 +34,7 @@
     <input type="text" readonly value="{{$d.NewLink}}" id="otl-link" class="mono"{{if $d.NewLinkIsPath}} data-origin-link{{end}}>
     <button type="button" class="btn btn-sm" data-copy-target="#otl-link">{{.T "action.copy"}}</button>
   </div>
+  {{if $d.NewLinkSetup}}<p>{{.T "otl.setup_open"}}</p>{{end}}
   <small>{{.T "otl.expires"}} <time datetime="{{.ISO $d.NewLinkExp}}" data-local>{{.When $d.NewLinkExp}}</time></small>
 </div>
 {{end}}
@@ -70,9 +71,28 @@
   </section>
 </div>
 
+{{with $d.History}}
+<section class="card">
+  <div class="card-head"><h3>{{$.T "activity.title"}}</h3>{{if .Total}}<a class="btn btn-sm" href="/activity?client={{$c.ID}}">{{$.T "activity.all" .Total}}</a>{{end}}</div>
+  <div class="mini-stats">
+    <div><span class="stat-label">{{$.T "activity.last_connected"}}</span><b>{{if .Last}}{{$.AgoUnix .Last}}{{else}}{{$.T "time.never"}}{{end}}</b></div>
+    <div><span class="stat-label">{{$.T "activity.month_rx"}}</span><b>{{bytes .Rx}}</b></div>
+    <div><span class="stat-label">{{$.T "activity.month_tx"}}</span><b>{{bytes .Tx}}</b></div>
+  </div>
+  <div class="chart-box">
+    <canvas id="usage-chart" data-usage-url="/clients/{{$c.ID}}/usage.json" data-label-rx="{{$.T "client.rx_rate"}}" data-label-tx="{{$.T "client.tx_rate"}}" aria-label="{{$.T "activity.per_day"}}" role="img"></canvas>
+  </div>
+  {{template "connections" (conns $ .Rows false .Location)}}
+  <p class="hint">{{$.T "activity.kept" .Days}} {{$.T "activity.utc"}}</p>
+</section>
+{{end}}
+
 {{if $d.CanSecrets}}
 <section class="card">
   <h3>{{.T "client.configuration"}}</h3>
+  {{if $c.KeyPending}}
+  <p class="alert alert-info">{{.T "client.key_pending_hint"}}</p>
+  {{else}}
   {{if not $c.Managed}}<p class="hint">{{.T "client.template_hint"}}</p>{{end}}
   {{if $d.Distributed}}
   {{if $d.Locations}}
@@ -119,29 +139,38 @@
   <div id="qr-box" class="qr-box" hidden data-qr-src="/clients/{{$c.ID}}/qr.png"><img alt="{{.T "client.qr"}}" width="320" height="320"></div>
   {{end}}
   {{end}}
+  {{end}}
 
   <div class="sub-grid">
     <div class="sub">
       <h4>{{.T "otl.title"}}</h4>
-      <p class="hint">{{.T "otl.hint"}}</p>
-      <div class="btn-row">
-        <form method="post" action="/clients/{{$c.ID}}/otl">{{template "csrf" .}}<button class="btn btn-sm" type="submit" {{if not $c.Enabled}}disabled{{end}}>{{.T "otl.create"}}</button></form>
-        {{if and $d.MailReady $d.CanEmail}}
-        <form method="post" action="/clients/{{$c.ID}}/otl" data-confirm="{{.T "otl.email_confirm" $c.Email}}">{{template "csrf" .}}<input type="hidden" name="action" value="email"><button class="btn btn-sm" type="submit" {{if not $c.Enabled}}disabled{{end}}>{{.T "otl.email"}}</button></form>
-        {{else if and $d.MailReady $c.Email}}
-        <small class="hint">{{.T "otl.email_own_only"}}</small>
-        {{end}}
-        {{if $d.OTLCount}}
-        <form method="post" action="/clients/{{$c.ID}}/otl">{{template "csrf" .}}<input type="hidden" name="action" value="revoke"><button class="btn btn-sm" type="submit">{{.T "otl.revoke" $d.OTLCount}}</button></form>
-        {{end}}
-      </div>
+      <p class="hint">{{if $d.NeedsSetup}}{{.T "otl.setup_hint"}}{{else}}{{.T "otl.hint"}}{{end}}</p>
+      <form method="post" action="/clients/{{$c.ID}}/otl">
+        {{template "csrf" .}}
+        {{if not $d.NeedsSetup}}<label class="check"><input type="checkbox" name="setup"> {{.T "otl.setup"}}</label>
+        <p class="hint">{{.T "otl.setup_hint"}}</p>{{end}}
+        <div class="btn-row">
+          <button class="btn btn-sm" type="submit" {{if not $c.Enabled}}disabled{{end}}>{{.T "otl.create"}}</button>
+          {{if and $d.MailReady $d.CanEmail}}
+          <button class="btn btn-sm" type="submit" name="action" value="email" data-confirm="{{.T "otl.email_confirm" $c.Email}}" {{if not $c.Enabled}}disabled{{end}}>{{.T "otl.email"}}</button>
+          {{end}}
+          {{if $d.OTLCount}}
+          <button class="btn btn-sm" type="submit" name="action" value="revoke">{{.T "otl.revoke" $d.OTLCount}}</button>
+          {{end}}
+        </div>
+        {{if and $d.MailReady $c.Email (not $d.CanEmail)}}<small class="hint">{{.T "otl.email_own_only"}}</small>{{end}}
+      </form>
     </div>
     <div class="sub">
       <h4>{{.T "client.keys"}}</h4>
+      {{if $d.Settings.DeviceKeysOnly}}
+      <p class="hint">{{.T "client.device_keys_only"}}</p>
+      {{else}}
       <form method="post" action="/clients/{{$c.ID}}/keys" data-confirm="{{.T "client.rotate_confirm"}}">
         {{template "csrf" .}}<input type="hidden" name="action" value="generate">
         <button class="btn btn-sm" type="submit">{{if $c.Managed}}{{.T "client.rotate_keys"}}{{else}}{{.T "client.switch_managed"}}{{end}}</button>
       </form>
+      {{end}}
       <form method="post" action="/clients/{{$c.ID}}/keys" class="inline-form" data-confirm="{{.T "client.rotate_confirm"}}">
         {{template "csrf" .}}<input type="hidden" name="action" value="register">
         <input type="text" name="public_key" placeholder="{{.T "client.new_public_key"}}" maxlength="44" required class="mono" aria-label="{{.T "client.new_public_key"}}">

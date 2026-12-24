@@ -28,7 +28,9 @@ func (e *env) enableMail() *mail.Recorder {
 	e.svc.Cfg.BaseURL = testBaseURL
 	e.svc.Mailer = mail.NewMailer(e.svc.MailConfig, rec, slog.New(slog.DiscardHandler))
 	go e.svc.Mailer.Run(ctx)
-	if err := e.svc.SaveSMTP(ctx, core.SMTPSettings{Host: "localhost", Security: mail.SecurityNone, From: "vpn@example.test"}, "", false); err != nil {
+	if _, _, err := e.svc.UpdateSettings(ctx, func(st *core.Settings) error {
+		return e.svc.SetSMTP(st, core.SMTPSettings{Host: "localhost", Security: mail.SecurityNone, From: "vpn@example.test"}, "", false)
+	}); err != nil {
 		e.t.Fatal(err)
 	}
 	return rec
@@ -305,7 +307,9 @@ func TestSMTPConfigLocksFields(t *testing.T) {
 	e.svc.Cfg.SMTP.Host = "localhost"
 	e.svc.Cfg.SMTP.Security = mail.SecurityNone
 	e.svc.Cfg.SMTP.From = "config@example.test"
-	if err := e.svc.SaveSMTP(context.Background(), core.SMTPSettings{Host: "evil.example.test", Security: mail.SecurityStartTLS, From: "ui@example.test", FromName: "UI"}, "", false); err != nil {
+	if _, _, err := e.svc.UpdateSettings(context.Background(), func(st *core.Settings) error {
+		return e.svc.SetSMTP(st, core.SMTPSettings{Host: "evil.example.test", Security: mail.SecurityStartTLS, From: "ui@example.test", FromName: "UI"}, "", false)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := e.svc.MailConfig(context.Background())

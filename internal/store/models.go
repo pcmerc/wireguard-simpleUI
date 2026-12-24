@@ -93,6 +93,7 @@ type Client struct {
 	PublicKey     string
 	PrivateKey    string // sealed; empty when the device holds its own key
 	PresharedKey  string // sealed; empty when no PSK
+	KeyPending    bool   // the device has not made its key yet; nobody has the private half of PublicKey
 	Addresses     []string
 	AllowedIPs    []string // routes pushed to the client config
 	RoutedIPs     []string // additional networks routed to the client (server side AllowedIPs)
@@ -125,11 +126,18 @@ func (c *Client) Expired(at time.Time) bool {
 type OneTimeLink struct {
 	TokenHash string
 	ClientID  string
+	Kind      string // LinkConfig or LinkSetup
 	CreatedBy string
 	CreatedAt int64
 	ExpiresAt int64
 	UsedAt    int64
 }
+
+// Kinds of one-time links.
+const (
+	LinkConfig = ""      // hands out the client's configuration
+	LinkSetup  = "setup" // registers a key that the device made for itself
+)
 
 // Account token purposes.
 const (

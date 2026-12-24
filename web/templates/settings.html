@@ -89,7 +89,7 @@
     <p class="hint">{{.T "settings.update_check_hint"}}
       {{if not $u.Current}}<b>{{.T "update.unknown"}}</b>
       {{else if $u.On}}
-        {{if $u.Latest}}{{if $u.Newer}}<b>{{.T "update.newer" $u.Latest $u.Current}}</b> <a href="{{$u.URL}}" rel="noopener noreferrer" target="_blank">{{.T "update.notes"}}</a>{{else}}{{.T "update.none" $u.Current}}{{end}} <time datetime="{{.ISO $u.At}}" data-local>{{.When $u.At}}</time>{{else if not $u.Err}}{{.T "update.soon"}}{{end}}
+        {{if $u.Latest}}{{if $u.Newer}}<b>{{.T "update.newer" $u.Latest $u.Current}}</b> <a href="{{$u.URL}}" rel="noopener noreferrer" target="_blank">{{.T "update.notes"}}</a>{{else}}{{.T "update.none" $u.Current}} <time datetime="{{.ISO $u.At}}" data-local>{{.When $u.At}}</time>{{end}}{{else if not $u.Err}}{{.T "update.soon"}}{{end}}
         {{if $u.Err}}<b>{{.T "update.failed"}}</b> <code>{{$u.Err}}</code>{{end}}
       {{end}}</p>
   </section>

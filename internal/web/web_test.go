@@ -60,11 +60,10 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	noop := func(context.Context, string, string, ...string) (string, error) { return "", nil }
 	svc := &core.Service{
 		Cfg: cfg, Store: st, Box: box, Master: master, Device: dev,
 		Collector: wg.NewCollector(dev, time.Second, time.Hour, log),
-		Firewall:  firewall.NewManager(noop, log),
+		Firewall:  firewall.NewManager(firewall.NewMemoryRunner(), log),
 		Log:       log,
 	}
 	if err := svc.Init(ctx); err != nil {

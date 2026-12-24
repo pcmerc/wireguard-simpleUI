@@ -3,10 +3,12 @@ package firewall
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseRule(t *testing.T) {
@@ -71,7 +73,7 @@ func TestSpecValidate(t *testing.T) {
 func TestRenderIPTables(t *testing.T) {
 	s := spec(t)
 	jumps := []iptHook{{"mangle", "FORWARD"}, {"filter", "INPUT"}}
-	v4 := RenderIPTables(s, false, jumps)
+	v4 := iptTablesOf(s, false, jumps)
 	if len(v4) != len(iptTables) {
 		t.Fatalf("%d tables", len(v4))
 	}
@@ -101,32 +103,30 @@ func TestRenderIPTables(t *testing.T) {
 	mustNotContain(t, guard, "ACCEPT", "fd42", "fd00", "FROM-0 -s 10.8.0.3", "-I INPUT")
 	mustContain(t, filter,
 		"-A WGSUI-INPUT -p udp --dport 51820 -m comment --comment wgsui-listen -j ACCEPT\n",
-		"-A WGSUI-INPUT -i wg0 -j WGSUI-FROM-0\n",
-		"-A WGSUI-FROM-0 -s 10.8.0.2/32 -m comment --comment wgsui-abc123 -g WGSUI-PASSED\n",
-		"-A WGSUI-PASSED -j ACCEPT\n",
 		"-A WGSUI-FORWARD ! -i wg0 -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n",
 		"-A WGSUI-FORWARD -i wg0 -j ACCEPT\n",
 		"-I INPUT 1 -j WGSUI-INPUT\n")
-	mustNotContain(t, filter, "10.8.0.3", "def456", "-I FORWARD")
+	// What reaches the host itself is up to its own rules.
+	mustNotContain(t, filter, "10.8.0", "WGSUI-INPUT -i", "-I FORWARD")
 	mustContain(t, nat, "-A WGSUI-POSTROUTING -s 10.8.0.0/24 ! -o wg0 -j MASQUERADE\n")
 	mustNotContain(t, nat, "-I ")
 
-	v6 := strings.Join(RenderIPTables(s, true, nil), "")
+	v6 := strings.Join(iptTablesOf(s, true, nil), "")
 	mustContain(t, v6, "-d fd00::1/128 -p ipv6-icmp -j RETURN", "-p ipv6-icmp -m conntrack --ctstate RELATED", "-s fd42::/64 ! -o wg0 -j MASQUERADE")
 	mustNotContain(t, v6, "10.8.0", "-I ")
 
 	// Without a filtered client the host's own rules decide what reaches it.
 	s.NAT, s.Clients[0].Filter = false, false
-	all := strings.Join(RenderIPTables(s, false, nil), "")
+	all := strings.Join(iptTablesOf(s, false, nil), "")
 	mustNotContain(t, all, "MASQUERADE", "WGSUI-INPUT -i wg0", "-d 10.8.0.2", "WGSUI-FROM")
 	mustContain(t, all, "-A WGSUI-FORWARD -o wg0 -j DROP\n") // isolation
 	s.ClientIsolation = false
-	mustNotContain(t, strings.Join(RenderIPTables(s, false, nil), ""), "DROP")
+	mustNotContain(t, strings.Join(iptTablesOf(s, false, nil), ""), "DROP")
 }
 
 func TestRenderNFTables(t *testing.T) {
 	s := spec(t)
-	out := RenderNFTables(s)
+	out := nftScript(s)
 	mustContain(t, out,
 		"table inet wgsimpleui\ndelete table inet wgsimpleui\n",
 		"\tchain v4_allow_0 {\n\t\tip daddr 192.168.1.0/24 tcp dport 80-443 return\n\t\tdrop\n\t}\n",
@@ -151,10 +151,20 @@ func TestRenderNFTables(t *testing.T) {
 		t.Fatal("unbalanced braces")
 	}
 	s.ClientIsolation, s.OpenListenPort, s.NAT = false, false, false
-	out = RenderNFTables(s)
+	out = nftScript(s)
 	mustNotContain(t, out, "masquerade", "dport 51820", "others", "10.8.0.3", "def456")
 	s.Clients[0].Filter = false
-	mustNotContain(t, RenderNFTables(s), "drop", "jump", "goto")
+	mustNotContain(t, nftScript(s), "drop", "jump", "goto")
+}
+
+func iptTablesOf(s *Spec, v6 bool, jumps []iptHook) []string {
+	tables, _ := RenderIPTables(s, v6, jumps)
+	return tables
+}
+
+func nftScript(s *Spec) string {
+	script, _ := RenderNFTables(s)
+	return script
 }
 
 type recorder struct{ calls []string }
@@ -302,39 +312,131 @@ func TestManagerRemovesOtherRules(t *testing.T) {
 	}
 }
 
-// The manager notices when something else has removed its rules.
+// The manager notices when something else has removed its rules, or put a
+// copy of earlier ones in their place.
 func TestManagerGone(t *testing.T) {
 	ctx := context.Background()
-	f := &failing{fail: map[string]bool{}}
-	m := NewManager(f.run, nil)
+	run := NewMemoryRunner()
+	m := NewManager(run, nil)
 	if m.Gone(ctx) {
 		t.Error("gone before any were applied")
 	}
-	if err := m.Apply(ctx, BackendNFTables, spec(t)); err != nil {
-		t.Fatal(err)
-	}
-	if m.Gone(ctx) {
-		t.Error("gone although they are there")
-	}
-	f.fail["nft list chain inet wgsimpleui forward"] = true
-	if !m.Gone(ctx) {
-		t.Error("nftables: not noticed")
-	}
-
-	if err := m.Apply(ctx, BackendIPTables, spec(t)); err != nil {
-		t.Fatal(err)
-	}
-	if m.Gone(ctx) {
-		t.Error("gone although the jumps are there")
-	}
-	f.fail["ip6tables"] = true
-	if !m.Gone(ctx) {
-		t.Error("iptables: not noticed")
+	for backend, tools := range map[string][]string{BackendNFTables: {"nft"}, BackendIPTables: {"iptables", "ip6tables"}} {
+		apply := func(change func(*Spec)) {
+			t.Helper()
+			s := spec(t)
+			if change != nil {
+				change(s)
+			}
+			if err := m.Apply(ctx, backend, s); err != nil {
+				t.Fatal(err)
+			}
+			if m.Gone(ctx) {
+				t.Errorf("%s: gone although they are there", backend)
+			}
+		}
+		list := func(tool string) string {
+			out, err := run(ctx, "", tool, map[bool][]string{true: {"list", "chain"}, false: {"-S"}}[tool == "nft"]...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return out
+		}
+		load := func(tool, rules string) {
+			name := tool
+			if tool != "nft" {
+				name += "-restore"
+			}
+			_, _ = run(ctx, rules, name)
+		}
+		apply(nil)
+		for _, tool := range tools {
+			// The host saved the rules, which then changed.
+			apply(nil)
+			saved := list(tool)
+			apply(func(s *Spec) { s.Clients[0].Within[0] = nil })
+			now := list(tool)
+			load(tool, saved)
+			if !m.Gone(ctx) {
+				t.Errorf("%s: the copy is taken for the current rules", tool)
+			}
+			if err := m.Restore(ctx); err != nil || m.Gone(ctx) || strings.Split(list(tool), "-I ")[0] != strings.Split(now, "-I ")[0] {
+				t.Errorf("%s: not put back (%v)", tool, err)
+			}
+			load(tool, "nothing")
+			if !m.Gone(ctx) {
+				t.Errorf("%s: the loss is not noticed", tool)
+			}
+			apply(nil)
+		}
 	}
 	stopped, cancel := context.WithCancel(ctx)
 	cancel()
-	if m.Gone(stopped) {
-		t.Error("gone when it could not look")
+	n := NewManager(func(ctx context.Context, stdin, name string, args ...string) (string, error) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return run(ctx, stdin, name, args...)
+	}, nil)
+	if err := n.Apply(ctx, BackendNFTables, spec(t)); err != nil || n.Gone(stopped) {
+		t.Errorf("gone when it could not look (%v)", err)
+	}
+}
+
+// After a change that failed, the rules of before may hold, or part of the
+// new ones: neither is a loss. Any other is.
+func TestManagerGoneAfterFailure(t *testing.T) {
+	ctx := context.Background()
+	mem, broken := NewMemoryRunner(), false
+	m := NewManager(func(ctx context.Context, stdin, name string, args ...string) (string, error) {
+		if broken && name == "ip6tables-restore" {
+			return "", errors.New("exit status 2")
+		}
+		return mem(ctx, stdin, name, args...)
+	}, nil)
+	port := func(n int) *Spec {
+		s := spec(t)
+		s.Clients[0].Within[0][0].PortFrom = n
+		return s
+	}
+	if err := m.Apply(ctx, BackendIPTables, port(1)); err != nil {
+		t.Fatal(err)
+	}
+	old, _ := mem(ctx, "", "iptables", "-S")
+	if err := m.Apply(ctx, BackendIPTables, port(2)); err != nil {
+		t.Fatal(err)
+	}
+	broken = true
+	for range 2 {
+		if err := m.Apply(ctx, BackendIPTables, port(3)); !errors.Is(err, ErrIPv6) || m.Gone(ctx) {
+			t.Fatalf("after a failure: %v, gone %t", err, m.Gone(ctx))
+		}
+	}
+	_, _ = mem(ctx, old, "iptables-restore")
+	if !m.Gone(ctx) {
+		t.Error("the copy is taken for the rules of before")
+	}
+}
+
+// A command that does not finish makes the change fail; it does not wait
+// for one after the other.
+func TestCommandTimeout(t *testing.T) {
+	start := time.Now()
+	// What it started keeps its output open.
+	_, err := runFor(context.Background(), 50*time.Millisecond, "", "sh", "-c", "sleep 20 & sleep 20")
+	if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || took > 10*time.Second {
+		t.Fatalf("%v after %s", err, took)
+	}
+	if _, err := runFor(context.Background(), time.Minute, "", "false"); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a failure: %v", err)
+	}
+	calls := 0
+	b := &IPTables{run: func(context.Context, string, string, ...string) (string, error) {
+		calls++
+		return "", fmt.Errorf("iptables did not finish: %w", context.DeadlineExceeded)
+	}}
+	if err := b.Apply(context.Background(), spec(t)); !errors.Is(err, context.DeadlineExceeded) || calls != 1 {
+		t.Errorf("%v after %d commands", err, calls)
 	}
 }
 
@@ -477,8 +579,7 @@ func TestIPTablesWithoutMangle(t *testing.T) {
 func TestIPTablesUnrestrictedInside(t *testing.T) {
 	s := spec(t)
 	s.Clients[0].Sources = append(s.Clients[0].Sources, netip.MustParsePrefix("10.8.0.0/28"))
-	tables := RenderIPTables(s, false, nil)
+	tables := iptTablesOf(s, false, nil)
 	mustContain(t, tables[0], "-A WGSUI-FROM-0 -s 10.8.0.3/32 -m comment --comment wgsui-def456 -g WGSUI-OTHERS\n")
-	mustContain(t, tables[1], ":WGSUI-OPEN - [0:0]\n", "-A WGSUI-FROM-0 -s 10.8.0.3/32 -m comment --comment wgsui-def456 -g WGSUI-OPEN\n")
-	mustNotContain(t, tables[1], "-A WGSUI-OPEN")
+	mustNotContain(t, tables[1], "10.8.0")
 }

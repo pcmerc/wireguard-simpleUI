@@ -195,7 +195,7 @@ func TestWorkerRejoinServesNoneUntilConfig(t *testing.T) {
 	mk := func(tok string) *Worker {
 		w := newWorker(t, dir, box, tok)
 		w.Device = dev
-		w.Applier = &core.Applier{Device: dev, Firewall: firewall.NewManager(noFirewall, quiet)}
+		w.Applier = &core.Applier{Device: dev, Firewall: firewall.NewManager(firewall.NewMemoryRunner(), quiet)}
 		return w
 	}
 	w := mk(f.token(t))
@@ -233,7 +233,7 @@ func TestWorkerInvalidSavedSnapshot(t *testing.T) {
 	mk := func(tok string) *Worker {
 		w := newWorker(t, dir, box, tok)
 		w.Device = dev
-		w.Applier = &core.Applier{Device: dev, Firewall: firewall.NewManager(noFirewall, quiet)}
+		w.Applier = &core.Applier{Device: dev, Firewall: firewall.NewManager(firewall.NewMemoryRunner(), quiet)}
 		return w
 	}
 	tok := f.token(t)

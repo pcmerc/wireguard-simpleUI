@@ -17,8 +17,12 @@ const nftTable = "wgsimpleui"
 // a DROP policy) drops forwarded packets, the host must allow WireGuard
 // traffic there too. Drop verdicts, which are all the guard has, are final.
 type NFTables struct {
-	run Runner
+	run    Runner
+	marked marks
 }
+
+// nftMark begins the comment that is the mark, in the chain forward.
+const nftMark = `comment "wgsui-mark-`
 
 func (*NFTables) Name() string { return BackendNFTables }
 
@@ -26,20 +30,31 @@ func (b *NFTables) Apply(ctx context.Context, s *Spec) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
-	if _, err := b.run(ctx, RenderNFTables(s), "nft", "-f", "-"); err != nil {
+	script, mark := RenderNFTables(s)
+	b.marked.applying(mark)
+	if _, err := b.run(ctx, script, "nft", "-f", "-"); err != nil {
 		return fmt.Errorf("firewall: nft: %w", err)
 	}
+	b.marked.applied(mark)
 	return nil
 }
 
-// InPlace reports whether the table is there.
-func (b *NFTables) InPlace(ctx context.Context, _ *Spec) bool { return b.Present(ctx) }
+// InPlace reports whether the table is there, and is the one applied last.
+func (b *NFTables) InPlace(ctx context.Context, _ *Spec) bool {
+	out, err := b.forward(ctx)
+	return err == nil && b.marked.in(out, nftMark)
+}
 
-// Present reports whether the host has the table. Listing one chain is
-// fast; for a list of the tables nft reads all their rules.
+// Present reports whether the host has the table.
 func (b *NFTables) Present(ctx context.Context) bool {
-	_, err := b.run(ctx, "", "nft", "list", "chain", "inet", nftTable, "forward")
+	_, err := b.forward(ctx)
 	return err == nil
+}
+
+// forward lists the chain forward. Listing one chain is fast; for a list of
+// the tables nft reads all their rules.
+func (b *NFTables) forward(ctx context.Context) (string, error) {
+	return b.run(ctx, "", "nft", "list", "chain", "inet", nftTable, "forward")
 }
 
 func (b *NFTables) Cleanup(ctx context.Context) error {
@@ -48,8 +63,14 @@ func (b *NFTables) Cleanup(ctx context.Context) error {
 	return err
 }
 
-// RenderNFTables renders the complete nft script.
-func RenderNFTables(s *Spec) string {
+// RenderNFTables renders the complete nft script, and returns the mark that
+// the table has.
+func RenderNFTables(s *Spec) (script, mark string) {
+	mark = markOf(renderNFTables(s, ""))
+	return renderNFTables(s, mark), mark
+}
+
+func renderNFTables(s *Spec, mark string) string {
 	var b strings.Builder
 	w := func(indent int, format string, a ...any) {
 		b.WriteString(strings.Repeat("\t", indent))
@@ -102,6 +123,7 @@ func RenderNFTables(s *Spec) string {
 	w(1, "chain forward {")
 	w(2, "type filter hook forward priority filter - 5; policy accept;")
 	guard(guardForward)
+	w(2, "continue %s%s\"", nftMark, mark)
 	w(1, "}")
 
 	w(1, "chain postrouting {")

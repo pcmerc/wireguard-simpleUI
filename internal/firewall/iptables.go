@@ -2,6 +2,7 @@ package firewall
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -15,14 +16,16 @@ const iptPrefix = "WGSUI-"
 // The guard is in the mangle table, which a packet passes before the filter
 // table: Docker and others put their rules on top of that one, and what
 // they accept there would never reach a guard below them. The filter table
-// has what lets clients through where the host's own rules may not. A host
-// whose kernel has no mangle table can have clients, but not restrict them.
+// has what forwards the clients' packets where the host's own rules do not;
+// what they send to the host itself is left to those. A host whose kernel
+// has no mangle table can have clients, but not restrict them.
 //
 // Each apply replaces the contents of the WGSUI-* chains and adds the jumps
 // to them that are missing (--noflush keeps every other chain untouched),
 // atomically per table, the guard first.
 type IPTables struct {
-	run Runner
+	run    Runner
+	marked [2]marks // the marks of each address family
 }
 
 func (*IPTables) Name() string { return BackendIPTables }
@@ -37,6 +40,13 @@ var (
 	fam6 = family{bin: "ip6tables", restore: "ip6tables-restore", v6: true}
 )
 
+func (f family) index() int {
+	if f.v6 {
+		return 1
+	}
+	return 0
+}
+
 // iptHook is a chain of the kernel and the table it is in; the chain with
 // iptPrefix before its name holds the rules for it.
 type iptHook struct{ table, chain string }
@@ -47,7 +57,12 @@ var (
 		{"mangle", guardForward}, {"mangle", guardInput}, {"mangle", guardOutput},
 		{"filter", "FORWARD"}, {"filter", "INPUT"}, {"nat", "POSTROUTING"},
 	}
+	// iptMarked is the chain of each table that has the mark.
+	iptMarked = map[string]string{"mangle": guardForward, "filter": "FORWARD", "nat": "POSTROUTING"}
 )
+
+// iptMark begins the names of the empty chains that are the marks.
+const iptMark = iptPrefix + "MARK-"
 
 func (b *IPTables) Apply(ctx context.Context, s *Spec) error {
 	if err := s.Validate(); err != nil {
@@ -55,10 +70,12 @@ func (b *IPTables) Apply(ctx context.Context, s *Spec) error {
 	}
 	for _, f := range []family{fam4, fam6} {
 		if err := b.applyFamily(ctx, s, f); err != nil {
-			// IPv6 may be disabled on the host; only fail if IPv6 is in
-			// use by the server or by any client (routed networks).
-			if f.v6 && !s.usesIPv6() {
+			// IPv6 may be disabled on the host.
+			if f.v6 && !s.needsIPv6() {
 				continue
+			}
+			if f.v6 {
+				return fmt.Errorf("%w: %w", ErrIPv6, err)
 			}
 			return err
 		}
@@ -69,20 +86,25 @@ func (b *IPTables) Apply(ctx context.Context, s *Spec) error {
 func (b *IPTables) applyFamily(ctx context.Context, s *Spec, f family) error {
 	var missing []iptHook
 	for _, h := range iptHooks {
-		if _, err := b.run(ctx, "", f.bin, "-w", "-t", h.table, "-C", h.chain, "-j", iptPrefix+h.chain); err != nil {
+		if _, err := b.run(ctx, "", f.bin, "-w", "-t", h.table, "-C", h.chain, "-j", iptPrefix+h.chain); errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("firewall: %w", err) // the next would wait as long
+		} else if err != nil {
 			missing = append(missing, h)
 		}
 	}
-	tables := RenderIPTables(s, f.v6, missing)
+	tables, mark := RenderIPTables(s, f.v6, missing)
 	script := strings.Join(tables, "")
 	if !s.restricts(f.v6) {
 		if _, err := b.run(ctx, "", f.bin, "-w", "-t", iptTables[0], "-S", guardForward); err != nil {
 			script = strings.Join(tables[1:], "") // nothing to restrict, and no table for it
 		}
 	}
+	marked := &b.marked[f.index()]
+	marked.applying(mark)
 	if _, err := b.run(ctx, script, f.restore, "-w", "--noflush"); err != nil {
 		return fmt.Errorf("firewall: %s: %w", f.restore, err)
 	}
+	marked.applied(mark)
 	for i, table := range iptTables {
 		b.removeChains(ctx, f, table, tables[i])
 	}
@@ -119,10 +141,10 @@ func (b *IPTables) removeChains(ctx context.Context, f family, table, script str
 }
 
 // InPlace reports whether the jumps to the chains that restrict clients and
-// let them through are there.
+// let them through are there, and the chains are those applied last.
 func (b *IPTables) InPlace(ctx context.Context, s *Spec) bool {
 	for _, f := range []family{fam4, fam6} {
-		if f.v6 && !s.usesIPv6() {
+		if f.v6 && !s.needsIPv6() {
 			continue
 		}
 		for _, h := range iptHooks {
@@ -130,6 +152,13 @@ func (b *IPTables) InPlace(ctx context.Context, s *Spec) bool {
 				continue
 			}
 			if _, err := b.run(ctx, "", f.bin, "-w", "-t", h.table, "-C", h.chain, "-j", iptPrefix+h.chain); err != nil {
+				return false
+			}
+			if iptMarked[h.table] != h.chain {
+				continue
+			}
+			out, err := b.run(ctx, "", f.bin, "-w", "-t", h.table, "-S", iptPrefix+h.chain)
+			if err != nil || !b.marked[f.index()].in(out, "-j "+iptMark) {
 				return false
 			}
 		}
@@ -165,23 +194,31 @@ func (b *IPTables) Cleanup(ctx context.Context) error {
 }
 
 // RenderIPTables renders the input for iptables-restore for one address
-// family, for each of iptTables, with the jumps to add.
-func RenderIPTables(s *Spec, v6 bool, jumps []iptHook) []string {
-	var out []string
+// family, for each of iptTables, with the jumps to add, and returns the mark
+// that they have.
+func RenderIPTables(s *Spec, v6 bool, jumps []iptHook) (tables []string, mark string) {
 	for i, render := range []func(func(string, ...any), *Spec, bool){renderGuard, renderFilter, renderNAT} {
 		var b strings.Builder
 		w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 		w("*%s", iptTables[i])
 		render(w, s, v6)
+		tables = append(tables, b.String())
+	}
+	mark = markOf(tables...)
+	for i, table := range iptTables {
+		var b strings.Builder
+		w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
+		w(":%s%s - [0:0]", iptMark, mark)
+		w("-A %s%s -j %s%s", iptPrefix, iptMarked[table], iptMark, mark)
 		for _, h := range jumps {
-			if h.table == iptTables[i] {
+			if h.table == table {
 				w("-I %s 1 -j %s%s", h.chain, iptPrefix, h.chain)
 			}
 		}
 		w("COMMIT")
-		out = append(out, b.String())
+		tables[i] += b.String()
 	}
-	return out
+	return tables, mark
 }
 
 func renderChains(w func(string, ...any), chains []gChain, iface string, v6 bool) {
@@ -199,35 +236,15 @@ func renderGuard(w func(string, ...any), s *Spec, v6 bool) {
 	renderChains(w, s.guard(v6), s.Interface, v6)
 }
 
-func renderFilter(w func(string, ...any), s *Spec, v6 bool) {
-	const forward, input, passed = iptPrefix + "FORWARD", iptPrefix + "INPUT", "PASSED"
+func renderFilter(w func(string, ...any), s *Spec, _ bool) {
+	const forward, input = iptPrefix + "FORWARD", iptPrefix + "INPUT"
 	iface := s.Interface
-	var filtered []leaf
-	for _, c := range s.Clients {
-		for _, src := range c.Sources {
-			if c.Filter && src.Addr().Is6() == v6 {
-				filtered = append(filtered, leaf{prefix: src.Masked(), chain: passed, client: c.ID})
-			}
-		}
-	}
-	inside := s.inside(v6)
-
 	w(":%s - [0:0]", forward)
 	w(":%s - [0:0]", input)
+	// Nothing else is accepted here: which services of the host clients
+	// reach is up to its own rules, as it is with nftables.
 	if s.OpenListenPort && s.ListenPort > 0 {
 		w("-A %s -p udp --dport %d -m comment --comment wgsui-listen -j ACCEPT", input, s.ListenPort)
-	}
-	if len(filtered) > 0 {
-		// What the guard let through of a filtered client is what its
-		// rules allow: the host's own rules need not.
-		w(":%s%s - [0:0]", iptPrefix, passed)
-		w("-A %s%s -j ACCEPT", iptPrefix, passed)
-		if len(inside) > 0 { // not filtered: the host's own rules decide
-			w(":%s%s - [0:0]", iptPrefix, guardOpen)
-		}
-		from := lookup(guardFrom, false, append(filtered, inside...), "")
-		renderChains(w, from, iface, v6)
-		w("-A %s -i %s -j %s%s", input, iface, iptPrefix, from[0].name)
 	}
 	// Return traffic for established flows.
 	w("-A %s ! -i %s -o %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", forward, iface, iface)

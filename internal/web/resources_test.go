@@ -381,3 +381,129 @@ func TestAuditDetailParts(t *testing.T) {
 		t.Errorf("%d parts: %.60q", len(got), got)
 	}
 }
+
+// Changing what the clients of a group can reach needs a recent sign-in:
+// whoever holds an administrator's session cannot widen it. Other changes of
+// the same forms do not ask for one.
+func TestAccessNeedsRecentSignIn(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	fresh := e.login("admin")
+	if r := fresh.post("/resources", url.Values{"name": {"NAS"}, "rules": {"192.168.1.10 tcp 445"}}); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("resource: %d", r.StatusCode)
+	}
+	nas := e.resource("NAS")
+	if r := fresh.post("/groups", url.Values{"name": {"staff"}, "restricted": {"on"}, "sign_in": {"on"}, "sign_in_hours": {"8"}}); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("group: %d", r.StatusCode)
+	}
+	groups, err := e.svc.Store.ListGroups(ctx)
+	if err != nil || len(groups) != 1 {
+		t.Fatalf("groups %v, %v", groups, err)
+	}
+	g := groups[0]
+	bob := e.user("bob", rbac.RoleOperator)
+
+	old := e.sessionWithoutProof("admin")
+	state := func() string {
+		t.Helper()
+		groups, err := e.svc.Store.ListGroups(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resources, err := e.svc.Store.ListResources(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("%d groups, %d resources, %v %+v %+v", len(groups), len(resources), e.resource("NAS").Rules, e.access(g.ID), e.access(""))
+	}
+	was := state()
+	asked := func(what string, r result, next string) {
+		t.Helper()
+		if want := "/reauth?next=" + url.QueryEscape(next); r.StatusCode != http.StatusSeeOther || r.Header.Get("Location") != want {
+			t.Errorf("%s: %d %s, want %s", what, r.StatusCode, r.Header.Get("Location"), want)
+		}
+		if now := state(); now != was {
+			t.Fatalf("%s: changed without a recent sign-in: %s, was %s", what, now, was)
+		}
+	}
+	groupPath, resourcePath := "/groups/"+g.ID, "/resources/"+nas.ID
+	// The group form as it is, with the fields changed.
+	group := func(changed url.Values) url.Values {
+		v := url.Values{"name": {"staff"}, "restricted": {"on"}, "sign_in": {"on"}, "sign_in_hours": {"8"}, "shown": {old.shown(groupPath)}}
+		for k, x := range changed {
+			v[k] = x
+		}
+		return v
+	}
+	resource := func(rules string, groups ...string) url.Values {
+		return url.Values{"name": {"NAS"}, "rules": {rules}, "groups": groups, "shown": {old.shown(resourcePath)}}
+	}
+	const rules = "192.168.1.10/32 tcp 445"
+
+	// The forms of new ones ask before they are filled in.
+	asked("the form of a new group", old.get("/groups/new"), "/groups/new")
+	asked("the form of a new resource", old.get("/resources/new"), "/resources/new")
+	asked("a new group", old.post("/groups", url.Values{"name": {"open"}}), "/groups/new")
+	asked("a new resource", old.post("/resources", url.Values{"name": {"all"}, "rules": {"0.0.0.0/0"}, "groups": {g.ID}}), "/resources/new")
+	asked("a group without its restriction", old.post(groupPath, group(url.Values{"restricted": nil})), groupPath)
+	asked("another resource of a group", old.post(groupPath, group(url.Values{"resources": {nas.ID}})), groupPath)
+	asked("fewer sign-ins", old.post(groupPath, group(url.Values{"sign_in_hours": {"24"}})), groupPath)
+	asked("no sign-ins", old.post(groupPath, group(url.Values{"sign_in": nil})), groupPath)
+	asked("a deleted group", old.post(groupPath+"/delete", nil), groupPath)
+	asked("another destination", old.post(resourcePath, resource("0.0.0.0/0")), resourcePath)
+	asked("another group of a resource", old.post(resourcePath, resource(rules, g.ID)), resourcePath)
+	asked("a resource for clients without a group", old.post(resourcePath, resource(rules, "")), resourcePath)
+	asked("a deleted resource", old.post(resourcePath+"/delete", nil), resourcePath)
+	asked("clients without a group", old.post("/resources/no-group", url.Values{"restricted": {"on"}, "shown": {old.shown("/resources")}}), "/resources")
+	if n := e.auditCount("reauth.required", ""); n != 14 {
+		t.Errorf("%d entries in the audit log", n)
+	}
+
+	// Without a change of the access, nobody is asked.
+	saved := func(what string, r result, to string) {
+		t.Helper()
+		if r.StatusCode != http.StatusSeeOther || !strings.HasPrefix(r.Header.Get("Location"), to+"?flash=") {
+			t.Errorf("%s: %d %s", what, r.StatusCode, r.Header.Get("Location"))
+		}
+	}
+	saved("the group's name, quota, limits and members", old.post(groupPath, group(url.Values{"name": {"team"}, "client_quota": {"3"},
+		"members": {bob.ID}, "client_down": {"5"}})), "/groups")
+	if got, err := e.svc.Store.GetGroup(ctx, g.ID); err != nil || got.Name != "team" || got.ClientQuota != 3 {
+		t.Errorf("the group: %+v, %v", got, err)
+	}
+	v := resource("192.168.1.10 tcp 445\r\n")
+	v.Set("description", "files")
+	saved("a resource's description", old.post(resourcePath, v), "/resources")
+	if got := e.resource("NAS"); got.Description != "files" || got.Rules[0] != rules {
+		t.Errorf("the resource: %+v", got)
+	}
+	// What does not exist is not found, and what is refused anyway says why.
+	for _, p := range []string{"/groups/missing", "/groups/missing/delete", "/resources/missing/delete"} {
+		if r := old.post(p, group(nil)); r.StatusCode != http.StatusNotFound {
+			t.Errorf("%s: %d", p, r.StatusCode)
+		}
+	}
+	if r := old.post("/resources/missing", resource("10.0.0.1")); r.StatusCode != http.StatusNotFound {
+		t.Errorf("a missing resource: %d", r.StatusCode)
+	}
+	if r := old.post(resourcePath, resource("nonsense")); r.StatusCode != http.StatusUnprocessableEntity {
+		t.Errorf("a wrong destination: %d", r.StatusCode)
+	}
+
+	// Confirmed, the same changes go through, and so do the pages.
+	if r := old.post("/reauth", url.Values{"password": {testPassword}, "next": {"/groups/new"}}); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("confirming: %d", r.StatusCode)
+	}
+	for _, p := range []string{"/groups/new", "/resources/new"} {
+		if r := old.get(p); r.StatusCode != http.StatusOK {
+			t.Errorf("%s after confirming: %d", p, r.StatusCode)
+		}
+	}
+	saved("another destination", old.post(resourcePath, resource("10.0.0.0/8", g.ID)), "/resources")
+	saved("no restriction", old.post(groupPath, group(url.Values{"restricted": nil, "resources": {nas.ID}})), "/groups")
+	if a := e.access(g.ID); a.Restricted || e.resource("NAS").Rules[0] != "10.0.0.0/8" {
+		t.Errorf("not changed after confirming: %+v", a)
+	}
+	saved("a deleted resource", old.post(resourcePath+"/delete", nil), "/resources")
+	saved("a deleted group", old.post(groupPath+"/delete", nil), "/groups")
+}

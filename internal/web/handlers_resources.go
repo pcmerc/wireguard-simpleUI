@@ -160,6 +160,9 @@ func (s *Server) handleNoGroupAccess(w http.ResponseWriter, r *http.Request) {
 		s.resourcesPage(w, r, http.StatusUnprocessableEntity, nil, []string{"group.err_changed"})
 		return
 	}
+	if !shown.SameReach(want) && !s.requireRecentAuth(w, r, "/resources") {
+		return
+	}
 	before, after, err := s.svc.UpdateNoGroupAccess(r.Context(), shown, want)
 	if errors.Is(err, store.ErrGroupChanged) {
 		s.resourcesPage(w, r, http.StatusUnprocessableEntity, nil, []string{"group.err_changed"})
@@ -306,11 +309,23 @@ func parseResource(r *http.Request) store.ResourceFields {
 		Rules: r.PostFormValue("rules"), Groups: r.PostForm["groups"]}
 }
 
+// What the clients of a group can reach is as sensitive as the settings of
+// the server: whoever holds an administrator's session must not be able to
+// widen it. So these need a recent sign-in: a new or a deleted resource or
+// group, another destination or group of a resource, and another access of a
+// group. A new name, other members or other limits do not. The forms of new
+// ones ask for it before they are filled in.
 func (s *Server) handleResourceNew(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRecentAuth(w, r, "/resources/new") {
+		return
+	}
 	s.resourceFormPage(w, r, http.StatusOK, &resourceForm{IsNew: true}, nil)
 }
 
 func (s *Server) handleResourceCreate(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRecentAuth(w, r, "/resources/new") {
+		return
+	}
 	want := parseResource(r)
 	res, err := s.svc.CreateResource(r.Context(), want)
 	if errs := validationErrs(err); errs != nil {
@@ -347,6 +362,9 @@ func (s *Server) handleResourceUpdate(w http.ResponseWriter, r *http.Request) {
 		s.resourceFormPage(w, r, http.StatusUnprocessableEntity, f, []string{"group.err_changed"})
 		return
 	}
+	if core.ChangesReach(shown, f.F) && !s.confirmResource(w, r, id) {
+		return
+	}
 	ch, err := s.svc.UpdateResource(r.Context(), id, shown, f.F)
 	var ce *store.ChangedError
 	errs := validationErrs(err)
@@ -375,6 +393,20 @@ func (s *Server) handleResourceUpdate(w http.ResponseWriter, r *http.Request) {
 	redirect(w, r, "/resources?flash=flash.resource_saved")
 }
 
+// confirmResource lets a change of what the resource id allows proceed only
+// after a recent sign-in, and only when there is such a resource.
+func (s *Server) confirmResource(w http.ResponseWriter, r *http.Request, id string) bool {
+	res, _, err := s.svc.Store.GetResource(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		s.notFound(w, r)
+		return false
+	} else if err != nil {
+		s.serverError(w, r, err)
+		return false
+	}
+	return s.requireRecentAuth(w, r, "/resources/"+res.ID)
+}
+
 // resourceDetail describes a resource for the audit log.
 func (s *Server) resourceDetail(r *http.Request, res *store.Resource, groups []string) *auditDetails {
 	d := &auditDetails{}
@@ -401,7 +433,11 @@ func (s *Server) resourceDiff(r *http.Request, ch *core.ResourceChange) *auditDe
 }
 
 func (s *Server) handleResourceDelete(w http.ResponseWriter, r *http.Request) {
-	res, groups, err := s.svc.DeleteResource(r.Context(), r.PathValue("id"))
+	id := r.PathValue("id")
+	if !s.confirmResource(w, r, id) {
+		return
+	}
+	res, groups, err := s.svc.DeleteResource(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		s.notFound(w, r)
 		return

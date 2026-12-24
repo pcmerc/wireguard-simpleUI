@@ -1162,6 +1162,10 @@ per-client filtering. A few things to know:
   only what is meant.
 - Changes apply at once on the main server and on
   [workers](#distributed-mode), also to connections that are already open.
+- They need a recent sign-in, and so does creating or deleting a group or a
+  resource. When the last one is more than 10 minutes ago, you confirm your
+  identity first and then make the change again. A group's name, members and
+  limits can be changed without it.
 - A resource alone restricts nobody, and neither do groups that a single
   sign-on or an import refers to: a new group starts unrestricted.
 - A restricted group with clients is deleted only when they would not reach

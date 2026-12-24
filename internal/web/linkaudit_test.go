@@ -91,8 +91,48 @@ func TestClientIPDropsZone(t *testing.T) {
 		if tc.xff != "" {
 			r.Header.Set("X-Forwarded-For", tc.xff)
 		}
-		if got := e.srv.clientIP(r); got != tc.want {
+		if got, unsure := e.srv.clientIP(r); got != tc.want || unsure {
 			t.Errorf("%s / %q: %q, want %q", tc.remote, tc.xff, got, tc.want)
+		}
+	}
+}
+
+// Some proxies send the port with the address. One that names a client in a
+// way that cannot be read does not say where it is, and neither does what the
+// client itself may have written before.
+func TestClientIPForwarded(t *testing.T) {
+	e := newEnv(t)
+	e.trustProxy()
+	for _, tc := range []struct {
+		xff    []string
+		want   string
+		unsure bool
+	}{
+		{nil, "127.0.0.1", false},
+		{[]string{"203.0.113.9:51234"}, "203.0.113.9", false},
+		{[]string{"[2001:db8::9]:51234"}, "2001:db8::9", false},
+		{[]string{"[2001:db8::9]"}, "2001:db8::9", false},
+		{[]string{"[::ffff:203.0.113.9]:1"}, "203.0.113.9", false},
+		{[]string{"10.8.0.4", "junk, 203.0.113.9:1"}, "203.0.113.9", false},
+		{[]string{"203.0.113.9:1, 127.0.0.1:2"}, "203.0.113.9", false},
+		{[]string{"127.0.0.1"}, "127.0.0.1", false},
+		{[]string{""}, "127.0.0.1", true},
+		{[]string{"unknown"}, "127.0.0.1", true},
+		{[]string{"10.8.0.4, unknown"}, "127.0.0.1", true},
+		{[]string{"10.8.0.4, _hidden, 127.0.0.1"}, "127.0.0.1", true},
+		{[]string{"10.8.0.4,"}, "127.0.0.1", true},
+		{[]string{"\"10.8.0.4\""}, "127.0.0.1", true},
+		{[]string{"[10.8.0.4]"}, "127.0.0.1", true},
+		{[]string{"10.8.0.4:99999"}, "127.0.0.1", true},
+		{[]string{"[10.8.0.4"}, "127.0.0.1", true},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.RemoteAddr = "127.0.0.1:4000"
+		for _, v := range tc.xff {
+			r.Header.Add("X-Forwarded-For", v)
+		}
+		if got, unsure := e.srv.clientIP(r); got != tc.want || unsure != tc.unsure {
+			t.Errorf("%q: %q, %t, want %q, %t", tc.xff, got, unsure, tc.want, tc.unsure)
 		}
 	}
 }
@@ -129,7 +169,7 @@ func TestClientIPZonedProxy(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, "/", nil)
 		r.RemoteAddr = tc.remote
 		r.Header.Set("X-Forwarded-For", tc.xff)
-		if got := e.srv.clientIP(r); got != tc.want {
+		if got, unsure := e.srv.clientIP(r); got != tc.want || unsure {
 			t.Errorf("trusted %v, %s / %q: %q, want %q", tc.trusted, tc.remote, tc.xff, got, tc.want)
 		}
 	}

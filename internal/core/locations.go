@@ -494,6 +494,7 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 		}
 		snap.addLimits(&p, a.access, c)
 		snap.Peers = append(snap.Peers, p)
+		snap.served = append(snap.served, c)
 	}
 	return snap, nil
 }
@@ -503,23 +504,27 @@ func (svc *Service) serves(a *assignments, c *store.Client, loc string, now time
 	return c.Enabled && !c.Expired(now) && !a.access.OwnerOff(c) && !a.access.Locked(c, now) && !a.access.OutOfData(c) && (!svc.Distributed() || a.allows(c, loc))
 }
 
-// servedKeys returns the public keys of the clients a location serves.
-func (svc *Service) servedKeys(ctx context.Context, l *store.Location) (map[string]bool, error) {
-	keys := map[string]bool{}
+// servedKeys returns the public keys of the clients a location serves, and
+// of those that may use it, whether or not they are served now.
+func (svc *Service) servedKeys(ctx context.Context, l *store.Location) (keys, may map[string]bool, err error) {
+	keys, may = map[string]bool{}, map[string]bool{}
 	if !l.Enabled {
-		return keys, nil
+		return keys, may, nil
 	}
 	clients, a, err := svc.clientAssignments(ctx, true)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	now := time.Now()
 	for _, c := range clients {
 		if svc.serves(a, c, l.ID, now) {
 			keys[c.PublicKey] = true
 		}
+		if !svc.Distributed() || a.allows(c, l.ID) {
+			may[c.PublicKey] = true
+		}
 	}
-	return keys, nil
+	return keys, may, nil
 }
 
 // LocationSnapshot returns what a worker location's server should run.
@@ -835,6 +840,8 @@ func (svc *Service) resetLocationStats(id string) {
 	defer svc.statsMu.Unlock()
 	delete(svc.remote, id)
 	delete(svc.locStatus, id)
+	delete(svc.removals, id)
+	delete(svc.served, id)
 	if svc.statsGen == nil {
 		svc.statsGen = map[string]uint64{}
 	}
@@ -885,6 +892,68 @@ type Report struct {
 	Error          string // its last error applying it
 	LimitsError    string // why the speed limits do not hold there
 	Peers          []wg.PeerStat
+	// Removed are the last statistics of the peers it removed, numbered
+	// since the worker's start Run: one that comes again is known by that.
+	Removed []RemovedPeer
+	Run     string
+}
+
+// RemovedPeer is a peer that a worker removed.
+type RemovedPeer struct {
+	wg.PeerStat
+	N int64
+}
+
+// MaxReportRemoved bounds the removed peers that a worker can send.
+const MaxReportRemoved = 1 << 12
+
+// removals is what was taken in of a worker's Report.Removed.
+type removals struct {
+	run string
+	n   int64
+}
+
+// servedKey is a key that a location was given, and the client that had it.
+type servedKey struct {
+	client *store.Client
+	until  time.Time // when it was no longer given; zero: it still is
+	told   bool      // the worker said since then what it moved last
+}
+
+// servedAfter is how long after that what the key moved still counts: a
+// worker reports it when it has contact again.
+const servedAfter = 15 * time.Minute
+
+// NoteGiven records that the location id is given the snapshot snap: what its
+// clients moved there counts, see LocationReport.
+func (svc *Service) NoteGiven(id string, snap *Snapshot) {
+	now, clients := time.Now(), snap.served
+	svc.statsMu.Lock()
+	defer svc.statsMu.Unlock()
+	if svc.served == nil {
+		svc.served = map[string]map[string]servedKey{}
+	}
+	next := make(map[string]servedKey, len(clients))
+	for _, c := range clients {
+		next[c.PublicKey] = servedKey{client: c}
+	}
+	for k, s := range svc.served[id] {
+		if s.until.IsZero() {
+			s.until = now
+		}
+		if _, ok := next[k]; !ok && now.Sub(s.until) < servedAfter {
+			next[k] = s
+		}
+	}
+	svc.served[id] = next
+}
+
+// servedTo returns the client that had the key public when the location id was
+// given it, not long ago.
+func (svc *Service) servedTo(id, public string) *store.Client {
+	svc.statsMu.Lock()
+	defer svc.statsMu.Unlock()
+	return svc.served[id][public].client
 }
 
 // LocationStatus is the last report of a worker.
@@ -957,9 +1026,12 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 	if len(r.Peers) > MaxReportPeers {
 		r.Peers = r.Peers[:MaxReportPeers]
 	}
+	if r.Run = strings.ToValidUTF8(r.Run, ""); len(r.Run) > 64 {
+		r.Run = ""
+	}
 	// A worker's statistics count only for the clients it serves, so a
 	// worker cannot make a client of another location look connected.
-	keys, err := svc.servedKeys(ctx, l)
+	keys, may, err := svc.servedKeys(ctx, l)
 	if err != nil {
 		svc.Log.Warn("cannot check a worker's statistics; ignoring them", "location", l.ID, "err", err)
 	}
@@ -1002,8 +1074,51 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 		c = wg.NewCollector(nil, svc.Cfg.WireGuard.StatsInterval, time.Hour, svc.Log)
 		svc.remote[l.ID] = c
 	}
+	if svc.removals == nil {
+		svc.removals = map[string]removals{}
+	}
+	seen := svc.removals[l.ID]
+	if seen.run != r.Run {
+		seen = removals{run: r.Run}
+	}
+	// What a client moved last counts also when the location does not serve
+	// it now, as after its access ended, and of one that may not use the
+	// location any more only once, not long after that.
+	given := svc.served[l.ID]
+	gone := map[string]bool{}
+	for k, s := range given {
+		if may != nil && !may[k] {
+			if s.until.IsZero() {
+				s.until = now
+				given[k] = s
+			}
+			gone[k] = true
+		}
+	}
+	var removed []wg.PeerStat
+	var told []string
+	for _, p := range r.Removed {
+		if p.N <= seen.n {
+			continue
+		}
+		seen.n = p.N
+		s, ok := given[p.PublicKey]
+		if !may[p.PublicKey] && (!ok || s.told || !s.until.IsZero() && now.Sub(s.until) >= servedAfter) {
+			continue
+		}
+		if gone[p.PublicKey] {
+			told = append(told, p.PublicKey)
+		}
+		removed = append(removed, p.PeerStat)
+	}
+	for _, k := range told {
+		s := given[k]
+		s.told = true
+		given[k] = s
+	}
+	svc.removals[l.ID] = seen
 	svc.statsMu.Unlock()
-	c.Ingest(r.Peers, now)
+	c.IngestAll(r.Peers, removed, now)
 	// The database records contact at most once a minute, and only while
 	// the worker is still the location's.
 	if prev == nil || now.Sub(time.Unix(cur.LastSeen, 0)) >= time.Minute || prev.Version != r.Version || cur.AppVersion != r.Version {
@@ -1159,7 +1274,9 @@ type statsState struct {
 	statsMu   sync.Mutex
 	remote    map[string]*wg.Collector
 	locStatus map[string]*LocationStatus
-	statsGen  map[string]uint64 // per location, counts the resets
+	statsGen  map[string]uint64               // per location, counts the resets
+	served    map[string]map[string]servedKey // per location, by public key
+	removals  map[string]removals
 
 	changeMu sync.Mutex
 	changed  chan struct{}

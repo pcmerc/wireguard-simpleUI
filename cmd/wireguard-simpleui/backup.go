@@ -498,20 +498,15 @@ func runRestore(o restoreOptions) error {
 // by a process of this host that no longer runs does not count. Records are
 // not judged by their age: the clocks of the hosts may differ.
 func refuseRunning(all []*store.Instance, force, warn bool) error {
-	self, _ := os.Hostname()
 	for _, in := range all {
-		if self != "" && in.Host == self && in.PID > 0 && !processRuns(in.PID) {
+		if stoppedHere(in) {
 			if warn {
 				fmt.Fprintf(stderr, "Ignoring the record of process %d of this host, which no longer runs.\n", in.PID)
 			}
 			continue
 		}
-		host := in.Host
-		if !hostRe.MatchString(host) {
-			host = "an unknown host"
-		}
 		msg := fmt.Sprintf("a service using this database (on %s, process %d) recorded that it runs, last at %s by its clock, and has not recorded that it stopped",
-			host, in.PID, time.Unix(in.At, 0).UTC().Format(time.RFC3339))
+			hostName(in), in.PID, time.Unix(in.At, 0).UTC().Format(time.RFC3339))
 		if !force {
 			return fmt.Errorf("%s: stop it before restoring. If it no longer runs (it was killed, or its host is gone), run again with -force", msg)
 		}
@@ -520,6 +515,21 @@ func refuseRunning(all []*store.Instance, force, warn bool) error {
 		}
 	}
 	return nil
+}
+
+// stoppedHere reports whether in is the record of a process of this host that
+// no longer runs.
+func stoppedHere(in *store.Instance) bool {
+	self, _ := os.Hostname()
+	return self != "" && in.Host == self && in.PID > 0 && !processRuns(in.PID)
+}
+
+// hostName returns the host of in as it can be shown.
+func hostName(in *store.Instance) string {
+	if !hostRe.MatchString(in.Host) {
+		return "an unknown host"
+	}
+	return in.Host
 }
 
 // processRuns reports whether a process of this host runs.

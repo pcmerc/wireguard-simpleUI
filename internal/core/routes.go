@@ -34,18 +34,20 @@ type Routing struct {
 // address from, which the administrator is connected from, and those of the
 // database. Nothing is, when interfaces are not managed here. With public,
 // the server with that key is taken over, and what it carries goes on.
-func (svc *Service) Routing(ctx context.Context, from netip.Addr, public string) *Routing {
+func (svc *Service) Routing(ctx context.Context, from []netip.Addr, public string) *Routing {
 	c := svc.Cfg.WireGuard
 	if c.Implementation == "mock" || !c.ManageInterface {
 		return &Routing{ipv6: true}
 	}
 	rt := &Routing{ipv6: ipv6Available()}
 	var err error
-	if rt.own, err = hostNetworks(c.Interface); err != nil {
+	if rt.own, err = hostNetworks(c.Interface, public); err != nil {
 		svc.Log.Warn("reading the networks of the host failed", "err", err)
 	}
-	if from = from.Unmap().WithZone(""); from.IsValid() {
-		rt.direct = append(rt.direct, from)
+	for _, a := range from {
+		if a = a.Unmap().WithZone(""); a.IsValid() {
+			rt.direct = append(rt.direct, a)
+		}
 	}
 	db, err := svc.databaseAddrs(ctx)
 	if err != nil {
@@ -79,6 +81,12 @@ func (svc *Service) databaseAddrs(ctx context.Context) ([]netip.Addr, error) {
 // if it sent n to the interface.
 func (rt *Routing) CutsOff(n netip.Prefix) (addr netip.Addr, cut bool) {
 	return rt.cutsOff(n, n.Bits()) // the same network of the host goes first
+}
+
+// Shares returns the first network that the host is in and that n overlaps.
+func (rt *Routing) Shares(n netip.Prefix) (own netip.Prefix, ok bool) {
+	_, own, ok = wg.Overlaps([]netip.Prefix{n}, rt.own)
+	return own, ok
 }
 
 // CutsOffVPN is CutsOff for the network n of the VPN itself.

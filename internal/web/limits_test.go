@@ -300,7 +300,7 @@ func TestAddressLookup(t *testing.T) {
 	b := e.login("usr")
 	inUse := e.srv.i18n.T("en", "user.err_email_in_use")
 	ask := func(addr, password string) result {
-		e.srv.mfa, e.srv.mfaUser, e.srv.loginUser = auth.NewRateLimiter(1000), auth.NewRateLimiter(1000), auth.NewRateLimiter(1000)
+		e.srv.mfa, e.srv.mfaUser, e.srv.mfaSession, e.srv.loginUser = auth.NewRateLimiter(1000), auth.NewRateLimiter(1000), auth.NewRateLimiter(1000), auth.NewRateLimiter(1000)
 		return b.post("/profile", url.Values{"display_name": {"U"}, "email": {addr}, "password": {password}})
 	}
 	if r := ask("ceo@corp.example", "wrong"); r.StatusCode != http.StatusUnprocessableEntity || strings.Contains(r.Body, inUse) {

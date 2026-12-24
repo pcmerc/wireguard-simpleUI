@@ -123,7 +123,11 @@ func run(configPath string) error {
 		return runWorker(ctx, cfg, log, box)
 	}
 	warnTrustedProxies(log, cfg, hasInterface)
+	if cfg.Backup.PassphraseFile != "" && cfg.Backup.Passphrase == "" {
+		log.Warn("the file with the backup passphrase is empty: no scheduled backups are made", "setting", "WGSUI_BACKUP_PASSPHRASE_FILE")
+	}
 	log.Info("opening the database", "driver", cfg.Database.Driver)
+	warnUpgrade(ctx, cfg, log)
 	st, err := store.Open(ctx, cfg.Database.Driver, cfg.Database.DSN, cfg.DataDir)
 	if err != nil {
 		return err
@@ -357,6 +361,32 @@ func runWorker(ctx context.Context, cfg *config.Config, log *slog.Logger, box *s
 // linkLocal is the IPv6 link-local range, whose addresses name a host
 // only together with an interface.
 var linkLocal = netip.MustParsePrefix("fe80::/10")
+
+// warnUpgrade logs which other servers recorded that they use a database that
+// this version is about to upgrade: they may not know what it adds, and do
+// not limit whom it limits. It does not refuse, as a server that was killed
+// leaves its record.
+func warnUpgrade(ctx context.Context, cfg *config.Config, log *slog.Logger) {
+	st, schema, err := store.OpenAsIs(ctx, cfg.Database.Driver, cfg.Database.DSN, cfg.DataDir)
+	if err != nil {
+		return // there is none yet, or opening it fails next
+	}
+	defer st.Close()
+	if schema >= store.SchemaVersion() {
+		return
+	}
+	log.Info("upgrading the database", "from_schema", schema, "to_schema", store.SchemaVersion())
+	all, err := st.Instances(ctx)
+	if err != nil {
+		log.Warn("cannot tell whether another server uses the database that is upgraded", "err", err)
+	}
+	for _, in := range all {
+		if !stoppedHere(in) {
+			log.Warn("the database is upgraded, and another server recorded that it uses it: stop every server of an earlier version, which may not apply all rules",
+				"host", hostName(in), "pid", in.PID, "last_seen", time.Unix(in.At, 0).UTC().Format(time.RFC3339))
+		}
+	}
+}
 
 // warnTrustedProxies logs the trusted proxies that trust more, or less,
 // than they seem to: a broad range, a link-local range without an

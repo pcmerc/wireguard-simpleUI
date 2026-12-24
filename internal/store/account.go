@@ -49,7 +49,7 @@ func (s *Store) CreateAccountToken(ctx context.Context, t *AccountToken, want Li
 		}
 		if want.Cooldown > 0 {
 			var last int64
-			if err := s.queryRow(ctx, tx, `SELECT COALESCE(MAX(created_at), 0) FROM account_tokens WHERE user_id = ?`, t.UserID).Scan(&last); err != nil {
+			if err := s.queryRow(ctx, tx, `SELECT COALESCE(MAX(created_at), 0) FROM account_tokens WHERE user_id = ? AND created_at <= ?`, t.UserID, notAhead(t.CreatedAt)).Scan(&last); err != nil {
 				return err
 			}
 			if t.CreatedAt-last < want.Cooldown {
@@ -69,7 +69,7 @@ func (s *Store) CreateAccountToken(ctx context.Context, t *AccountToken, want Li
 func (s *Store) GetAccountToken(ctx context.Context, tokenHash string, at int64) (*AccountToken, error) {
 	t := &AccountToken{}
 	err := s.queryRow(ctx, s.db, `SELECT token_hash, user_id, purpose, created_by, created_at, expires_at, used_at FROM account_tokens
-		WHERE token_hash = ? AND used_at = 0 AND expires_at > ?`, tokenHash, at).
+		WHERE token_hash = ? AND used_at = 0 AND expires_at > ? AND created_at <= ?`, tokenHash, at, notAhead(at)).
 		Scan(&t.TokenHash, &t.UserID, &t.Purpose, &t.CreatedBy, &t.CreatedAt, &t.ExpiresAt, &t.UsedAt)
 	if err != nil {
 		return nil, wrapErr(err)
@@ -80,7 +80,7 @@ func (s *Store) GetAccountToken(ctx context.Context, tokenHash string, at int64)
 // ConsumeAccountToken atomically marks a token as used. It returns false
 // when the token was already used, replaced or has expired.
 func (s *Store) ConsumeAccountToken(ctx context.Context, tokenHash string, at int64) (bool, error) {
-	res, err := s.exec(ctx, s.db, `UPDATE account_tokens SET used_at = ? WHERE token_hash = ? AND used_at = 0 AND expires_at > ?`, at, tokenHash, at)
+	res, err := s.exec(ctx, s.db, `UPDATE account_tokens SET used_at = ? WHERE token_hash = ? AND used_at = 0 AND expires_at > ? AND created_at <= ?`, at, tokenHash, at, notAhead(at))
 	if err != nil {
 		return false, err
 	}
@@ -92,7 +92,7 @@ func (s *Store) ConsumeAccountToken(ctx context.Context, tokenHash string, at in
 // (0 when there is none).
 func (s *Store) LatestAccountToken(ctx context.Context, userID string) (int64, error) {
 	var at int64
-	err := s.queryRow(ctx, s.db, `SELECT COALESCE(MAX(created_at), 0) FROM account_tokens WHERE user_id = ?`, userID).Scan(&at)
+	err := s.queryRow(ctx, s.db, `SELECT COALESCE(MAX(created_at), 0) FROM account_tokens WHERE user_id = ? AND created_at <= ?`, userID, notAhead(now())).Scan(&at)
 	return at, err
 }
 
@@ -102,9 +102,10 @@ func (s *Store) DeleteAccountTokens(ctx context.Context, userID string) error {
 	return err
 }
 
-// PurgeAccountTokens deletes tokens that expired or were used before before.
+// PurgeAccountTokens deletes tokens that expired or were used before before,
+// and those made while the clock was ahead, which would be valid again later.
 func (s *Store) PurgeAccountTokens(ctx context.Context, before int64) error {
-	_, err := s.exec(ctx, s.db, `DELETE FROM account_tokens WHERE expires_at < ? OR (used_at > 0 AND used_at < ?)`, before, before)
+	_, err := s.exec(ctx, s.db, `DELETE FROM account_tokens WHERE expires_at < ? OR (used_at > 0 AND used_at < ?) OR created_at > ?`, before, before, notAhead(now()))
 	return err
 }
 
@@ -117,6 +118,13 @@ func (s *Store) MarkNotified(ctx context.Context, kind, ref string) (bool, error
 		return false, nil
 	}
 	return err == nil, err
+}
+
+// ForgetNotified lets the notification (kind, ref) be sent again: it was
+// recorded, but could not be sent.
+func (s *Store) ForgetNotified(ctx context.Context, kind, ref string) error {
+	_, err := s.exec(ctx, s.db, `DELETE FROM notifications_sent WHERE kind = ? AND ref = ?`, kind, truncate(ref, 160))
+	return err
 }
 
 // PurgeNotifications forgets notifications sent before before.

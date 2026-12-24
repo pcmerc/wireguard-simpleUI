@@ -25,7 +25,12 @@ type ctxKey struct{}
 
 // reqCtx carries per-request state.
 type reqCtx struct {
-	ip       string
+	ip string
+	// unsure: ip is that of a proxy, which named a client whose address
+	// cannot be read (see Server.clientIP).
+	unsure bool
+	// unnamed: ip is that of a trusted proxy, which named no client.
+	unnamed  bool
 	csrf     string
 	session  *store.Session
 	rawToken string
@@ -49,7 +54,13 @@ func getRC(r *http.Request) *reqCtx {
 	return rc
 }
 
-const maxBodyBytes = 1 << 20
+// maxBodyBytes bounds the body of a request, which is read before anything
+// else is done, and maxUnknownBody the one of a request without a session:
+// anyone can send that.
+const (
+	maxBodyBytes   = 1 << 20
+	maxUnknownBody = 64 << 10
+)
 
 func (s *Server) cookieName(base string) string {
 	if s.cfg.SecureCookies() {
@@ -93,8 +104,14 @@ func (s *Server) requestContext(next http.Handler) http.Handler {
 			defer cancel()
 			r = r.WithContext(ctx)
 		}
-		rc := &reqCtx{ip: s.clientIP(r)}
-		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		rc := &reqCtx{}
+		rc.ip, rc.unsure = s.clientIP(r)
+		rc.unnamed = r.Header.Get("X-Forwarded-For") == "" && s.cfg.TrustedProxy(sentFrom(r))
+		most := int64(maxBodyBytes)
+		if (r.ContentLength < 0 || r.ContentLength > maxUnknownBody) && !s.hasSession(r) {
+			most = maxUnknownBody
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, most)
 		if changes(r) {
 			// The whole body first, then the session: a change is made
 			// with the account and session as they are once it has
@@ -127,20 +144,40 @@ func (s *Server) requestContext(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) loadSession(w http.ResponseWriter, r *http.Request, rc *reqCtx) {
+// sessionToken returns the token that r has for a session, or "".
+func (s *Server) sessionToken(r *http.Request) string {
 	c, err := r.Cookie(s.cookieName("wgsui_session"))
 	if err != nil || len(c.Value) != 43 {
+		return ""
+	}
+	return c.Value
+}
+
+// hasSession reports whether r is of a signed-in session. What it may do is
+// for loadSession to say, once the body was read.
+func (s *Server) hasSession(r *http.Request) bool {
+	token := s.sessionToken(r)
+	if token == "" {
+		return false
+	}
+	sess, err := s.svc.Store.GetSession(r.Context(), secure.HashToken(token))
+	return err == nil && !sess.MFAPending && time.Now().Unix() < sess.ExpiresAt
+}
+
+func (s *Server) loadSession(w http.ResponseWriter, r *http.Request, rc *reqCtx) {
+	token := s.sessionToken(r)
+	if token == "" {
 		return
 	}
 	ctx := r.Context()
-	hash := secure.HashToken(c.Value)
+	hash := secure.HashToken(token)
 	sess, err := s.svc.Store.GetSession(ctx, hash)
 	if err != nil {
 		s.clearSessionCookie(w)
 		return
 	}
 	now := time.Now()
-	if now.Unix() >= sess.ExpiresAt || now.Sub(time.Unix(sess.LastSeen, 0)) > s.cfg.Session.IdleTimeout {
+	if now.Unix() >= sess.ExpiresAt || now.Sub(time.Unix(sess.LastSeen, 0)) > s.cfg.Session.IdleTimeout || sess.Ahead(now) {
 		_ = s.svc.Store.DeleteSession(ctx, hash)
 		s.clearSessionCookie(w)
 		return
@@ -158,21 +195,21 @@ func (s *Server) loadSession(w http.ResponseWriter, r *http.Request, rc *reqCtx)
 	if err != nil {
 		return
 	}
-	rc.session, rc.rawToken, rc.user = sess, c.Value, u
-	rc.subject, rc.away = s.subjectOf(ctx, u, groups, rc.ip)
+	rc.session, rc.rawToken, rc.user = sess, token, u
+	rc.subject, rc.away = s.subjectOf(ctx, u, groups, rc)
 }
 
-// subjectOf returns what the account u, a member of groups, may do in a
-// request from the address ip, and whether that is less than its role gives:
+// subjectOf returns what the account u, a member of groups, may do in the
+// request of rc, and whether that is less than its role gives:
 // administrators (and operators, if the settings say so) can be limited to
 // networks. Settings that cannot be read refuse the role: a database error
 // must not lift the limit.
-func (s *Server) subjectOf(ctx context.Context, u *store.User, groups []string, ip string) (_ rbac.Subject, away bool) {
+func (s *Server) subjectOf(ctx context.Context, u *store.User, groups []string, rc *reqCtx) (_ rbac.Subject, away bool) {
 	sub := rbac.Subject{UserID: u.ID, Role: u.Role, GroupIDs: groups}
 	if u.Role != rbac.RoleAdmin && u.Role != rbac.RoleOperator {
 		return sub, false
 	}
-	if st, err := s.svc.Settings(ctx); err != nil || !s.mayWorkFrom(&st, u.Role, ip) {
+	if st, err := s.svc.Settings(ctx); err != nil || !s.mayWorkFrom(&st, u.Role, rc) {
 		return sub.Elsewhere(), true
 	}
 	return sub, false
@@ -180,17 +217,17 @@ func (s *Server) subjectOf(ctx context.Context, u *store.User, groups []string, 
 
 // auditSignIn records that u signed in, and how.
 func (s *Server) auditSignIn(r *http.Request, u *store.User, how string) {
-	if _, away := s.subjectOf(r.Context(), u, nil, getRC(r).ip); away {
+	if _, away := s.subjectOf(r.Context(), u, nil, getRC(r)); away {
 		how += "; from outside the networks its role can be used from"
 	}
 	s.audit(r, "login.success", u.Username, how)
 }
 
-// mayWorkFrom reports whether st lets accounts with role use it from the
-// address ip. The networks of the configuration come before those of the
-// settings page: a taken-over account cannot change them, and whoever runs
-// the server gets back in with them.
-func (s *Server) mayWorkFrom(st *core.Settings, role, ip string) bool {
+// mayWorkFrom reports whether st lets accounts with role use it from where
+// the request of rc comes from. The networks of the configuration come before
+// those of the settings page: a taken-over account cannot change them, and
+// whoever runs the server gets back in with them.
+func (s *Server) mayWorkFrom(st *core.Settings, role string, rc *reqCtx) bool {
 	if role != rbac.RoleAdmin && !(role == rbac.RoleOperator && st.AdminNetworksOperators) {
 		return true
 	}
@@ -202,8 +239,14 @@ func (s *Server) mayWorkFrom(st *core.Settings, role, ip string) bool {
 		return true
 	}
 	nets, err := wg.ParsePrefixes(list)
-	addr, aerr := netip.ParseAddr(ip)
-	return err == nil && aerr == nil && slices.ContainsFunc(nets, func(n netip.Prefix) bool { return n.Contains(addr) })
+	addr, aerr := netip.ParseAddr(rc.ip)
+	ok := err == nil && aerr == nil && !rc.unsure && slices.ContainsFunc(nets, func(n netip.Prefix) bool { return n.Contains(addr) })
+	if ok && rc.unnamed {
+		s.unnamed.Do(func() {
+			s.log.Warn("administration is allowed from the address of a trusted proxy, and a request came from it without X-Forwarded-For: if the proxy never sends that header, everyone behind it may administer", "proxy", rc.ip)
+		})
+	}
+	return ok
 }
 
 // sentFrom returns the address that the connection of r comes from: that of
@@ -215,6 +258,32 @@ func sentFrom(r *http.Request) netip.Addr {
 	}
 	addr, _ := netip.ParseAddr(host)
 	return addr.Unmap()
+}
+
+// adminAddrs returns the addresses that the host must go on to reach without
+// the VPN for r: where the connection comes from and, if that is a proxy on
+// the same host, where the proxy says that the request comes from.
+func adminAddrs(r *http.Request) []netip.Addr {
+	from := sentFrom(r)
+	out := []netip.Addr{from}
+	if rc := getRC(r); !rc.unsure && ownAddr(from) {
+		if a, err := netip.ParseAddr(rc.ip); err == nil && a != from {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// ownAddr reports whether a is an address of this host.
+func ownAddr(a netip.Addr) bool {
+	if a.IsLoopback() {
+		return true
+	}
+	own, err := net.InterfaceAddrs()
+	return err == nil && slices.ContainsFunc(own, func(o net.Addr) bool {
+		p, err := netip.ParsePrefix(o.String())
+		return err == nil && p.Addr().Unmap() == a.WithZone("")
+	})
 }
 
 // cutsOff names the networks of the VPN and behind clients in st, and not in
@@ -267,7 +336,11 @@ func (s *Server) shutsOut(r *http.Request, st, had *core.Settings) string {
 	if (r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != "") && !s.cfg.TrustedProxy(sentFrom(r)) {
 		return "settings.err_admin_proxy"
 	}
-	if !s.mayWorkFrom(st, rc.subject.Role, rc.ip) {
+	// A trusted proxy that did not say whose request this is may never do so.
+	if rc.unsure || rc.unnamed {
+		return "settings.err_admin_unsure"
+	}
+	if !s.mayWorkFrom(st, rc.subject.Role, rc) {
 		return "settings.err_admin_self"
 	}
 	return ""
@@ -316,7 +389,7 @@ func (s *Server) sameSender(ctx context.Context, rc *reqCtx) bool {
 		return false
 	}
 	sess, err := s.svc.Store.GetSession(ctx, rc.session.IDHash)
-	if err != nil || sess.UserID != rc.user.ID || sess.MFAPending || time.Now().Unix() >= sess.ExpiresAt {
+	if err != nil || sess.UserID != rc.user.ID || sess.MFAPending || time.Now().Unix() >= sess.ExpiresAt || sess.Ahead(time.Now()) {
 		return false
 	}
 	u, err := s.svc.Store.GetUser(ctx, rc.user.ID)
@@ -327,7 +400,7 @@ func (s *Server) sameSender(ctx context.Context, rc *reqCtx) bool {
 	if err != nil {
 		return false
 	}
-	now, _ := s.subjectOf(ctx, u, groups, rc.ip)
+	now, _ := s.subjectOf(ctx, u, groups, rc)
 	if now.Role != rc.subject.Role {
 		return false
 	}
@@ -394,10 +467,22 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.U
 
 // mfaAttemptsPerHour bounds second-factor guesses per account: with a
 // 6-digit code and a window of three codes, this keeps the chance of
-// guessing below 0.1% per day. Whoever knows only the password can use up
+// guessing below 0.1% per day, and below 0.3% with confirmsPerHour, for
+// whoever has many sessions. Whoever knows only the password can use up
 // the attempts at sign-in, so those of the sessions that are signed in, to
-// confirm an identity or change the password, are counted on their own.
-const mfaAttemptsPerHour = 10
+// confirm an identity or change the password, are counted on their own: each
+// session has as many, so that whoever has one of them does not use up those
+// of the others, and all together have confirmsPerHour.
+const (
+	mfaAttemptsPerHour = 10
+	confirmsPerHour    = 3 * mfaAttemptsPerHour
+)
+
+// mayConfirm reports whether the session of rc may try once more to confirm
+// the identity of its user, with something that it could guess.
+func (s *Server) mayConfirm(rc *reqCtx) bool {
+	return s.mfa.Allow("confirm:"+rc.session.IDHash) && s.mfaSession.Allow(rc.session.IDHash) && s.mfaUser.Allow(rc.user.ID)
+}
 
 // writesPerHour bounds what a user who is no administrator can change. Each
 // change is recorded, and most are applied to the interface and the firewall,
@@ -429,15 +514,17 @@ func ipKey(ip string) string {
 }
 
 // clientIP returns the client address, honouring X-Forwarded-For only from
-// configured trusted proxies.
-func (s *Server) clientIP(r *http.Request) string {
+// configured trusted proxies. It is unsure when one of these names a client
+// whose address cannot be read: then it is that of the proxy, which says
+// nothing about where the client is.
+func (s *Server) clientIP(r *http.Request) (_ string, unsure bool) {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
-		return host
+		return host, false
 	}
 	// Trust is decided on the address with its zone: a link-local address
 	// names a host only together with its interface. The zone names an
@@ -445,24 +532,47 @@ func (s *Server) clientIP(r *http.Request) string {
 	// address returned never carries one.
 	addr = addr.Unmap()
 	if !s.cfg.HasTrustedProxies() || !s.cfg.TrustedProxy(addr) {
-		return addr.WithZone("").String()
+		return addr.WithZone("").String(), false
 	}
 	// Walk X-Forwarded-For from the right, skipping trusted proxies. A
 	// forwarded address with a zone names an interface of another host:
 	// it is never a trusted proxy.
 	xff := r.Header.Values("X-Forwarded-For")
+	if len(xff) == 0 {
+		return addr.WithZone("").String(), false
+	}
 	parts := strings.Split(strings.Join(xff, ","), ",")
 	for i := len(parts) - 1; i >= 0; i-- {
-		a, err := netip.ParseAddr(strings.TrimSpace(parts[i]))
-		if err != nil {
-			break
+		a, ok := forwardedAddr(parts[i])
+		if !ok {
+			// Those before it are what the client may have written.
+			return addr.WithZone("").String(), true
 		}
 		if a.Zone() != "" || !s.cfg.TrustedProxy(a) {
-			return a.Unmap().WithZone("").String()
+			return a.Unmap().WithZone("").String(), false
 		}
 		addr = a.Unmap()
 	}
-	return addr.WithZone("").String()
+	return addr.WithZone("").String(), false
+}
+
+// forwardedAddr reads an entry of X-Forwarded-For: an address, to which some
+// proxies add the port, and then or always brackets if it is of IPv6.
+func forwardedAddr(v string) (netip.Addr, bool) {
+	v = strings.TrimSpace(v)
+	if a, err := netip.ParseAddr(v); err == nil {
+		return a, true
+	}
+	if p, err := netip.ParseAddrPort(v); err == nil {
+		return p.Addr(), true
+	}
+	if in, ok := strings.CutPrefix(v, "["); ok {
+		if in, ok = strings.CutSuffix(in, "]"); ok {
+			a, err := netip.ParseAddr(in)
+			return a, err == nil && a.Is6()
+		}
+	}
+	return netip.Addr{}, false
 }
 
 // securityHeaders sets strict browser security headers on every response.
@@ -624,18 +734,29 @@ func (s *Server) authed(h http.HandlerFunc) http.Handler {
 				return
 			}
 		}
-		if !rc.subject.IsAdmin() && changes(r) {
-			limit, key := s.writes, rc.user.ID
-			if ownAccount(r.URL.Path) {
-				limit, key = s.ownWrites, rc.session.IDHash
-			}
-			if !limit.Allow(key) {
-				s.errorPage(w, r, http.StatusTooManyRequests, "error.rate_limited")
-				return
-			}
+		if changes(r) && !s.mayWrite(w, r) {
+			return
 		}
 		h(w, r)
 	})
+}
+
+// mayWrite counts a change that the user of r is about to make, and refuses
+// the request when they made too many.
+func (s *Server) mayWrite(w http.ResponseWriter, r *http.Request) bool {
+	rc := getRC(r)
+	if rc.subject.IsAdmin() {
+		return true
+	}
+	limit, key := s.writes, rc.user.ID
+	if ownAccount(r.URL.Path) {
+		limit, key = s.ownWrites, rc.session.IDHash
+	}
+	if !limit.Allow(key) {
+		s.errorPage(w, r, http.StatusTooManyRequests, "error.rate_limited")
+		return false
+	}
+	return true
 }
 
 // ownAccount reports whether a change at path is one of the user's own

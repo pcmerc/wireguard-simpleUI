@@ -243,6 +243,12 @@ type BandwidthUse struct {
 	noted   Moved
 }
 
+// Before reports whether some of it can have been moved before the client c,
+// whose data it is, was given to its owner: they are not told how much.
+func (u BandwidthUse) Before(c *Client) bool {
+	return u.Bytes > 0 && c.OwnedFrom >= u.Start*86400
+}
+
 // Over reports whether the data is used up.
 func (u BandwidthUse) Over() bool { return u.Bytes > 0 && u.Moved >= u.Bytes }
 
@@ -427,6 +433,17 @@ func (s *Store) HasDataLimits(ctx context.Context) (bool, error) {
 	return p.Data, err
 }
 
+// maxCounted is where the count of what a client or user moved ends, more
+// than any limit: a worker reports its own counters, and a sum that is not in
+// the range of its column can be neither saved nor read.
+const maxCounted = 1 << 62
+
+// addCounted returns a + b, two counts, or maxCounted when that is less.
+func addCounted(a, b int64) int64 {
+	a, b = min(max(a, 0), maxCounted), min(max(b, 0), maxCounted)
+	return min(a+b, maxCounted)
+}
+
 func (s *Store) moved(ctx context.Context, q querier, day int64, where string, args ...any) (map[string]Moved, error) {
 	rows, err := s.query(ctx, q, `SELECT subject, day_start, day_bytes, week_start, week_bytes, month_start, month_bytes, noted, noted_from FROM bandwidth_usage `+where, args...)
 	if err != nil {
@@ -465,10 +482,15 @@ func (s *Store) countBandwidth(ctx context.Context, tx *sql.Tx, usage []Usage) e
 	}
 	sum := map[key]int64{}
 	for _, u := range usage {
-		n := u.RxBytes + u.TxBytes
-		sum[key{ClientSubject(u.ClientID), u.Day}] += n
+		add := func(subject string) {
+			k := key{subject, u.Day}
+			sum[k] = addCounted(sum[k], addCounted(u.RxBytes, u.TxBytes))
+		}
+		if u.ClientID != "" {
+			add(ClientSubject(u.ClientID))
+		}
 		if u.OwnerID != "" {
-			sum[key{UserSubject(u.OwnerID), u.Day}] += n
+			add(UserSubject(u.OwnerID))
 		}
 	}
 	keys := make([]key, 0, len(sum))
@@ -495,12 +517,12 @@ func (s *Store) countBandwidth(ctx context.Context, tx *sql.Tx, usage []Usage) e
 		for i, period := range Periods {
 			start := PeriodStart(period, k.day)
 			// The bytes first: MySQL compares with what it has set so far.
-			set += fmt.Sprintf(`%[1]s_bytes = CASE WHEN %[1]s_start = ? THEN %[1]s_bytes + ? WHEN %[1]s_start < ? OR %[1]s_start > ? THEN ? ELSE %[1]s_bytes END, %[1]s_start = CASE WHEN %[1]s_start < ? OR %[1]s_start > ? THEN ? ELSE %[1]s_start END`, period)
+			set += fmt.Sprintf(`%[1]s_bytes = CASE WHEN %[1]s_start = ? AND %[1]s_bytes > ? THEN ? WHEN %[1]s_start = ? THEN %[1]s_bytes + ? WHEN %[1]s_start < ? OR %[1]s_start > ? THEN ? ELSE %[1]s_bytes END, %[1]s_start = CASE WHEN %[1]s_start < ? OR %[1]s_start > ? THEN ? ELSE %[1]s_start END`, period)
 			if i < len(Periods)-1 {
 				set += ", "
 			}
 			last := max(start, PeriodStart(period, tomorrow))
-			args = append(args, start, n, start, last, n, start, last, start)
+			args = append(args, start, maxCounted-n, int64(maxCounted), start, n, start, last, n, start, last, start)
 			starts = append(starts, start, n)
 		}
 		if err := s.putRow(ctx, tx, `bandwidth_usage WHERE subject = ?`, []any{k.subject},

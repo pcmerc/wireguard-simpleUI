@@ -8,12 +8,16 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 // heldPost starts a POST of form to path in b's session, sending its
@@ -86,6 +90,44 @@ func TestOversizedChangeRefused(t *testing.T) {
 	if r.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("%d", r.StatusCode)
 	}
+	// Whoever is not signed in cannot make the server read as much, with a
+	// cookie that is none and in a sign-in that is not finished neither.
+	large := url.Values{"display_name": {strings.Repeat("x", 2*maxUnknownBody)}}
+	if r := b.post("/profile", large); r.StatusCode != http.StatusUnprocessableEntity {
+		t.Errorf("with a session: %d", r.StatusCode)
+	}
+	ts, _ := url.Parse(e.ts.URL)
+	over := e.sessionWithoutProof("admin")
+	old := over.c.Jar.Cookies(ts)
+	i := slices.IndexFunc(old, func(c *http.Cookie) bool { return c.Name == "wgsui_session" })
+	storetest.Exec(t, e.svc.Store, "UPDATE sessions SET expires_at = 1 WHERE id_hash = '"+secure.HashToken(old[i].Value)+"'")
+	for name, token := range map[string]string{"none": "", "unknown": secure.RandomToken(32), "pending": pendingSession(t, e), "expired": old[i].Value} {
+		b := e.anon()
+		b.get("/login")
+		if token != "" {
+			b.c.Jar.SetCookies(ts, []*http.Cookie{{Name: "wgsui_session", Value: token, Path: "/"}})
+		}
+		if r := b.post("/profile", large); r.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Errorf("session %s: %d", name, r.StatusCode)
+		}
+	}
+}
+
+// pendingSession returns the token of a session of admin that waits for the
+// second factor.
+func pendingSession(t *testing.T, e *env) string {
+	t.Helper()
+	ctx := context.Background()
+	u, err := e.svc.Store.GetUserByUsername(ctx, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, now := secure.RandomToken(32), time.Now()
+	if err := e.svc.Store.CreateSession(ctx, &store.Session{IDHash: secure.HashToken(token), UserID: u.ID, MFAPending: true,
+		CreatedAt: now.Unix(), LastSeen: now.Unix(), ExpiresAt: now.Add(5 * time.Minute).Unix()}, store.SessionFor{}); err != nil {
+		t.Fatal(err)
+	}
+	return token
 }
 
 // enrol enables 2FA for the account id in b's session (signed in just now)

@@ -69,6 +69,8 @@ type Service struct {
 	wgErr    error
 	syncedAt time.Time
 	applied  *Snapshot // the main server's, applied last or tried to
+	// appliedKey is the server's key that went with it, sealed.
+	appliedKey string
 
 	unlockOnce  sync.Once
 	unlockCheck chan struct{}
@@ -266,11 +268,19 @@ func (svc *Service) ownSnapshot(ctx context.Context) (*Snapshot, string, error) 
 		return nil, "", err
 	}
 	snap, err := svc.buildSnapshot(ctx, s, svc.mainInfo(s, groups))
-	return snap, priv, err
+	if err != nil {
+		return nil, "", err
+	}
+	svc.NoteGiven(store.MainLocation, snap)
+	return snap, priv, nil
 }
 
 func (svc *Service) sync(ctx context.Context) error {
 	snap, priv, err := svc.ownSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	key, err := svc.Box.SealString(priv, appliedKeyContext)
 	if err != nil {
 		return err
 	}
@@ -283,9 +293,33 @@ func (svc *Service) sync(ctx context.Context) error {
 	svc.applier.Device, svc.applier.Firewall, svc.applier.Log = svc.Device, svc.Firewall, svc.Log
 	err = svc.applier.Apply(ctx, plan, priv)
 	svc.statusMu.Lock()
-	svc.applied = snap
+	svc.applied, svc.appliedKey = snap, key
 	svc.statusMu.Unlock()
 	return err
+}
+
+const appliedKeyContext = "server:applied_key"
+
+// applyLast applies again what was applied last, less the clients whose time
+// is up. Unlike Sync it does not need the database.
+func (svc *Service) applyLast(ctx context.Context) error {
+	svc.applyMu.Lock()
+	defer svc.applyMu.Unlock()
+	svc.statusMu.RLock()
+	snap, key := svc.applied, svc.appliedKey
+	svc.statusMu.RUnlock()
+	if snap == nil {
+		return nil
+	}
+	priv, err := svc.Box.OpenString(key, appliedKeyContext)
+	if err != nil {
+		return err
+	}
+	plan, err := PlanFromSnapshot(snap, svc.Cfg.WireGuard.Implementation, time.Now(), svc.Log)
+	if err != nil {
+		return err
+	}
+	return svc.applier.Apply(ctx, plan, priv)
 }
 
 // safePeers returns the peers that are safe to keep while the firewall spec
@@ -439,6 +473,9 @@ func (svc *Service) restoreRules(ctx context.Context) {
 	svc.applyMu.Unlock()
 	if lost {
 		LogLost(svc.Log)
+		// First without the database, which may not answer: until then
+		// clients could be connected that no rule restricts.
+		_ = svc.applyLast(ctx)
 		_ = svc.Sync(ctx)
 	}
 	svc.applyMu.Lock()
@@ -491,6 +528,9 @@ func (svc *Service) purge(ctx context.Context) {
 	}
 	svc.expiryWarnings(ctx)
 	svc.disableUnused(ctx, t)
+	if err := svc.Store.EmptyLog(ctx); err != nil {
+		svc.Log.Warn("emptying the write-ahead log of the database failed", "err", err)
+	}
 }
 
 // Shutdown leaves the interface and the firewall rules in place: connected

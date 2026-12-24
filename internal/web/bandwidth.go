@@ -87,6 +87,9 @@ type bandwidthRow struct {
 	// Before says that some of it was moved before the client was given to
 	// the viewer, who is not shown how much.
 	Before bool
+	// By are the clients that moved the most, of what a user moved.
+	By     []store.ClientUse
+	Linked bool // whether the viewer sees all of them
 }
 
 // Shown reports whether there is any limit.
@@ -125,7 +128,7 @@ func (s *Server) clientBandwidth(r *http.Request, p *Page, a *store.Access, c cl
 	if rc.subject.Can(rbac.ResourcesManage) {
 		own.Reset = "/clients/" + c.ID + "/bandwidth"
 	}
-	own.Before = own.Bytes > 0 && rc.subject.Scope().OnlyAsOwner(c.Client) && c.HandedAt >= own.Start*86400
+	own.Before = rc.subject.Scope().OnlyAsOwner(c.Client) && own.BandwidthUse.Before(c.Client)
 	rows := []bandwidthRow{own}
 	if manages := rc.subject.Can(rbac.UsersManage); c.OwnerID != "" && (manages || c.OwnerID == rc.user.ID) {
 		all := s.userBandwidth(r, p, a, c.OwnerID, c.OwnerName)
@@ -139,8 +142,16 @@ func (s *Server) clientBandwidth(r *http.Request, p *Page, a *store.Access, c cl
 
 // userBandwidth returns the limits of the user id with all their clients.
 func (s *Server) userBandwidth(r *http.Request, p *Page, a *store.Access, id, name string) bandwidthRow {
-	return bandwidthRow{BandwidthUse: a.UserBandwidth(id), P: p,
-		Title: s.i18n.T(getRC(r).lang, "bandwidth.all_clients", name), Reset: "/users/" + id + "/action"}
+	rc := getRC(r)
+	b := bandwidthRow{BandwidthUse: a.UserBandwidth(id), P: p,
+		Title: s.i18n.T(rc.lang, "bandwidth.all_clients", name), Reset: "/users/" + id + "/action", Linked: rc.subject.Scope().All}
+	if b.Bytes > 0 && b.Moved > 0 {
+		var err error
+		if b.By, err = s.svc.Store.UsedBy(r.Context(), id, b.BandwidthUse, !b.Linked, 5); err != nil {
+			s.log.Warn("reading what the clients of a user moved failed", "err", err)
+		}
+	}
+	return b
 }
 
 // dataUntil returns until when the client c is cut off or slowed down

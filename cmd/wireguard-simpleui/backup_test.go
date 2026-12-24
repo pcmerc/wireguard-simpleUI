@@ -842,7 +842,8 @@ func TestCommandsForwardAudit(t *testing.T) {
 // and before) again, runs exec on it and returns the version it has.
 func olderDatabase(t *testing.T, dir string, exec ...string) {
 	t.Helper()
-	schemaOf(t, dir, append([]string{`DROP TABLE bandwidth_usage`, `ALTER TABLE clients DROP COLUMN bandwidth`,
+	schemaOf(t, dir, append([]string{`DROP TABLE bandwidth_usage`, `ALTER TABLE clients DROP COLUMN owned_from`, `DELETE FROM schema_migrations WHERE version = 15`,
+		`ALTER TABLE clients DROP COLUMN bandwidth`,
 		`ALTER TABLE app_users DROP COLUMN bandwidth`, `ALTER TABLE group_policies DROP COLUMN client_bandwidth`,
 		`ALTER TABLE group_policies DROP COLUMN member_bandwidth`, `ALTER TABLE client_activity DROP COLUMN server`, `DELETE FROM schema_migrations WHERE version = 14`,
 		`DROP TABLE watched_days`, `ALTER TABLE clients DROP COLUMN keep_without_owner`,
@@ -1018,5 +1019,39 @@ func TestRestoreChecksOlderDatabase(t *testing.T) {
 	}
 	if left, err := filepath.Glob(filepath.Join(dir, "none", "*", "*")); err != nil || len(left) != 0 {
 		t.Errorf("left behind: %q, %v", left, err)
+	}
+}
+
+// The log names the servers that may still use a database that is upgraded.
+func TestWarnUpgrade(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = dir
+	var out strings.Builder
+	log := slog.New(slog.NewTextHandler(&out, nil))
+	warnUpgrade(ctx, cfg, log)
+	if _, err := os.Stat(filepath.Join(dir, "wireguard-simpleui.db")); err == nil || out.Len() > 0 {
+		t.Fatal("made a database", out.String())
+	}
+	st, err := store.Open(ctx, "sqlite", "", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	self, _ := os.Hostname()
+	for _, in := range []*store.Instance{{ID: "a", Host: "vpn2", PID: 7, At: 1e9}, {ID: "b", Host: self, PID: 1 << 30, At: 1e9}} {
+		if err := st.MarkRunning(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st.Close()
+	warnUpgrade(ctx, cfg, log)
+	if out.Len() > 0 {
+		t.Error("nothing is upgraded:", out.String())
+	}
+	schemaOf(t, dir, fmt.Sprintf("DELETE FROM schema_migrations WHERE version = %d", store.SchemaVersion()))
+	warnUpgrade(ctx, cfg, log)
+	if s := out.String(); !strings.Contains(s, "host=vpn2 pid=7 last_seen=2001-09-09") || strings.Count(s, "another server recorded") != 1 {
+		t.Error(s)
 	}
 }

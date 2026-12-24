@@ -73,11 +73,25 @@ func TestDeviceOnKernelChild(t *testing.T) {
 	if err := d.Sync(ctx, DeviceConfig{PrivateKey: other.Private, Peers: []ServerPeer{{PublicKey: own.Public, AllowedIPs: []netip.Prefix{pfx("10.7.0.2/32")}}}}); err != nil {
 		t.Fatal(err)
 	}
-	// One that this program brought up may have another key.
-	if at, err := d.Check(ctx, own.Public); at != Present || err != nil {
+	// One that this program brought up may have another key: it is to be
+	// brought up again.
+	if at, err := d.Check(ctx, own.Public); at != Stale || err != nil {
 		t.Errorf("one of this program: %d %v", at, err)
 	}
+	if at, err := d.Check(ctx, other.Public); at != Present || err != nil {
+		t.Errorf("one of this program, with its key: %d %v", at, err)
+	}
+	// If it could not be marked, it is told by its number.
 	ip("link", "set", "dev", name, "alias", "")
+	number, _, _ := strings.Cut(ip("link", "show", "dev", name), ":")
+	c := d.(*countedDevice).Device.(*cliDevice)
+	for as, want := range map[string]Presence{number: Present, number + "1": Stale} {
+		c.unmarked = as
+		if at, err := d.Check(ctx, other.Public); at != want || err != nil {
+			t.Errorf("not marked, number %s for %s: %d %v", as, number, at, err)
+		}
+	}
+	c.unmarked = ""
 	var foreign *ForeignError
 	if at, err := d.Check(ctx, own.Public); at != Vacant || !errors.As(err, &foreign) || foreign.PublicKey != other.Public || foreign.Peers != 1 {
 		t.Errorf("another server's: %d %v", at, err)

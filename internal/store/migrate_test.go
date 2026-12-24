@@ -2,6 +2,9 @@ package store
 
 import (
 	"context"
+	"os"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -104,9 +107,17 @@ func TestMigrateHandovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	for id, want := range map[string]int64{"given": 100, "kept": 0, "unseen": 0} {
-		if c, err := s.GetClient(ctx, id); err != nil || c.HandedAt != want {
+		if c, err := s.GetClient(ctx, id); err != nil || c.HandedAt != want || c.OwnedFrom != want {
 			t.Errorf("%s: %+v %v", id, c, err)
 		}
+	}
+	// The same in a backup that is older.
+	d := &Dump{Tables: map[string][]map[string]any{"clients": {{"handed_at": int64(100)}, {"handed_at": int64(0)}}}}
+	if err := dumpUpgrades[15](d); err != nil {
+		t.Fatal(err)
+	}
+	if c := d.Tables["clients"]; c[0]["owned_from"] != int64(100) || c[1]["owned_from"] != int64(0) {
+		t.Error(c)
 	}
 }
 
@@ -135,5 +146,111 @@ func TestMigrateWatchedDays(t *testing.T) {
 	days, err := s.WatchedDays(ctx)
 	if err != nil || len(days) != 2 || len(days["main"]) != 1 || !days["main"][20000] || !days["fra"][20001] {
 		t.Error(days, err)
+	}
+}
+
+// An upgrade that was interrupted anywhere goes on at the next start: MySQL
+// commits each change of the schema at once.
+func TestMigrateInterrupted(t *testing.T) {
+	ctx := context.Background()
+	s := openRaw(t)
+	all := migrations
+	defer func() { migrations = all }()
+	migrations = all[:1]
+	if err := s.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for v := 2; v <= len(all); v++ {
+		for k := range all[v-1] {
+			// Killed after k statements.
+			migrations = append(slices.Clone(all[:v-1]), append(slices.Clone(all[v-1][:k]), "killed"))
+			if err := s.migrate(ctx); err == nil || !strings.Contains(err.Error(), "\nkilled") {
+				t.Fatalf("migration %d, %d statements: %v", v, k, err)
+			}
+		}
+		migrations = all[:v]
+		if v == 13 {
+			if _, err := s.db.ExecContext(ctx, `INSERT INTO client_usage (client_id, owner_id, location_id, day, rx_bytes, tx_bytes) VALUES ('c', '', 'main', 7, 1, 1)`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.migrate(ctx); err != nil {
+			t.Fatalf("migration %d: %v", v, err)
+		}
+	}
+	for q, want := range map[string]int{
+		`SELECT COUNT(*) FROM schema_migrations`: len(all),
+		`SELECT COUNT(*) FROM group_locations`:   1,
+		`SELECT COUNT(*) FROM watched_days`:      1,
+		`SELECT COUNT(*) FROM bandwidth_usage`:   0,
+	} {
+		var n int
+		if err := s.db.QueryRowContext(ctx, q).Scan(&n); err != nil || n != want {
+			t.Errorf("%s: %d, %v", q, n, err)
+		}
+	}
+	if err := s.CreateClient(ctx, &Client{Name: "c", PublicKey: "k", Enabled: true}); err != nil {
+		t.Error(err)
+	}
+	// Tables of something else are not taken for its own.
+	if s.d == dialectMySQL {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM schema_migrations`); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.migrate(ctx); err == nil {
+			t.Error("a database with other tables is used")
+		}
+	}
+}
+
+// openRaw opens an empty database of the tests, without a schema.
+func openRaw(t *testing.T) *Store {
+	t.Helper()
+	ctx := context.Background()
+	s, err := open(ctx, os.Getenv("WGSUI_TEST_DB_DRIVER"), os.Getenv("WGSUI_TEST_DB_DSN"), t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	if s.d != dialectSQLite {
+		for _, table := range append(slices.Clone(wipeTables), "schema_migrations") {
+			if _, err := s.db.ExecContext(ctx, "DROP TABLE IF EXISTS "+table); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return s
+}
+
+// Upgrading from schema 14 brings a count that SQLite made a number with a
+// fraction of, as it was too large, into the range of its column: it could be
+// neither read nor saved in a backup.
+func TestMigrateLargeCounts(t *testing.T) {
+	ctx := context.Background()
+	all := migrations
+	migrations = all[:14]
+	s, err := Open(ctx, "sqlite", "", t.TempDir())
+	migrations = all
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, q := range []string{
+		`INSERT INTO bandwidth_usage (subject, day_start, day_bytes, week_start, week_bytes, month_start, month_bytes, noted, noted_from) VALUES ('c:x', 1, 9223372036854775807, 1, 9223372036854775807, 1, 5, 0, 0)`,
+		`UPDATE bandwidth_usage SET day_bytes = day_bytes + 9000000000000000000`,
+	} {
+		if _, err := s.db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.Export(ctx, ExportLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := d.Tables["bandwidth_usage"][0]; r["day_bytes"] != int64(maxCounted) || r["week_bytes"] != int64(maxCounted) || r["month_bytes"] != int64(5) {
+		t.Errorf("%v", r)
 	}
 }

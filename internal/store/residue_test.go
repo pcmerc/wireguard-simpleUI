@@ -59,6 +59,45 @@ func TestDeletedIsOverwritten(t *testing.T) {
 	s.Close()
 }
 
+// Nor does it stay in the write-ahead log until the server stops.
+func TestLogEmptied(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s, err := Open(ctx, "sqlite", "", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	c := &Client{Name: "laptop", PublicKey: "pub", PrivateKey: "sealed-private-key", Enabled: true}
+	if err := s.CreateClient(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetClientKeys(ctx, c, "pub2", ""); err != nil {
+		t.Fatal(err)
+	}
+	found := func() (in []string) {
+		for _, f := range []string{"wireguard-simpleui.db", "wireguard-simpleui.db-wal"} {
+			b, err := os.ReadFile(filepath.Join(dir, f))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(b, []byte("sealed-private-key")) {
+				in = append(in, f)
+			}
+		}
+		return in
+	}
+	if in := found(); len(in) == 0 {
+		t.Fatal("the log has nothing to empty")
+	}
+	if err := s.EmptyLog(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if in := found(); len(in) > 0 {
+		t.Errorf("the old key is still in %v", in)
+	}
+}
+
 // What versions before 0.11.1 left of deleted data goes when the file is
 // rewritten, once.
 func TestOverwriteResidue(t *testing.T) {

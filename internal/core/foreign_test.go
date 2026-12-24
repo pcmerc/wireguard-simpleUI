@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
@@ -34,6 +35,7 @@ type hostDev struct {
 	lost   error // of RemoveOthers
 	stale  bool  // Check finds one of this server that is not as Up made it
 	empty  bool  // another server's interface has no clients
+	held   bool  // another installation serves it
 	marked []string
 	ups    int
 	routes []string
@@ -42,6 +44,8 @@ type hostDev struct {
 
 func (d *hostDev) Check(_ context.Context, key string) (wg.Presence, error) {
 	switch {
+	case d.held:
+		return wg.Vacant, &wg.ForeignError{Interface: "wg0", Process: "process 1", PublicKey: d.key}
 	case d.broken != nil:
 		if d.key == "" {
 			return wg.Present, d.broken
@@ -428,5 +432,112 @@ func TestLostInterface(t *testing.T) {
 	cancel()
 	if a.Lost(ended) {
 		t.Error("lost while stopping")
+	}
+}
+
+// Something else brings the interface up again with clients of before while
+// the database is away: no rule restricts those that were deleted since.
+func TestReplacedWithoutDatabase(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	dev := &hostDev{Device: svc.Device}
+	svc.Device = dev
+	c, left := mkClient(t, svc, "laptop", ""), mkClient(t, svc, "left", "")
+	ends := mkClient(t, svc, "ends", "")
+	if _, err := svc.DeleteClients(ctx, []*store.Client{left}, nil); err != nil {
+		t.Fatal(err)
+	}
+	peers := func() []string {
+		ps, err := dev.Peers(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, p := range ps {
+			out = append(out, p.PublicKey)
+		}
+		slices.Sort(out)
+		return out
+	}
+	want := func(cs ...*store.Client) []string {
+		var out []string
+		for _, c := range cs {
+			out = append(out, c.PublicKey)
+		}
+		slices.Sort(out)
+		return out
+	}
+	if got := peers(); !slices.Equal(got, want(c, ends)) {
+		t.Fatalf("connected: %v", got)
+	}
+	for i := range svc.applied.Peers {
+		if p := &svc.applied.Peers[i]; p.ID == ends.ID {
+			p.ExpiresAt = 1 // meanwhile
+		}
+	}
+	if err := svc.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := wg.DeviceConfig{ListenPort: 51820, PrivateKey: genKeys(t).Private}
+	for i, c := range []*store.Client{c, left, ends} {
+		cfg.Peers = append(cfg.Peers, wg.ServerPeer{PublicKey: c.PublicKey, AllowedIPs: []netip.Prefix{netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 8, 0, byte(i + 2)}), 32)}})
+	}
+	for _, how := range []string{"replaced", "removed"} {
+		if err := dev.Sync(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+		dev.stale, dev.gone, dev.ups = how == "replaced", how == "removed", 0
+		svc.restoreRules(ctx)
+		if got := peers(); !slices.Equal(got, want(c)) || dev.ups != 1 {
+			t.Errorf("%s: connected: %v, brought up %d times", how, got, dev.ups)
+		}
+		if _, err := svc.Status(); err == nil {
+			t.Errorf("%s: that the database is away is not told", how)
+		}
+	}
+}
+
+// Another process says that it serves the interface. When that has the key of
+// this server the clients that must go do so, and nothing else is changed.
+func TestOtherInstallationSameKey(t *testing.T) {
+	ctx := context.Background()
+	for _, same := range []bool{true, false} {
+		a, dev, fw := hostApplier(t)
+		server, stays, gone := genKeys(t), genKeys(t), genKeys(t)
+		dev.key, dev.held = genKeys(t).Public, true
+		if same {
+			dev.key = server.Public
+		}
+		peer := func(k wg.KeyPair, ip string) wg.ServerPeer {
+			return wg.ServerPeer{PublicKey: k.Public, AllowedIPs: []netip.Prefix{netip.MustParsePrefix(ip)}}
+		}
+		if err := dev.Sync(ctx, wg.DeviceConfig{PrivateKey: server.Private, Peers: []wg.ServerPeer{peer(stays, "10.7.0.2/32"), peer(gone, "10.7.0.3/32")}}); err != nil {
+			t.Fatal(err)
+		}
+		plan := &Plan{Spec: &firewall.Spec{}, Backend: firewall.BackendIPTables, PeerIDs: []string{"a", "b"},
+			Device: wg.DeviceConfig{Peers: []wg.ServerPeer{peer(stays, "10.7.0.2/32"), peer(genKeys(t), "10.7.0.4/32")}}}
+		var foreign *wg.ForeignError
+		err := a.Apply(ctx, plan, server.Private)
+		if v4, _ := fw.rules(); !errors.As(err, &foreign) || !a.Foreign() || dev.ups != 0 || strings.Contains(v4, "wgsui") {
+			t.Fatalf("%v %v %d %v", err, a.Foreign(), dev.ups, v4)
+		}
+		left := map[string]bool{}
+		ps, err := dev.Peers(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range ps {
+			left[p.PublicKey] = true
+		}
+		if !left[stays.Public] || left[gone.Public] == same || len(left) > 2 {
+			t.Errorf("same key %v: %v", same, left)
+		}
+		// Stopping because of an error leaves the other one's clients.
+		if err := a.DropPeers(ctx, server.Public); err == nil {
+			t.Error("no error")
+		}
+		if ps, _ := dev.Peers(ctx); len(ps) != len(left) {
+			t.Errorf("same key %v: %d clients left of %d", same, len(ps), len(left))
+		}
 	}
 }

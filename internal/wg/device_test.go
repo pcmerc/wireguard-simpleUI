@@ -62,7 +62,7 @@ func TestClearPeersUnmanaged(t *testing.T) {
 func TestRemovePeers(t *testing.T) {
 	a, b := testPublicKey(t), testPublicKey(t)
 	calls := fakeTools(t, nil, false)
-	d, err := NewDevice("wireguard", "wg0", filepath.Join(t.TempDir(), "missing", "run"), false, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	d, err := newDevice("wireguard", "wg0", filepath.Join(t.TempDir(), "missing", "run"), false, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,6 +138,54 @@ func TestAddBytes(t *testing.T) {
 	for _, x := range [][3]int64{{1, 2, 3}, {0, 0, 0}, {most, 1, most}, {1, most, most}, {most, most, most}, {most - 1, 1, most}, {-5, 3, 3}, {3, -5, 3}, {math.MinInt64, math.MinInt64, 0}} {
 		if got := AddBytes(x[0], x[1]); got != x[2] {
 			t.Errorf("AddBytes(%d, %d) = %d, want %d", x[0], x[1], got, x[2])
+		}
+	}
+}
+
+// An interface of a userspace implementation is removed only when the tool
+// says that it cannot read it, never when it could before.
+func TestUnreadableInterface(t *testing.T) {
+	const refuses, killed = "echo 'Protocol not supported' >&2; exit 1", "kill -9 $$"
+	for name, tt := range map[string]struct {
+		read bool // before
+		fail string
+		gone bool
+	}{
+		"of another implementation": {false, refuses, true},
+		"tool killed":               {false, killed, false},
+		"read before":               {true, refuses, false},
+		"read before, tool killed":  {true, killed, false},
+	} {
+		calls := fakeTools(t, nil, false)
+		dir := filepath.Dir(calls)
+		tool := func(name, body string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		key := testPublicKey(t)
+		tool("wg", "echo "+key)
+		tool("ip", `echo "$@" >> `+calls+`
+echo '7: wg0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 state UNKNOWN'
+echo '    tun type tun pi off vnet_hdr on persist off'
+echo '    alias `+ownerMark+`'`)
+		dev, err := newDevice("wireguard", "wg0", t.TempDir(), true, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := dev.(*cliDevice)
+		d.claimed = true
+		if tt.read {
+			if at, err := d.Check(context.Background(), key); at != Present || err != nil {
+				t.Fatalf("%s: %d %v", name, at, err)
+			}
+		}
+		tool("wg", tt.fail)
+		at, err := d.Check(context.Background(), key)
+		got, _ := os.ReadFile(calls)
+		if gone := strings.Contains(string(got), "link del"); gone != tt.gone || gone == (err != nil) || (at == Absent) != gone {
+			t.Errorf("%s: removed %v, %d %v", name, gone, at, err)
 		}
 	}
 }

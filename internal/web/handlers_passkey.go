@@ -299,12 +299,16 @@ func (s *Server) handlePasskeyConfirm(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	rc := getRC(r)
 	d := s.reauthData(r)
-	fail := func() {
+	fail := func(why string) {
 		s.audit(r, "reauth.failed", rc.user.Username, "passkey")
-		s.render(w, r, http.StatusUnprocessableEntity, "reauth", &Page{Title: "reauth.title", Data: d, Errors: []string{"flash.err_reauth_passkey"}})
+		s.render(w, r, http.StatusUnprocessableEntity, "reauth", &Page{Title: "reauth.title", Data: d, Errors: []string{why}})
 	}
-	if !s.usesPasskey(rc.user) || !s.mfa.Allow("reauth:"+rc.user.ID) || !s.mfaUser.Allow(rc.user.ID) {
-		fail()
+	if !s.usesPasskey(rc.user) {
+		fail("flash.err_reauth_passkey")
+		return
+	}
+	if !s.mayConfirm(rc) {
+		fail(errReauthLimited)
 		return
 	}
 	pu, err := s.passkeyUser(ctx, rc.user)
@@ -319,7 +323,7 @@ func (s *Server) handlePasskeyConfirm(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		s.log.Info("passkey confirmation refused", "user", rc.user.Username, "reason", err.Error())
-		fail()
+		fail("flash.err_reauth_passkey")
 		return
 	}
 	s.markRecentAuth(r)

@@ -13,6 +13,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/i18n"
 	"github.com/pcmerc/wireguard-simpleui/internal/mail"
+	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 )
@@ -377,19 +378,34 @@ const (
 	noticesPerHour           = 30
 	unconfirmedNoticesPerDay = 10
 	unconfirmedLockedPerDay  = 3 // that the account was locked
+	// unconfirmedClientsPerDay is how many emails about their clients: they
+	// must not use up those about the security of the account.
+	unconfirmedClientsPerDay = 10
 )
 
 type noticeLimits struct {
-	once                           sync.Once
-	confirmed, unconfirmed, locked *auth.RateLimiter
+	once                                    sync.Once
+	confirmed, unconfirmed, locked, clients *auth.RateLimiter
 }
 
-func (l *noticeLimits) allow(u *store.User, event string) bool {
+func (l *noticeLimits) init() {
 	l.once.Do(func() {
 		l.confirmed = auth.NewRateLimiterPer(noticesPerHour, time.Hour)
 		l.unconfirmed = auth.NewRateLimiterPer(unconfirmedNoticesPerDay, 24*time.Hour)
 		l.locked = auth.NewRateLimiterPer(unconfirmedLockedPerDay, 24*time.Hour)
+		l.clients = auth.NewRateLimiterPer(unconfirmedClientsPerDay, 24*time.Hour)
 	})
+}
+
+// allowClient reports whether u can be sent another email about their
+// clients or what these moved.
+func (l *noticeLimits) allowClient(u *store.User) bool {
+	l.init()
+	return u.EmailVerified || l.clients.Allow(u.ID)
+}
+
+func (l *noticeLimits) allow(u *store.User, event string) bool {
+	l.init()
 	switch {
 	case event == NoticeLocked:
 		// Anyone who knows the username can cause these: they must not use
@@ -456,18 +472,82 @@ func MaskEmail(addr string) string {
 	return addr[:1] + "***" + addr[i:]
 }
 
-// ---- expiry warnings ----
+// ---- emails about clients ----
+
+// recipient is whom to write about a client or a user.
+type recipient struct {
+	to         string // "": nobody
+	name, lang string
+	about      string      // what to call whom it is about
+	owner      *store.User // whose address it is
+}
+
+// ownerRecipient returns how to write to u about what is called about.
+func (svc *Service) ownerRecipient(u *store.User, about string) recipient {
+	return recipient{to: u.Email, name: greetingName(u), lang: svc.LangFor(u, ""), about: about, owner: u}
+}
 
 // clientRecipient returns whom to write about the client c: its owner or,
-// without one, its own address ("" when there is none).
-func (svc *Service) clientRecipient(ctx context.Context, c *store.Client) (to, name, lang string) {
-	if c.OwnerID != "" {
-		if owner, err := svc.Store.GetUser(ctx, c.OwnerID); err == nil && !owner.Disabled && owner.Email != "" {
-			return owner.Email, greetingName(owner), svc.LangFor(owner, "")
-		}
+// without one, its own address. Its owner chooses that address and the name
+// of the client. So that they cannot have the server write to others, the
+// client's own address is used only for an owner who may send emails to
+// any address, and an address nobody confirmed is not sent the name.
+func (svc *Service) clientRecipient(ctx context.Context, c *store.Client) (recipient, error) {
+	own := recipient{to: c.Email, lang: i18n.Fallback, about: c.Name}
+	if c.OwnerID == "" {
+		return own, nil
 	}
-	return c.Email, "", i18n.Fallback
+	owner, err := svc.Store.GetUser(ctx, c.OwnerID)
+	if err != nil {
+		return recipient{}, err
+	}
+	address := "VPN"
+	if len(c.Addresses) > 0 {
+		address, _, _ = strings.Cut(c.Addresses[0], "/")
+	}
+	switch {
+	case owner.Disabled:
+		// The client is kept without them. They cannot change the address
+		// any more, but may have before.
+		own.about = address
+		return own, nil
+	case owner.Email == "":
+		groups, err := svc.Store.UserGroupIDs(ctx, owner.ID)
+		if err != nil {
+			return recipient{}, err
+		}
+		if !(rbac.Subject{UserID: owner.ID, Role: owner.Role, GroupIDs: groups}).CanOnClient(rbac.ClientsState, c) {
+			return recipient{}, nil
+		}
+		return own, nil
+	case !owner.EmailVerified:
+		return svc.ownerRecipient(owner, address), nil
+	}
+	return svc.ownerRecipient(owner, c.Name), nil
 }
+
+// enqueueAbout sends m, which is about the clients of r, or what they moved.
+func (svc *Service) enqueueAbout(ctx context.Context, r recipient, m mail.Message) error {
+	if r.owner != nil && !svc.notices.allowClient(r.owner) {
+		return errors.New("too many emails to an address that nobody confirmed")
+	}
+	return svc.enqueue(ctx, m)
+}
+
+// enqueueOnce is enqueueAbout for an email that is sent once: (kind, ref) says
+// which. One that could not be queued is tried again the next time.
+func (svc *Service) enqueueOnce(ctx context.Context, kind, ref string, r recipient, m mail.Message) error {
+	first, err := svc.Store.MarkNotified(ctx, kind, ref)
+	if err != nil || !first {
+		return err
+	}
+	if err = svc.enqueueAbout(ctx, r, m); err != nil {
+		_ = svc.Store.ForgetNotified(ctx, kind, ref)
+	}
+	return err
+}
+
+// ---- expiry warnings ----
 
 // expiryWarnings emails the owner (or, without an owner, the client
 // address) of every client that expires within the warning window. Each
@@ -490,19 +570,15 @@ func (svc *Service) expiryWarnings(ctx context.Context) {
 		if !c.Enabled || c.ExpiresAt == 0 || c.ExpiresAt <= now.Unix() || c.ExpiresAt > horizon {
 			continue
 		}
-		to, name, lang := svc.clientRecipient(ctx, c)
-		if to == "" {
-			continue
-		}
-		first, err := svc.Store.MarkNotified(ctx, "expiry", fmt.Sprintf("%s:%d", c.ID, c.ExpiresAt))
-		if err != nil || !first {
+		r, err := svc.clientRecipient(ctx, c)
+		if err != nil || r.to == "" {
 			continue
 		}
 		exp := time.Unix(c.ExpiresAt, 0)
-		m := svc.compose(lang, to, name, svc.tr(lang, "mail.expiry.subject", c.Name),
-			svc.tr(lang, "mail.expiry.body", c.Name, mailTime(exp)), svc.tr(lang, "mail.expiry.extend"))
-		if err := svc.enqueue(ctx, m); err != nil {
-			svc.Log.Warn("expiry warning not sent", "client", c.ID, "err", err)
+		m := svc.compose(r.lang, r.to, r.name, svc.tr(r.lang, "mail.expiry.subject", r.about),
+			svc.tr(r.lang, "mail.expiry.body", r.about, mailTime(exp)), svc.tr(r.lang, "mail.expiry.extend"))
+		if err := svc.enqueueOnce(ctx, "expiry", fmt.Sprintf("%s:%d", c.ID, c.ExpiresAt), r, m); err != nil {
+			svc.Log.Warn("expiry warning not sent yet", "client", c.ID, "err", err)
 		}
 	}
 }

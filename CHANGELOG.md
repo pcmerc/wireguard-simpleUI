@@ -6,6 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-24
+
+Security and reliability fixes; upgrading is recommended. The database gains a column, created automatically at start; a backup made by 0.14.1 can be restored only by 0.14.1 or later. When several servers share a database, stop all of them before starting the first on the new version.
+
+### Changed
+- **Backups** contain what was counted for the limits of data, so a restore no longer starts the counts from zero.
+- **Taking over a server**: a preview can be confirmed once. Peers whose address or network a client already has are listed, but no longer stop the others. When the file is uploaded again, no peer is ticked. No routes are made for the networks behind the peers when the file has `Table = off` or another table.
+- **Administration from some networks** can no longer be set through a reverse proxy that does not send the client's address, and addresses with a port are read. The log has a warning when the networks are set in the configuration and the proxy does not send it.
+- **Second installation**: when two installations on one host use the same interface name, the second one leaves the interface alone and says so on its dashboard.
+- **Email**: a client whose owner has the role user or viewer and no email address gets no warnings at its own address any more. Give these accounts an address. When such an account is deleted, its clients lose the addresses it gave them.
+- When a user's data is used up, the audit log, the user's page and their profile name the clients that moved the most.
+- An upgrade that was interrupted with MySQL or MariaDB goes on at the next start, and a server that upgrades the database logs which others use it.
+- The service logs a warning when the file for the backup passphrase is empty.
+- Documentation: how to go back to an earlier version, `systemd-run` for backups and restores without Docker, and Prometheus over HTTPS.
+
+### Security
+- **Email**: emails about clients go to the address of a client only when its owner may send emails to any address, and those to an address that nobody confirmed are limited and do not contain the client's name.
+- **Limits of data**: what a client moved just before its keys, address or location changed, or before it was deleted, is counted. Very large counts reported by a worker no longer stop the limits from being applied, or the counting.
+- **Limits of data**: with two servers on one database, no minute is counted twice, and who is given a client is not told by email what it moved before.
+- **Lost interface**: an interface that something else on the host replaced or removed is made again also while the database cannot be reached, with the clients that may connect.
+- **Networks behind clients**: a network that contains the administrator's address is refused also behind a reverse proxy on the same host, and very large networks are refused for the VPN.
+- **Accounts**: whoever has one session of an account can no longer use up the attempts that the owner needs to change the password.
+- **Clock**: sessions, one-time links and locks dated in the future, made while the clock was wrong, do not count. Servers that share a database need clocks that agree within five minutes.
+- Requests without a session use less memory, and the limit on changes to one's own account also holds for starting to set up 2FA.
+- With SQLite, deleted data leaves the write-ahead log within about an hour.
+- When the attempts to confirm a change with the password are used up, every page says so, not that the password is wrong.
+- Warnings before a client expires or is disabled are sent later when too many emails are waiting, instead of never.
+
 ## [0.14.0] - 2026-12-24
 
 Takes over an existing WireGuard server with its clients. The database schema stays as it is, and backups can be exchanged with 0.13.0.

@@ -8,7 +8,7 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.14.0](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.0)**:
+**Latest release: [v0.14.1](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.1)**:
 an existing WireGuard server can be
 [taken over](#taking-over-a-wireguard-server) with its clients from its
 `wg0.conf`, and the devices go on without a change. The server can also make
@@ -146,7 +146,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.14.0` in production so upgrades happen only when
+Pin a release tag such as `0.14.1` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -187,11 +187,54 @@ The database schema is migrated automatically at start. Data lives in the
 `wgsui-data` volume; make a backup before upgrading (see
 [Backup and restore](#backup-and-restore)).
 
+**Going back to an earlier version.** When the later version changed the
+database, as the notes below say, the earlier one does not start on it and
+does not restore a backup over it either. Stop the service and move the
+database away first: with SQLite, `wireguard-simpleui.db` and the files that
+end in `-wal` and `-shm` in the data directory; with MySQL or PostgreSQL,
+let the earlier version use a new, empty database. Then
+[restore](#backup-and-restore) the backup made before the upgrade with the
+earlier version. What was changed since then is lost.
+
+**Upgrading to 0.14.1.** Security and reliability fixes. No configuration
+changes are needed; the database gains a column, created automatically at
+start.
+
+- If several servers share a MySQL or PostgreSQL database, stop all of them
+  before you start the first one on the new version. A server that upgrades
+  the database now names others that use it in its log.
+- To go back to 0.14.0, restore a backup made before the upgrade
+  [into an empty database](#upgrading): 0.14.0 does not start on a database
+  that 0.14.1 has used.
+- A backup made by 0.14.1 can be restored only by 0.14.1 or later; backups
+  from earlier versions restore as before.
+- Behind a reverse proxy in `WGSUI_TRUSTED_PROXIES` that does not say from
+  which address a request comes, a limit of
+  [administration to some networks](#administration-from-some-networks-only)
+  can no longer be set, and an address in `X-Forwarded-For` that cannot be
+  read counts as outside of the networks. Have the proxy send the address: the
+  log has a warning when it does not.
+- A second installation of wireguard-simpleUI on the same host that uses the
+  same interface name serves no clients any more and says so on its
+  dashboard. Give it another name in `WGSUI_WG_INTERFACE`, and a network of
+  its own as in a container.
+- [Emails about clients](#email) no longer go to the address of a client
+  whose owner may not choose whom the server writes to. Give accounts with the
+  role user or viewer an email address: without one, nobody is told before a
+  client of theirs expires or is disabled.
+- When several servers share a database, keep their clocks the same: one that
+  is more than five minutes behind another signs people out.
+- In distributed mode, main server and workers can be upgraded in any order.
+  What a client moved in the last moments before a worker removed it counts
+  once the worker is updated too.
+
 **Upgrading to 0.14.0.** Adds the way to
 [take over an existing WireGuard server](#taking-over-a-wireguard-server). No
 configuration changes are needed, and the database schema stays as it is: you
-can go back to 0.13.0, and backups can be exchanged with it. In distributed
-mode, main server and workers can be upgraded in any order. Coming from
+can go back to 0.13.0, and backups can be exchanged with it. If several
+servers share a database, stop all of them before you start the first one on
+the new version. In distributed mode, main server and workers can be upgraded
+in any order. Coming from
 0.12.0 or earlier, read the notes below too.
 
 - If you made routes to networks behind clients yourself, they go on to
@@ -224,8 +267,9 @@ automatically at start.
   whose data is used up.
 - If several servers share a MySQL or PostgreSQL database, stop all of them
   before you start the first one on the new version.
-- To go back to 0.12.0, restore a backup made before the upgrade: 0.12.0 does
-  not start on a database that 0.13.0 has used.
+- To go back to 0.12.0, restore a backup made before the upgrade
+  [into an empty database](#upgrading): 0.12.0 does not start on a database
+  that 0.13.0 has used.
 - A backup made by 0.13.0 can be restored only by 0.13.0 or later; backups
   from earlier versions restore as before.
 - Coming from 0.11.2 or earlier, read the notes for 0.12.0 below too:
@@ -249,8 +293,9 @@ automatically at start.
   before the account was disabled end with it.
 - If several servers share a MySQL or PostgreSQL database, stop all of them
   before you start the first one on the new version.
-- To go back to 0.11.2, restore a backup made before the upgrade: 0.11.2 does
-  not start on a database that 0.12.0 has used.
+- To go back to 0.11.2, restore a backup made before the upgrade
+  [into an empty database](#upgrading): 0.11.2 does not start on a database
+  that 0.12.0 has used.
 - A backup made by 0.12.0 can be restored only by 0.12.0 or later; backups
   from earlier versions restore as before.
 - In distributed mode, main server and workers can be upgraded in any order.
@@ -302,8 +347,9 @@ gains three columns and an index, created automatically at start.
   give the client a new key pair to be sure.
 - If several servers share a MySQL or PostgreSQL database, stop all of them
   before you start the first one on the new version.
-- To go back to 0.11.0, restore a backup made before the upgrade: 0.11.0 does
-  not start on a database that 0.11.1 has used.
+- To go back to 0.11.0, restore a backup made before the upgrade
+  [into an empty database](#upgrading): 0.11.0 does not start on a database
+  that 0.11.1 has used.
 - A backup made by 0.11.1 can be restored only by 0.11.1 or later; backups
   from earlier versions restore as before.
 - Update the main server and the [workers](#distributed-mode) in any order;
@@ -326,8 +372,9 @@ tables and two columns, created automatically at start.
   that applies.
 - If several servers share a MySQL or PostgreSQL database, stop all of them
   before you start the first one on the new version.
-- To go back to 0.10.0, restore a backup made before the upgrade: 0.10.0 does
-  not start on a database that 0.11.0 has used.
+- To go back to 0.10.0, restore a backup made before the upgrade
+  [into an empty database](#upgrading): 0.10.0 does not start on a database
+  that 0.11.0 has used.
 - A backup made by 0.11.0 can be restored only by 0.11.0 or later; backups
   from earlier versions restore as before. No backup holds the history.
 - Update the main server and the [workers](#distributed-mode) in any order.
@@ -341,8 +388,9 @@ database gains a table and two columns, created automatically at start.
 - If several servers share a MySQL or PostgreSQL database, stop all of them
   before you start the first one on the new version. An earlier version left
   running does not know which clients are locked and connects them.
-- To go back to 0.9.0, restore a backup made before the upgrade: 0.9.0 does
-  not start on a database that 0.10.0 has used. No client needs a sign-in
+- To go back to 0.9.0, restore a backup made before the upgrade
+  [into an empty database](#upgrading): 0.9.0 does not start on a database
+  that 0.10.0 has used. No client needs a sign-in
   then.
 - A backup made by 0.10.0 can be restored only by 0.10.0 or later; backups
   from earlier versions restore as before. After a restore, every client
@@ -360,8 +408,9 @@ gains three tables, created automatically at start.
   before you start the first one on the new version. An earlier version left
   running does not know which groups are restricted and lets their clients
   reach everything.
-- To go back to 0.8.1, restore a backup made before the upgrade: 0.8.1 does
-  not start on a database that 0.9.0 has used. Groups restrict nothing then;
+- To go back to 0.8.1, restore a backup made before the upgrade
+  [into an empty database](#upgrading): 0.8.1 does not start on a database
+  that 0.9.0 has used. Groups restrict nothing then;
   only the clients' own rules do.
 - A backup made by 0.9.0 can be restored only by 0.9.0 or later; backups
   from earlier versions restore as before.
@@ -622,7 +671,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.14.0
+VERSION=0.14.1
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -796,15 +845,18 @@ To try passkeys locally, start the dev server with
   was disabled, demoted or signed out is refused. An import or a bulk action
   checks again before each user or client and stops, keeping what it did,
   once its sender is signed out, disabled or given another role or groups. A
-  request body over 1 MiB is refused with status 413. A sign-out that cannot
+  request body over 1 MiB, or 64 KiB without a session, is refused with
+  status 413. A sign-out that cannot
   end the session shows an error instead of seeming to succeed.
-- **Wrong passwords and codes**: confirming your identity, the second step of
-  a sign-in and the page for changing the password share a limit of 10
-  attempts an hour per account. A new password that is refused, for example
-  because it is too short, does not count. Lifting the lock of an account
+- **Wrong passwords and codes**: the second step of a sign-in can be tried 10
+  times an hour per account. Confirming your identity and the page for
+  changing the password share a limit of 10 attempts an hour in each session,
+  and 30 in all sessions of the account. A new password that is refused, for
+  example because it is too short, does not count. Lifting the lock of an account
   after wrong passwords (**Unlock** on its user page) needs a recent sign-in.
   Attempts at sign-in and those of someone who is signed in count apart, so
-  a stranger cannot use up yours. Passwords for one name are checked one
+  a stranger cannot use up yours, and neither can whoever has one of your
+  sessions: in another one you still change the password, which ends theirs. Passwords for one name are checked one
   after the other.
 - **Limits**: users, viewers and operators can make up to 300 changes an hour
   and see or download client configurations up to 300 times an hour. Changes
@@ -917,7 +969,9 @@ peer.
   possible only while this server has no clients: they know it by its key.
 - **The peers** you tick become clients without an owner, with their public
   and preshared keys, their addresses in the VPN and the
-  [networks behind them](#networks-behind-clients). Names, and email
+  [networks behind them](#networks-behind-clients). If the file has
+  `Table = off` or another table, the old server made no usual routes to
+  these networks, and this one makes none either until you add them. Names, and email
   addresses, come from the comments that the tools above write. You can
   change the names in the preview. All of them get the group you choose, and
   its rules hold at once.
@@ -979,9 +1033,11 @@ the switch happens as soon as you confirm:
 
 The same file can be uploaded again later, for example to add peers that you
 left out: this server has its key then, and only clients that are not here yet
-can be added. If anything in the file cannot be taken over as it is, such as
-an address that two peers have, the page lists it by line and changes
-nothing. Uploading needs a recent sign-in, and the audit log records the
+can be added. None is ticked then, as clients that you deleted here are in the
+file too. A peer cannot be ticked while a client has its address or its
+network. A preview can be confirmed once: for more peers, upload the file
+again. If anything in the file cannot be taken over as it is, such as an
+address that two peers have, the page lists it by line and changes nothing. Uploading needs a recent sign-in, and the audit log records the
 settings and every client, but no secret keys.
 
 In [distributed mode](#distributed-mode) this is about the main server's own
@@ -1016,8 +1072,9 @@ As always with routes, the smaller network goes first:
   its routes to larger networks. Do not list one with something in it that
   the host has to reach otherwise, such as a mail server, workers, or the
   public address of a client, whose connection would end. A network that
-  contains the address you are connected from, or that of the database, is
-  refused, and taking over a server leaves it out. The same goes for the
+  contains the address you are connected from, also through a proxy on this
+  host, or that of the database, is refused, and taking over a server leaves
+  it out. The same goes for the
   VPN's own networks. When the name of the database's host cannot be
   resolved, no network can be added.
 
@@ -1157,8 +1214,8 @@ Set **Settings → Disable unused clients after** to a number of days (7 to
 that long are disabled. Nothing is deleted: whoever may enable a client
 enables it again, and it then has the whole time anew.
 
-- Its owner, or the client's own address, gets an [email](#email) a number of
-  days before (7 by default; 0 sends none), once. Connecting once is enough
+- Its owner, or without one the client's own address, gets an
+  [email](#email) a number of days before (7 by default; 0 sends none), once. Connecting once is enough
   to keep the client.
 - The client's page and **Activity → Unused clients** show how many days are
   left, so you can see who will be affected before anything happens.
@@ -1213,7 +1270,11 @@ changed limit holds at once. The filter *Data used up* on the **Clients** page f
 who is cut off or slowed down.
 
 - It is counted about once a minute, so a fast client can get somewhat more
-  than its limit. The count is that of WireGuard, with its own overhead.
+  than its limit. The count is that of WireGuard, with its own overhead. New
+  keys, another address or a new client do not lose what was moved since the
+  last count.
+- [Restoring a backup](#backup-and-restore) sets the counts back to those in
+  it, and a backup made before 0.14.1 to zero.
 - It is counted together with the
   [history of connections](#history-of-connections), which must be on and
   cannot be turned off while there is a limit of data.
@@ -1221,7 +1282,10 @@ who is cut off or slowed down.
   cannot start it from zero. The new owner sees the limit, but not how much
   was used, until the next period. The limit of a user counts what clients
   move while they are that user's: an operator who takes a client from its
-  owner takes it out of that limit.
+  owner takes it out of that limit, and one who gives them a client puts what
+  it moves from then on into it. The audit log names the clients that moved
+  the most when a user's data is used up, and the user's page and their
+  profile show them.
 - In [distributed mode](#distributed-mode) all locations count together. A
   worker without contact to the main server goes on with what it had. What
   its clients moved is counted when it is back, for the day on which contact
@@ -1258,9 +1322,13 @@ every request, so it also holds for sessions that move, and a sign-in from
 elsewhere is marked in the audit log.
 
 - **Behind a reverse proxy**, set `WGSUI_TRUSTED_PROXIES` first: otherwise
-  every request has the proxy's address. The settings page shows the address
+  every request has the proxy's address. The proxy has to send the address
+  of the client in `X-Forwarded-For`, as Caddy, nginx and Traefik do when they
+  are set up for it; with a port is fine. The settings page shows the address
   your request came from, refuses networks that do not include it, and
-  refuses to save when it finds a proxy it does not trust.
+  refuses to save when it finds a proxy it does not trust or one that does
+  not say where the request comes from. Nothing refuses networks in
+  `WGSUI_ADMIN_NETWORKS`, but the log has a warning in that case.
 - **Check both ways** before you rely on it. Connect to the VPN and look at
   the address on the settings page: when the UI is reached at its public
   address through the tunnel, NAT can replace the client's address with one
@@ -1590,7 +1658,9 @@ A backup is one encrypted file holding the whole database and the secret key,
 so it restores on a new server, even one that uses another database (SQLite,
 MySQL or PostgreSQL); text that the other database would refuse, such as a
 NUL character SQLite kept in an old audit entry, is restored as valid
-text. A value too long for the other database, such as a single sign-on
+text. What was counted for the [limits of data](#limits-of-data-and-speed) is
+in it, so that a restore does not start the counts anew; the history of
+connections is not. A value too long for the other database, such as a single sign-on
 address over 254 characters that SQLite kept before 0.7.9, makes the
 restore fail and leaves that database as it was. Sessions, one-time links, invitation links and join
 tokens are left out. The file is encrypted with AES-256-GCM under a key derived from a
@@ -1636,8 +1706,12 @@ docker cp wireguard-simpleui:/data/wgsui.wgsbk .
 
 ```bash
 # systemd: with the service's settings
-sudo sh -c 'set -a; . /etc/wireguard-simpleui/env; WGSUI_DATA_DIR=/var/lib/wireguard-simpleui exec wireguard-simpleui backup /root/wgsui.wgsbk'
+sudo systemd-run --pty --wait --collect -p EnvironmentFile=/etc/wireguard-simpleui/env -E WGSUI_DATA_DIR=/var/lib/wireguard-simpleui \
+  wireguard-simpleui backup /root/wgsui.wgsbk
 ```
+
+systemd reads the file with the settings here, as it does for the service. A
+shell would read some characters differently, such as a `$` in the passphrase.
 
 `-passphrase-file FILE` reads the passphrase from a file instead (`-` for
 standard input), and `-` as the output file writes to standard output.
@@ -1652,13 +1726,15 @@ data, so it asks you to type `restore` (or pass `-yes`):
 
 ```bash
 docker compose stop wireguard-simpleui
+sudo chown root:root wgsui.wgsbk   # the container may read only root's files
 docker compose run --rm --no-deps -v "$PWD/wgsui.wgsbk:/restore.wgsbk:ro" wireguard-simpleui restore /restore.wgsbk
 docker compose up -d --no-build
 ```
 
 ```bash
 sudo systemctl stop wireguard-simpleui
-sudo sh -c 'set -a; . /etc/wireguard-simpleui/env; WGSUI_DATA_DIR=/var/lib/wireguard-simpleui exec wireguard-simpleui restore /root/wgsui.wgsbk'
+sudo systemd-run --pty --wait --collect -p EnvironmentFile=/etc/wireguard-simpleui/env -E WGSUI_DATA_DIR=/var/lib/wireguard-simpleui \
+  wireguard-simpleui restore /root/wgsui.wgsbk
 sudo systemctl start wireguard-simpleui
 ```
 
@@ -1974,10 +2050,22 @@ wireguard-simpleUI can send email over SMTP for:
   previous address), and account lockouts. An account gets at most 30 an
   hour, and 10 a day while its address is not confirmed; these name neither
   the display name nor the new address. Lockouts count apart.
-- **Expiry warnings**: the owner of a client (or the client's own address) is
-  warned a configurable number of days before it expires.
-- **Unused clients**: the same people are warned before a client is
+- **Expiry warnings**: the owner of a client is warned a configurable number
+  of days before it expires.
+- **Unused clients**: its owner is warned before a client is
   [disabled because nobody uses it](#unused-clients).
+- **[Limits of data](#limits-of-data-and-speed)**: its owner is told when most
+  or all of the data of a client, or of all their clients, is used up.
+
+Emails about a client go to its owner's address. The client's own address is
+used when it has no owner, or one whose account is disabled, and for an owner
+without an address only if they are an administrator, or an operator of the
+client's group. So give accounts with the role user or viewer an address.
+When such an account is deleted, its clients lose the addresses it gave them.
+To an address that nobody confirmed, at most 10 a day go out,
+and they call the client by its VPN address instead of its name. A warning
+before a client expires or is disabled that could not be sent, because of that
+limit or too many emails at once, is tried again every hour.
 
 Configure the server on **Settings → Email**, or in the YAML file or
 environment. Values set in the file or environment take precedence and are
@@ -2129,11 +2217,16 @@ Enable with `WGSUI_METRICS_ENABLED=true` and a token; scrape with
 ```yaml
 scrape_configs:
   - job_name: wireguard-simpleui
+    scheme: https
     authorization:
       credentials_file: /etc/prometheus/wgsui_token
     static_configs:
-      - targets: ["vpn.example.com:5000"]
+      - targets: ["vpn.example.com"]
 ```
+
+This is the `https://` address of the UI, such as that of your reverse proxy.
+Without TLS, scrape only over the same host or a private network: the token is
+sent with every request.
 
 | Metric | Labels | Description |
 |---|---|---|

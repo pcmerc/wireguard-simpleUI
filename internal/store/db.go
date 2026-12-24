@@ -464,3 +464,24 @@ func (s *Store) Overwrite(ctx context.Context) (bool, error) {
 	_, err = c.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, overwritten))
 	return err == nil, err
 }
+
+// EmptyLog moves what is in SQLite's write-ahead log to the database and
+// empties it: what was deleted stays in the log otherwise until it is written
+// over. While the database is in use it can be left for the next time.
+func (s *Store) EmptyLog(ctx context.Context) error {
+	if s.d != dialectSQLite {
+		return nil
+	}
+	c, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	// Writes wait as long as this one waits for those who read.
+	if _, err := c.ExecContext(ctx, `PRAGMA busy_timeout = 1000`); err != nil {
+		return err
+	}
+	defer func() { _, _ = c.ExecContext(context.WithoutCancel(ctx), `PRAGMA busy_timeout = 10000`) }()
+	var busy, frames, done int
+	return c.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &frames, &done)
+}

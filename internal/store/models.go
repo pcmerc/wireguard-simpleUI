@@ -36,6 +36,15 @@ type User struct {
 	UsablePasskeys int
 }
 
+// MaxLockout is the longest time an account is locked for.
+const MaxLockout = time.Hour
+
+// Locked reports whether the account is locked at the time at because of
+// failed sign-ins, not in one that the clock had been ahead for.
+func (u *User) Locked(at time.Time) bool {
+	return u.LockedUntil > at.Unix() && u.LockedUntil <= notAhead(at.Add(MaxLockout).Unix())
+}
+
 // Has2FA reports whether the account has a second factor: an authenticator
 // app or a passkey, also one that cannot be used here. A password alone
 // never signs such an account in.
@@ -85,6 +94,21 @@ type Session struct {
 	UserAgent  string
 }
 
+// clockSkew is how far in the future something may have been done: more
+// means that the clock was wrong, and was set back since.
+const clockSkew = 5 * time.Minute
+
+// notAhead is how far from the time at (unix seconds) something may have been
+// done that is still valid at it: what was made while the clock was ahead
+// would otherwise be valid until then.
+func notAhead(at int64) int64 { return at + int64(clockSkew/time.Second) }
+
+// Ahead reports whether the session was made or used after the time at: the
+// clock was ahead then.
+func (s *Session) Ahead(at time.Time) bool {
+	return max(s.CreatedAt, s.LastSeen) > notAhead(at.Unix())
+}
+
 // Client is a WireGuard peer.
 type Client struct {
 	ID            string
@@ -124,7 +148,11 @@ type Client struct {
 	// owner, or got a key that had been in use before; 0: the key was theirs
 	// from the start. What is known of the key from before is not for them
 	// (see ClientScope.OnlyAsOwner).
-	HandedAt  int64
+	HandedAt int64
+	// OwnedFrom is when the client was last given to someone else (0: never,
+	// or not known), whatever key it has: what is counted for the client, not
+	// for its key, is not only its owner's from before then.
+	OwnedFrom int64
 	CreatedBy string
 	CreatedAt int64
 	UpdatedAt int64

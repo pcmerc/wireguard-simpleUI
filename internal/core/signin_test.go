@@ -96,7 +96,7 @@ func TestLockedClients(t *testing.T) {
 	if m, w := served(); m != until || w != until || !connected(t, svc, c) {
 		t.Fatalf("served until %d and %d, not %d", m, w, until)
 	}
-	if keys, err := svc.servedKeys(ctx, loc); err != nil || !keys[c.PublicKey] {
+	if keys, _, err := svc.servedKeys(ctx, loc); err != nil || !keys[c.PublicKey] {
 		t.Error(keys, err)
 	}
 
@@ -123,7 +123,7 @@ func TestLockedClients(t *testing.T) {
 	if m, w := served(); m != -1 || w != -1 || connected(t, svc, c) {
 		t.Fatal("still served", m, w)
 	}
-	if keys, err := svc.servedKeys(ctx, loc); err != nil || keys[c.PublicKey] || !keys[exempt.PublicKey] {
+	if keys, _, err := svc.servedKeys(ctx, loc); err != nil || keys[c.PublicKey] || !keys[exempt.PublicKey] {
 		t.Error(keys, err)
 	}
 }

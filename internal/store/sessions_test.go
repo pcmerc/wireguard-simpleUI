@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	. "github.com/pcmerc/wireguard-simpleui/internal/store"
 )
@@ -182,7 +183,7 @@ func TestAccountChangesEndSessions(t *testing.T) {
 				LinkFor{Email: u.Email}); err != nil {
 				return err
 			}
-			if set, err := s.SetPasswordWithToken(ctx, "tok-"+u.ID, u.ID, "new", 1); err != nil || !set {
+			if set, err := s.SetPasswordWithToken(ctx, "tok-"+u.ID, u.ID, "new", time.Now().Unix()); err != nil || !set {
 				return fmt.Errorf("link: %t %v", set, err)
 			}
 			return nil

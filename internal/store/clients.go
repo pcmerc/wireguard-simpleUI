@@ -17,7 +17,7 @@ import (
 
 const clientColumns = `id, name, email, notes, enabled, public_key, private_key, preshared_key, addresses,
 	allowed_ips, routed_ips, dns, mtu, keepalive, filter_enabled, filter_rules, group_id, owner_id,
-	expires_at, sign_in_exempt, keep_without_owner, keep_unused, idle_from, idle_noted, key_pending, handed_at, created_by, created_at, updated_at, bandwidth`
+	expires_at, sign_in_exempt, keep_without_owner, keep_unused, idle_from, idle_noted, key_pending, handed_at, owned_from, created_by, created_at, updated_at, bandwidth`
 
 func encodeList(v []string) string {
 	if v == nil {
@@ -41,7 +41,7 @@ func scanClient(r scanner) (*Client, error) {
 	var addrs, allowed, routed, dns, rules string
 	err := r.Scan(&c.ID, &c.Name, &c.Email, &c.Notes, &c.Enabled, &c.PublicKey, &c.PrivateKey, &c.PresharedKey,
 		&addrs, &allowed, &routed, &dns, &c.MTU, &c.Keepalive, &c.FilterEnabled, &rules, &c.GroupID, &c.OwnerID,
-		&c.ExpiresAt, &c.SignInExempt, &c.KeepWithoutOwner, &c.KeepUnused, &c.IdleFrom, &c.IdleNoted, &c.KeyPending, &c.HandedAt, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt, &c.Bandwidth)
+		&c.ExpiresAt, &c.SignInExempt, &c.KeepWithoutOwner, &c.KeepUnused, &c.IdleFrom, &c.IdleNoted, &c.KeyPending, &c.HandedAt, &c.OwnedFrom, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt, &c.Bandwidth)
 	if err != nil {
 		return nil, wrapErr(err)
 	}
@@ -70,12 +70,38 @@ func (s *Store) CreateClient(ctx context.Context, c *Client, locations ...string
 // already have maxOwned. Creations at the same moment are counted one after
 // the other, on every server sharing the database.
 func (s *Store) CreateClientWithin(ctx context.Context, c *Client, maxOwned int64, locations ...string) error {
+	return s.PlaceClient(ctx, c, maxOwned, nil, locations...)
+}
+
+// Place checks a client that is about to be stored, and chooses its
+// addresses, from all clients there are and the settings, which setting
+// reads. None of them can change until the client is stored, on any server
+// that uses the database. It can be called more than once, and its error is
+// returned with nothing written.
+type Place func(all []*Client, setting func(name string) (val string, had bool, err error)) error
+
+func (s *Store) place(ctx context.Context, tx *sql.Tx, place Place) error {
+	if place == nil {
+		return nil
+	}
+	all, err := s.listClients(ctx, tx, ClientScope{All: true})
+	if err != nil {
+		return err
+	}
+	return place(all, func(name string) (string, bool, error) { return s.getSetting(ctx, tx, name) })
+}
+
+// PlaceClient is CreateClientWithin for a client that place completes.
+func (s *Store) PlaceClient(ctx context.Context, c *Client, maxOwned int64, place Place, locations ...string) error {
 	if c.ID == "" {
 		c.ID = secure.RandomID()
 	}
-	t := now()
-	c.CreatedAt, c.UpdatedAt = t, t
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+		if err := s.place(ctx, tx, place); err != nil {
+			return err
+		}
+		t := now()
+		c.CreatedAt, c.UpdatedAt = t, t
 		if err := s.checkGroup(ctx, tx, c.GroupID); err != nil {
 			return err
 		}
@@ -100,11 +126,11 @@ func (s *Store) CreateClientWithin(ctx context.Context, c *Client, maxOwned int6
 
 // insertClient writes the row of a new client.
 func (s *Store) insertClient(ctx context.Context, tx *sql.Tx, c *Client) error {
-	_, err := s.exec(ctx, tx, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(30)+`)`,
+	_, err := s.exec(ctx, tx, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(31)+`)`,
 		c.ID, c.Name, c.Email, c.Notes, c.Enabled, c.PublicKey, c.PrivateKey, c.PresharedKey,
 		encodeList(c.Addresses), encodeList(c.AllowedIPs), encodeList(c.RoutedIPs), encodeList(c.DNS),
 		c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID,
-		c.ExpiresAt, c.SignInExempt, c.KeepWithoutOwner, c.KeepUnused, c.IdleFrom, c.IdleNoted, c.KeyPending, c.HandedAt, c.CreatedBy, c.CreatedAt, c.UpdatedAt, c.Bandwidth.encode())
+		c.ExpiresAt, c.SignInExempt, c.KeepWithoutOwner, c.KeepUnused, c.IdleFrom, c.IdleNoted, c.KeyPending, c.HandedAt, c.OwnedFrom, c.CreatedBy, c.CreatedAt, c.UpdatedAt, c.Bandwidth.encode())
 	return wrapErr(err)
 }
 
@@ -133,22 +159,27 @@ func ClientVersion(c *Client, narrowed []string) string {
 // version, ErrNotFound when it does not exist and ErrNoGroup when c's group
 // does not exist.
 func (s *Store) UpdateClient(ctx context.Context, c *Client, version string) error {
-	return s.updateClient(ctx, c, version, false, nil)
+	return s.UpdatePlacedClient(ctx, c, version, nil, false, nil)
 }
 
 // UpdateClientLocations is UpdateClient that also narrows the client to
 // locations (none: all of its group's), in the same transaction. It returns
 // ErrNoLocation for an unknown location.
 func (s *Store) UpdateClientLocations(ctx context.Context, c *Client, version string, locations []string) error {
-	return s.updateClient(ctx, c, version, true, locations)
+	return s.UpdatePlacedClient(ctx, c, version, nil, true, locations)
 }
 
-func (s *Store) updateClient(ctx context.Context, c *Client, version string, setLocations bool, locations []string) error {
+// UpdatePlacedClient is UpdateClientLocations, or UpdateClient without
+// setLocations, for a client that place completes.
+func (s *Store) UpdatePlacedClient(ctx context.Context, c *Client, version string, place Place, setLocations bool, locations []string) error {
 	if version == "" {
 		return errors.New("store: update of a client without the version it was loaded at")
 	}
 	t := now()
 	err := s.lockedTx(ctx, func(tx *sql.Tx) error {
+		if err := s.place(ctx, tx, place); err != nil {
+			return err
+		}
 		// The row stays locked until the commit, so a writer that does
 		// not take the assignment lock (enable, expiry, owner removal)
 		// either commits first and is seen here, or waits.
@@ -180,13 +211,13 @@ func (s *Store) updateClient(ctx context.Context, c *Client, version string, set
 		if err != nil {
 			return wrapErr(err)
 		}
-		c.HandedAt, c.IdleFrom = cur.HandedAt, idle
+		c.HandedAt, c.OwnedFrom, c.IdleFrom = cur.HandedAt, cur.OwnedFrom, idle
 		if c.OwnerID != cur.OwnerID {
 			if err := s.lockClient(ctx, tx, c.ID); err != nil {
 				return err
 			}
-			c.HandedAt = t
-			if _, err := s.exec(ctx, tx, `UPDATE clients SET handed_at = ? WHERE id = ?`, t, c.ID); err != nil {
+			c.HandedAt, c.OwnedFrom = t, t
+			if _, err := s.exec(ctx, tx, `UPDATE clients SET handed_at = ?, owned_from = ? WHERE id = ?`, t, t, c.ID); err != nil {
 				return err
 			}
 		}
@@ -263,8 +294,8 @@ func (s *Store) SetupClient(ctx context.Context, tokenHash string, at int64, c *
 		if err != nil {
 			return err
 		}
-		res, err := s.exec(ctx, tx, `UPDATE one_time_links SET used_at = ? WHERE token_hash = ? AND client_id = ? AND kind = ? AND used_at = 0 AND expires_at > ?`,
-			at, tokenHash, c.ID, LinkSetup, at)
+		res, err := s.exec(ctx, tx, `UPDATE one_time_links SET used_at = ? WHERE token_hash = ? AND client_id = ? AND kind = ? AND used_at = 0 AND expires_at > ? AND created_at <= ?`,
+			at, tokenHash, c.ID, LinkSetup, at, notAhead(at))
 		if err != nil {
 			return err
 		}

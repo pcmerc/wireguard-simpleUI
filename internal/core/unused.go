@@ -201,17 +201,13 @@ func (svc *Service) disableUnused(ctx context.Context, now time.Time) {
 
 // warnUnused tells once that the client c will be disabled.
 func (svc *Service) warnUnused(ctx context.Context, c *store.Client, u Unused) {
-	to, name, lang := svc.clientRecipient(ctx, c)
-	if to == "" {
+	r, err := svc.clientRecipient(ctx, c)
+	if err != nil || r.to == "" {
 		return
 	}
-	first, err := svc.Store.MarkNotified(ctx, "unused", fmt.Sprintf("%s:%d", c.ID, u.Noted/86400))
-	if err != nil || !first {
-		return
-	}
-	m := svc.compose(lang, to, name, svc.tr(lang, "mail.unused.subject", c.Name),
-		svc.tr(lang, "mail.unused.body", c.Name, mailTime(time.Unix(u.Since, 0)), u.Left), svc.tr(lang, "mail.unused.keep"))
-	if err := svc.enqueue(ctx, m); err != nil {
-		svc.Log.Warn("warning about an unused client not sent", "client", c.ID, "err", err)
+	m := svc.compose(r.lang, r.to, r.name, svc.tr(r.lang, "mail.unused.subject", r.about),
+		svc.tr(r.lang, "mail.unused.body", r.about, mailTime(time.Unix(u.Since, 0)), u.Left), svc.tr(r.lang, "mail.unused.keep"))
+	if err := svc.enqueueOnce(ctx, "unused", fmt.Sprintf("%s:%d", c.ID, u.Noted/86400), r, m); err != nil {
+		svc.Log.Warn("warning about an unused client not sent yet", "client", c.ID, "err", err)
 	}
 }

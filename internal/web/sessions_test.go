@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 var sessionRefRe = regexp.MustCompile(`name="session" value="([0-9a-f]+)"`)
@@ -165,6 +167,70 @@ func TestDescribeAgent(t *testing.T) {
 	} {
 		if b, o := describeAgent(ua); b != want[0] || o != want[1] {
 			t.Errorf("%q: %q on %q, want %v", ua, b, o, want)
+		}
+	}
+}
+
+// What was made while the clock of the server was ahead ends when it is put
+// right: its limits would only hold from then on.
+func TestClockWasAhead(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	u := e.user("us", rbac.RoleUser)
+	c := e.client("laptop", "", u.ID)
+	admin, b, still := e.login("admin"), e.login("us"), e.login("us")
+	if r := admin.post("/clients/"+c.ID+"/otl", nil); r.StatusCode != http.StatusOK {
+		t.Fatal(r.StatusCode)
+	}
+	links := func(want int) {
+		t.Helper()
+		if n, err := e.svc.Store.CountActiveOneTimeLinks(ctx, c.ID, time.Now().Unix()); err != nil || n != want {
+			t.Error(n, err)
+		}
+	}
+	links(1)
+	ahead := func(table string, by time.Duration, columns ...string) {
+		t.Helper()
+		for _, col := range columns {
+			storetest.Exec(t, e.svc.Store, fmt.Sprintf("UPDATE %s SET %s = %s + %d", table, col, col, int(by.Seconds())))
+		}
+	}
+	ahead("sessions", 2*time.Minute, "created_at", "last_seen", "expires_at")
+	if r := still.get("/profile"); r.StatusCode != http.StatusOK {
+		t.Error("clocks can differ a little", r.StatusCode)
+	}
+	year := 365 * 24 * time.Hour
+	ahead("one_time_links", year, "created_at", "expires_at")
+	links(0)
+	ahead("sessions", year, "created_at", "last_seen", "expires_at")
+	if r := b.get("/profile"); r.StatusCode != http.StatusSeeOther || !strings.HasPrefix(r.Header.Get("Location"), "/login") {
+		t.Error("still signed in", r.StatusCode)
+	}
+	now := time.Now()
+	if ss, err := e.svc.Store.ListSessions(ctx, u.ID, now.Unix(), 0); err != nil || len(ss) != 0 {
+		t.Error(ss, err)
+	}
+	if err := e.svc.Store.PurgeSessions(ctx, now.Unix(), 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{u.ID, e.users["admin"].ID} {
+		if ss, err := e.svc.Store.ListSessions(ctx, id, now.Add(year).Unix(), 0); err != nil || len(ss) != 0 {
+			t.Error("still there", ss, err)
+		}
+	}
+	// An account is locked for an hour at most.
+	for until, locked := range map[int64]bool{now.Add(59 * time.Minute).Unix(): true, now.Add(year).Unix(): false} {
+		storetest.Exec(t, e.svc.Store, fmt.Sprintf("UPDATE app_users SET locked_until = %d WHERE username = 'us'", until))
+		if names, _, err := e.svc.Store.LockedUsernames(ctx, now.Unix(), 5); err != nil || (len(names) == 1) != (locked) {
+			t.Error(until, names, err)
+		}
+		if body := e.login("admin").get("/users/" + u.ID).Body; strings.Contains(body, `value="unlock"`) != locked {
+			t.Error("shown otherwise", until)
+		}
+		x := e.anon()
+		x.get("/login")
+		if r := x.post("/login", url.Values{"username": {"us"}, "password": {testPassword}}); (r.StatusCode != http.StatusSeeOther) != locked {
+			t.Error(until, r.StatusCode)
 		}
 	}
 }

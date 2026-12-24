@@ -23,7 +23,13 @@ type TakeOver struct {
 	// chosen. They have to have the same networks still.
 	Known   []*Client
 	Clients []*Client
+	// Once names what is confirmed by this, which can be stored only once
+	// ("": again and again).
+	Once string
 }
+
+// ErrOnce is returned for a TakeOver that has been stored before.
+var ErrOnce = errors.New("store: already taken over")
 
 // networksOf identifies the clients and their networks.
 func networksOf(cs []*Client) string {
@@ -38,7 +44,7 @@ func networksOf(cs []*Client) string {
 // TakeOverServer stores the key, settings and clients of another server in
 // one transaction. It returns ErrChanged, writing nothing, when what t was made
 // from is no longer so, ErrNoGroup when the group of a client does not exist
-// and ErrConflict when there is a client with the key of one of them.
+// ErrConflict when there is a client with the key of one of them, and ErrOnce.
 func (s *Store) TakeOverServer(ctx context.Context, t *TakeOver) error {
 	at := now()
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
@@ -61,6 +67,14 @@ func (s *Store) TakeOverServer(ctx context.Context, t *TakeOver) error {
 		}
 		if networksOf(clients) != networksOf(t.Known) || len(t.Keys) > 0 && len(clients) > 0 {
 			return ErrChanged
+		}
+		if t.Once != "" {
+			_, err := s.exec(ctx, tx, `INSERT INTO notifications_sent (kind, ref, sent_at) VALUES ('takeover', ?, ?)`, t.Once, at)
+			if err = wrapErr(err); errors.Is(err, ErrConflict) {
+				return ErrOnce
+			} else if err != nil {
+				return err
+			}
 		}
 		if len(t.Keys) > 0 {
 			for name, val := range t.Keys {

@@ -17,7 +17,7 @@ func onHost(t *testing.T, svc *Service, ipv6 bool, tunnel string) {
 	t.Helper()
 	nets, tun, has6 := hostNetworks, tunnelled, ipv6Available
 	t.Cleanup(func() { hostNetworks, tunnelled, ipv6Available = nets, tun, has6 })
-	hostNetworks = func(string) ([]netip.Prefix, error) {
+	hostNetworks = func(string, string) ([]netip.Prefix, error) {
 		return []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("10.0.1.0/24")}, nil
 	}
 	tunnelled = func(_ context.Context, a netip.Addr, _, _ string) bool { return a.String() == tunnel }
@@ -31,7 +31,7 @@ func TestRoutingCutsOff(t *testing.T) {
 	svc := mainService(t)
 	onHost(t, svc, false, "192.168.9.5")
 	svc.Cfg.Database.Driver, svc.Cfg.Database.DSN = "postgres", "postgres://u:p@10.0.2.7:5432/db"
-	rt := svc.Routing(ctx, netip.MustParseAddr("::ffff:10.5.5.5"), "")
+	rt := svc.Routing(ctx, []netip.Addr{netip.MustParseAddr("::ffff:10.5.5.5")}, "")
 	for n, want := range map[string]string{
 		"10.5.0.0/16":    "10.5.5.5",
 		"10.0.2.0/24":    "10.0.2.7",
@@ -45,11 +45,11 @@ func TestRoutingCutsOff(t *testing.T) {
 		}
 	}
 	// One in a network of the host goes there anyway.
-	if a, cut := svc.Routing(ctx, netip.MustParseAddr("10.0.1.9"), "").CutsOff(netip.MustParsePrefix("10.0.0.0/23")); cut {
+	if a, cut := svc.Routing(ctx, []netip.Addr{netip.MustParseAddr("10.0.1.9")}, "").CutsOff(netip.MustParsePrefix("10.0.0.0/23")); cut {
 		t.Errorf("%v is on the same network", a)
 	}
 	// What goes through a tunnel already may go on to.
-	if a, cut := svc.Routing(ctx, netip.MustParseAddr("192.168.9.5"), "").CutsOff(netip.MustParsePrefix("192.168.9.0/24")); cut {
+	if a, cut := svc.Routing(ctx, []netip.Addr{netip.MustParseAddr("192.168.9.5")}, "").CutsOff(netip.MustParsePrefix("192.168.9.0/24")); cut {
 		t.Errorf("%v is behind a client", a)
 	}
 	// The network of the VPN goes before one of the host that is as large.
@@ -64,7 +64,7 @@ func TestRoutingCutsOff(t *testing.T) {
 			t.Errorf("a VPN in %s cuts off %v, want %q", n, a, want)
 		}
 	}
-	near := svc.Routing(ctx, netip.MustParseAddr("10.0.1.9"), "")
+	near := svc.Routing(ctx, []netip.Addr{netip.MustParseAddr("10.0.1.9")}, "")
 	for n, want := range map[string]bool{"10.0.1.1/24": true, "10.0.0.1/23": false} {
 		if _, cut := near.CutsOffVPN(netip.MustParsePrefix(n)); cut != want {
 			t.Errorf("a VPN in %s, from the network of the host: %t", n, cut)
@@ -79,12 +79,12 @@ func TestRoutingCutsOff(t *testing.T) {
 	ended, cancel := context.WithCancel(ctx)
 	cancel()
 	svc.Cfg.Database.DSN = "postgres://u:p@db.example.invalid:5432/db"
-	if rt.Unknown || !svc.Routing(ended, netip.Addr{}, "").Unknown {
+	if rt.Unknown || !svc.Routing(ended, nil, "").Unknown {
 		t.Error("a database whose address is not known")
 	}
 	// Without a route of this server's, nothing is cut off.
 	svc.Cfg.WireGuard.ManageInterface = false
-	if _, cut := svc.Routing(ctx, netip.MustParseAddr("10.5.5.5"), "").CutsOff(netip.MustParsePrefix("10.5.0.0/16")); cut {
+	if _, cut := svc.Routing(ctx, []netip.Addr{netip.MustParseAddr("10.5.5.5")}, "").CutsOff(netip.MustParsePrefix("10.5.0.0/16")); cut {
 		t.Error("cut off without managing the interface")
 	}
 }
@@ -107,8 +107,8 @@ func TestTakeOverLeavesRoutesOut(t *testing.T) {
 		}
 		peer(nets...)
 	}
-	from := netip.MustParseAddr("10.5.5.5")
-	p, err := svc.PlanTakeOver(ctx, []byte(conf), false, from)
+	from := []netip.Addr{netip.MustParseAddr("10.5.5.5")}
+	p, err := svc.PlanTakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, false, from)
 	if err != nil || len(p.Problems) > 0 {
 		t.Fatalf("%v %v", err, p.Problems)
 	}
@@ -118,7 +118,7 @@ func TestTakeOverLeavesRoutesOut(t *testing.T) {
 	if n := len(p.Peers[5].NoRoute) + len(p.Peers[6].NoRoute); n != 300+1-maxRoutedNetworks {
 		t.Errorf("%d too many", n)
 	}
-	_, cs, err := svc.TakeOver(ctx, []byte(conf), takeAll(p), false, from, "", "")
+	_, cs, err := svc.TakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, takeAll(p), false, from, "", "")
 	if err != nil || len(cs) != 7 {
 		t.Fatalf("%v, %d clients", err, len(cs))
 	}
@@ -147,7 +147,7 @@ func TestTakeOverCutsOff(t *testing.T) {
 	}
 	problems := func(addr, from string) []Note {
 		t.Helper()
-		p, err := svc.PlanTakeOver(ctx, conf(addr), false, netip.MustParseAddr(from))
+		p, err := svc.PlanTakeOver(ctx, &TakeOverFile{Data: conf(addr)}, false, []netip.Addr{netip.MustParseAddr(from)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -168,7 +168,7 @@ func TestTakeOverCutsOff(t *testing.T) {
 	tunnelled = func(_ context.Context, a netip.Addr, _, public string) bool {
 		return public != "" && strings.HasPrefix(a.String(), "10.5.")
 	}
-	if p, err := svc.PlanTakeOver(ctx, c, false, netip.MustParseAddr("10.5.0.2")); err != nil || len(p.Problems) != 0 {
+	if p, err := svc.PlanTakeOver(ctx, &TakeOverFile{Data: c}, false, []netip.Addr{netip.MustParseAddr("10.5.0.2")}); err != nil || len(p.Problems) != 0 {
 		t.Errorf("connected through it: %v %v", err, p.Problems)
 	}
 }

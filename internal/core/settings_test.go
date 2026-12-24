@@ -141,7 +141,7 @@ func TestClientWhileNetworksChange(t *testing.T) {
 		},
 		"changed": func() error {
 			in := InputFromClient(c)
-			in.RoutedIPs = routed
+			in.RoutedIPs, in.Version = routed, store.ClientVersion(c, nil)
 			return svc.UpdateClient(ctx, c, in)
 		},
 	} {

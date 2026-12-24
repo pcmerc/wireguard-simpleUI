@@ -60,13 +60,13 @@ func TestLocationWithGroups(t *testing.T) {
 		t.Fatalf("stored: %+v %q %v", got, groups(l.ID), err)
 	}
 
-	if err := s.ReplaceSetting(ctx, "x", "", false, "1", &[]string{"missing"}); !errors.Is(err, ErrNoGroup) {
+	if err := s.ReplaceSetting(ctx, "x", "", false, "1", &[]string{"missing"}, nil); !errors.Is(err, ErrNoGroup) {
 		t.Fatalf("setting with a missing group: %v", err)
 	}
 	if _, had, err := s.GetSetting(ctx, "x"); had || err != nil {
 		t.Fatalf("setting stored: %t %v", had, err)
 	}
-	if err := s.ReplaceSetting(ctx, "x", "", false, "1", &[]string{""}); err != nil {
+	if err := s.ReplaceSetting(ctx, "x", "", false, "1", &[]string{""}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if v, _, err := s.GetSetting(ctx, "x"); v != "1" || err != nil || !slices.Equal(groups(MainLocation), []string{""}) {

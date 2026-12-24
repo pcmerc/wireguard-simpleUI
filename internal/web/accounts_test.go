@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"fmt"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -28,7 +29,7 @@ func TestPasswordPageGuesses(t *testing.T) {
 		e.srv.mfa = auth.NewRateLimiter(6) // a minute later
 		return b.post("/profile/password", url.Values{"current_password": {current}, "new_password": {"Another-Passw0rd-1"}, "confirm_password": {"Another-Passw0rd-1"}})
 	}
-	limited := e.srv.i18n.T("en", "login.err_rate_limited")
+	limited := html.EscapeString(e.srv.i18n.T("en", "flash.err_reauth_limited"))
 	// What is wrong with the new password is not a guess.
 	for range mfaAttemptsPerHour {
 		for _, v := range []url.Values{{"new_password": {"short"}, "confirm_password": {"short"}}, {"new_password": {"Another-Passw0rd-1"}, "confirm_password": {"Another-Passw0rd-2"}},
@@ -47,8 +48,34 @@ func TestPasswordPageGuesses(t *testing.T) {
 	if r := change(testPassword); r.StatusCode == http.StatusSeeOther || !strings.Contains(r.Body, limited) {
 		t.Errorf("another attempt within the hour: %d", r.StatusCode)
 	}
-	if r := b.post("/reauth", url.Values{"password": {testPassword}, "next": {"/"}}); r.StatusCode == http.StatusSeeOther {
-		t.Error("and a confirmation is still possible")
+	if r := b.post("/reauth", url.Values{"password": {testPassword}, "next": {"/"}}); r.StatusCode == http.StatusSeeOther || !strings.Contains(r.Body, limited) {
+		t.Errorf("a confirmation: %d", r.StatusCode)
+	}
+	// Every page says so, not that the password is wrong.
+	if r := b.post("/backup", url.Values{"passphrase": {"a-long-passphrase-1"}, "passphrase_confirm": {"a-long-passphrase-1"}, "password": {testPassword}}); r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, limited) {
+		t.Errorf("a backup: %d", r.StatusCode)
+	}
+	if r := b.post("/profile", url.Values{"email": {"dave@example.test"}, "password": {testPassword}}); r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, limited) {
+		t.Errorf("another address: %d", r.StatusCode)
+	}
+	// Whoever has one session does not keep the owner from changing the
+	// password in another, but all together have a limit too.
+	b = e.sessionWithoutProof("dave")
+	if r := change(testPassword); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("in another session: %d", r.StatusCode)
+	}
+	n := mfaAttemptsPerHour + 1
+	for range 3 {
+		b = e.sessionWithoutProof("dave")
+		for range mfaAttemptsPerHour {
+			if r := change("wrong-guess-A1"); strings.Contains(r.Body, limited) {
+				break
+			}
+			n++
+		}
+	}
+	if n != confirmsPerHour {
+		t.Errorf("%d attempts in all sessions, want %d", n, confirmsPerHour)
 	}
 }
 

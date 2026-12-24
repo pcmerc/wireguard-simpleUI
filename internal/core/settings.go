@@ -441,30 +441,38 @@ func (svc *Service) updateSettings(ctx context.Context, change func(*Settings) e
 			return before, after, &ValidationError{Errs: []string{"bandwidth.err_history_off"}}
 		}
 	}
-	// Changing server networks must not orphan existing client addresses, or
-	// take those that are routed to a client.
-	if !slices.Equal(before.Addresses, after.Addresses) {
-		clients, err := svc.Store.ListClients(ctx, storeAll)
-		if err != nil {
-			return before, after, err
-		}
-		nets := after.ServerNetworks()
-		for _, c := range clients {
-			addrs, _ := wg.ParsePrefixes(c.Addresses)
-			for _, a := range addrs {
-				if !wg.ContainedIn(a, nets) {
-					return before, after, &ValidationError{Errs: []string{fmt.Sprintf("client %q address %s is outside the new server networks; change it first", c.Name, a)}}
-				}
-			}
-			routed, _ := wg.ParsePrefixes(c.RoutedIPs)
-			if r, n, ok := wg.Overlaps(routed, nets); ok {
-				return before, after, &ValidationError{Errs: []string{fmt.Sprintf("network %s, which is routed to client %q, overlaps the new server network %s; change it first", r, c.Name, n.Masked())}}
-			}
-		}
-	}
 	b, err := encodeSettings(after)
 	if err != nil {
 		return before, after, &ValidationError{Errs: []string{err.Error()}}
 	}
-	return before, after, svc.Store.ReplaceSetting(ctx, settingsKey, raw, had, b, mainGroups)
+	var check func([]*store.Client) error
+	if !slices.Equal(before.Addresses, after.Addresses) {
+		nets := after.ServerNetworks()
+		for _, n := range nets {
+			// Not one from before that changes nothing: it is in use.
+			if !wg.Routable(n) && !slices.Contains(before.Addresses, n.String()) {
+				return before, after, &ValidationError{Errs: []string{fmt.Sprintf("server network %s is too large (at most /8, or /7 for IPv6)", n.Masked())}}
+			}
+		}
+		check = func(clients []*store.Client) error { return checkServerNetworks(nets, clients) }
+	}
+	return before, after, svc.Store.ReplaceSetting(ctx, settingsKey, raw, had, b, mainGroups, check)
+}
+
+// checkServerNetworks refuses networks of the server that leave clients
+// without their addresses, or that take those routed to one.
+func checkServerNetworks(nets []netip.Prefix, clients []*store.Client) error {
+	for _, c := range clients {
+		addrs, _ := wg.ParsePrefixes(c.Addresses)
+		for _, a := range addrs {
+			if !wg.ContainedIn(a, nets) {
+				return &ValidationError{Errs: []string{fmt.Sprintf("client %q address %s is outside the new server networks; change it first", c.Name, a)}}
+			}
+		}
+		routed, _ := wg.ParsePrefixes(c.RoutedIPs)
+		if r, n, ok := wg.Overlaps(routed, nets); ok {
+			return &ValidationError{Errs: []string{fmt.Sprintf("network %s, which is routed to client %q, overlaps the new server network %s; change it first", r, c.Name, n.Masked())}}
+		}
+	}
+	return nil
 }

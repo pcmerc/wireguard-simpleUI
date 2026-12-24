@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -57,7 +58,7 @@ func TestTakeOverPort(t *testing.T) {
 		if _, _, err := svc.UpdateSettings(ctx, func(s *Settings) error { s.Endpoint = c.endpoint; return nil }); err != nil {
 			t.Fatalf("%s: %v", c.endpoint, err)
 		}
-		p, err := svc.PlanTakeOver(ctx, []byte(conf), c.keep, netip.Addr{})
+		p, err := svc.PlanTakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, c.keep, nil)
 		if err != nil || len(p.Problems) > 0 {
 			t.Fatalf("%s: %v %v", c.endpoint, err, p.Problems)
 		}
@@ -65,7 +66,7 @@ func TestTakeOverPort(t *testing.T) {
 			t.Errorf("%s keep=%t: %d %d %s", c.endpoint, c.keep, p.Port, p.After.ListenPort, p.After.Endpoint)
 		}
 	}
-	p, clients, err := svc.TakeOver(ctx, []byte(conf), []TakeOverChoice{{Take: true}}, true, netip.Addr{}, "", "")
+	p, clients, err := svc.TakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, []TakeOverChoice{{Take: true}}, true, nil, "", "")
 	if err != nil || len(clients) != 1 || !p.NewKey {
 		t.Fatalf("take over: %v %v", err, p)
 	}
@@ -103,7 +104,7 @@ PublicKey = %s
 AllowedIPs = 192.168.9.7/24
 Endpoint = 192.0.2.1:51820
 `, server.Private, alice.Public, psk, bob.Public, office.Public)
-	p, err := svc.PlanTakeOver(ctx, []byte(conf), false, netip.Addr{})
+	p, err := svc.PlanTakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, false, nil)
 	if err != nil || len(p.Problems) > 0 {
 		t.Fatalf("plan: %v %+v", err, p)
 	}
@@ -120,7 +121,7 @@ Endpoint = 192.0.2.1:51820
 	}
 
 	// All or nothing: an unknown group writes neither key nor settings.
-	if p, _, err := svc.TakeOver(ctx, []byte(conf), takeAll(p), false, netip.Addr{}, "nope", "admin"); !errors.Is(err, ErrTakeOver) || !slices.Equal(noteKeys(p), []string{"takeover.err_group"}) {
+	if p, _, err := svc.TakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, takeAll(p), false, nil, "nope", "admin"); !errors.Is(err, ErrTakeOver) || !slices.Equal(noteKeys(p), []string{"takeover.err_group"}) {
 		t.Fatalf("unknown group: %v", err)
 	}
 	if k, _ := svc.ServerPublicKey(ctx); k == server.Public {
@@ -129,10 +130,10 @@ Endpoint = 192.0.2.1:51820
 	if s, _ := svc.Settings(ctx); s.ListenPort == 51821 {
 		t.Fatal("a refused take-over changed the settings")
 	}
-	if p, _, err := svc.TakeOver(ctx, []byte(conf), make([]TakeOverChoice, 3), false, netip.Addr{}, "", "admin"); !errors.Is(err, ErrTakeOver) || !slices.Equal(noteKeys(p), []string{"takeover.err_none_chosen"}) {
+	if p, _, err := svc.TakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, make([]TakeOverChoice, 3), false, nil, "", "admin"); !errors.Is(err, ErrTakeOver) || !slices.Equal(noteKeys(p), []string{"takeover.err_none_chosen"}) {
 		t.Fatalf("nothing chosen: %v", err)
 	}
-	if p, _, err := svc.TakeOver(ctx, []byte(conf), make([]TakeOverChoice, 2), false, netip.Addr{}, "", "admin"); !errors.Is(err, ErrTakeOver) || !slices.Equal(noteKeys(p), []string{"takeover.err_changed"}) {
+	if p, _, err := svc.TakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, make([]TakeOverChoice, 2), false, nil, "", "admin"); !errors.Is(err, ErrTakeOver) || !slices.Equal(noteKeys(p), []string{"takeover.err_changed"}) {
 		t.Fatalf("choices for another plan: %v", err)
 	}
 
@@ -141,7 +142,7 @@ Endpoint = 192.0.2.1:51820
 	choices[1].Take = false
 	choices[0].Name = " Alice's phone "
 	choices[2].Name = ""
-	_, clients, err := svc.TakeOver(ctx, []byte(conf), choices, false, netip.Addr{}, "", "admin")
+	_, clients, err := svc.TakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, choices, false, nil, "", "admin")
 	if err != nil || len(clients) != 2 {
 		t.Fatalf("take over: %v %+v", err, clients)
 	}
@@ -179,11 +180,11 @@ Endpoint = 192.0.2.1:51820
 	if _, _, err := svc.UpdateSettings(ctx, func(s *Settings) error { s.ListenPort = 51900; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	p, err = svc.PlanTakeOver(ctx, []byte(conf), false, netip.Addr{})
+	p, err = svc.PlanTakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, false, nil)
 	if err != nil || len(p.Problems) > 0 || p.NewKey || !p.Peers[0].Known || p.Peers[1].Known || !p.Peers[2].Known {
 		t.Fatalf("second plan: %v %+v", err, p)
 	}
-	_, clients, err = svc.TakeOver(ctx, []byte(conf), takeAll(p), false, netip.Addr{}, "", "admin")
+	_, clients, err = svc.TakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, takeAll(p), false, nil, "", "admin")
 	if err != nil || len(clients) != 1 || clients[0].PublicKey != bob.Public {
 		t.Fatalf("second: %v %+v", err, clients)
 	}
@@ -193,7 +194,7 @@ Endpoint = 192.0.2.1:51820
 
 	// Another server's key would cut off the clients that are here now.
 	other := strings.ReplaceAll(conf, server.Private, genKeys(t).Private)
-	if p, _, err := svc.TakeOver(ctx, []byte(other), takeAll(p), false, netip.Addr{}, "", "admin"); !errors.Is(err, ErrTakeOver) || !slices.Equal(noteKeys(p), []string{"takeover.err_clients"}) {
+	if p, _, err := svc.TakeOver(ctx, &TakeOverFile{Data: []byte(other)}, takeAll(p), false, nil, "", "admin"); !errors.Is(err, ErrTakeOver) || !slices.Equal(noteKeys(p), []string{"takeover.err_clients"}) {
 		t.Errorf("another server: %v", err)
 	}
 }
@@ -235,7 +236,7 @@ func TestTakeOverProblems(t *testing.T) {
 		"too many networks":   {iface(net) + peer(a.Public, "10.7.0.2/32"+strings.Join(some, "")) + peer(b.Public, "10.7.0.3/32"), []string{"takeover.err_networks_many"}},
 		"twice in one":        {iface(net) + peer(a.Public, "10.7.0.2/32, 10.7.0.2/32, 192.168.9.0/24, 192.168.9.1/24"), nil},
 	} {
-		p, err := svc.PlanTakeOver(ctx, []byte(c.conf), false, netip.Addr{})
+		p, err := svc.PlanTakeOver(ctx, &TakeOverFile{Data: []byte(c.conf)}, false, nil)
 		if err != nil {
 			t.Errorf("%s: %v", name, err)
 			continue
@@ -246,11 +247,11 @@ func TestTakeOverProblems(t *testing.T) {
 	}
 	// The address pool runs out for a peer that needs one.
 	full := iface(port+"Address = 10.7.0.1/30\n") + peer(a.Public, "10.7.0.2/32") + peer(b.Public, "192.168.9.0/24")
-	p, err := svc.PlanTakeOver(ctx, []byte(full), false, netip.Addr{})
+	p, err := svc.PlanTakeOver(ctx, &TakeOverFile{Data: []byte(full)}, false, nil)
 	if err != nil || len(p.Problems) > 0 {
 		t.Fatalf("%v %v", err, p.Problems)
 	}
-	if p, _, err := svc.TakeOver(ctx, []byte(full), takeAll(p), false, netip.Addr{}, "", ""); !errors.Is(err, ErrTakeOver) || !slices.Equal(noteKeys(p), []string{"takeover.err_no_free"}) {
+	if p, _, err := svc.TakeOver(ctx, &TakeOverFile{Data: []byte(full)}, takeAll(p), false, nil, "", ""); !errors.Is(err, ErrTakeOver) || !slices.Equal(noteKeys(p), []string{"takeover.err_no_free"}) {
 		t.Errorf("no free address: %v", err)
 	}
 	if cs, _ := svc.Store.ListClients(ctx, storeAll); len(cs) != 0 {
@@ -261,7 +262,7 @@ func TestTakeOverProblems(t *testing.T) {
 	for range MaxTakeOverPeers + 1 {
 		many.WriteString(peer(a.Public, "10.7.0.2/32"))
 	}
-	if p, _ := svc.PlanTakeOver(ctx, []byte(many.String()), false, netip.Addr{}); !slices.Equal(noteKeys(p), []string{"takeover.err_too_many"}) {
+	if p, _ := svc.PlanTakeOver(ctx, &TakeOverFile{Data: []byte(many.String())}, false, nil); !slices.Equal(noteKeys(p), []string{"takeover.err_too_many"}) {
 		t.Errorf("too many: %v", noteKeys(p))
 	}
 }
@@ -329,7 +330,7 @@ func TestTakeOverRoutes(t *testing.T) {
 	for i, k := range []string{a.Public, b.Public, c.Public} {
 		conf += fmt.Sprintf("[Peer]\nPublicKey = %s\nAllowedIPs = %s\n", k, []string{"10.0.0.2/32, 192.168.9.0/24", "10.0.1.7/32", "10.0.0.4/32, 64.0.0.0/2"}[i])
 	}
-	p, err := svc.PlanTakeOver(ctx, []byte(conf), false, netip.Addr{})
+	p, err := svc.PlanTakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, false, nil)
 	if err != nil || len(p.Problems) > 0 {
 		t.Fatalf("%v %v", err, p.Problems)
 	}
@@ -350,18 +351,18 @@ func TestTakeOverRoutes(t *testing.T) {
 	}
 	ch := takeAll(p)
 	ch[1].Take = false
-	if _, _, err = svc.TakeOver(ctx, []byte(conf), ch, false, netip.Addr{}, "", ""); err != nil || routes() != "192.168.9.0/24" {
+	if _, _, err = svc.TakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, ch, false, nil, "", ""); err != nil || routes() != "192.168.9.0/24" {
 		t.Fatalf("%v, routes %s", err, routes())
 	}
 	// The device whose address is not in the VPN's network needs one too.
 	ch = make([]TakeOverChoice, 3)
 	ch[1].Take = true
-	p, cs, err := svc.TakeOver(ctx, []byte(conf), ch, false, netip.Addr{}, "", "")
+	p, cs, err := svc.TakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, ch, false, nil, "", "")
 	if err != nil || len(cs) != 1 || p.NewKey || routes() != "10.0.1.7/32 192.168.9.0/24" {
 		t.Fatalf("%v %v, routes %s", err, cs, routes())
 	}
 	// A second click takes nothing over, and is no mistake.
-	if _, cs, err := svc.TakeOver(ctx, []byte(conf), ch, false, netip.Addr{}, "", ""); err != nil || len(cs) != 0 {
+	if _, cs, err := svc.TakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, ch, false, nil, "", ""); err != nil || len(cs) != 0 {
 		t.Errorf("again: %v %v", err, cs)
 	}
 	// A worker gets no routes, and neither does a server that is turned off.
@@ -372,11 +373,11 @@ func TestTakeOverRoutes(t *testing.T) {
 	if err := svc.SaveMainLocation(ctx, "", false, []string{""}, 24); err != nil || routes() != "" {
 		t.Errorf("turned off: %v, routes %s", err, routes())
 	}
-	if p, _ := svc.PlanTakeOver(ctx, []byte(conf), false, netip.Addr{}); !slices.Equal(noteKeys(p), []string{"takeover.err_main_off"}) {
+	if p, _ := svc.PlanTakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, false, nil); !slices.Equal(noteKeys(p), []string{"takeover.err_main_off"}) {
 		t.Errorf("turned off: %v", p.Problems)
 	}
 	svc.Cfg.Cluster.Mode = "" // where it does not count
-	if p, _ := svc.PlanTakeOver(ctx, []byte(conf), false, netip.Addr{}); len(p.Problems) != 0 {
+	if p, _ := svc.PlanTakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, false, nil); len(p.Problems) != 0 {
 		t.Errorf("a server by itself: %v", p.Problems)
 	}
 }
@@ -391,10 +392,10 @@ func TestTakeOverGroupLocation(t *testing.T) {
 	}
 	conf := []byte(fmt.Sprintf("[Interface]\nAddress = 10.0.0.1/24\nPrivateKey = %s\nListenPort = 51820\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.0.0.2/32\n", genKeys(t).Private, genKeys(t).Public))
 	one := []TakeOverChoice{{Take: true}}
-	if p, _, err := svc.TakeOver(ctx, conf, one, false, netip.Addr{}, g.ID, ""); !errors.Is(err, ErrTakeOver) || !slices.Equal(noteKeys(p), []string{"takeover.err_group_location"}) {
+	if p, _, err := svc.TakeOver(ctx, &TakeOverFile{Data: conf}, one, false, nil, g.ID, ""); !errors.Is(err, ErrTakeOver) || !slices.Equal(noteKeys(p), []string{"takeover.err_group_location"}) {
 		t.Errorf("a group without the location: %v", err)
 	}
-	if _, cs, err := svc.TakeOver(ctx, conf, one, false, netip.Addr{}, "", ""); err != nil || len(cs) != 1 {
+	if _, cs, err := svc.TakeOver(ctx, &TakeOverFile{Data: conf}, one, false, nil, "", ""); err != nil || len(cs) != 1 {
 		t.Errorf("no group: %v", err)
 	}
 }
@@ -407,23 +408,39 @@ func TestTakeOverNetworkAddress(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		conf += fmt.Sprintf("[Peer]\nPublicKey = %s\nAllowedIPs = 10.252.1.%d/32\n", genKeys(t).Public, i)
 	}
-	p, err := svc.PlanTakeOver(ctx, []byte(conf), false, netip.Addr{})
+	p, err := svc.PlanTakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, false, nil)
 	if err != nil || len(p.Problems) > 0 || p.After.Addresses[0] != "10.252.1.4/24" || !slices.Equal(p.OwnAddress, []string{"10.252.1.0"}) {
 		t.Fatalf("%v %v %v %v", err, p.Problems, p.After.Addresses, p.OwnAddress)
 	}
-	if _, cs, err := svc.TakeOver(ctx, []byte(conf), takeAll(p), false, netip.Addr{}, "", ""); err != nil || len(cs) != 3 {
+	if _, cs, err := svc.TakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, takeAll(p), false, nil, "", ""); err != nil || len(cs) != 3 {
 		t.Errorf("%v", err)
 	}
 	svc = mainService(t)
 	for addr, want := range map[string]string{"10.252.1.0/30": "takeover.err_no_free_server", "10.252.1.0/31": "takeover.err_settings"} {
 		c := strings.ReplaceAll(conf, "10.252.1.0/24", addr)
-		if p, err := svc.PlanTakeOver(ctx, []byte(c), false, netip.Addr{}); err != nil || !slices.Contains(noteKeys(p), want) {
+		if p, err := svc.PlanTakeOver(ctx, &TakeOverFile{Data: []byte(c)}, false, nil); err != nil || !slices.Contains(noteKeys(p), want) {
 			t.Errorf("%s: %v %v", addr, err, p.Problems)
 		}
 	}
 }
 
 // Many networks are compared in time.
+// Only the usual table gets the routes, whatever it is called.
+func TestTakeOverTable(t *testing.T) {
+	svc := mainService(t)
+	onHost(t, svc, false, "")
+	for table, usual := range map[string]bool{"auto": true, "main": true, "254": true, "off": false, "1234": false} {
+		conf := fmt.Sprintf("[Interface]\nAddress = 10.7.0.1/24\nPrivateKey = %s\nListenPort = 51820\nTable = %s\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.7.0.2/32, 192.168.9.0/24\n", genKeys(t).Private, table, genKeys(t).Public)
+		p, err := svc.PlanTakeOver(context.Background(), &TakeOverFile{Data: []byte(conf)}, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (p.Table == "") != usual || (len(p.NoRoute()) == 0) != usual {
+			t.Errorf("%s: table %q, no route to %v", table, p.Table, p.NoRoute())
+		}
+	}
+}
+
 func TestTakeOverManyNetworks(t *testing.T) {
 	svc := mainService(t)
 	var conf strings.Builder
@@ -437,11 +454,197 @@ func TestTakeOverManyNetworks(t *testing.T) {
 		conf.WriteString("\n")
 	}
 	from := time.Now()
-	p, err := svc.PlanTakeOver(context.Background(), []byte(conf.String()), false, netip.Addr{})
+	p, err := svc.PlanTakeOver(context.Background(), &TakeOverFile{Data: []byte(conf.String())}, false, nil)
 	if err != nil || len(p.Problems) > 0 || len(p.Peers) != 500 {
 		t.Fatalf("%v %v", err, p.Problems)
 	}
 	if d := time.Since(from); d > 5*time.Second {
 		t.Errorf("it took %s", d)
+	}
+}
+
+// What a client has here meanwhile does not keep others from being taken over.
+func TestTakeOverTaken(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	conf := fmt.Sprintf("[Interface]\nAddress = 10.8.0.1/24\nPrivateKey = %s\nListenPort = 51820\n", genKeys(t).Private)
+	peer := func(nets string) {
+		conf += fmt.Sprintf("[Peer]\nPublicKey = %s\nAllowedIPs = %s\n", genKeys(t).Public, nets)
+	}
+	peer("10.8.0.2/32")
+	for _, nets := range []string{"10.8.0.5/32, 172.16.0.0/16", "10.8.0.6/32, 172.16.1.0/24", "10.8.0.7/32, 172.17.0.0/16", "10.8.0.8/32, 192.168.9.0/24"} {
+		peer(nets)
+	}
+	file := &TakeOverFile{Data: []byte(conf)}
+	if p, _ := svc.PlanTakeOver(ctx, file, false, nil); !slices.Equal(noteKeys(p), []string{"takeover.err_network_taken"}) {
+		t.Fatalf("two peers with the same network: %v", p.Problems)
+	}
+	one := &TakeOverFile{Data: []byte(conf[:strings.Index(conf, "[Peer]")] + "[Peer]\nPublicKey = " + genKeys(t).Public + "\nAllowedIPs = 10.8.0.9/32\n")}
+	if _, _, err := svc.TakeOver(ctx, one, make([]TakeOverChoice, 1), false, nil, "", ""); !errors.Is(err, ErrTakeOver) {
+		t.Fatal(err)
+	}
+	if _, cs, err := svc.TakeOver(ctx, one, []TakeOverChoice{{Take: true}}, false, nil, "", ""); err != nil || len(cs) != 1 {
+		t.Fatal(err)
+	}
+	for addr, nets := range map[string][]string{"10.8.0.2/32": nil, "10.8.0.20/32": {"172.16.1.128/25"}} {
+		if _, err := svc.CreateClientNoSync(ctx, ClientInput{Name: addr, Enabled: true, Keepalive: -1, Addresses: []string{addr}, RoutedIPs: nets}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := svc.PlanTakeOver(ctx, file, false, nil)
+	if err != nil || len(p.Problems) > 0 || p.NewKey {
+		t.Fatalf("%v %v", err, p.Problems)
+	}
+	var got []string
+	for _, peer := range p.Peers {
+		s := ""
+		if peer.Taken != nil {
+			s = strings.TrimSpace(fmt.Sprintln(peer.Taken.Args...))
+		}
+		got = append(got, s)
+	}
+	want := []string{"5 10.8.0.2", "8 172.16.0.0/16 172.16.1.128/25", "11 172.16.1.0/24 172.16.1.128/25", "", ""}
+	if !slices.Equal(got, want) {
+		t.Errorf("taken: %q", got)
+	}
+	all := takeAll(p)
+	if p, _, err := svc.TakeOver(ctx, file, all, false, nil, "", ""); !errors.Is(err, ErrTakeOver) || !slices.Equal(noteKeys(p), []string{"takeover.err_address_taken"}) {
+		t.Errorf("one that a client has the address of: %v", err)
+	}
+	all[0].Take, all[1].Take, all[2].Take = false, false, false
+	if _, cs, err := svc.TakeOver(ctx, file, all, false, nil, "", ""); err != nil || len(cs) != 2 {
+		t.Errorf("the others: %v, %d", err, len(cs))
+	}
+}
+
+// What was shown is confirmed once, and makes no route that it said there
+// would not be.
+func TestTakeOverOnce(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	onHost(t, svc, false, "")
+	conf := fmt.Sprintf("[Interface]\nAddress = 10.7.0.1/24\nPrivateKey = %s\nListenPort = 51820\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.7.0.2/32, 10.5.0.0/16, 192.168.9.0/24\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.7.0.3/32\n",
+		genKeys(t).Private, genKeys(t).Public, genKeys(t).Public)
+	f := &TakeOverFile{Data: []byte(conf), ID: "a"}
+	p, err := svc.PlanTakeOver(ctx, f, false, []netip.Addr{netip.MustParseAddr("10.5.5.5")})
+	if err != nil || !slices.Equal(wg.Strings(p.NoRoute()), []string{"10.5.0.0/16"}) {
+		t.Fatalf("%v %v", err, p.NoRoute())
+	}
+	f.NoRoute = p.NoRoute()
+	// A choice that is refused can be corrected.
+	if _, _, err := svc.TakeOver(ctx, f, make([]TakeOverChoice, 2), false, nil, "", ""); !errors.Is(err, ErrTakeOver) {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.TakeOver(ctx, f, takeAll(p), false, nil, "missing", ""); !errors.Is(err, ErrTakeOver) {
+		t.Fatal(err)
+	}
+	other := []netip.Addr{netip.MustParseAddr("10.6.5.5")}
+	_, cs, err := svc.TakeOver(ctx, f, takeAll(p), false, other, "", "")
+	if err != nil || len(cs) != 2 {
+		t.Fatal(err)
+	}
+	if st, _ := svc.Settings(ctx); !slices.Equal(st.RoutedNetworks, []string{"192.168.9.0/24"}) {
+		t.Errorf("routes: %v", st.RoutedNetworks)
+	}
+	if _, cs, err := svc.TakeOver(ctx, f, takeAll(p), false, other, "", ""); err != nil || len(cs) != 0 {
+		t.Errorf("a double click: %v", err)
+	}
+	if err := svc.Store.DeleteClient(ctx, cs[1]); err != nil {
+		t.Fatal(err)
+	}
+	p, _, err = svc.TakeOver(ctx, f, takeAll(p), false, other, "", "")
+	if !errors.Is(err, ErrTakeOver) || !p.Used || !slices.Equal(noteKeys(p), []string{"takeover.err_used"}) {
+		t.Errorf("again, without one of the clients: %v %v", err, p.Problems)
+	}
+	if n, _ := svc.Store.ListClients(ctx, storeAll); len(n) != 1 {
+		t.Errorf("%d clients", len(n))
+	}
+	f = &TakeOverFile{Data: f.Data, ID: "b"}
+	if _, cs, err := svc.TakeOver(ctx, f, takeAll(p), false, other, "", ""); err != nil || len(cs) != 1 {
+		t.Errorf("another preview: %v", err)
+	}
+}
+
+// The VPN is not most of the internet, and its network is best not one that
+// the host is in.
+func TestTakeOverServerNetwork(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	onHost(t, svc, false, "")
+	for addr, want := range map[string]string{
+		"10.7.0.1/24": "", "130.0.0.1/1": "takeover.err_address_large", "10.0.1.1/24": "takeover.warn_shared",
+		"10.0.1.129/25": "takeover.warn_shared", "10.0.0.1/8": "takeover.warn_shared",
+	} {
+		conf := fmt.Sprintf("[Interface]\nAddress = %s\nPrivateKey = %s\nListenPort = 51820\n[Peer]\nPublicKey = %s\n", addr, genKeys(t).Private, genKeys(t).Public)
+		p, err := svc.PlanTakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := strings.Join(noteKeys(p), " ")
+		for _, n := range p.Warnings {
+			got += n.Key
+		}
+		if got != want {
+			t.Errorf("%s: %s", addr, got)
+		}
+	}
+	// So with the settings, but one from before stays.
+	set := func(addrs ...string) error {
+		_, _, err := svc.UpdateSettings(ctx, func(s *Settings) error { s.Addresses = addrs; return nil })
+		return err
+	}
+	if err := set("130.0.0.1/1"); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Errorf("a large network: %v", err)
+	}
+	st, _ := svc.Settings(ctx)
+	st.Addresses = []string{"130.0.0.1/1"}
+	raw, err := encodeSettings(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Store.SetSetting(ctx, settingsKey, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := set("130.0.0.1/1", "fd00::1/64"); err != nil {
+		t.Errorf("one from before: %v", err)
+	}
+	if err := set("130.0.0.1/1", "e000::1/3"); err == nil {
+		t.Error("a large IPv6 network")
+	}
+}
+
+// Servers that share a database do not give two clients the same address.
+func TestClientAddressesTwoServers(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	other := &Service{Cfg: svc.Cfg, Store: svc.Store, Box: svc.Box, Device: svc.Device, Collector: svc.Collector, Firewall: svc.Firewall, Log: svc.Log}
+	var wait sync.WaitGroup
+	for _, s := range []*Service{svc, other} {
+		wait.Go(func() {
+			for i := range 25 {
+				c, err := s.CreateClientNoSync(ctx, ClientInput{Name: "new", Enabled: true, Keepalive: -1}, "")
+				if err != nil {
+					t.Error(err)
+				} else if i == 24 {
+					in := InputFromClient(c)
+					in.Addresses, in.Version = nil, store.ClientVersion(c, nil)
+					if err := s.UpdateClient(ctx, c, in); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+		})
+	}
+	wait.Wait()
+	cs, err := svc.Store.ListClients(ctx, storeAll)
+	if err != nil || len(cs) != 50 {
+		t.Fatalf("%v, %d clients", err, len(cs))
+	}
+	seen := map[string]bool{}
+	for _, c := range cs {
+		if len(c.Addresses) == 0 || seen[c.Addresses[0]] || c.CreatedAt == 0 {
+			t.Fatalf("%v: twice, or incomplete", c.Addresses)
+		}
+		seen[c.Addresses[0]] = true
 	}
 }

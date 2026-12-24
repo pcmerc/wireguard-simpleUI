@@ -326,8 +326,8 @@ func (s *Store) SetPasswordWithToken(ctx context.Context, tokenHash, userID, has
 		case disabled:
 			return nil
 		}
-		res, err := s.exec(ctx, tx, `UPDATE account_tokens SET used_at = ? WHERE token_hash = ? AND user_id = ? AND used_at = 0 AND expires_at > ?`,
-			at, tokenHash, userID, at)
+		res, err := s.exec(ctx, tx, `UPDATE account_tokens SET used_at = ? WHERE token_hash = ? AND user_id = ? AND used_at = 0 AND expires_at > ? AND created_at <= ?`,
+			at, tokenHash, userID, at, notAhead(at))
 		if err != nil {
 			return err
 		}
@@ -576,6 +576,13 @@ func (s *Store) DeleteUser(ctx context.Context, id string) (disabled []string, e
 		}
 		if _, err := s.exec(ctx, tx, `UPDATE clients SET enabled = ?, updated_at = ? WHERE owner_id = ? AND keep_without_owner = ?`, false, now(), id, false); err != nil {
 			return err
+		}
+		// Nobody is left who may answer for an address that a self-service
+		// user chose: emails about the client would go there.
+		if cur.Role == "user" || cur.Role == "viewer" {
+			if _, err := s.exec(ctx, tx, `UPDATE clients SET email = '' WHERE owner_id = ?`, id); err != nil {
+				return err
+			}
 		}
 		for _, q := range []string{
 			`DELETE FROM group_members WHERE user_id = ?`,

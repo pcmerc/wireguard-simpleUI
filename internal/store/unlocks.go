@@ -17,10 +17,6 @@ import (
 // MaxSignInHours is the longest time a sign-in can unlock clients for.
 const MaxSignInHours = 90 * 24
 
-// unlockSkew is how far in the future an unlock may have been made: more
-// means that the clock was wrong then, or is now.
-const unlockSkew = 5 * time.Minute
-
 var (
 	// ErrNoSignIn is returned for unlocking a client that needs no sign-in.
 	ErrNoSignIn = errors.New("store: the client needs no sign-in")
@@ -50,7 +46,7 @@ func (a *Access) SignInHours(c *Client) int64 {
 // already; more hours from the next time on.
 func (a *Access) UnlockedUntil(c *Client, at time.Time) int64 {
 	u, ok := a.Unlocks[c.ID]
-	if !ok || c.OwnerID == "" || u.UserID != c.OwnerID || u.At > at.Add(unlockSkew).Unix() {
+	if !ok || c.OwnerID == "" || u.UserID != c.OwnerID || u.At > notAhead(at.Unix()) {
 		return 0
 	}
 	until := min(u.Until, u.At+a.SignInHours(c)*3600)
@@ -200,7 +196,7 @@ func (s *Store) capUnlocks(ctx context.Context, tx *sql.Tx, hours int64, where s
 // after it: they were made while the clock was wrong, and would begin to
 // count once it gets there.
 func (s *Store) PurgeUnlocks(ctx context.Context, at time.Time) error {
-	_, err := s.exec(ctx, s.db, `DELETE FROM client_unlocks WHERE unlocked_until <= ? OR unlocked_at > ?`, at.Unix(), at.Add(unlockSkew).Unix())
+	_, err := s.exec(ctx, s.db, `DELETE FROM client_unlocks WHERE unlocked_until <= ? OR unlocked_at > ?`, at.Unix(), notAhead(at.Unix()))
 	return err
 }
 

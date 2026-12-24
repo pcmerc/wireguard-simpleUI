@@ -2,11 +2,14 @@ package web
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -260,7 +263,7 @@ func TestAdminNetworks(t *testing.T) {
 	e.srv.cfg.AdminNetworks = nil
 	storetest.Exec(t, e.svc.Store, "UPDATE app_settings SET val = '{' WHERE name = 'settings'")
 	for _, u := range []*store.User{adminUser, op} {
-		if sub, away := e.srv.subjectOf(context.Background(), u, nil, inside); !away || sub.Role != rbac.RoleViewer {
+		if sub, away := e.srv.subjectOf(context.Background(), u, nil, &reqCtx{ip: inside}); !away || sub.Role != rbac.RoleViewer {
 			t.Errorf("%s has the role without settings: %+v", u.Username, sub)
 		}
 	}
@@ -307,6 +310,32 @@ func TestAdminNetworksSave(t *testing.T) {
 	if d := lastAudit(t, e, "settings.updated").Details; !strings.Contains(d, "admin_networks: [] -> [10.8.0.0/24, 198.51.100.9/32]") {
 		t.Error(d)
 	}
+	// Nor may they be saved when all seem to have the address of the proxy,
+	// although it is trusted.
+	for from, b := range map[string]*browser{"unknown": admin.from("unknown"), "nowhere": admin} {
+		e.adminNetworks(false)
+		if r := save(b, "127.0.0.0/8"); r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "X-Forwarded-For") {
+			t.Errorf("saved from %s: %d", from, r.StatusCode)
+		}
+		e.adminNetworks(false, "127.0.0.0/8")
+		if r := admin.from("unknown").get("/settings"); r.StatusCode != http.StatusForbidden {
+			t.Error("whoever the proxy cannot name is inside", r.StatusCode)
+		}
+	}
+	var logged lockedBuffer
+	e.srv.log = slog.New(slog.NewTextHandler(&logged, nil))
+	if r := admin.from("127.0.0.9").get("/settings"); r.StatusCode != http.StatusOK || logged.String() != "" {
+		t.Error(r.StatusCode, logged.String())
+	}
+	for range 2 {
+		if r := admin.get("/settings"); r.StatusCode != http.StatusOK { // on the host itself
+			t.Error(r.StatusCode)
+		}
+	}
+	if n := strings.Count(logged.String(), "without X-Forwarded-For"); n != 1 {
+		t.Errorf("%d warnings that the proxy names nobody", n)
+	}
+	e.adminNetworks(false, "10.8.0.0/24", "198.51.100.9/32")
 	// The configuration's are not stored.
 	e.srv.cfg.AdminNetworks = []string{"0.0.0.0/0"}
 	if r := save(admin.from("203.0.113.1"), "203.0.113.1"); r.StatusCode != http.StatusSeeOther {
@@ -343,7 +372,7 @@ func TestAdminNetworksStopSender(t *testing.T) {
 			t.Fatal(err)
 		}
 		rc := &reqCtx{ip: "198.51.100.9", session: sess, user: u}
-		rc.subject, rc.away = e.srv.subjectOf(ctx, u, nil, rc.ip)
+		rc.subject, rc.away = e.srv.subjectOf(ctx, u, nil, rc)
 		if !e.srv.sameSender(ctx, rc) || rc.away {
 			t.Errorf("%s: stopped", u.Username)
 		}
@@ -351,9 +380,14 @@ func TestAdminNetworksStopSender(t *testing.T) {
 		if e.srv.sameSender(ctx, rc) {
 			t.Errorf("%s: goes on", u.Username)
 		}
-		rc.subject, rc.away = e.srv.subjectOf(ctx, u, nil, rc.ip)
+		rc.subject, rc.away = e.srv.subjectOf(ctx, u, nil, rc)
 		if !e.srv.sameSender(ctx, rc) || !rc.away {
 			t.Errorf("%s: from elsewhere", u.Username)
+		}
+		// The clock of the server is put right.
+		storetest.Exec(t, e.svc.Store, fmt.Sprintf("UPDATE sessions SET last_seen = %d, expires_at = %d", time.Now().Unix()+864000, time.Now().Unix()+867600))
+		if e.srv.sameSender(ctx, rc) {
+			t.Errorf("%s: goes on with a session made ahead", u.Username)
 		}
 		e.adminNetworks(false)
 	}
@@ -396,4 +430,22 @@ func TestUnusedPages(t *testing.T) {
 	if body := admin.get("/settings").Body; !strings.Contains(body, "About to be disabled: 1.") {
 		t.Error("the settings page does not count it")
 	}
+}
+
+// lockedBuffer is a log that is written and read at once.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }

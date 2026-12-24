@@ -466,6 +466,14 @@ func TestPasskeyConfirmsIdentity(t *testing.T) {
 	if e.auditCount("reauth.success", "dave") != 1 {
 		t.Fatal("not audited")
 	}
+	// The attempts of a session are used up, also with the right passkey.
+	d = e.sessionWithoutProof("dave")
+	for range 10 {
+		d.post("/reauth/passkey", url.Values{"credential": {"{}"}})
+	}
+	if r := d.usePasskey(a, "/reauth/passkey/begin", "/reauth/passkey", nil); r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "Too many attempts") {
+		t.Errorf("after 10 attempts: %d", r.StatusCode)
+	}
 }
 
 func TestPasskeyCounterAndRefusals(t *testing.T) {

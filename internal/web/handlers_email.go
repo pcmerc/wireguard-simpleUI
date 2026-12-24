@@ -185,11 +185,11 @@ func (s *Server) handleSMTPSave(w http.ResponseWriter, r *http.Request) {
 	}
 	// Mail settings decide where password reset links go: require proof of
 	// the administrator's password or second factor.
-	if ok, handled := s.confirmChange(w, r, "/settings"); handled {
+	if failed, handled := s.confirmChange(w, r, "/settings", "settings.err_reauth"); handled {
 		return
-	} else if !ok {
+	} else if failed != "" {
 		s.audit(r, "settings.smtp_failed", "smtp", "re-authentication failed")
-		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, st, []string{"settings.err_reauth"}, "")
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, st, []string{failed}, "")
 		return
 	}
 	port := 0

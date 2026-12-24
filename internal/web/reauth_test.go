@@ -78,7 +78,7 @@ func TestSSOOnlyAccountNeedsRecentSignIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.later()
-	pw := "Carol-New-Passw0rd-1"
+	pw := "Another-Passw0rd-1"
 	r := b.post("/profile/password", url.Values{"new_password": {pw}, "confirm_password": {pw}})
 	if !strings.HasPrefix(r.Header.Get("Location"), "/reauth") {
 		t.Fatalf("password set without recent sign-in: %d %s", r.StatusCode, r.Header.Get("Location"))
@@ -95,8 +95,8 @@ func TestSSOOnlyAccountNeedsRecentSignIn(t *testing.T) {
 	}
 	// Right after signing in, the same changes are allowed.
 	e.srv.now = time.Now
-	if r := b.post("/profile/password", url.Values{"new_password": {pw}, "confirm_password": {pw}}); strings.HasPrefix(r.Header.Get("Location"), "/reauth") {
-		t.Fatal("recent sign-in not accepted")
+	if r := b.post("/profile/password", url.Values{"new_password": {pw}, "confirm_password": {pw}}); !strings.HasPrefix(r.Header.Get("Location"), "/profile?") || e.fresh("carol").PasswordHash == "" {
+		t.Fatalf("recent sign-in not accepted: %d %s", r.StatusCode, r.Header.Get("Location"))
 	}
 }
 

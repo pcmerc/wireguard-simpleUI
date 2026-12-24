@@ -231,3 +231,20 @@ func TestSendVerifiesCertificate(t *testing.T) {
 		t.Error("sent to an unverified server")
 	}
 }
+
+// The addresses of this host are known, whatever they are.
+func TestOwn(t *testing.T) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range addrs {
+		p := netip.MustParsePrefix(i.String())
+		if !own(p.Addr()) || (p.Addr().Is4() && !own(netip.AddrFrom16(p.Addr().As16()))) {
+			t.Errorf("%s is not known as one of this host", p.Addr())
+		}
+	}
+	if len(addrs) == 0 || own(netip.MustParseAddr("192.0.2.1")) {
+		t.Errorf("%d addresses; another host's counts as one", len(addrs))
+	}
+}

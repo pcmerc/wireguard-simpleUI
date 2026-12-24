@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auditfwd"
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
@@ -236,6 +237,10 @@ func TestAlertLockedAccounts(t *testing.T) {
 		}
 		if err := svc.deliverAlerts(ctx); err != nil {
 			t.Fatal(err)
+		}
+		// The page names those that are locked now.
+		if got := openKinds(t, svc); i < 7 && !slices.Equal(got, []string{"accounts_locked user" + string(rune('a'+i))}) {
+			t.Fatalf("round %d: %v", i, got)
 		}
 	}
 	if m := rec.Messages(); len(m) != 1 || m[0].To != "admin@example.com" || !strings.Contains(m[0].Body, "usera") {
@@ -636,4 +641,93 @@ func TestAlertKindsBeforeLocations(t *testing.T) {
 		t.Error(c, err)
 	}
 	svc.Cfg.Cluster.Mode = mode
+}
+
+// Of two servers with one database, each tells of its own problems, and only
+// it knows when they are over.
+func TestAlertsOfTwoServers(t *testing.T) {
+	ctx := context.Background()
+	a, hook, _ := alertService(t)
+	a.Cfg.Cluster.Mode = ""
+	mkChannel(t, a, ChannelInput{Format: webhook.FormatSlack, Target: hook.address()})
+	b := &Service{Cfg: a.Cfg, Store: a.Store, Box: a.Box, Device: a.Device, Collector: a.Collector, Firewall: a.Firewall, Log: a.Log,
+		Mailer: a.Mailer, I18n: a.I18n, webhookSender: a.webhookSender}
+	start := time.Now()
+	at := func(d time.Duration, open int, running ...*Service) {
+		t.Helper()
+		for _, svc := range running {
+			if err := svc.markRunning(ctx); err != nil {
+				t.Fatal(err)
+			}
+			in := &store.Instance{ID: svc.running.id, Host: "host", At: start.Add(d).Unix()}
+			if err := svc.Store.MarkRunning(ctx, in); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, svc := range running {
+			if err := svc.checkAlerts(ctx, start.Add(d)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := openKinds(t, a); len(got) != open {
+			t.Fatalf("after %s: %v", d, got)
+		}
+	}
+	a.backups.err = errors.New("disk full")
+	for d := time.Duration(0); d <= time.Hour; d += 30 * time.Second {
+		at(d, 1, a, b)
+	}
+	if all, _ := a.Store.OpenAlerts(ctx); !strings.HasSuffix(all[0].Detail, ": disk full") || all[0].Detail == ": disk full" {
+		t.Errorf("which server is not named: %q", all[0].Detail)
+	}
+	// It stopped without a word: the other one takes over.
+	for d := time.Hour; d <= time.Hour+2*time.Minute; d += 30 * time.Second {
+		at(d, 1, b)
+	}
+	for d := time.Hour + 3*time.Minute; d < time.Hour+8*time.Minute; d += 30 * time.Second {
+		at(d, 1, b)
+	}
+	at(time.Hour+9*time.Minute, 0, b)
+	if err := a.deliverAlerts(ctx); err != nil || len(hook.got()) != 2 {
+		t.Errorf("messages: %v (%v)", hook.got(), err)
+	}
+}
+
+// What a server answered can be anything: it is recorded, and holds up no
+// other message.
+func TestAlertTexts(t *testing.T) {
+	ctx := context.Background()
+	for name, text := range map[string]string{"latin1": "ung\xfcltig", "nul": "a\x00b", "long": strings.Repeat("x", 70000)} {
+		t.Run(name, func(t *testing.T) {
+			svc, _, rec := alertService(t)
+			c := mkChannel(t, svc, ChannelInput{Format: store.AlertEmail, Target: "admin@example.com"})
+			now := time.Now()
+			for range 2 {
+				svc.backups.err = errors.New(text)
+				if err := svc.checkAlerts(ctx, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			open, err := svc.Store.OpenAlerts(ctx)
+			if err != nil || len(open) != 1 || !utf8.ValidString(open[0].Detail) || len(open[0].Detail) > 4000 {
+				t.Fatalf("%d open, %v", len(open), err)
+			}
+			if store.AlertText(text) != open[0].Detail {
+				t.Error("the detail is written again at each check")
+			}
+			_, m, err := svc.Store.TakeAlertMessage(ctx, c.ID, now.Unix(), noWait)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.Store.AlertMessageFailed(ctx, c, m, now.Unix(), now.Unix(), text); err != nil {
+				t.Fatal(err)
+			}
+			if c, err = svc.Store.GetAlertChannel(ctx, c.ID); err != nil || c.FailedAt == 0 || !utf8.ValidString(c.Error) || len(c.Error) > 1000 {
+				t.Errorf("not recorded: %d bytes, %v", len(c.Error), err)
+			}
+			if err := svc.deliverAlerts(ctx); err != nil || len(rec.Messages()) != 1 {
+				t.Errorf("%d messages, %v", len(rec.Messages()), err)
+			}
+		})
+	}
 }

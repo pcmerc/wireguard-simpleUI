@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -150,6 +151,26 @@ func (svc *Service) problems(ctx context.Context, now time.Time) (wrong map[aler
 	return wrong, watched, nil
 }
 
+// servers returns the ID and the host name of this server, and which others
+// use the same database now.
+func (svc *Service) servers(ctx context.Context, now time.Time) (self, host string, others map[string]bool, err error) {
+	svc.running.mu.Lock()
+	self = svc.running.id
+	svc.running.mu.Unlock()
+	all, err := svc.Store.Instances(ctx)
+	if err != nil {
+		return "", "", nil, err
+	}
+	others = map[string]bool{}
+	for _, in := range all {
+		if in.ID != self && now.Sub(time.Unix(in.At, 0)) < 3*RunningInterval {
+			others[in.ID] = true
+		}
+	}
+	host, _ = os.Hostname()
+	return self, host, others, nil
+}
+
 // checkAlerts raises an alert for every problem that lasts, and resolves
 // those that are over.
 func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
@@ -163,6 +184,17 @@ func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	self, host, others, err := svc.servers(ctx, now)
+	if err != nil {
+		return err
+	}
+	for k, p := range found {
+		if len(others) > 0 && p.detail != "" {
+			p.detail = host + ": " + p.detail
+		}
+		p.name, p.detail = store.AlertText(p.name), store.AlertText(p.detail) // as they are kept
+		found[k] = p
+	}
 	st := &svc.alerts
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -174,11 +206,16 @@ func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
 	for _, a := range open {
 		k := alertKey{a.Kind, a.Subject}
 		isOpen[k] = true
+		if others[a.Server] {
+			delete(st.clear, k)
+			continue // what this server sees says nothing about that one
+		}
 		p, wrong := found[k]
 		if wrong {
 			delete(st.clear, k)
-			if !p.unknown && p.detail != a.Detail {
-				errs = append(errs, svc.Store.SetAlertDetail(ctx, a.ID, p.detail))
+			if !p.unknown && (p.name != a.Name || p.detail != a.Detail || a.Server != self) {
+				a.Name, a.Detail, a.Server = p.name, p.detail, self
+				errs = append(errs, svc.Store.UpdateAlert(ctx, a))
 			}
 			continue
 		}
@@ -222,7 +259,7 @@ func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
 		if !p.since.IsZero() && p.since.Before(since) {
 			since = p.since
 		}
-		a := &store.Alert{Kind: k.kind, Subject: k.subject, Name: p.name, Detail: p.detail, RaisedAt: since.Unix()}
+		a := &store.Alert{Kind: k.kind, Subject: k.subject, Name: p.name, Detail: p.detail, RaisedAt: since.Unix(), Server: self}
 		if err := svc.Store.RaiseAlert(ctx, a); err != nil {
 			errs = append(errs, err)
 			continue

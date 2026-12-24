@@ -336,6 +336,10 @@ var migrations = [][]string{
 		`ALTER TABLE clients ADD COLUMN key_pending BOOLEAN NOT NULL DEFAULT FALSE`,
 		`ALTER TABLE one_time_links ADD COLUMN kind VARCHAR(16) NOT NULL DEFAULT ''`,
 	},
+	// 12: which server sees the problem of an alert.
+	{
+		`ALTER TABLE alerts ADD COLUMN server VARCHAR(64) NOT NULL DEFAULT ''`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

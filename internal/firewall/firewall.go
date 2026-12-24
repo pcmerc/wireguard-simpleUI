@@ -195,7 +195,9 @@ func (s *Spec) RestrictsIPv6(c Client) bool {
 
 // needsIPv6 reports whether the rules for IPv6 have to hold: many hosts have
 // no IPv6, and clients may have a network of it all the same.
-func (s *Spec) needsIPv6() bool { return s.HasIPv6() || slices.ContainsFunc(s.Clients, s.RestrictsIPv6) }
+func (s *Spec) needsIPv6() bool {
+	return s.HasIPv6() || slices.ContainsFunc(s.Clients, s.RestrictsIPv6)
+}
 
 // Validate ensures every value is safe to place in a rule set.
 func (s *Spec) Validate() error {

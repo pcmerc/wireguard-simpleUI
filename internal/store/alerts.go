@@ -56,7 +56,18 @@ type Alert struct {
 	Detail     string // shown to administrators only, never sent
 	RaisedAt   int64  // when the problem began
 	ResolvedAt int64  // when it ended; 0: it has not
+	Server     string // the Instance that sees it, which also says when it ended
 }
+
+// Limits on what is kept of a text that others may have a part in: an error
+// can be the answer of a server.
+const (
+	maxAlertText    = 4000
+	maxChannelError = 1000
+)
+
+// AlertText returns s as the name or detail of an alert is kept.
+func AlertText(s string) string { return cut(s, maxAlertText) }
 
 // AlertMessage is a message about an alert to a channel.
 type AlertMessage struct {
@@ -181,10 +192,10 @@ func (s *Store) DeleteAlertChannel(ctx context.Context, id string) error {
 	})
 }
 
-const alertColumns = `a.id, a.kind, a.subject, a.name, a.detail, a.raised_at, a.resolved_at`
+const alertColumns = `a.id, a.kind, a.subject, a.name, a.detail, a.raised_at, a.resolved_at, a.server`
 
 func alertFields(a *Alert) []any {
-	return []any{&a.ID, &a.Kind, &a.Subject, &a.Name, &a.Detail, &a.RaisedAt, &a.ResolvedAt}
+	return []any{&a.ID, &a.Kind, &a.Subject, &a.Name, &a.Detail, &a.RaisedAt, &a.ResolvedAt, &a.Server}
 }
 
 func (s *Store) alerts(ctx context.Context, where string, args ...any) ([]*Alert, error) {
@@ -217,10 +228,10 @@ func (s *Store) PastAlerts(ctx context.Context, n int) ([]*Alert, error) {
 // RaiseAlert records the problem a, which gets an ID, and a message about it
 // for every enabled channel that gets its kind.
 func (s *Store) RaiseAlert(ctx context.Context, a *Alert) error {
-	a.ID = secure.RandomID()
+	a.ID, a.Name, a.Detail = secure.RandomID(), AlertText(a.Name), AlertText(a.Detail)
 	return s.retryTx(ctx, func(tx *sql.Tx) error {
-		if _, err := s.exec(ctx, tx, `INSERT INTO alerts (id, kind, subject, name, detail, raised_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, 0)`,
-			a.ID, a.Kind, a.Subject, a.Name, a.Detail, a.RaisedAt); err != nil {
+		if _, err := s.exec(ctx, tx, `INSERT INTO alerts (id, kind, subject, name, detail, raised_at, resolved_at, server) VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
+			a.ID, a.Kind, a.Subject, a.Name, a.Detail, a.RaisedAt, a.Server); err != nil {
 			return err
 		}
 		channels, err := s.listAlertChannels(ctx, tx)
@@ -244,9 +255,9 @@ func (s *Store) addMessage(ctx context.Context, tx *sql.Tx, channel, alert strin
 	return err
 }
 
-// SetAlertDetail replaces the detail of an alert.
-func (s *Store) SetAlertDetail(ctx context.Context, id, detail string) error {
-	_, err := s.exec(ctx, s.db, `UPDATE alerts SET detail = ? WHERE id = ?`, detail, id)
+// UpdateAlert saves the name, the detail and the server of an alert.
+func (s *Store) UpdateAlert(ctx context.Context, a *Alert) error {
+	_, err := s.exec(ctx, s.db, `UPDATE alerts SET name = ?, detail = ?, server = ? WHERE id = ?`, AlertText(a.Name), AlertText(a.Detail), a.Server, a.ID)
 	return err
 }
 
@@ -354,7 +365,7 @@ func (s *Store) AlertMessageFailed(ctx context.Context, c *AlertChannel, m *Aler
 		if _, err := s.exec(ctx, tx, `UPDATE alert_messages SET next_at = ?, done_at = ? WHERE id = ?`, next, done, m.ID); err != nil {
 			return err
 		}
-		_, err := s.exec(ctx, tx, `UPDATE alert_channels SET failed_at = CASE WHEN failed_at = 0 THEN ? ELSE failed_at END, error = ? WHERE id = ?`, at, reason, c.ID)
+		_, err := s.exec(ctx, tx, `UPDATE alert_channels SET failed_at = CASE WHEN failed_at = 0 THEN ? ELSE failed_at END, error = ? WHERE id = ?`, at, cut(reason, maxChannelError), c.ID)
 		return err
 	})
 }

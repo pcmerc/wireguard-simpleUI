@@ -4,7 +4,9 @@
 // The address comes from an administrator, but the request is made by the
 // server, from inside its network. So it goes only to public addresses,
 // checked when the connection is made and not when the name is entered: a
-// name can be made to point elsewhere later. Redirects are not followed, no
+// name can be made to point elsewhere later. An address of this host counts
+// as private, whatever it is: services on it take connections that a firewall
+// keeps out from elsewhere. Redirects are not followed, no
 // proxy is used, and nothing of the answer but its status is shown.
 package webhook
 
@@ -24,6 +26,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -195,7 +198,19 @@ type Sender struct {
 // NewSender returns a Sender. With private it also sends to private
 // networks.
 func NewSender(private bool) *Sender {
-	return newSender(func(a netip.Addr) bool { return Allowed(a, private) }, nil)
+	return newSender(func(a netip.Addr) bool { return Allowed(a, private) && (private || !own(a)) }, nil)
+}
+
+// own reports whether a is an address of this host, or that cannot be told.
+func own(a netip.Addr) bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return true
+	}
+	return slices.ContainsFunc(addrs, func(i net.Addr) bool {
+		p, err := netip.ParsePrefix(i.String())
+		return err != nil || p.Addr().Unmap() == a.Unmap()
+	})
 }
 
 // NewTestSender returns a Sender for tests: it sends to any address, also

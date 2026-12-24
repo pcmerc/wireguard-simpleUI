@@ -317,7 +317,7 @@ func TestBandwidthMails(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _, laptop := handedClient(t, svc)
-	storetest.Exec(t, svc.Store, "UPDATE app_users SET email = username || '@example.test'")
+	storetest.Exec(t, svc.Store, `UPDATE app_users SET email = 'alice@example.test' WHERE username = 'alice'`)
 	limitGroup(t, svc, "", store.Bandwidth{}, dataLimit(1<<30, store.ActionSlow, 512))
 	is := func(m mail.Message, to string, parts ...string) {
 		t.Helper()

@@ -269,18 +269,18 @@ func send(ctx context.Context, cfg Config, m Message) error {
 	defer cancel()
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	d := net.Dialer{Timeout: min(cfg.Timeout, 15*time.Second)}
-	conn, err := d.DialContext(ctx, "tcp", addr)
+	raw, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("mail: connect %s: %w", addr, err)
 	}
-	defer conn.Close()
+	defer raw.Close()
 	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
+		_ = raw.SetDeadline(dl)
 	}
 	// Abort a stalled conversation when the context ends.
-	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	stop := context.AfterFunc(ctx, func() { _ = raw.SetDeadline(time.Now()) })
 	defer stop()
-	conn = &limitedConn{conn, maxAnswers} // below TLS, which net/smtp looks for
+	var conn net.Conn = &limitedConn{raw, maxAnswers} // below TLS, which net/smtp looks for
 
 	tlsCfg := &tls.Config{ServerName: cfg.Host, MinVersion: tls.VersionTLS12, RootCAs: cfg.RootCAs}
 	if cfg.Security == SecurityTLS {

@@ -340,7 +340,9 @@ var migrations = [][]string{
 	// its owner's, and an index to tell new networks in the history by.
 	{
 		`ALTER TABLE alerts ADD COLUMN server VARCHAR(64) NOT NULL DEFAULT ''`,
+		`ALTER TABLE alerts ADD COLUMN host VARCHAR(255) NOT NULL DEFAULT ''`,
 		`ALTER TABLE clients ADD COLUMN handed_at BIGINT NOT NULL DEFAULT 0`,
+		`UPDATE clients SET handed_at = COALESCE((SELECT MAX(h.last_seen) FROM client_connections h WHERE h.client_id = clients.id AND h.owner_id <> clients.owner_id), 0)`,
 		`CREATE INDEX idx_client_connections_network ON client_connections (client_id, owner_id, network)`,
 	},
 }

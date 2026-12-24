@@ -369,10 +369,10 @@ type written struct {
 	at time.Time
 }
 
-// uncertain counts entries written up to at.
+// uncertain counts entries written between from and to.
 type uncertain struct {
-	n  int
-	at time.Time
+	n        int
+	from, to time.Time
 }
 
 // link is one connection.
@@ -426,7 +426,7 @@ func (c *conn) lost() {
 	n := max(0, len(again)-queueSize)
 	again = again[n:]
 	for _, o := range c.over {
-		if end.Sub(o.at) < c.f.confirm {
+		if end.Sub(o.to) < c.f.confirm {
 			n += o.n
 		}
 	}
@@ -517,16 +517,16 @@ func (c *conn) send(ctx context.Context, b []byte) error {
 // again if it turns out to be lost.
 func (c *conn) forget(at time.Time) {
 	n := 0
-	for n < len(c.over) && at.Sub(c.over[n].at) >= c.f.confirm {
+	for n < len(c.over) && at.Sub(c.over[n].to) >= c.f.confirm {
 		n++
 	}
 	c.over = slices.Delete(c.over, 0, n)
 	// A few counts are enough to tell the recent ones.
-	if last := len(c.over) - 1; last >= 0 && at.Sub(c.over[last].at) < c.f.confirm/16 {
-		c.over[last].n++
+	if last := len(c.over) - 1; last >= 0 && at.Sub(c.over[last].from) < c.f.confirm/16 {
+		c.over[last].n, c.over[last].to = c.over[last].n+1, at
 		return
 	}
-	c.over = append(c.over, uncertain{1, at})
+	c.over = append(c.over, uncertain{1, at, at})
 }
 
 func (c *conn) dial(ctx context.Context) error {

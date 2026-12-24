@@ -70,8 +70,9 @@ func (b *IPTables) Apply(ctx context.Context, s *Spec) error {
 	}
 	for _, f := range []family{fam4, fam6} {
 		if err := b.applyFamily(ctx, s, f); err != nil {
-			// IPv6 may be disabled on the host.
-			if f.v6 && !s.needsIPv6() {
+			// IPv6 may be disabled on the host. But rules of before that
+			// restrict clients do not stay without a word.
+			if f.v6 && !s.needsIPv6() && !b.hasChains(ctx, f) {
 				continue
 			}
 			if f.v6 {
@@ -169,12 +170,12 @@ func (b *IPTables) InPlace(ctx context.Context, s *Spec) bool {
 // Present reports whether the host has chains of an earlier run. It looks
 // only at the tables that are in use, and does not make the kernel load any.
 func (b *IPTables) Present(ctx context.Context) bool {
-	for _, f := range []family{fam4, fam6} {
-		if out, err := b.run(ctx, "", f.bin+"-save"); err == nil && strings.Contains(out, "\n:"+iptPrefix) {
-			return true
-		}
-	}
-	return false
+	return b.hasChains(ctx, fam4) || b.hasChains(ctx, fam6)
+}
+
+func (b *IPTables) hasChains(ctx context.Context, f family) bool {
+	out, err := b.run(ctx, "", f.bin+"-save")
+	return err == nil && strings.Contains(out, "\n:"+iptPrefix)
 }
 
 func (b *IPTables) Cleanup(ctx context.Context) error {

@@ -249,6 +249,14 @@ func TestSettingsAudit(t *testing.T) {
 	if got := diff(after); got != "dns: in another order" {
 		t.Error(got)
 	}
+	after.DNS = append([]string{"192.0.2.53"}, after.DNS...)
+	if got := diff(after); got != "dns added=[192.0.2.53]; dns: in another order" {
+		t.Error(got)
+	}
+	after.DNS = append(slices.Clone(s.DNS), s.DNS[7])
+	if got := diff(after); got != "dns added=["+s.DNS[7]+"]" {
+		t.Error(got)
+	}
 	after.DNS = nil
 	if got := diff(after); strings.Count(got, "2001:db8") != 300 || strings.Contains(got, "[cut]") {
 		t.Error(got)

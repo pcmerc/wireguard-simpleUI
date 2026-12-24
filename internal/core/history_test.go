@@ -343,6 +343,45 @@ func TestHistoryOfNewOwner(t *testing.T) {
 	}
 }
 
+// A client that changes hands after the clock was set back is its new owner's
+// from then on.
+func TestHistoryClockBackAndHandover(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	alice, bob := &store.User{Username: "alice", Role: "user", PasswordHash: "x"}, &store.User{Username: "bob", Role: "user", PasswordHash: "x"}
+	for _, u := range []*store.User{alice, bob} {
+		if err := svc.Store.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := svc.CreateClient(ctx, ClientInput{Name: "laptop", Enabled: true, Keepalive: -1, OwnerID: alice.ID}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := newTracker(t, svc)
+	base := tr.now
+	tr.now = base.Add(2 * time.Hour)
+	tr.at(c, "192.0.2.10:1", 1000, 0)
+	tr.step(10 * time.Second)
+	tr.now = base
+	in := InputFromClient(c)
+	in.Version, in.OwnerID = store.ClientVersion(c, nil), bob.ID
+	if err := svc.UpdateClient(ctx, c, in); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 20 {
+		tr.at(c, "198.51.100.7:1", int64(2000+i*1000), 0)
+		tr.step(10 * time.Second)
+	}
+	if err := svc.recordHistory(ctx, tr.now, true); err != nil {
+		t.Fatal(err)
+	}
+	us, err := svc.Store.ListUsage(ctx, store.HistoryFilter{Scope: store.ClientScope{OwnerID: bob.ID}}, store.UsageByClient, 0, 1<<30)
+	if err != nil || len(us) != 1 || us[0].RxBytes != 19000 {
+		t.Errorf("%+v %v", us, err)
+	}
+}
+
 // The history can be turned off, which deletes it, and is kept no longer
 // than the settings say.
 func TestHistorySettings(t *testing.T) {
@@ -381,7 +420,7 @@ func TestHistorySettings(t *testing.T) {
 	if last, began, err := svc.LastConnected(ctx, storeAll); err != nil || began != 0 || len(last) != 0 {
 		t.Error(last, began, err)
 	}
-	if UnusedSince(c, nil, 0) != 0 {
+	if UnusedSince(c, storeAll, nil, 0) != 0 {
 		t.Error("unused without a history")
 	}
 	tr.at(c, "192.0.2.10:1", 1000, 0)

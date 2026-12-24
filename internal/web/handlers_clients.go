@@ -1057,7 +1057,7 @@ func (s *Server) handleClientsBulk(w http.ResponseWriter, r *http.Request) {
 	record := func(note string) {
 		names := make([]string, len(changed))
 		for i, c := range changed {
-			names[i] = c.Name
+			names[i] = auditText(c.Name)
 		}
 		d := &auditDetails{}
 		if note != "" {

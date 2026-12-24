@@ -43,7 +43,7 @@ func TestAlertsAccess(t *testing.T) {
 		t.Fatalf("create: %d %s", r.StatusCode, r.Body)
 	}
 	id := e.channels()[0].ID
-	if err := e.svc.Store.RaiseAlert(ctx, &store.Alert{Kind: core.AlertBackup, Detail: "disk <full>", RaisedAt: time.Now().Unix()}); err != nil {
+	if _, err := e.svc.Store.RaiseAlert(ctx, &store.Alert{Kind: core.AlertBackup, Detail: "disk <full>", RaisedAt: time.Now().Unix()}); err != nil {
 		t.Fatal(err)
 	}
 	page := "/alerts/channels/" + id

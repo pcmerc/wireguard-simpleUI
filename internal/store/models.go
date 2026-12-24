@@ -107,8 +107,9 @@ type Client struct {
 	ExpiresAt     int64 // 0 = never
 	SignInExempt  bool  // served without its owner's sign-in, whatever its group says
 	// HandedAt is when the client, with the key it has, was given to its
-	// owner; 0: it was theirs from the start. What is known of its key from
-	// before is not for them (see ClientScope.OnlyAsOwner).
+	// owner, or got a key that had been in use before; 0: the key was theirs
+	// from the start. What is known of the key from before is not for them
+	// (see ClientScope.OnlyAsOwner).
 	HandedAt  int64
 	CreatedBy string
 	CreatedAt int64

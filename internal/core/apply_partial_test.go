@@ -41,9 +41,8 @@ func (f *fakeIPTables) run(_ context.Context, stdin, name string, args ...string
 		f.v6 = stdin
 		f.mu.Unlock()
 	default:
-		if slices.Contains(args, "-S") {
-			v4, v6 := f.rules()
-			return map[string]string{"iptables": v4, "ip6tables": v6}[name], nil
+		if v4, v6 := f.rules(); slices.Contains(args, "-S") || strings.HasSuffix(name, "-save") {
+			return map[string]string{"iptables": v4, "ip6tables": v6}[strings.TrimSuffix(name, "-save")], nil
 		}
 	}
 	return "", nil
@@ -341,6 +340,29 @@ func TestIPv6NetworkWithoutIPv6(t *testing.T) {
 	fw.failV4.Store(false)
 	if err := apply(peer("aa", "80", "10.8.0.2/32"), peer("bb", "", "10.8.0.3/32"), peer("cc", "23", "10.8.0.4/32")); err != nil || connected() != "aa bb cc" {
 		t.Fatalf("without the network: %v, connected %q", err, connected())
+	}
+
+	// A failure while the rules for IPv6 are there takes nobody away whose
+	// rules hold: bb's are the same, and aa's for IPv4 are the new ones.
+	fw.failV6.Store(false)
+	bb := peer("bb", "443", "10.8.0.3/32", "fd99::/64")
+	if err := apply(peer("aa", "80", "10.8.0.2/32"), bb); err != nil || connected() != "aa bb" {
+		t.Fatalf("with IPv6: %v, connected %q", err, connected())
+	}
+	fw.failV6.Store(true)
+	for _, port := range []string{"81", "82"} {
+		if err := apply(peer("aa", port, "10.8.0.2/32"), bb, peer("cc", "443", "10.8.0.4/32", "fd98::/64")); !errors.Is(err, firewall.ErrIPv6) || connected() != "aa bb" {
+			t.Fatalf("a failure: %v, connected %q", err, connected())
+		}
+	}
+	// It is told also when nobody needs rules for IPv6 any more: those of
+	// before are still there.
+	if err := apply(peer("aa", "82", "10.8.0.2/32"), peer("bb", "", "10.8.0.3/32", "fd99::/64")); !errors.Is(err, firewall.ErrIPv6) || connected() != "aa bb" {
+		t.Fatalf("rules that stay: %v, connected %q", err, connected())
+	}
+	fw.failV6.Store(false)
+	if err := apply(peer("aa", "82", "10.8.0.2/32"), peer("bb", "", "10.8.0.3/32", "fd99::/64")); err != nil || connected() != "aa bb" {
+		t.Fatalf("when it works again: %v, connected %q", err, connected())
 	}
 }
 

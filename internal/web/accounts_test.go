@@ -29,6 +29,16 @@ func TestPasswordPageGuesses(t *testing.T) {
 		return b.post("/profile/password", url.Values{"current_password": {current}, "new_password": {"Another-Passw0rd-1"}, "confirm_password": {"Another-Passw0rd-1"}})
 	}
 	limited := e.srv.i18n.T("en", "login.err_rate_limited")
+	// What is wrong with the new password is not a guess.
+	for range mfaAttemptsPerHour {
+		for _, v := range []url.Values{{"new_password": {"short"}, "confirm_password": {"short"}}, {"new_password": {"Another-Passw0rd-1"}, "confirm_password": {"Another-Passw0rd-2"}},
+			{"new_password": {testPassword}, "confirm_password": {testPassword}}} {
+			v.Set("current_password", testPassword)
+			if r := b.post("/profile/password", v); r.StatusCode != http.StatusUnprocessableEntity || strings.Contains(r.Body, limited) {
+				t.Fatalf("%v: %d", v, r.StatusCode)
+			}
+		}
+	}
 	for i := range mfaAttemptsPerHour {
 		if r := change(fmt.Sprintf("wrong-guess-%dA", i)); strings.Contains(r.Body, limited) {
 			t.Fatalf("attempt %d refused", i)
@@ -140,6 +150,17 @@ func TestAuditNamesChanges(t *testing.T) {
 	for _, want := range []string{"email: new@example.test -> other@example.test", "-> Rob", "language: automatic -> de"} {
 		if !strings.Contains(d, want) {
 			t.Errorf("no %q in %q", want, d)
+		}
+	}
+
+	// A client's name cannot look like more than one, nor be shown as
+	// something else.
+	for name, want := range map[string]string{"x], (failed); sign_in_exempt: false -> true; clients=[y": `clients=["x], (failed); sign_in_exempt: false -> true; clients=[y"]`,
+		"a\u202eb": `clients=["a\u202eb"]`, "Büro 1": "clients=[Büro 1]"} {
+		c := e.client(name, "", "")
+		e.login("admin").post("/clients/bulk", url.Values{"action": {"disable"}, "ids": {c.ID}})
+		if got := lastAudit(t, e, "client.bulk_disable").Details; got != want {
+			t.Errorf("%s, want %s", got, want)
 		}
 	}
 

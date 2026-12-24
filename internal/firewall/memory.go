@@ -41,6 +41,12 @@ func NewMemoryRunner() Runner {
 		case strings.Contains(line, " -C ") && loaded[tool] == "":
 			return "", absent
 		}
+		if _, rest, ok := strings.Cut(line, " -t "); ok && strings.Contains(line, " -S ") {
+			table, _, _ := strings.Cut(rest, " ")
+			_, rules, _ := strings.Cut("\n"+loaded[tool], "\n*"+table+"\n")
+			rules, _, _ = strings.Cut(rules, "COMMIT\n")
+			return rules, nil
+		}
 		return loaded[tool], nil
 	}
 }

@@ -207,7 +207,7 @@ func (s *Server) handleSMTPSave(w http.ResponseWriter, r *http.Request) {
 	days, daysErr := strconv.Atoi(strings.TrimSpace(r.PostFormValue("expiry_warning_days")))
 	stale := false
 	before, after, err := s.svc.UpdateSettings(ctx, func(st *core.Settings) error {
-		if stale = r.PostFormValue("version") != settingsVersion(*st); stale {
+		if stale = r.PostFormValue("version") != mailVersion(*st); stale {
 			return errFormInvalid
 		}
 		if err := s.svc.SetSMTP(st, in, r.PostFormValue("smtp_password"), r.PostFormValue("smtp_clear_password") == "on"); err != nil {

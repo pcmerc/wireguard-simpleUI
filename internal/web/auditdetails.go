@@ -52,21 +52,28 @@ func (d *auditDetails) list(label string, items []string) {
 	d.cur += "]"
 }
 
-// change adds the items that were added to and removed from a list.
-func (d *auditDetails) change(label string, before, after []string) {
-	diff := func(what string, a, b []string) {
+// change adds the items that were added to and removed from a list, and
+// returns whether the others are in the same order.
+func (d *auditDetails) change(label string, before, after []string) bool {
+	diff := func(what string, a, b []string) (common []string) {
+		have := map[string]int{}
+		for _, x := range b {
+			have[x]++
+		}
 		var out []string
 		for _, x := range a {
-			if !slices.Contains(b, x) {
+			if have[x]--; have[x] < 0 {
 				out = append(out, x)
+			} else {
+				common = append(common, x)
 			}
 		}
 		if len(out) > 0 {
 			d.list(label+" "+what, out)
 		}
+		return common
 	}
-	diff("added", after, before)
-	diff("removed", before, after)
+	return slices.Equal(diff("added", after, before), diff("removed", before, after))
 }
 
 // maxListDiff is how long both values of a list may be to be written whole.
@@ -102,9 +109,7 @@ func (d *auditDetails) fields(before, after any) {
 		case name == "smtp.password" || name == "smtp.username" || name == "Notes":
 			d.text(name + " changed")
 		case a.Kind() == reflect.Slice && len(x)+len(y) > maxListDiff:
-			added := auditItems(b)
-			d.change(name, auditItems(a), added)
-			if slices.Equal(slices.Sorted(slices.Values(auditItems(a))), slices.Sorted(slices.Values(added))) {
+			if !d.change(name, auditItems(a), auditItems(b)) {
 				d.text(name + ": in another order")
 			}
 		default:
@@ -122,16 +127,25 @@ func auditItems(v reflect.Value) []string {
 	return items
 }
 
-// auditValue is a value as fields writes it: quoted when it could be taken
-// for more than one.
+// auditValue is a value as fields writes it.
 func auditValue(v reflect.Value) string {
-	if v.Kind() == reflect.Slice {
+	switch v.Kind() {
+	case reflect.Slice:
 		return "[" + strings.Join(auditItems(v), ", ") + "]"
+	case reflect.String:
+		return auditText(v.String())
 	}
-	if s := fmt.Sprint(v); s != "" && (v.Kind() != reflect.String || !strings.ContainsAny(s, "\",;>=[]\n")) {
-		return s
+	return fmt.Sprint(v)
+}
+
+// auditText is text that someone typed in as it is written in details:
+// quoted when it could be taken for more than one value, or when it is not
+// shown as it is, such as a character that turns the direction of writing.
+func auditText(s string) string {
+	if s == "" || strings.ContainsAny(s, "\",;>=[]") || strings.ContainsFunc(s, func(r rune) bool { return !strconv.IsPrint(r) }) {
+		return strconv.Quote(s)
 	}
-	return strconv.Quote(fmt.Sprint(v))
+	return s
 }
 
 // entries returns the details of each entry to write.
@@ -145,13 +159,13 @@ func (d *auditDetails) entries() []string {
 	return out
 }
 
-// names returns the names of ids, sorted. One without a name, as when the
+// names returns the names of ids for details, sorted. One without a name, as when the
 // names could not be read, is given by its ID.
 func names(byID map[string]string, ids []string) []string {
 	var out []string
 	for _, id := range ids {
 		if n, ok := byID[id]; ok {
-			out = append(out, n)
+			out = append(out, auditText(n))
 		} else {
 			out = append(out, "ID "+id)
 		}

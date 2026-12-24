@@ -299,9 +299,15 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 	want, ids := &spec, p.PeerIDs
 	fwErr := a.applyRules(ctx, p.Backend, want)
 	inForce := fwErr == nil
-	if rest, without := withoutIPv6(want); rest != nil && errors.Is(fwErr, firewall.ErrIPv6) {
+	var rest *firewall.Spec
+	var without map[string]bool
+	if errors.Is(fwErr, firewall.ErrIPv6) {
+		rest, without = withoutIPv6(want, a.applied)
+	}
+	if rest != nil {
 		// The host cannot filter IPv6, and only networks routed to some
-		// clients need it: those are left out, not all whose rules change.
+		// clients need it: those are left out, and the others get rules that
+		// do not need it.
 		var peers []wg.ServerPeer
 		var kept []string
 		for i, peer := range dev.Peers {
@@ -342,7 +348,8 @@ func (a *Applier) applyRules(ctx context.Context, backend string, want *firewall
 		a.applied = want
 		return nil
 	}
-	if a.Firewall.Gone(ctx) {
+	gone := a.Firewall.Gone(ctx)
+	if gone {
 		a.applied = nil // something else removed them
 	}
 	// Whether the old or the new rules hold now is not known (one address
@@ -350,13 +357,30 @@ func (a *Applier) applyRules(ctx context.Context, backend string, want *firewall
 	// the two have in common counts as active until a change succeeds. The
 	// clients whose rules are the same in both are restricted either way.
 	a.applied = commonRules(a.applied, want)
+	if errors.Is(err, firewall.ErrIPv6) && !gone {
+		a.applied = withIPv4(a.applied, want)
+	}
 	return err
 }
 
-// withoutIPv6 returns s without the clients whose IPv6 networks need rules,
-// and which those are. It returns nil when there are none, or the server has
-// IPv6 itself.
-func withoutIPv6(s *firewall.Spec) (*firewall.Spec, map[string]bool) {
+// withIPv4 returns the rules that hold when those of want do for IPv4, and
+// for IPv6 those that common has: of the clients of want, those without an
+// IPv6 network and those that are in common.
+func withIPv4(common, want *firewall.Spec) *firewall.Spec {
+	hold := *want
+	hold.Clients = nil
+	for _, c := range want.Clients {
+		if !c.HasIPv6() || active(common, want, c) {
+			hold.Clients = append(hold.Clients, c)
+		}
+	}
+	return &hold
+}
+
+// withoutIPv6 returns s without the clients whose IPv6 networks need rules
+// that do not hold already, and which those are. It returns nil when there
+// are none, or the server has IPv6 itself.
+func withoutIPv6(s, applied *firewall.Spec) (*firewall.Spec, map[string]bool) {
 	if s.HasIPv6() {
 		return nil, nil
 	}
@@ -364,7 +388,7 @@ func withoutIPv6(s *firewall.Spec) (*firewall.Spec, map[string]bool) {
 	rest := *s
 	rest.Clients = nil
 	for _, c := range s.Clients {
-		if s.RestrictsIPv6(c) {
+		if s.RestrictsIPv6(c) && !active(applied, s, c) {
 			without[c.ID] = true
 		} else {
 			rest.Clients = append(rest.Clients, c)
@@ -411,6 +435,11 @@ func (a *Applier) removeOthers(ctx context.Context, privateKey string) error {
 		a.Log.Warn("removed the interface that an earlier run used", "interface", names, "now", a.Device.Name())
 	}
 	return err
+}
+
+// active reports whether applied restricts the client c of want as want does.
+func active(applied, want *firewall.Spec, c firewall.Client) bool {
+	return applied != nil && (applied.ClientIsolation || !want.ClientIsolation) && slices.ContainsFunc(applied.Clients, c.Equal)
 }
 
 // commonRules returns the rules that hold whether old or new is in force,

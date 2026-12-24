@@ -441,3 +441,32 @@ func TestSendLimitsAnswers(t *testing.T) {
 		})
 	}
 }
+
+// A server that says nothing does not hold up whoever stops waiting.
+func TestSendStops(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+		}
+	}()
+	host, port, _ := net.SplitHostPort(l.Addr().String())
+	n, _ := strconv.Atoi(port)
+	for _, security := range []string{SecurityStartTLS, SecurityTLS} {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		start := time.Now()
+		err := SMTP{}.Send(ctx, Config{Host: host, Port: n, Security: security, From: "vpn@example.com", Timeout: time.Minute}, Message{To: "a@example.com", Subject: "x", Body: "x"})
+		cancel()
+		if err == nil || time.Since(start) > 10*time.Second {
+			t.Errorf("%s: %v after %s", security, err, time.Since(start))
+		}
+	}
+}

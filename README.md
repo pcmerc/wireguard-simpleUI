@@ -200,7 +200,7 @@ The database schema is migrated automatically at start. Data lives in the
 
 **Upgrading to 0.11.1.** Security and reliability fixes. No configuration
 changes are needed, except perhaps in the host's own firewall; the database
-gains two columns and an index, created automatically at start.
+gains three columns and an index, created automatically at start.
 
 - **With the iptables backend, check what restricted clients use on the
   server itself**, such as a DNS server at its tunnel address or a web page.
@@ -213,9 +213,10 @@ gains two columns and an index, created automatically at start.
   `WGSUI_ALERTS_ALLOW_PRIVATE_WEBHOOKS=true`.
 - An open dashboard no longer keeps you signed in past the idle timeout
   (30 minutes unless `WGSUI_SESSION_IDLE_TIMEOUT` says otherwise).
-- For clients that got another owner before the upgrade it is not known when.
-  What their live statistics show from before then can be seen until the
-  device connects again; give the client a new key pair to be sure.
+- That a client got another owner before the upgrade is known only when the
+  history has a connection of the one before. For others, what their live
+  statistics show from before can be seen until the device connects again;
+  give the client a new key pair to be sure.
 - If several servers share a MySQL or PostgreSQL database, stop all of them
   before you start the first one on the new version.
 - To go back to 0.11.0, restore a backup made before the upgrade: 0.11.0 does
@@ -1007,8 +1008,10 @@ A problem is over when it is gone for 5 minutes, so one that comes and goes
 is told once. When a location is turned off or deleted, or backups or the
 forwarding of the audit log are turned off, their problems end without a
 message. When several servers share a database, each one reports its own
-problems, with its host name. This server cannot tell you that it is down itself: watch
-`/healthz` from elsewhere for that.
+problems, with its host name; those of one that stops go on when it is
+started again under the same name, and otherwise end without a message. This
+server cannot tell you that it is down itself: watch `/healthz` from
+elsewhere for that.
 
 A channel is an email address (this needs [email](#email)), a Slack incoming
 webhook, a Microsoft Teams workflow ("When a Teams webhook request is

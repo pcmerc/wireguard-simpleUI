@@ -64,7 +64,15 @@ type statusRequest struct {
 	Applied        string     `json:"applied"`
 	Error          string     `json:"error,omitempty"`
 	Peers          []peerStat `json:"peers"`
+	// Time is when Peers was read, by the worker's clock, as its handshakes
+	// are; 0 from versions before 0.11.1.
+	Time int64 `json:"time,omitempty"`
 }
+
+// clockSlack is how many seconds a worker's clock can differ from this
+// server's without its handshakes being converted: a report takes time too,
+// and they would change with each.
+const clockSlack = 5
 
 type errorResponse struct {
 	Error string `json:"error"`
@@ -537,13 +545,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, l *store.L
 		if ap, err := netip.ParseAddrPort(p.Endpoint); err == nil && ap.Addr().Zone() == "" && ap.Port() != 0 {
 			st.Endpoint = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
 		}
-		// A handshake cannot be in the future; a worker whose clock is
-		// ahead reports it as now.
-		if p.Handshake > 0 {
-			st.LatestHandshake = time.Unix(p.Handshake, 0)
-			if st.LatestHandshake.After(now) {
-				st.LatestHandshake = now
+		// By this server's clock, which other times are compared by. A
+		// handshake cannot be in the future; an earlier version whose clock
+		// is ahead reports it as now.
+		if h := p.Handshake; h > 0 {
+			if d := now.Unix() - req.Time; req.Time > 0 && (d < -clockSlack || d > clockSlack) {
+				h = now.Unix() - max(req.Time-h, 0)
 			}
+			st.LatestHandshake = time.Unix(max(min(h, now.Unix()), 1), 0)
 		}
 		rep.Peers = append(rep.Peers, st)
 	}

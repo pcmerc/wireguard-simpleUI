@@ -643,7 +643,9 @@ func (b *browser) saveSettings(path string, v url.Values) result {
 	if err != nil {
 		b.e.t.Fatal(err)
 	}
-	v.Set("version", settingsVersion(st))
+	if v.Set("version", settingsVersion(st)); path == "/settings/mail" {
+		v.Set("version", mailVersion(st))
+	}
 	return b.post(path, v)
 }
 

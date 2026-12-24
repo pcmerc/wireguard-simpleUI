@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -186,11 +187,16 @@ func (s *Spec) HasIPv6() bool {
 	return len(v6) > 0
 }
 
+// HasIPv6 reports whether the client has an IPv6 address or network.
+func (c Client) HasIPv6() bool {
+	_, v6 := split(c.Sources)
+	return len(v6) > 0
+}
+
 // RestrictsIPv6 reports whether rules restrict what the client c, one of s,
 // sends from an IPv6 network.
 func (s *Spec) RestrictsIPv6(c Client) bool {
-	_, v6 := split(c.Sources)
-	return len(v6) > 0 && (c.Filter || s.ClientIsolation)
+	return c.HasIPv6() && (c.Filter || s.ClientIsolation)
 }
 
 // needsIPv6 reports whether the rules for IPv6 have to hold: many hosts have
@@ -354,10 +360,25 @@ type Manager struct {
 	log     *slog.Logger
 	backend Backend
 	setting string // configured value (may be auto)
-	lastErr error
-	spec    *Spec // applied last
+	spec    *Spec  // applied last
 	// alone is whether the host has no rules of the other backends.
 	alone bool
+	// shown is what Status returns, without waiting for a command.
+	shown atomic.Pointer[status]
+}
+
+type status struct {
+	backend string
+	err     error
+}
+
+// result records how applying rules ended, for Status, and returns err
+// (m.mu held).
+func (m *Manager) result(err error) error {
+	if m.backend != nil {
+		m.shown.Store(&status{m.backend.Name(), err})
+	}
+	return err
 }
 
 // NewManager creates a manager using run to execute commands.
@@ -391,19 +412,17 @@ func (m *Manager) Apply(ctx context.Context, setting string, s *Spec) error {
 	if b == nil || b.Name() != name {
 		nb, err := New(name, m.run)
 		if err != nil {
-			m.lastErr = err
-			return err
+			return m.result(err)
 		}
 		b = nb
 	}
 	if b.Name() == BackendNone && s.NeedsFiltering() {
-		m.lastErr = ErrNoBackend
-		return m.lastErr
+		return m.result(ErrNoBackend)
 	}
 	if err := b.Apply(ctx, s); err != nil {
 		// It may have got as far as one address family.
-		m.lastErr, m.alone = err, false
-		return err
+		m.alone = false
+		return m.result(err)
 	}
 	if m.backend == nil || m.backend.Name() != b.Name() {
 		m.alone = false
@@ -412,8 +431,8 @@ func (m *Manager) Apply(ctx context.Context, setting string, s *Spec) error {
 	if !m.alone {
 		m.alone = m.removeOthers(ctx, name)
 	}
-	m.backend, m.setting, m.spec, m.lastErr = b, setting, s, nil
-	return nil
+	m.backend, m.setting, m.spec = b, setting, s
+	return m.result(nil)
 }
 
 // removeOthers removes the rules of every backend but the one named, and
@@ -453,8 +472,7 @@ func (m *Manager) Restore(ctx context.Context) error {
 	if m.backend == nil {
 		return nil
 	}
-	m.lastErr = m.backend.Apply(ctx, m.spec)
-	return m.lastErr
+	return m.result(m.backend.Apply(ctx, m.spec))
 }
 
 // Cleanup removes all rules created by the active backend.
@@ -469,12 +487,10 @@ func (m *Manager) Cleanup(ctx context.Context) error {
 
 // Status returns the active backend name and the last apply error.
 func (m *Manager) Status() (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.backend == nil {
-		return "", nil
+	if s := m.shown.Load(); s != nil {
+		return s.backend, s.err
 	}
-	return m.backend.Name(), m.lastErr
+	return "", nil
 }
 
 func split(ps []netip.Prefix) (v4, v6 []netip.Prefix) {

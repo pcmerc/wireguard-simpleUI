@@ -319,6 +319,29 @@ func TestLongPollDatabaseError(t *testing.T) {
 	}
 }
 
+// A worker's handshakes are told by the main server's clock, by which it says
+// since when a client is its owner's.
+func TestWorkerClockDiffers(t *testing.T) {
+	m := newMain(t)
+	l := m.location(t, "fra")
+	a := m.client(t, "a")
+	client := joinedClient(t, m, m.token(t, l))
+	for _, ahead := range []int64{-3600, 0, 2, 3600} {
+		now := time.Now().Unix()
+		body, _ := json.Marshal(statusRequest{Version: "0.11.1", Implementation: "mock", Time: now + ahead,
+			Peers: []peerStat{{PublicKey: a.PublicKey, Endpoint: "192.0.2.7:1234", Handshake: now + ahead - 60}}})
+		resp, err := client.Post("https://"+m.addr+pathStatus, "application/json", strings.NewReader(string(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		st := m.svc.LocationPeerStats(l.ID)[a.PublicKey]
+		if d := st.LatestHandshake.Unix() - (now - 60); d < 0 || d > 5 {
+			t.Errorf("%d s ahead: a handshake is off by %d s", ahead, d)
+		}
+	}
+}
+
 // Statistics are checked: no zones in endpoints, no handshakes in the
 // future; a worker's requests are rate limited.
 func TestStatusChecksAndLimits(t *testing.T) {

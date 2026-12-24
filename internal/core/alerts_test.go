@@ -12,8 +12,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -22,6 +24,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/i18n"
 	"github.com/pcmerc/wireguard-simpleui/internal/mail"
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 	"github.com/pcmerc/wireguard-simpleui/internal/webhook"
@@ -264,7 +267,7 @@ func TestAlertRetries(t *testing.T) {
 		t.Helper()
 		at++ // the order of problems of the same second does not matter
 		a := &store.Alert{Kind: AlertNotApplied, Subject: name, Name: name, RaisedAt: at}
-		if err := svc.Store.RaiseAlert(ctx, a); err != nil {
+		if _, err := svc.Store.RaiseAlert(ctx, a); err != nil {
 			t.Fatal(err)
 		}
 		if err := svc.deliverAlerts(ctx); err != nil {
@@ -436,7 +439,7 @@ func TestAlertsUnrecorded(t *testing.T) {
 	ctx := context.Background()
 	svc, hook, _ := alertService(t)
 	mkChannel(t, svc, ChannelInput{Format: webhook.FormatSlack, Target: hook.address()})
-	if err := svc.Store.RaiseAlert(ctx, &store.Alert{Kind: AlertBackup, RaisedAt: time.Now().Unix()}); err != nil {
+	if _, err := svc.Store.RaiseAlert(ctx, &store.Alert{Kind: AlertBackup, RaisedAt: time.Now().Unix()}); err != nil {
 		t.Fatal(err)
 	}
 	storetest.Exec(t, svc.Store, `CREATE TRIGGER full BEFORE UPDATE ON alert_messages BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END`)
@@ -492,7 +495,7 @@ func TestAlertChannelChangedMeanwhile(t *testing.T) {
 	base = strings.Replace(ts.URL, "127.0.0.1", "localhost", 1)
 	c = mkChannel(t, svc, ChannelInput{Format: webhook.FormatSlack, Target: base + "/old"})
 	for i := range 3 {
-		if err := svc.Store.RaiseAlert(ctx, &store.Alert{Kind: AlertBackup, RaisedAt: time.Now().Unix() + int64(i)}); err != nil {
+		if _, err := svc.Store.RaiseAlert(ctx, &store.Alert{Kind: AlertOffline, Subject: strconv.Itoa(i), RaisedAt: time.Now().Unix() + int64(i)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -527,7 +530,7 @@ func TestAlertChannelHangs(t *testing.T) {
 	mkChannel(t, svc, ChannelInput{Name: "dead", Format: webhook.FormatSlack, Target: strings.Replace(ts.URL, "127.0.0.1", "localhost", 1)})
 	mkChannel(t, svc, ChannelInput{Name: "live", Format: webhook.FormatSlack, Target: hook.address()})
 	for i := range 3 {
-		if err := svc.Store.RaiseAlert(ctx, &store.Alert{Kind: AlertBackup, RaisedAt: time.Now().Unix()}); err != nil {
+		if _, err := svc.Store.RaiseAlert(ctx, &store.Alert{Kind: AlertOffline, Subject: strconv.Itoa(i), RaisedAt: time.Now().Unix()}); err != nil {
 			t.Fatal(err)
 		}
 		for n := 0; len(hook.got()) <= i; n++ {
@@ -643,53 +646,170 @@ func TestAlertKindsBeforeLocations(t *testing.T) {
 	svc.Cfg.Cluster.Mode = mode
 }
 
-// Of two servers with one database, each tells of its own problems, and only
-// it knows when they are over.
-func TestAlertsOfTwoServers(t *testing.T) {
+// twoServers returns a function that lets the given of two servers, a and b
+// on the hosts "a" and "b", check for problems d after the start. b's clock is
+// ahead by skew.
+func twoServers(t *testing.T, skew time.Duration) (a, b *Service, hook *received, at func(d time.Duration, running ...*Service) []string) {
+	t.Helper()
 	ctx := context.Background()
-	a, hook, _ := alertService(t)
+	a, hook, _ = alertService(t)
 	a.Cfg.Cluster.Mode = ""
 	mkChannel(t, a, ChannelInput{Format: webhook.FormatSlack, Target: hook.address()})
-	b := &Service{Cfg: a.Cfg, Store: a.Store, Box: a.Box, Device: a.Device, Collector: a.Collector, Firewall: a.Firewall, Log: a.Log,
+	b = &Service{Cfg: a.Cfg, Store: a.Store, Box: a.Box, Device: a.Device, Collector: a.Collector, Firewall: a.Firewall, Log: a.Log,
 		Mailer: a.Mailer, I18n: a.I18n, webhookSender: a.webhookSender}
 	start := time.Now()
-	at := func(d time.Duration, open int, running ...*Service) {
+	return a, b, hook, func(d time.Duration, running ...*Service) []string {
 		t.Helper()
-		for _, svc := range running {
-			if err := svc.markRunning(ctx); err != nil {
-				t.Fatal(err)
+		clock := func(svc *Service) (string, time.Time) {
+			if svc == a {
+				return "a", start.Add(d)
 			}
-			in := &store.Instance{ID: svc.running.id, Host: "host", At: start.Add(d).Unix()}
-			if err := svc.Store.MarkRunning(ctx, in); err != nil {
-				t.Fatal(err)
-			}
+			return "b", start.Add(d + skew)
 		}
 		for _, svc := range running {
-			if err := svc.checkAlerts(ctx, start.Add(d)); err != nil {
+			host, now := clock(svc)
+			if svc.running.id == "" {
+				svc.running.id = secure.RandomID()
+			}
+			if err := svc.Store.MarkRunning(ctx, &store.Instance{ID: svc.running.id, Host: host, At: now.Unix()}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if got := openKinds(t, a); len(got) != open {
-			t.Fatalf("after %s: %v", d, got)
+		for _, svc := range running {
+			if _, now := clock(svc); svc.checkAlerts(ctx, now) != nil {
+				t.Fatal("check failed")
+			}
+		}
+		open, err := a.Store.OpenAlerts(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var details []string
+		for _, al := range open {
+			details = append(details, al.Detail)
+		}
+		slices.Sort(details)
+		return details
+	}
+}
+
+// minutes calls at every 30 seconds between two times, and fails when want
+// is not open.
+func minutes(t *testing.T, at func(time.Duration, ...*Service) []string, from, to int, want []string, running ...*Service) {
+	t.Helper()
+	for d := time.Duration(from) * time.Minute; d < time.Duration(to)*time.Minute; d += 30 * time.Second {
+		if got := at(d, running...); !slices.Equal(got, want) {
+			t.Fatalf("after %s: %q, want %q", d, got, want)
 		}
 	}
-	a.backups.err = errors.New("disk full")
-	for d := time.Duration(0); d <= time.Hour; d += 30 * time.Second {
-		at(d, 1, a, b)
+}
+
+// Of two servers with one database, each tells of its own problems, and only
+// it knows when they are over, whatever the clock of the other one says.
+func TestAlertsOfTwoServers(t *testing.T) {
+	for _, skew := range []time.Duration{0, 10 * time.Minute, -10 * time.Minute} {
+		a, b, hook, at := twoServers(t, skew)
+		a.backups.err = errors.New("disk full")
+		minutes(t, at, 0, 30, []string{"a: disk full"}, a, b)
+		b.backups.err = errors.New("no such folder")
+		minutes(t, at, 30, 60, []string{"a: disk full", "b: no such folder"}, a, b)
+		a.backups.err = nil
+		minutes(t, at, 60, 65, []string{"a: disk full", "b: no such folder"}, a, b)
+		at(65*time.Minute, a, b)
+		minutes(t, at, 66, 90, []string{"b: no such folder"}, a, b)
+		if err := a.deliverAlerts(context.Background()); err != nil || len(hook.got()) != 3 {
+			t.Errorf("clocks %s apart: messages %v (%v)", skew, hook.got(), err)
+		}
 	}
-	if all, _ := a.Store.OpenAlerts(ctx); !strings.HasSuffix(all[0].Detail, ": disk full") || all[0].Detail == ": disk full" {
-		t.Errorf("which server is not named: %q", all[0].Detail)
+}
+
+// The problem of a server that stops goes on with the one that is started
+// in its place. Another one does not say that it is solved.
+func TestAlertsOfStoppedServer(t *testing.T) {
+	ctx := context.Background()
+	restart := func(svc *Service) {
+		svc.markStopped(ctx)
+		svc.running, svc.alerts = runningState{}, alertState{}
 	}
-	// It stopped without a word: the other one takes over.
-	for d := time.Hour; d <= time.Hour+2*time.Minute; d += 30 * time.Second {
-		at(d, 1, b)
+	t.Run("restarted", func(t *testing.T) {
+		a, b, hook, at := twoServers(t, 0)
+		a.backups.err = errors.New("disk full")
+		minutes(t, at, 0, 10, []string{"a: disk full"}, a, b)
+		restart(a)
+		minutes(t, at, 10, 40, []string{"a: disk full"}, a, b)
+		restart(a)
+		a.backups.err = nil
+		minutes(t, at, 40, 45, []string{"a: disk full"}, a, b)
+		at(45*time.Minute, a, b)
+		minutes(t, at, 46, 50, nil, a, b)
+		if err := a.deliverAlerts(ctx); err != nil || len(hook.got()) != 2 {
+			t.Errorf("messages %v (%v)", hook.got(), err)
+		}
+	})
+	t.Run("gone", func(t *testing.T) {
+		a, b, hook, at := twoServers(t, 0)
+		c := &Service{Cfg: b.Cfg, Store: b.Store, Box: b.Box, Device: b.Device, Collector: b.Collector, Firewall: b.Firewall, Log: b.Log,
+			Mailer: b.Mailer, I18n: b.I18n, webhookSender: b.webhookSender} // on the host of b
+		a.backups.err = errors.New("disk full")
+		minutes(t, at, 0, 10, []string{"a: disk full"}, a, b, c)
+		minutes(t, at, 10, 17, []string{"a: disk full"}, b, c) // 3 minutes until it counts as stopped, and 5
+		at(18*time.Minute, b, c)
+		minutes(t, at, 19, 30, nil, b, c)
+		if err := a.deliverAlerts(ctx); err != nil || len(hook.got()) != 1 {
+			t.Errorf("messages %v (%v)", hook.got(), err)
+		}
+	})
+	t.Run("the other one has it too", func(t *testing.T) {
+		a, b, hook, at := twoServers(t, 0)
+		a.backups.err = errors.New("disk full")
+		minutes(t, at, 0, 10, []string{"a: disk full"}, a, b)
+		a.markStopped(ctx)
+		b.backups.err = errors.New("no such folder")
+		minutes(t, at, 10, 30, []string{"no such folder"}, b)
+		if err := a.deliverAlerts(ctx); err != nil || len(hook.got()) != 1 {
+			t.Errorf("messages %v (%v)", hook.got(), err)
+		}
+	})
+}
+
+// Two servers that see the same at the same time tell it once.
+func TestAlertRaisedOnce(t *testing.T) {
+	ctx := context.Background()
+	svc, hook, _ := alertService(t)
+	var raised atomic.Int32
+	var wg sync.WaitGroup
+	raise := func(a *store.Alert) {
+		wg.Go(func() {
+			ok, err := svc.Store.RaiseAlert(ctx, a)
+			if err != nil {
+				t.Error(err)
+			}
+			if ok {
+				raised.Add(1)
+			}
+		})
 	}
-	for d := time.Hour + 3*time.Minute; d < time.Hour+8*time.Minute; d += 30 * time.Second {
-		at(d, 1, b)
+	for i := range 8 {
+		raise(&store.Alert{Kind: AlertLocked, RaisedAt: 1, Server: strconv.Itoa(i)})
+		raise(&store.Alert{Kind: AlertBackup, RaisedAt: 1, Server: strconv.Itoa(i % 2), Own: true})
 	}
-	at(time.Hour+9*time.Minute, 0, b)
-	if err := a.deliverAlerts(ctx); err != nil || len(hook.got()) != 2 {
-		t.Errorf("messages: %v (%v)", hook.got(), err)
+	wg.Wait()
+	if n := raised.Load(); n != 3 {
+		t.Errorf("%d alerts", n)
+	}
+	mkChannel(t, svc, ChannelInput{Format: webhook.FormatSlack, Target: hook.address()})
+	a := &store.Alert{Kind: AlertOffline, Subject: "x", RaisedAt: 1}
+	if ok, err := svc.Store.RaiseAlert(ctx, a); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	a.ResolvedAt = 2
+	for range 2 {
+		if err := svc.Store.ResolveAlert(ctx, a, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := svc.deliverAlerts(ctx); err != nil || len(hook.got()) != 2 {
+		t.Errorf("messages %v (%v)", hook.got(), err)
 	}
 }
 

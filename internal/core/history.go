@@ -314,7 +314,7 @@ func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, now tim
 	if rx > 0 || tx > 0 {
 		seen = now.Unix()
 	}
-	if seen > last.LastSeen {
+	if seen > last.LastSeen || last.OwnerID != c.OwnerID { // also when the clock was set back
 		last.LastSeen, last.OwnerID = seen, c.OwnerID
 		h.changed[at] = true
 	}
@@ -437,9 +437,14 @@ func (svc *Service) LastConnected(ctx context.Context, scope store.ClientScope) 
 
 // UnusedSince returns since when a client was not connected, as far as is
 // known, given the results of LastConnected; 0: that is not known.
-func UnusedSince(c *store.Client, last map[string]int64, began int64) int64 {
+// Within scope a client can be known only since it was given to its owner.
+func UnusedSince(c *store.Client, scope store.ClientScope, last map[string]int64, began int64) int64 {
 	if began == 0 {
 		return 0
 	}
-	return max(last[c.ID], c.CreatedAt, began)
+	since := max(last[c.ID], c.CreatedAt, began)
+	if scope.OnlyAsOwner(c) {
+		since = max(since, c.HandedAt)
+	}
+	return since
 }

@@ -57,6 +57,10 @@ type Alert struct {
 	RaisedAt   int64  // when the problem began
 	ResolvedAt int64  // when it ended; 0: it has not
 	Server     string // the Instance that sees it, which also says when it ended
+	Host       string // that one's
+	// Own says that it is a problem of the server itself, of which each can
+	// have one: it is not in the database.
+	Own bool
 }
 
 // Limits on what is kept of a text that others may have a part in: an error
@@ -192,10 +196,10 @@ func (s *Store) DeleteAlertChannel(ctx context.Context, id string) error {
 	})
 }
 
-const alertColumns = `a.id, a.kind, a.subject, a.name, a.detail, a.raised_at, a.resolved_at, a.server`
+const alertColumns = `a.id, a.kind, a.subject, a.name, a.detail, a.raised_at, a.resolved_at, a.server, a.host`
 
 func alertFields(a *Alert) []any {
-	return []any{&a.ID, &a.Kind, &a.Subject, &a.Name, &a.Detail, &a.RaisedAt, &a.ResolvedAt, &a.Server}
+	return []any{&a.ID, &a.Kind, &a.Subject, &a.Name, &a.Detail, &a.RaisedAt, &a.ResolvedAt, &a.Server, &a.Host}
 }
 
 func (s *Store) alerts(ctx context.Context, where string, args ...any) ([]*Alert, error) {
@@ -226,12 +230,23 @@ func (s *Store) PastAlerts(ctx context.Context, n int) ([]*Alert, error) {
 }
 
 // RaiseAlert records the problem a, which gets an ID, and a message about it
-// for every enabled channel that gets its kind.
-func (s *Store) RaiseAlert(ctx context.Context, a *Alert) error {
+// for every enabled channel that gets its kind. When another server that sees
+// the same problem was first, it changes nothing and returns false.
+func (s *Store) RaiseAlert(ctx context.Context, a *Alert) (raised bool, err error) {
 	a.ID, a.Name, a.Detail = secure.RandomID(), AlertText(a.Name), AlertText(a.Detail)
-	return s.retryTx(ctx, func(tx *sql.Tx) error {
-		if _, err := s.exec(ctx, tx, `INSERT INTO alerts (id, kind, subject, name, detail, raised_at, resolved_at, server) VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
-			a.ID, a.Kind, a.Subject, a.Name, a.Detail, a.RaisedAt, a.Server); err != nil {
+	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
+		raised = false
+		q, args := `SELECT COUNT(*) FROM alerts WHERE resolved_at = 0 AND kind = ? AND subject = ?`, []any{a.Kind, a.Subject}
+		if a.Own {
+			q, args = q+` AND server = ?`, append(args, a.Server)
+		}
+		var n int
+		if err := s.queryRow(ctx, tx, q, args...).Scan(&n); err != nil || n > 0 {
+			return err
+		}
+		raised = true
+		if _, err := s.exec(ctx, tx, `INSERT INTO alerts (id, kind, subject, name, detail, raised_at, resolved_at, server, host) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+			a.ID, a.Kind, a.Subject, a.Name, a.Detail, a.RaisedAt, a.Server, a.Host); err != nil {
 			return err
 		}
 		channels, err := s.listAlertChannels(ctx, tx)
@@ -247,6 +262,7 @@ func (s *Store) RaiseAlert(ctx context.Context, a *Alert) error {
 		}
 		return nil
 	})
+	return raised && err == nil, err
 }
 
 func (s *Store) addMessage(ctx context.Context, tx *sql.Tx, channel, alert string, resolved bool) error {
@@ -257,15 +273,20 @@ func (s *Store) addMessage(ctx context.Context, tx *sql.Tx, channel, alert strin
 
 // UpdateAlert saves the name, the detail and the server of an alert.
 func (s *Store) UpdateAlert(ctx context.Context, a *Alert) error {
-	_, err := s.exec(ctx, s.db, `UPDATE alerts SET name = ?, detail = ?, server = ? WHERE id = ?`, AlertText(a.Name), AlertText(a.Detail), a.Server, a.ID)
+	_, err := s.exec(ctx, s.db, `UPDATE alerts SET name = ?, detail = ?, server = ?, host = ? WHERE id = ?`, AlertText(a.Name), AlertText(a.Detail), a.Server, a.Host, a.ID)
 	return err
 }
 
-// ResolveAlert records that the problem a ended at a.ResolvedAt. With tell,
-// the enabled channels that were told of it get a message.
+// ResolveAlert records that the problem a ended at a.ResolvedAt, unless that
+// is recorded already. With tell, the enabled channels that were told of it
+// get a message.
 func (s *Store) ResolveAlert(ctx context.Context, a *Alert, tell bool) error {
 	return s.retryTx(ctx, func(tx *sql.Tx) error {
-		if _, err := s.exec(ctx, tx, `UPDATE alerts SET resolved_at = ? WHERE id = ?`, a.ResolvedAt, a.ID); err != nil || !tell {
+		res, err := s.exec(ctx, tx, `UPDATE alerts SET resolved_at = ? WHERE id = ? AND resolved_at = 0`, a.ResolvedAt, a.ID)
+		if err != nil || !tell {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
 			return err
 		}
 		rows, err := s.query(ctx, tx, `SELECT DISTINCT m.channel_id FROM alert_messages m JOIN alert_channels c ON c.id = m.channel_id

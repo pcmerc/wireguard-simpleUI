@@ -609,6 +609,14 @@ func TestForgetOld(t *testing.T) {
 	if n < 32 || n > 34 || len(c.over) > 18 {
 		t.Errorf("%d entries in %d counts", n, len(c.over))
 	}
+	// The last entry of a count says until when it matters.
+	c.over = nil
+	c.forget(start)
+	c.forget(start.Add(900 * time.Millisecond))
+	c.forget(start.Add(16500 * time.Millisecond))
+	if len(c.over) != 2 || c.over[0].n != 2 {
+		t.Errorf("%+v", c.over)
+	}
 }
 
 // Forwarding that works from the start is known to work, once a connection

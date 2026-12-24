@@ -689,7 +689,8 @@ off rather than ended as if it were complete.
   connection is made, so a name that resolves elsewhere later does not help;
   loopback, link-local (cloud metadata, also the other addresses that clouds
   have for it), multicast and reserved addresses are refused always, private
-  networks and the addresses of this server, where a firewall may not see the connection, unless `alerts.allow_private_webhooks` is set in the
+  networks and the addresses of this server's interfaces (in a container, the
+  container's), where a firewall may not see the connection, unless `alerts.allow_private_webhooks` is set in the
   configuration, not in the UI. They need HTTPS with a valid certificate,
   follow no redirects, use no proxy, and nothing of the answer but its
   status is shown; when there is none, only the kind of failure.

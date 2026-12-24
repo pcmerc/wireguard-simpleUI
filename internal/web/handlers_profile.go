@@ -142,6 +142,19 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 	fail := func(key string) {
 		s.render(w, r, http.StatusUnprocessableEntity, "password", &Page{Title: "password.title", Active: "profile", Errors: []string{key}})
 	}
+	// What is wrong with the new one costs no attempt.
+	if next != confirm {
+		fail("password.err_mismatch")
+		return
+	}
+	if err := auth.CheckPasswordPolicy(next, u.Username); err != nil {
+		fail(err.Error())
+		return
+	}
+	if current != "" && current == next {
+		fail("password.err_same")
+		return
+	}
 	// Guesses of the password count as those of a confirmation do.
 	if !s.mfa.Allow("pw:"+u.ID) || u.PasswordHash != "" && !s.mfaUser.Allow(u.ID) {
 		fail("login.err_rate_limited")
@@ -156,18 +169,6 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 	if u.PasswordHash != "" && !auth.VerifyPassword(ctx, u.PasswordHash, current) {
 		s.audit(r, "password.change_failed", u.Username, "wrong current password")
 		fail("password.err_current")
-		return
-	}
-	if next != confirm {
-		fail("password.err_mismatch")
-		return
-	}
-	if err := auth.CheckPasswordPolicy(next, u.Username); err != nil {
-		fail(err.Error())
-		return
-	}
-	if current != "" && current == next {
-		fail("password.err_same")
 		return
 	}
 	h, err := auth.HashPassword(ctx, next)

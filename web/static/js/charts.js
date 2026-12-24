@@ -42,7 +42,10 @@
 
     function load() {
       fetch(canvas.dataset.statsUrl, { credentials: "same-origin", headers: { "Accept": "application/json" } })
-        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (r) {
+          if (r.redirected) { window.location.reload(); return null; } // signed out: this does not count as use
+          return r.ok ? r.json() : null;
+        })
         .then(function (d) {
           if (!d) return;
           // Show seconds when the visible window is short, so ticks differ.

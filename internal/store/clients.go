@@ -219,19 +219,20 @@ func (s *Store) forUpdate() string {
 // SetClientKeys replaces the key pair of the client c (private is "" when
 // the device holds it), which is no longer awaited then, and nothing else, and
 // revokes its one-time links in the same transaction: they would hand out the
-// new key. Nothing is known of that from before. It returns
+// new key. c.HandedAt goes with the key: see Client. It returns
 // ErrNotFound when the client does not exist, ErrChanged when its group or
 // owner, which decide who may change it, are no longer those of c, and
 // ErrConflict when the public key is in use.
 func (s *Store) SetClientKeys(ctx context.Context, c *Client, public, private string) error {
 	return s.setClientColumns(ctx, c, true, func(tx *sql.Tx) error { return s.lockClient(ctx, tx, c.ID) },
-		`public_key = ?, private_key = ?, key_pending = ?, handed_at = 0`, public, private, false)
+		`public_key = ?, private_key = ?, key_pending = ?, handed_at = ?`, public, private, false, c.HandedAt)
 }
 
 // SetupClient uses up the setup link with tokenHash to the client c and
 // makes public, whose private half only the device has, the client's key in
 // its place: a private key stored for the client is deleted. As in
-// SetClientKeys, the client is locked and its other links are revoked. e is
+// SetClientKeys, c.HandedAt goes with the key, the client is locked and its
+// other links are revoked. e is
 // written in the same transaction: a setup that cannot be recorded changes
 // nothing. It returns false when the link was used, revoked or has expired,
 // or the client is gone, disabled or expired, and ErrConflict, leaving the
@@ -259,7 +260,7 @@ func (s *Store) SetupClient(ctx context.Context, tokenHash string, at int64, c *
 		if err != nil || n != 1 {
 			return err
 		}
-		if _, err := s.exec(ctx, tx, `UPDATE clients SET public_key = ?, private_key = '', key_pending = ?, handed_at = 0, updated_at = ? WHERE id = ?`, public, false, at, c.ID); err != nil {
+		if _, err := s.exec(ctx, tx, `UPDATE clients SET public_key = ?, private_key = '', key_pending = ?, handed_at = ?, updated_at = ? WHERE id = ?`, public, false, c.HandedAt, at, c.ID); err != nil {
 			return wrapErr(err)
 		}
 		if err := s.lockClient(ctx, tx, c.ID); err != nil {

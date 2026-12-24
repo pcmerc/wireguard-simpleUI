@@ -363,6 +363,23 @@ func TestManagerGone(t *testing.T) {
 			if err := m.Restore(ctx); err != nil || m.Gone(ctx) || strings.Split(list(tool), "-I ")[0] != strings.Split(now, "-I ")[0] {
 				t.Errorf("%s: not put back (%v)", tool, err)
 			}
+			for _, table := range iptTables { // or only those of one table
+				if tool == "nft" {
+					break
+				}
+				part := func(rules string) string {
+					_, p, _ := strings.Cut(rules, "*"+table+"\n")
+					p, _, _ = strings.Cut(p, "COMMIT\n")
+					return p
+				}
+				load(tool, strings.Replace(now, part(now), part(saved), 1))
+				if part(now) == part(saved) || !m.Gone(ctx) {
+					t.Errorf("%s: the copy of %s is taken for the current rules", tool, table)
+				}
+				if err := m.Restore(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
 			load(tool, "nothing")
 			if !m.Gone(ctx) {
 				t.Errorf("%s: the loss is not noticed", tool)
@@ -380,6 +397,41 @@ func TestManagerGone(t *testing.T) {
 	}, nil)
 	if err := n.Apply(ctx, BackendNFTables, spec(t)); err != nil || n.Gone(stopped) {
 		t.Errorf("gone when it could not look (%v)", err)
+	}
+}
+
+// What the status page shows does not wait for a command.
+func TestStatusDoesNotWait(t *testing.T) {
+	ctx := context.Background()
+	mem, began, end := NewMemoryRunner(), make(chan struct{}), make(chan struct{})
+	hang := false
+	m := NewManager(func(ctx context.Context, stdin, name string, args ...string) (string, error) {
+		if hang && stdin != "" {
+			close(began)
+			<-end
+			return "", errors.New("it hung")
+		}
+		return mem(ctx, stdin, name, args...)
+	}, nil)
+	if name, err := m.Status(); name != "" || err != nil {
+		t.Error(name, err)
+	}
+	if err := m.Apply(ctx, BackendNFTables, spec(t)); err != nil {
+		t.Fatal(err)
+	}
+	hang = true
+	done := make(chan error)
+	go func() { done <- m.Apply(ctx, BackendNFTables, spec(t)) }()
+	<-began
+	if name, err := m.Status(); name != BackendNFTables || err != nil {
+		t.Error(name, err)
+	}
+	close(end)
+	if err := <-done; err == nil {
+		t.Fatal("no error")
+	}
+	if _, err := m.Status(); err == nil {
+		t.Error("the failure is not shown")
 	}
 }
 

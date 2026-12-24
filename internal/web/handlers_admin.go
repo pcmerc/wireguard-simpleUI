@@ -908,14 +908,33 @@ type settingsData struct {
 	BaseURL        string
 	Securities     []string
 	Version        string // see settingsVersion
+	MailVersion    string
 }
 
-// settingsVersion identifies what the settings page shows and saves of st. A
-// form is saved only while the settings are still those it was made from:
-// it writes all its fields, and would undo what someone else changed since.
+// settingsVersion identifies what the first form of the settings page shows
+// and saves of st, and mailVersion what the Email form does. A form is saved
+// only while the settings are still those it was made from: it writes all
+// its fields, and would undo what someone else changed since.
 func settingsVersion(st core.Settings) string {
-	// The password is not shown; the others are the locations page's.
-	st.SMTP.Password, st.LocationName, st.MainLocationOff, st.WorkerOfflineHours = "", "", false, 0
+	mailOnly(&st, core.Settings{})
+	st.LocationName, st.MainLocationOff, st.WorkerOfflineHours = "", false, 0 // the locations page's
+	return versionOf(st)
+}
+
+func mailVersion(st core.Settings) string {
+	var m core.Settings
+	mailOnly(&m, st)
+	m.SMTP.Password = "" // is not shown
+	return versionOf(m)
+}
+
+// mailOnly sets in dst what the Email form saves, as it is in src.
+func mailOnly(dst *core.Settings, src core.Settings) {
+	dst.SMTP, dst.InviteLinkHours, dst.ExpiryWarningDays = src.SMTP, src.InviteLinkHours, src.ExpiryWarningDays
+	dst.SelfServiceReset, dst.SecurityNotifications = src.SelfServiceReset, src.SecurityNotifications
+}
+
+func versionOf(st core.Settings) string {
 	b, _ := json.Marshal(st)
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:16])
@@ -923,7 +942,7 @@ func settingsVersion(st core.Settings) string {
 
 // settingsPage shows st, made from the settings stored.
 func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request, status int, stored, st core.Settings, errs []string, flash string) {
-	d := settingsData{S: st, Version: settingsVersion(stored), Implementation: s.cfg.WireGuard.Implementation, Interface: s.svc.Device.Name(), Roles: rbac.Roles,
+	d := settingsData{S: st, Version: settingsVersion(stored), MailVersion: mailVersion(stored), Implementation: s.cfg.WireGuard.Implementation, Interface: s.svc.Device.Name(), Roles: rbac.Roles,
 		LocalLogin: s.cfg.Auth.LocalLogin, Providers: ssoProviderViews(s.cfg.Auth.Providers, s.cfg.BaseURL), Passkeys: s.passkeys != nil}
 	d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
 	d.Locks, d.BaseURL = s.svc.SMTPLocks(), s.cfg.BaseURL
@@ -999,7 +1018,7 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		st.DefaultUserQuota = int64(quota)
 		st.Gravatar = r.PostFormValue("gravatar") == "on"
 		atoi("audit_retention_days", &st.AuditRetentionDays)
-		if atoi("history_days", &st.HistoryDays); r.PostFormValue("history_days") == "" {
+		if atoi("history_days", &st.HistoryDays); strings.TrimSpace(r.PostFormValue("history_days")) == "" {
 			errs = append(errs, "history_days must be a number") // 0 deletes the history
 		}
 		st.Require2FARoles = nil

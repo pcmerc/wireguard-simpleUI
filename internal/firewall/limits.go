@@ -83,6 +83,9 @@ func rate(kbit int) (perSecond, burst int64) {
 
 const (
 	nftLimits = nftTable + "_limits"
+	// nftSpeeds is the chain in it: "limits" is a word of nft's own, by which
+	// no chain can be listed.
+	nftSpeeds = "speeds"
 	// iptLimits does not begin with iptPrefix: it is not one of the chains
 	// that are replaced with the rules that restrict clients.
 	iptLimits = "WGSUILIMIT"
@@ -116,7 +119,7 @@ func RenderNFTLimits(l *Limits) (script, mark string) {
 				w(1, "limit %s { rate over %d bytes/second burst %d bytes; }", name(x, dir), bytes, burst)
 			}
 		}
-		w(1, "chain limits {")
+		w(1, "chain %s {", nftSpeeds)
 		for _, shared := range []bool{false, true} {
 			for _, v6 := range []bool{false, true} {
 				fam := "ip"
@@ -148,7 +151,7 @@ func RenderNFTLimits(l *Limits) (script, mark string) {
 			// evaluation of their chain.
 			w(1, "chain %s {", hook)
 			w(2, "type filter hook %s priority filter - 6; policy accept;", hook)
-			w(2, "jump limits")
+			w(2, "jump %s", nftSpeeds)
 			w(1, "}")
 		}
 		w(0, "}")
@@ -203,8 +206,10 @@ func RenderIPTLimits(l *Limits, v6 bool, jumps []string) (script, mark string) {
 					continue
 				}
 				// The speed is in the name: a limit of that name that is
-				// still in use would keep the speed it was made with.
-				w("-A %s %s %s -m hashlimit --hashlimit-above %db/s --hashlimit-burst %db --hashlimit-name wgsui-%s-%s%s-%d -j DROP",
+				// still in use would keep the speed it was made with. Each
+				// counts one thing: a table of the usual size for it would
+				// take 64 KiB or more.
+				w("-A %s %s %s -m hashlimit --hashlimit-above %db/s --hashlimit-burst %db --hashlimit-name wgsui-%s-%s%s-%d --hashlimit-htable-size 1 -j DROP",
 					iptLimits, from, m.Masked(), bytes, burst, dir, kind, x.ID, kbit)
 			}
 		}
@@ -242,7 +247,7 @@ func (b *NFTables) ApplyLimits(ctx context.Context, l *Limits) (marks []string, 
 }
 
 func (b *NFTables) LimitsInPlace(ctx context.Context, marks []string) bool {
-	out, err := b.run(ctx, "", "nft", "list", "chain", "inet", nftLimits, "limits")
+	out, err := b.run(ctx, "", "nft", "list", "chain", "inet", nftLimits, nftSpeeds)
 	return err == nil && strings.Contains(out, nftMark+marks[0])
 }
 
@@ -328,20 +333,45 @@ type limitState struct {
 }
 
 // ApplyLimits makes l the speed limits, with the backend that Apply chose.
-// They are left alone when they are the ones applied last.
+// They are left alone when they are the ones applied last. How it ended is
+// also what LimitsErr returns.
 func (m *Manager) ApplyLimits(ctx context.Context, l *Limits) error {
-	if err := l.Validate(); err != nil {
-		return err
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := l.Validate(); err != nil {
+		return m.limitsResult(err)
+	}
 	if m.backend == nil {
 		return nil
 	}
 	if m.limits.backend == m.backend.Name() && m.limits.last != nil && m.limits.last.Equal(l) {
 		return nil
 	}
-	return m.applyLimits(ctx, l)
+	return m.limitsResult(m.applyLimits(ctx, l))
+}
+
+// limitsResult records how applying the limits ended, and returns err. What
+// is new is logged (m.mu held).
+func (m *Manager) limitsResult(err error) error {
+	if was := m.LimitsErr(); err != nil && (was == nil || was.Error() != err.Error()) {
+		m.log.Error("applying the speed limits failed; the clients are connected without them", "err", err)
+	} else if err == nil && was != nil {
+		m.log.Info("the speed limits are applied again")
+	}
+	m.shownLimits.Store(&err)
+	return err
+}
+
+// LimitsErr returns why the speed limits do not hold, or nil. It does not
+// wait for a command.
+func (m *Manager) LimitsErr() error {
+	if m == nil {
+		return nil
+	}
+	if err := m.shownLimits.Load(); err != nil {
+		return *err
+	}
+	return nil
 }
 
 func (m *Manager) applyLimits(ctx context.Context, l *Limits) error {
@@ -381,5 +411,5 @@ func (m *Manager) RestoreLimits(ctx context.Context) (gone bool, err error) {
 	if m.backend.LimitsInPlace(check, m.limits.marks) || check.Err() != nil {
 		return false, nil
 	}
-	return true, m.applyLimits(ctx, l)
+	return true, m.limitsResult(m.applyLimits(ctx, l))
 }

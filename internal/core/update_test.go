@@ -184,16 +184,41 @@ func TestUpdateAlert(t *testing.T) {
 	svc.Version, svc.alerts = "0.14.1", alertState{}
 	at("installed", "")
 	svc.Version = "0.13.0"
-	at("back", "", "update_available 0.14.1")
+	at("back", "") // told before
 	wantUpdates(t, svc, false)
 	at("no longer wanted", "")
 	got := hook.got()
-	if len(got) != 3 {
+	if len(got) != 2 {
 		t.Fatal(got)
 	}
-	for i, v := range []string{"0.14.0", "0.14.1", "0.14.1"} {
+	for i, v := range []string{"0.14.0", "0.14.1"} {
 		if !strings.Contains(got[i], "Version "+v+" of wireguard-simpleUI is available.") || !strings.Contains(got[i], `"version":"`+v+`"`) || strings.Contains(got[i], "location") || strings.Contains(got[i], "0.13.0") {
 			t.Error(got[i])
 		}
+	}
+}
+
+// Two servers of different versions with one database tell of a new one once,
+// whichever of them stops without a word.
+func TestUpdateAlertOfTwoServers(t *testing.T) {
+	ctx := context.Background()
+	a, b, hook, at := twoServers(t, 0)
+	a.Version, b.Version = "0.13.0", "0.14.0"
+	wantUpdates(t, a, true)
+	if err := a.Store.SaveRelease(ctx, store.Release{Version: "0.14.0", At: time.Now().Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	minutes(t, at, 0, 30, []string{""}, a, b)
+	a.running.id, a.alerts = "", alertState{} // killed, and started again
+	minutes(t, at, 30, 60, []string{""}, a, b)
+	b.Version = "0.13.0"
+	minutes(t, at, 60, 90, []string{""}, a, b)
+	b.Version = "0.14.0"
+	at(90*time.Minute, b)
+	at(100*time.Minute, b)
+	minutes(t, at, 101, 120, nil, b)
+	minutes(t, at, 120, 150, nil, a, b)
+	if err := a.deliverAlerts(ctx); err != nil || len(hook.got()) != 1 {
+		t.Error(hook.got(), err)
 	}
 }

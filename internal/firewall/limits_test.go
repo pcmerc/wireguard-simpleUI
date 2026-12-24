@@ -62,8 +62,8 @@ func TestRenderNFTLimits(t *testing.T) {
 func TestRenderIPTLimits(t *testing.T) {
 	s, mark := RenderIPTLimits(speeds(1000, 80000), false, []string{"FORWARD"})
 	mustContain(t, s, "*mangle\n:WGSUILIMIT - [0:0]\n",
-		"-A WGSUILIMIT -i wg0 -s 10.8.0.2/32 -m hashlimit --hashlimit-above 125000b/s --hashlimit-burst 196608b --hashlimit-name wgsui-up-ca1-1000 -j DROP",
-		"-A WGSUILIMIT -o wg0 -d 10.8.0.3/32 -m hashlimit --hashlimit-above 2500000b/s --hashlimit-burst 2578189b --hashlimit-name wgsui-down-ca2-20000 -j DROP",
+		"-A WGSUILIMIT -i wg0 -s 10.8.0.2/32 -m hashlimit --hashlimit-above 125000b/s --hashlimit-burst 196608b --hashlimit-name wgsui-up-ca1-1000 --hashlimit-htable-size 1 -j DROP",
+		"-A WGSUILIMIT -o wg0 -d 10.8.0.3/32 -m hashlimit --hashlimit-above 2500000b/s --hashlimit-burst 2578189b --hashlimit-name wgsui-down-ca2-20000 --hashlimit-htable-size 1 -j DROP",
 		"-s 10.8.0.3/32 -m hashlimit --hashlimit-above 625000b/s --hashlimit-burst 644595b --hashlimit-name wgsui-up-ua1-5000",
 		"wgsui-mark-"+mark, "-I FORWARD 1 -j WGSUILIMIT\nCOMMIT\n")
 	mustNotContain(t, s, "fd00::")

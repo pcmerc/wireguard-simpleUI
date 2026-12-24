@@ -84,6 +84,9 @@ type bandwidthRow struct {
 	P     *Page
 	Title string
 	Reset string // where the count can be made to begin anew; "": it cannot
+	// Before says that some of it was moved before the client was given to
+	// the viewer, who is not shown how much.
+	Before bool
 }
 
 // Shown reports whether there is any limit.
@@ -122,6 +125,7 @@ func (s *Server) clientBandwidth(r *http.Request, p *Page, a *store.Access, c cl
 	if rc.subject.Can(rbac.ResourcesManage) {
 		own.Reset = "/clients/" + c.ID + "/bandwidth"
 	}
+	own.Before = own.Bytes > 0 && rc.subject.Scope().OnlyAsOwner(c.Client) && c.HandedAt >= own.Start*86400
 	rows := []bandwidthRow{own}
 	if manages := rc.subject.Can(rbac.UsersManage); c.OwnerID != "" && (manages || c.OwnerID == rc.user.ID) {
 		all := s.userBandwidth(r, p, a, c.OwnerID, c.OwnerName)

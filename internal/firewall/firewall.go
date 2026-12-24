@@ -396,8 +396,10 @@ type Manager struct {
 	alone  bool
 	tidyAt time.Time
 	limits limitState
-	// shown is what Status returns, without waiting for a command.
-	shown atomic.Pointer[status]
+	// shown is what Status returns, without waiting for a command, and
+	// shownLimits what LimitsErr does.
+	shown       atomic.Pointer[status]
+	shownLimits atomic.Pointer[error]
 }
 
 type status struct {

@@ -137,19 +137,19 @@ func (svc *Service) checkUpdate(ctx context.Context, now time.Time) error {
 		defer client.CloseIdleConnections()
 	}
 	v, err := latestRelease(ctx, client)
+	if err == nil {
+		err = svc.Store.SaveRelease(ctx, store.Release{Version: v, At: now.Unix()})
+	}
 	st.mu.Lock()
 	st.tried, st.err = time.Time{}, err
 	if err != nil {
 		st.tried = now
 	}
 	st.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	if v != u.Latest {
+	if err == nil && v != u.Latest {
 		svc.Log.Info("the latest version was looked up", "latest", v, "current", u.Current)
 	}
-	return svc.Store.SaveRelease(ctx, store.Release{Version: v, At: now.Unix()})
+	return err
 }
 
 func releaseClient() *http.Client {

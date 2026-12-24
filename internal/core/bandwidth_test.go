@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
 	"github.com/pcmerc/wireguard-simpleui/internal/i18n"
 	"github.com/pcmerc/wireguard-simpleui/internal/mail"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -338,6 +339,14 @@ func TestBandwidthMails(t *testing.T) {
 	move(t, svc, laptop, 1<<30)
 	move(t, svc, laptop, 1)
 	is(waitMessages(t, rec, 2)[1], "alice@example.test", "1.8 GiB", "512 kbit/s")
+	// Whoever was told that most of it is used is not told so again when that
+	// is to be later.
+	limitGroup(t, svc, "", store.Bandwidth{}, dataLimit(2<<30, store.ActionSlow, 512))
+	move(t, svc, laptop, 1)
+	waitMessages(t, rec, 2)
+	changeSettings(t, svc, func(s *Settings) { s.BandwidthWarnPercent = 90 })
+	move(t, svc, laptop, 1)
+	waitMessages(t, rec, 2)
 	// More data is told again when that is used up.
 	limitGroup(t, svc, "", store.Bandwidth{}, dataLimit(4<<30, store.ActionCut, 0))
 	move(t, svc, laptop, 1)
@@ -355,4 +364,248 @@ func TestBandwidthMails(t *testing.T) {
 	waitMessages(t, rec, 3)
 	move(t, svc, laptop, 93<<30)
 	is(waitMessages(t, rec, 4)[3], "alice@example.test", "laptop", "100.0 GiB")
+}
+
+// movedBy returns what a client or a user moved this month.
+func movedBy(t *testing.T, svc *Service, subject string) int64 {
+	t.Helper()
+	_, as, err := svc.clientAssignments(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return as.access.Bandwidth.Moved[subject].Month
+}
+
+// The count of a client goes on with another owner, or whoever gives clients
+// away could begin it anew. That of its owners is of their time only.
+func TestDataAtHandover(t *testing.T) {
+	svc := mainService(t)
+	alice, bob, c := handedClient(t, svc)
+	limitClient(t, svc, c, dataLimit(1000, store.ActionCut, 0))
+	tr := newTracker(t, svc)
+	tr.at(c, "192.0.2.10:1", 0, 0)
+	tr.step(10 * time.Second)
+	tr.at(c, "192.0.2.10:1", 600, 0)
+	tr.step(10 * time.Second)
+	for _, to := range []string{"", bob.ID} {
+		cur, err := svc.Store.GetClient(context.Background(), c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		give(t, svc, cur, to)
+	}
+	tr.connections(store.HistoryFilter{})
+	if a, b, n := movedBy(t, svc, store.UserSubject(alice.ID)), movedBy(t, svc, store.UserSubject(bob.ID)), movedBy(t, svc, store.ClientSubject(c.ID)); a != 600 || b != 0 || n != 600 {
+		t.Errorf("alice %d, bob %d, the client %d", a, b, n)
+	}
+	tr.at(c, "192.0.2.10:1", 1100, 0)
+	tr.step(10 * time.Second)
+	tr.connections(store.HistoryFilter{})
+	if err := svc.watchBandwidth(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := movedBy(t, svc, store.ClientSubject(c.ID)); n != 1100 || connected(t, svc, c) {
+		t.Errorf("moved %d, connected %t", n, connected(t, svc, c))
+	}
+}
+
+// Two servers with one database have an interface each, with its own
+// counters, and a worker can report to either. Nothing is counted twice.
+func TestDataOfTwoServers(t *testing.T) {
+	ctx := context.Background()
+	a := mainService(t)
+	loc := join(t, a, mkLocation(t, a, "fra", ""), strings.Repeat("a", 64))
+	b := &Service{Cfg: a.Cfg, Store: a.Store, Box: a.Box, Device: a.Device, Firewall: a.Firewall, Log: a.Log}
+	b.Collector = wg.NewCollector(nil, 10*time.Second, time.Hour, a.Log)
+	a.history.host, b.history.host = "a", "b"
+	c := mkClient(t, a, "laptop", "")
+	limitClient(t, a, c, dataLimit(1<<30, store.ActionCut, 0)) // so that it is counted
+	now := time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour)
+	record := func(svc *Service) {
+		t.Helper()
+		if err := svc.recordHistory(ctx, now, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// see lets a server look at its own counters, and at those of the worker
+	// if that reports to it.
+	see := func(svc *Service, rx, worker int64) {
+		t.Helper()
+		now = now.Add(10 * time.Second)
+		svc.Collector.Ingest([]wg.PeerStat{{PublicKey: c.PublicKey, Endpoint: "192.0.2.10:1", LatestHandshake: now, RxBytes: rx}}, now)
+		if worker >= 0 {
+			if err := svc.LocationReport(ctx, loc, Report{Version: "1.0.0", Implementation: "wireguard"}); err != nil {
+				t.Fatal(err)
+			}
+			svc.collectors()[loc.ID].Ingest([]wg.PeerStat{{PublicKey: c.PublicKey, Endpoint: "192.0.2.10:1", LatestHandshake: now, RxBytes: worker}}, now)
+		}
+		record(svc)
+	}
+	moved := func(when string, want int64) {
+		t.Helper()
+		if got := movedBy(t, a, store.ClientSubject(c.ID)); got != want {
+			t.Errorf("%s: %d, want %d", when, got, want)
+		}
+	}
+	see(a, 0, 0)
+	see(b, 0, -1)
+	see(a, 6000, 100)
+	see(b, 10, -1)
+	moved("both", 6110)
+	a.history.historyState = historyState{}
+	see(a, 6000, 100)
+	see(a, 6001, 101)
+	moved("a began anew", 6112)
+	see(a, 6001, 101)
+	a.history.historyState = historyState{}
+	see(a, 6004, 101)
+	moved("a began anew, and b did nothing meanwhile", 6115)
+
+	// The worker goes to b, and back.
+	now = now.Add(2 * time.Minute)
+	see(b, 10, 501)
+	now = now.Add(2 * time.Minute)
+	see(b, 10, 601)
+	moved("the worker at b", 6615)
+	now = now.Add(2 * time.Minute)
+	see(a, 6004, 602)
+	see(a, 6004, 603)
+	moved("the worker back at a", 6617)
+}
+
+// What a client moved while nobody counted is not taken from its data of
+// the days after.
+func TestDataAfterGap(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	c := mkClient(t, svc, "laptop", "")
+	tr := newTracker(t, svc)
+	today := tr.now
+	day := func(at time.Time) int64 {
+		t.Helper()
+		if err := svc.recordHistory(ctx, tr.now, true); err != nil {
+			t.Fatal(err)
+		}
+		d := at.Unix() / 86400
+		u, err := svc.Store.ListUsage(ctx, store.HistoryFilter{Scope: storeAll, ClientID: c.ID}, store.UsageByClient, d, d+1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(u) == 0 {
+			return 0
+		}
+		return u[0].RxBytes
+	}
+	for _, restart := range []bool{false, true} {
+		tr.now = tr.now.AddDate(0, 0, -3)
+		before := tr.now
+		tr.at(c, "192.0.2.10:1", 100, 0)
+		tr.step(time.Minute)
+		tr.at(c, "192.0.2.10:1", 107, 0)
+		tr.step(time.Minute)
+		had := day(before)
+		if restart {
+			tr.restart(true)
+		}
+		tr.now = today
+		tr.at(c, "192.0.2.10:1", 5107, 0)
+		tr.step(time.Minute)
+		tr.at(c, "192.0.2.10:1", 5110, 0)
+		tr.step(time.Minute)
+		if n := day(today); had == 0 || n != 3 {
+			t.Errorf("restarted %t: %d on the day before, %d today", restart, had, n)
+		}
+		today = today.AddDate(0, 0, 10)
+		tr.now = today
+	}
+}
+
+// A host that cannot limit speeds serves its clients all the same, and says
+// that it does not limit them.
+func TestSpeedsCannotBeLimited(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _ := alertService(t)
+	loc := join(t, svc, mkLocation(t, svc, "fra"), pinOf("ab"))
+	c := mkClient(t, svc, "laptop", "")
+	changeSettings(t, svc, func(s *Settings) { s.FirewallBackend = firewall.BackendNone })
+	limitGroup(t, svc, "", store.Bandwidth{Down: 1000}, store.Bandwidth{})
+	if err := svc.Sync(ctx); err != nil {
+		t.Error(err)
+	}
+	for _, on := range []bool{false, true} {
+		if _, err := svc.SetClientsEnabled(ctx, []*store.Client{c}, on, nil); err != nil {
+			t.Errorf("enabled %t: %v", on, err)
+		}
+	}
+	if _, err := svc.Status(); err != nil || !connected(t, svc, c) {
+		t.Error(err, connected(t, svc, c))
+	}
+	if err := svc.LimitsErr(); !errors.Is(err, firewall.ErrNoLimits) {
+		t.Error(err)
+	}
+	if err := svc.LocationReport(ctx, loc, Report{Version: "1.0.0", Implementation: "wireguard", LimitsError: "no\nmodule"}); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := svc.LocationStatusOf(loc.ID); st.Error != "" || st.LimitsError != "no module" {
+		t.Errorf("%+v", st)
+	}
+	now := time.Now()
+	for _, d := range []time.Duration{0, time.Minute} {
+		if err := svc.checkAlerts(ctx, now.Add(d)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := openKinds(t, svc); len(got) != 2 || !strings.HasPrefix(got[0], AlertNotApplied) || !strings.HasPrefix(got[1], AlertNotApplied) {
+		t.Error(got)
+	}
+
+	changeSettings(t, svc, func(s *Settings) { s.FirewallBackend = firewall.BackendNFTables })
+	if err := svc.Sync(ctx); err != nil || svc.LimitsErr() != nil {
+		t.Error(err, svc.LimitsErr())
+	}
+}
+
+// The days on which a client was cut off because its data was used up are
+// none on which it was not used.
+func TestUnusedAndOutOfData(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	c := mkClient(t, svc, "laptop", "")
+	tr := newTracker(t, svc)
+	tr.at(c, "192.0.2.10:1", 0, 0)
+	tr.restart(true)
+	now := tr.now
+	s := unusedAfter(t, svc, 30, 7)
+	s.UnusedFrom = 0
+	age(t, svc, now, 100)
+	watch(t, svc, store.MainLocation, now, 40)
+	move(t, svc, c, 1000)
+	left := func() int {
+		t.Helper()
+		all, err := svc.UnusedClients(ctx, s, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if u, ok := all[c.ID]; ok {
+			return u.Left
+		}
+		return -1
+	}
+	if n := left(); n != 7 {
+		t.Fatal(n)
+	}
+	limitClient(t, svc, c, dataLimit(1000, store.ActionCut, 0))
+	if n := left(); n != -1 {
+		t.Errorf("cut off: %d", n)
+	}
+	svc.disableUnused(ctx, now)
+	if _, err := svc.ResetBandwidth(ctx, store.ClientSubject(c.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if n := left(); n != 30 {
+		t.Errorf("served again: %d", n)
+	}
+	if got, err := svc.Store.GetClient(ctx, c.ID); err != nil || !got.Enabled || got.IdleFrom != now.Unix() {
+		t.Errorf("%+v %v", got, err)
+	}
 }

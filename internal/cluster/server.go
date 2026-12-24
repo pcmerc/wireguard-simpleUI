@@ -67,6 +67,7 @@ type statusRequest struct {
 	Implementation string     `json:"implementation"`
 	Applied        string     `json:"applied"`
 	Error          string     `json:"error,omitempty"`
+	LimitsError    string     `json:"limits_error,omitempty"`
 	Peers          []peerStat `json:"peers"`
 	// Time is when Peers was read, by the worker's clock, as its handshakes
 	// are; 0 from versions before 0.11.1.
@@ -548,7 +549,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, l *store.L
 		writeJSON(w, http.StatusBadRequest, errorResponse{"invalid request"})
 		return
 	}
-	rep := core.Report{Version: req.Version, Implementation: req.Implementation, Applied: req.Applied, Error: req.Error}
+	rep := core.Report{Version: req.Version, Implementation: req.Implementation, Applied: req.Applied, Error: req.Error, LimitsError: req.LimitsError}
 	now := time.Now()
 	for _, p := range req.Peers {
 		st := wg.PeerStat{PublicKey: p.PublicKey, RxBytes: p.Rx, TxBytes: p.Tx}

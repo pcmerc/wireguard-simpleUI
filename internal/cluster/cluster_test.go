@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -644,4 +645,42 @@ func TestLimitsForWorkers(t *testing.T) {
 		defer w.mu.Unlock()
 		return w.st != nil && w.st.Snapshot != nil && len(w.st.Snapshot.Limits) == 1 && w.st.Snapshot.Limits[0].Up == 1000
 	})
+}
+
+// A worker whose host cannot limit speeds serves the clients, has the latest
+// configuration, and says what is missing.
+func TestWorkerWithoutSpeeds(t *testing.T) {
+	ctx := context.Background()
+	m := newMain(t)
+	l := m.location(t, "fra")
+	limit := store.OwnBandwidth{Set: true, Bandwidth: store.Bandwidth{Up: 1000}}
+	c, err := m.svc.CreateClient(ctx, core.ClientInput{Name: "a", Enabled: true, Keepalive: -1, GroupID: m.group.ID, Bandwidth: limit}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem := firewall.NewMemoryRunner()
+	var works atomic.Bool
+	w := newWorker(t, t.TempDir(), newBox(t), m.token(t, l))
+	w.rulesCheck = 50 * time.Millisecond
+	w.Applier = &core.Applier{Device: w.Device, Firewall: firewall.NewManager(func(ctx context.Context, stdin, name string, args ...string) (string, error) {
+		if strings.Contains(stdin, "limit name") && !works.Load() {
+			return "", errors.New("no such module")
+		}
+		return mem(ctx, stdin, name, args...)
+	}, quiet)}
+	start(t, w)
+	eventually(t, "the report", func() bool {
+		st, ok := m.svc.LocationStatusOf(l.ID)
+		return ok && st.Applied != "" && st.Complete && st.Error == "" && strings.Contains(st.LimitsError, "no such module")
+	})
+	if got := peersOf(t, w.Device); !slices.Equal(got, keys(c)) {
+		t.Errorf("serves %v", got)
+	}
+	works.Store(true)
+	c2, err := m.svc.CreateClient(ctx, core.ClientInput{Name: "b", Enabled: true, Keepalive: -1, GroupID: m.group.ID}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "both clients", func() bool { return slices.Equal(peersOf(t, w.Device), keys(c, c2)) })
+	eventually(t, "the speeds", func() bool { st, _ := m.svc.LocationStatusOf(l.ID); return st.LimitsError == "" && st.Error == "" })
 }

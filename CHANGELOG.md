@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.13.0] - 2026-12-24
 
-Limits how much and how fast clients and users can send and receive, and tells administrators about new versions if they want. Both are off until you turn them on. The database gains four columns and a table, created automatically at start; a backup made by 0.13.0 can be restored only by 0.13.0 or later. When several servers share a database, stop all of them before starting the first on the new version.
+Limits how much and how fast clients and users can send and receive, and tells administrators about new versions if they want. Both are off until you turn them on. The database gains five columns and a table, created automatically at start; a backup made by 0.13.0 can be restored only by 0.13.0 or later. When several servers share a database, stop all of them before starting the first on the new version.
 
 ### Added
 - **Limits of data** per day, week or month, for each client of a group, each user with all their clients together, or a single user or client. When the data is used up, the clients are cut off until the period ends, slowed down to a speed you set, or the user is only told. Users see what is used and get an email before (at 80 % by default) and when all of it is; administrators can let the count begin anew.

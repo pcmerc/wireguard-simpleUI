@@ -178,8 +178,8 @@ func (svc *Service) noteBandwidth(ctx context.Context, clients []*store.Client, 
 			return 0, nil
 		}
 		first, err := svc.Store.NoteBandwidth(ctx, u, is)
-		if err != nil || !first || is < was {
-			return 0, err
+		if err != nil || !first || is < was || was > 0 && !u.Over() {
+			return 0, err // also when it is told later now, and was already
 		}
 		return is, nil
 	}

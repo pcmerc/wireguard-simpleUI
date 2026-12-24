@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -70,10 +71,9 @@ func alertDelay(kind string) time.Duration {
 type alertKey struct{ kind, subject string }
 
 // own reports whether each server that uses the database can have the
-// problem for itself, as servers of different versions. The others are the
-// same for all of them.
+// problem for itself. The others are the same for all of them.
 func (k alertKey) own() bool {
-	return k.kind == AlertBackup || k.kind == AlertForward || k.kind == AlertUpdate || k == alertKey{AlertNotApplied, store.MainLocation}
+	return k.kind == AlertBackup || k.kind == AlertForward || k == alertKey{AlertNotApplied, store.MainLocation}
 }
 
 // problem is what is wrong now.
@@ -112,7 +112,11 @@ func (svc *Service) problems(ctx context.Context, now time.Time) (wrong map[aler
 		offline, notApplied := alertKey{AlertOffline, li.ID}, alertKey{AlertNotApplied, li.ID}
 		if li.Main {
 			watched[notApplied] = true
-			if _, err := svc.Status(); err != nil {
+			_, err := svc.Status()
+			if err == nil {
+				err = svc.LimitsErr()
+			}
+			if err != nil {
 				p.detail = err.Error()
 				wrong[notApplied] = p
 			}
@@ -127,8 +131,7 @@ func (svc *Service) problems(ctx context.Context, now time.Time) (wrong map[aler
 			p.since = st.LastSeen
 			wrong[offline] = p
 			wrong[notApplied] = problem{unknown: true}
-		} else if st.Error != "" {
-			p.detail = st.Error
+		} else if p.detail = cmp.Or(st.Error, st.LimitsError); p.detail != "" {
 			wrong[notApplied] = p
 		}
 	}
@@ -262,7 +265,9 @@ func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
 		// runs in its place: on the same host, or alone and only since then,
 		// as a container that was made anew. Another one, which ran next to
 		// it, cannot tell whether it is over.
-		lost := false
+		// Neither can one that has the new version already tell whether the one
+		// that told of it, and is started again just now, has it too.
+		lost := k.kind == AlertUpdate && !wrong && a.Server != self && len(others) > 0
 		if k.own() && a.Server != self {
 			here := a.Host == host || len(others) == 0 && !st.met[a.Server]
 			if !here && slices.Contains(slices.Collect(maps.Values(others)), a.Host) {
@@ -321,7 +326,7 @@ func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
 		if !p.since.IsZero() && p.since.Before(since) {
 			since = p.since
 		}
-		a := &store.Alert{Kind: k.kind, Subject: k.subject, Name: p.name, Detail: p.detail, RaisedAt: since.Unix(), Server: self, Host: host, Own: k.own()}
+		a := &store.Alert{Kind: k.kind, Subject: k.subject, Name: p.name, Detail: p.detail, RaisedAt: since.Unix(), Server: self, Host: host, Own: k.own(), Once: k.kind == AlertUpdate}
 		raised, err := svc.Store.RaiseAlert(ctx, a)
 		if err != nil {
 			errs = append(errs, err)

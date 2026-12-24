@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"maps"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,7 +67,8 @@ type openConn struct {
 // historian makes the history. Its state is what was seen since it was
 // last saved, and what is needed to go on after that.
 type historian struct {
-	mu sync.Mutex
+	mu   sync.Mutex
+	host string // the name of this server
 	historyState
 	// stale says that a client has another owner, or key, than in clients.
 	stale atomic.Bool
@@ -80,8 +83,11 @@ type historyState struct {
 	clients  map[string]*store.Client // by public key
 	handover string                   // store.Handovers as of clients
 	counters map[place]*store.Activity
-	changed  map[place]bool  // counters to save
-	handed   map[place]int64 // when a client was first seen to have another owner than when it was last connected
+	changed  map[place]bool       // counters to save
+	read     map[string]time.Time // when the counters of each location are from
+	began    time.Time            // when those of the others were read from the database
+	from     time.Time            // when the history in the database was saved before; zero: not known
+	handed   map[place]int64      // when a client was first seen to have another owner than when it was last connected
 	open     map[connKey]*openConn
 	usage    map[usageKey]*store.Usage
 	started  map[place]int // connections on startDay
@@ -94,7 +100,7 @@ type historyState struct {
 func (h *historian) reset() {
 	h.historyState = historyState{
 		counters: map[place]*store.Activity{}, changed: map[place]bool{}, handed: map[place]int64{}, open: map[connKey]*openConn{},
-		usage: map[usageKey]*store.Usage{}, started: map[place]int{}, watched: map[string]int64{}, mark: h.mark,
+		usage: map[usageKey]*store.Usage{}, read: map[string]time.Time{}, started: map[place]int{}, watched: map[string]int64{}, mark: h.mark,
 	}
 }
 
@@ -186,13 +192,23 @@ func (svc *Service) loadHistory(ctx context.Context, h *historian, now time.Time
 	if err != nil {
 		return err
 	}
+	mark, err := svc.Store.HistoryMark(ctx)
+	if err != nil {
+		return err
+	}
+	if h.host == "" {
+		h.host, _ = os.Hostname()
+	}
 	h.reset()
-	h.loaded, h.saved, h.startDay = true, now, day
+	h.loaded, h.began, h.saved, h.startDay = true, now, now, day
+	if mark > 0 {
+		h.from = time.Unix(0, mark)
+	}
 	for at, n := range started {
 		h.started[place{at[0], at[1]}] = n
 	}
 	for _, a := range activity {
-		h.counters[place{a.ClientID, a.LocationID}] = &a
+		h.count(a)
 	}
 	for _, c := range open {
 		k := connKey{place{c.ClientID, c.LocationID}, c.OwnerID, c.Address}
@@ -203,11 +219,66 @@ func (svc *Service) loadHistory(ctx context.Context, h *historian, now time.Time
 	return nil
 }
 
+// count goes on from the counters a of the database.
+func (h *historian) count(a store.Activity) {
+	if a.LocationID == store.MainLocation && a.Server != "" && a.Server != h.host {
+		a.RxBytes = -1 // of another server's interface: this one's are not known
+	}
+	h.counters[place{a.ClientID, a.LocationID}] = &a
+}
+
+// countAgain reads the counters of workers again that were not in contact
+// for a while: they may have reported to another server, which counted.
+func (svc *Service) countAgain(ctx context.Context, h *historian, read map[string]time.Time) error {
+	back := map[string]bool{}
+	for loc, at := range read {
+		last, ok := h.read[loc]
+		if !ok {
+			last = h.began
+		}
+		if loc != store.MainLocation && at.Sub(last) > historySave {
+			back[loc] = true
+		}
+	}
+	if len(back) == 0 {
+		return nil
+	}
+	activity, err := svc.Store.ClientActivity(ctx)
+	if err != nil {
+		return err
+	}
+	for _, a := range activity {
+		if back[a.LocationID] && !h.changed[place{a.ClientID, a.LocationID}] {
+			h.count(a)
+		}
+	}
+	return nil
+}
+
+// movedOn returns the day that what a location's counters say more at time
+// now counts for: the one of the reading before, so that a day, or a month,
+// does not begin with what was moved while nobody counted.
+func (h *historian) movedOn(loc string, now time.Time) int64 {
+	day := now.Unix() / 86400
+	last := h.read[loc]
+	if last.IsZero() {
+		last = h.from
+	}
+	if last.IsZero() {
+		return day
+	}
+	return min(day, last.Unix()/86400)
+}
+
 // observe takes in the statistics at time now.
 func (svc *Service) observe(ctx context.Context, h *historian, now time.Time) error {
 	stats := map[string]map[string]wg.PeerStat{}
+	read := map[string]time.Time{}
 	fresh := h.clients != nil
 	for loc, c := range svc.collectors() {
+		if at, err := c.Healthy(); err == nil && !at.IsZero() {
+			read[loc] = at
+		}
 		stats[loc] = c.All()
 		for pub := range stats[loc] {
 			if h.clients[pub] == nil {
@@ -228,17 +299,22 @@ func (svc *Service) observe(ctx context.Context, h *historian, now time.Time) er
 		}
 		h.handover = handover
 	}
+	if err := svc.countAgain(ctx, h, read); err != nil {
+		return err
+	}
 	day := now.Unix() / 86400
 	if day != h.startDay {
 		h.started, h.startDay = map[place]int{}, day
 	}
 	for loc, peers := range stats {
+		moved := h.movedOn(loc, now)
 		for pub, st := range peers {
 			if c := h.clients[pub]; c != nil {
-				h.observe(c, loc, st, now)
+				h.observe(c, loc, st, now, moved)
 			}
 		}
 	}
+	maps.Copy(h.read, read)
 	for k, c := range h.open {
 		if c.saved && !c.changed && now.Sub(time.Unix(c.LastSeen, 0)) > historyGap {
 			delete(h.open, k)
@@ -268,8 +344,9 @@ func moved(last, cur int64) int64 {
 	return min(max(cur-last, 0), maxMoved)
 }
 
-// observe takes in the reading st of the client c at location loc.
-func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, now time.Time) {
+// observe takes in the reading st of the client c at location loc: what it
+// moved since the one before counts for day.
+func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, now time.Time, day int64) {
 	at := place{c.ID, loc}
 	st.RxBytes, st.TxBytes = max(st.RxBytes, 0), max(st.TxBytes, 0)
 	last := h.counters[at]
@@ -278,7 +355,11 @@ func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, now tim
 	case last == nil:
 		// Nothing is known of what it moved until now: count from here.
 		last = &store.Activity{ClientID: c.ID, LocationID: loc}
+		if loc == store.MainLocation {
+			last.Server = h.host
+		}
 		h.counters[at], h.changed[at] = last, true
+	case last.RxBytes < 0: // the same
 	case st.RxBytes < last.RxBytes || st.TxBytes < last.TxBytes:
 		rx, tx = moved(0, st.RxBytes), moved(0, st.TxBytes)
 	default:
@@ -286,6 +367,9 @@ func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, now tim
 	}
 	if last.RxBytes != st.RxBytes || last.TxBytes != st.TxBytes {
 		last.RxBytes, last.TxBytes = st.RxBytes, st.TxBytes
+		if loc == store.MainLocation {
+			last.Server = h.host
+		}
 		h.changed[at] = true
 	}
 	owner := c.OwnerID // of what this reading tells
@@ -304,7 +388,7 @@ func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, now tim
 		}
 	}
 	if rx > 0 || tx > 0 {
-		k := usageKey{at, owner, now.Unix() / 86400}
+		k := usageKey{at, owner, day}
 		u := h.usage[k]
 		if u == nil {
 			u = &store.Usage{ClientID: c.ID, OwnerID: owner, LocationID: loc, Day: k.day}

@@ -71,7 +71,8 @@ WGSUI_CLUSTER_JOIN_TOKEN_FILE=/run/secrets/wgsui_join_token</pre>
         <dt>{{$.T "location.joined"}}</dt><dd><time datetime="{{$.ISO .JoinedAt}}" data-local>{{$.When .JoinedAt}}</time></dd>
         <dt>{{$.T "settings.public_key"}}</dt><dd><code class="break">{{.PublicKey}}</code></dd>
         {{if $f.Row}}{{if $f.Row.HasStatus}}<dt>{{$.T "location.last_seen"}}</dt><dd>{{$.Ago $f.Row.Status.LastSeen}} · {{$f.Row.Status.Version}} · {{$f.Row.Status.Implementation}}</dd>
-        {{if $f.Row.Status.Error}}<dt>{{$.T "location.error"}}</dt><dd><code class="text-danger">{{$f.Row.Status.Error}}</code></dd>{{end}}{{end}}{{end}}
+        {{if $f.Row.Status.Error}}<dt>{{$.T "location.error"}}</dt><dd><code class="text-danger">{{$f.Row.Status.Error}}</code></dd>{{end}}
+        {{if $f.Row.LimitsErr}}<dt>{{$.T "location.no_limits"}}</dt><dd><code class="text-danger">{{$f.Row.LimitsErr}}</code></dd>{{end}}{{end}}{{end}}
       </dl>
       <p class="hint">{{$.T "location.rejoin_hint"}}</p>
       {{else}}

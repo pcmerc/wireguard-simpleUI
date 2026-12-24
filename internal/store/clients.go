@@ -184,10 +184,6 @@ func (s *Store) updateClient(ctx context.Context, c *Client, version string, set
 			if _, err := s.exec(ctx, tx, `UPDATE clients SET handed_at = ? WHERE id = ?`, t, c.ID); err != nil {
 				return err
 			}
-			// How much its last owner used it is not its new one's business.
-			if err := s.forgetBandwidth(ctx, tx, ClientSubject(c.ID)); err != nil {
-				return err
-			}
 		}
 		if c.OwnerID != cur.OwnerID || c.GroupID != cur.GroupID {
 			// Whoever has a link to it got it from its people before.
@@ -567,6 +563,22 @@ func (s *Store) NoteUnused(ctx context.Context, ids []string, at int64) error {
 	return s.retryTx(ctx, func(tx *sql.Tx) error {
 		for _, id := range ids {
 			if _, err := s.exec(ctx, tx, `UPDATE clients SET idle_noted = ? WHERE id = ?`, at, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// NotUnusedUntil records that the clients ids were not left unused until at,
+// as they could not be used.
+func (s *Store) NotUnusedUntil(ctx context.Context, ids []string, at int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return s.retryTx(ctx, func(tx *sql.Tx) error {
+		for _, id := range ids {
+			if _, err := s.exec(ctx, tx, `UPDATE clients SET idle_from = ?, idle_noted = 0 WHERE id = ? AND idle_from < ?`, at, id, at); err != nil {
 				return err
 			}
 		}

@@ -63,6 +63,10 @@ type Activity struct {
 	TxBytes    int64
 	LastSeen   int64
 	OwnerID    string // the client's owner at LastSeen
+	// Server is the host whose interface the counters are of, at the main
+	// server: several can share the database. Elsewhere they are the
+	// worker's, whichever server it reports to.
+	Server string
 }
 
 // HistoryBatch is what happened since the last SaveHistory.
@@ -178,9 +182,9 @@ func (s *Store) SaveHistory(ctx context.Context, b *HistoryBatch) error {
 			key := []any{a.ClientID, a.LocationID}
 			// The owner first: MySQL compares with what it has set so far.
 			if err := s.putRow(ctx, tx, `client_activity WHERE client_id = ? AND location_id = ?`, key,
-				`UPDATE client_activity SET rx_bytes = ?, tx_bytes = ?, owner_id = CASE WHEN last_seen < ? THEN ? ELSE owner_id END, last_seen = CASE WHEN last_seen < ? THEN ? ELSE last_seen END WHERE client_id = ? AND location_id = ?`,
-				[]any{a.RxBytes, a.TxBytes, a.LastSeen, a.OwnerID, a.LastSeen, a.LastSeen},
-				`INSERT INTO client_activity (client_id, location_id, rx_bytes, tx_bytes, last_seen, owner_id) VALUES (?, ?, ?, ?, ?, ?)`, append(key[:2:2], a.RxBytes, a.TxBytes, a.LastSeen, a.OwnerID)); err != nil {
+				`UPDATE client_activity SET rx_bytes = ?, tx_bytes = ?, server = ?, owner_id = CASE WHEN last_seen < ? THEN ? ELSE owner_id END, last_seen = CASE WHEN last_seen < ? THEN ? ELSE last_seen END WHERE client_id = ? AND location_id = ?`,
+				[]any{a.RxBytes, a.TxBytes, a.Server, a.LastSeen, a.OwnerID, a.LastSeen, a.LastSeen},
+				`INSERT INTO client_activity (client_id, location_id, rx_bytes, tx_bytes, last_seen, owner_id, server) VALUES (?, ?, ?, ?, ?, ?, ?)`, append(key[:2:2], a.RxBytes, a.TxBytes, a.LastSeen, a.OwnerID, a.Server)); err != nil {
 				return err
 			}
 		}
@@ -289,7 +293,7 @@ func (s *Store) clearClientHistory(ctx context.Context, tx *sql.Tx, id string) e
 
 // ClientActivity returns what was last known of every client.
 func (s *Store) ClientActivity(ctx context.Context) ([]Activity, error) {
-	rows, err := s.query(ctx, s.db, `SELECT client_id, location_id, rx_bytes, tx_bytes, last_seen, owner_id FROM client_activity WHERE client_id <> ?`, historyBegan)
+	rows, err := s.query(ctx, s.db, `SELECT client_id, location_id, rx_bytes, tx_bytes, last_seen, owner_id, server FROM client_activity WHERE client_id <> ?`, historyBegan)
 	if err != nil {
 		return nil, err
 	}
@@ -297,7 +301,7 @@ func (s *Store) ClientActivity(ctx context.Context) ([]Activity, error) {
 	var out []Activity
 	for rows.Next() {
 		var a Activity
-		if err := rows.Scan(&a.ClientID, &a.LocationID, &a.RxBytes, &a.TxBytes, &a.LastSeen, &a.OwnerID); err != nil {
+		if err := rows.Scan(&a.ClientID, &a.LocationID, &a.RxBytes, &a.TxBytes, &a.LastSeen, &a.OwnerID, &a.Server); err != nil {
 			return nil, err
 		}
 		out = append(out, a)

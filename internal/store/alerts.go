@@ -59,8 +59,9 @@ type Alert struct {
 	Server     string // the Instance that sees it, which also says when it ended
 	Host       string // that one's
 	// Own says that it is a problem of the server itself, of which each can
-	// have one: it is not in the database.
-	Own bool
+	// have one: it is not in the database. Nor is Once, which says that the
+	// problem is told only if it was not before.
+	Own, Once bool
 }
 
 // Limits on what is kept of a text that others may have a part in: an error
@@ -237,7 +238,9 @@ func (s *Store) RaiseAlert(ctx context.Context, a *Alert) (raised bool, err erro
 	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
 		raised = false
 		q, args := `SELECT COUNT(*) FROM alerts WHERE resolved_at = 0 AND kind = ? AND subject = ?`, []any{a.Kind, a.Subject}
-		if a.Own {
+		if a.Once {
+			q, args = `SELECT COUNT(*) FROM alerts WHERE kind = ? AND subject = ?`, []any{a.Kind, a.Subject}
+		} else if a.Own {
 			q, args = q+` AND server = ?`, append(args, a.Server)
 		}
 		var n int

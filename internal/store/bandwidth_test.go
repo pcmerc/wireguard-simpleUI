@@ -245,7 +245,7 @@ func TestBandwidthUse(t *testing.T) {
 	if got := access().UserBandwidth(u.ID).Moved; got != 7 {
 		t.Error(got)
 	}
-	// Someone else's client begins at zero.
+	// It goes on when the client is given to someone else, and back.
 	bob := newUser(t, s, &User{Username: "bob", Role: "user", PasswordHash: "x"})
 	cur, err := s.GetClient(ctx, c.ID)
 	if err != nil {
@@ -256,7 +256,7 @@ func TestBandwidthUse(t *testing.T) {
 	if err := s.UpdateClient(ctx, cur, version); err != nil {
 		t.Fatal(err)
 	}
-	if got := access().ClientBandwidth(cur).Moved; got != 0 {
+	if got := access().ClientBandwidth(cur).Moved; got != 5407 {
 		t.Errorf("a new owner begins with %d bytes", got)
 	}
 	if err := s.ClearHistory(ctx); err != nil {
@@ -297,5 +297,43 @@ func TestBandwidthPeriodEnds(t *testing.T) {
 	}
 	if d, w, m := use(last.AddDate(0, 0, 2), PeriodDay), use(last.AddDate(0, 0, 2), PeriodWeek), use(last.AddDate(0, 0, 2), PeriodMonth); d != 0 || w != 0 || m != 1100 {
 		t.Error(d, w, m)
+	}
+}
+
+// What a server whose clock was wrong counted does not keep others from
+// counting. That of one that is in the next day already stays.
+func TestBandwidthClockAhead(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	c := &Client{Name: "laptop", PublicKey: "k1", Enabled: true}
+	if err := s.CreateClient(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	today, mark := time.Now().Unix()/86400, int64(0)
+	save := func(day, n int64) {
+		t.Helper()
+		mark++
+		if err := s.SaveHistory(ctx, &HistoryBatch{Mark: mark, Usage: []Usage{{ClientID: c.ID, LocationID: MainLocation, Day: day, RxBytes: n}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	moved := func(day int64) Moved {
+		t.Helper()
+		m, err := s.MovedAt(ctx, time.Unix(day*86400, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m[ClientSubject(c.ID)]
+	}
+	save(today+400, 1)
+	save(today, 500)
+	save(today, 5)
+	if m := moved(today); m.Day != 505 || m.Week != 505 || m.Month != 505 {
+		t.Errorf("%+v", m)
+	}
+	save(today+1, 7)
+	save(today, 30)
+	if m := moved(today + 1); m.Day != 7 {
+		t.Errorf("%+v", m)
 	}
 }

@@ -273,7 +273,9 @@ private keys, so the web UI is treated as a high-value target.
   limits stay when anyone else changes the client. A client whose data, or
   its owner's, is used up is left out of the interface like one whose owner is
   disabled, on workers too. What all clients of an owner moved is shown only
-  to the owner and to administrators. The limits share out a connection; they
+  to the owner and to administrators, and who gets a client is not shown what
+  it moved before; the count itself goes on, so that giving a client away and
+  back does not lift its limit. The limits share out a connection; they
   are no protection against floods. The counts lag by about a minute and come
   from the workers in distributed mode, so a worker that lies can use up the
   data of the clients it serves. When speed limits cannot be applied, the

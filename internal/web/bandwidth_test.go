@@ -10,6 +10,7 @@ import (
 
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 // moved records that c moved n bytes today.
@@ -172,6 +173,32 @@ func TestBandwidthAccess(t *testing.T) {
 	if r := admin.post("/clients/"+laptop.ID+"/bandwidth", url.Values{"csrf_token": {"wrong"}}); r.StatusCode != http.StatusForbidden {
 		t.Error(r.StatusCode)
 	}
+
+	// Whoever gets the client is not told how much was moved before, but
+	// those who manage it are.
+	cur := e.reload(laptop)
+	carol, err := e.svc.Store.GetUserByUsername(context.Background(), "carol")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, to := range []string{carol.ID, bob.ID} {
+		version := store.ClientVersion(cur, nil)
+		cur.OwnerID = to
+		if err := e.svc.Store.UpdateClient(context.Background(), cur, version); err != nil {
+			t.Fatal(err)
+		}
+		for name, sees := range map[string]bool{"admin": true, "op": true, "carol": false, "bob": false} {
+			if to == carol.ID && name == "bob" || to == bob.ID && name == "carol" {
+				continue
+			}
+			body := as[name].get("/clients/" + laptop.ID).Body
+			own, _, _ := strings.Cut(body, "All clients of ")
+			if strings.Contains(own, "512.0 MiB") != sees || strings.Contains(own, "Up to 1.0 GiB") == sees {
+				t.Errorf("%s sees what was moved: %t", name, !sees)
+			}
+		}
+	}
+	storetest.Exec(t, e.svc.Store, "UPDATE clients SET handed_at = 0")
 
 	// The data is used up.
 	e.moved(laptop, 2, 512<<20)

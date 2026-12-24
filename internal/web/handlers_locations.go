@@ -39,6 +39,7 @@ type locationRow struct {
 	Connected  int
 	GroupNames []string
 	SyncErr    string // main server only
+	LimitsErr  string // why the speed limits do not hold
 }
 
 func (s *Server) groupNames(r *http.Request) map[string]string {
@@ -73,11 +74,15 @@ func (s *Server) locationRows(r *http.Request) ([]locationRow, error) {
 			if _, err := s.svc.Status(); err != nil {
 				row.SyncErr = err.Error()
 			}
+			if err := s.svc.LimitsErr(); err != nil {
+				row.LimitsErr = err.Error()
+			}
 			if snap, err = s.svc.MainSnapshot(ctx); err != nil {
 				return nil, err
 			}
 		} else {
 			row.Status, row.HasStatus = s.svc.LocationStatusOf(li.ID)
+			row.LimitsErr = row.Status.LimitsError
 			row.Online = row.HasStatus && row.Status.Online(now)
 			if snap, err = s.svc.LocationSnapshot(ctx, li.Location); err != nil {
 				return nil, err

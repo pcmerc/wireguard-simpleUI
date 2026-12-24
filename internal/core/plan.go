@@ -480,8 +480,9 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 		dev.Peers = safePeers(dev.Peers, ids, want, a.applied)
 	}
 	// Before the peers, so that a new one is limited from the start. No
-	// client is left out because of its speed.
-	limErr := a.Firewall.ApplyLimits(ctx, &firewall.Limits{Interface: spec.Interface, List: p.Limits})
+	// client is left out because of its speed: whether the limits hold is
+	// told apart from the rest (firewall.Manager.LimitsErr).
+	_ = a.Firewall.ApplyLimits(ctx, &firewall.Limits{Interface: spec.Interface, List: p.Limits})
 	if err := a.Device.Sync(ctx, dev); err != nil {
 		syncErr := fmt.Errorf("apply WireGuard configuration: %w", err)
 		if err := a.prune(ctx, dev.Peers); err != nil {
@@ -494,9 +495,6 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 	}
 	if fwErr != nil {
 		return fmt.Errorf("apply firewall (clients whose rules are not active were disconnected): %w", fwErr)
-	}
-	if limErr != nil {
-		return fmt.Errorf("apply speed limits (the clients are connected without them): %w", limErr)
 	}
 	return nil
 }

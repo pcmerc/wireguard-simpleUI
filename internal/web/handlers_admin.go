@@ -31,6 +31,7 @@ type dashboard struct {
 	Live                                []clientRow
 	SyncedAt                            time.Time
 	SyncErr                             string
+	LimitsErr                           string
 	FirewallBackend                     string
 	FirewallErr                         string
 	Device                              string
@@ -76,6 +77,9 @@ func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
 		d.SyncedAt, syncErr = s.svc.Status()
 		if syncErr != nil {
 			d.SyncErr = syncErr.Error()
+		}
+		if err := s.svc.LimitsErr(); err != nil {
+			d.LimitsErr = err.Error()
 		}
 		var fwErr error
 		d.FirewallBackend, fwErr = s.svc.Firewall.Status()

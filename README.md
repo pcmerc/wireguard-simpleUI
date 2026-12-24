@@ -215,7 +215,7 @@ The database schema is migrated automatically at start. Data lives in the
 
 **Upgrading to 0.13.0.** Adds limits of data and speed and a notice about new
 versions. Both are off until you turn them on, and no configuration changes
-are needed. The database gains four columns and a table, created
+are needed. The database gains five columns and a table, created
 automatically at start.
 
 - What clients and users move is counted from the upgrade on, so the first
@@ -1051,7 +1051,8 @@ enables it again, and it then has the whole time anew.
 - It uses the [history of connections](#history-of-connections), which must
   be on, but may be shorter than the number of days here.
 - Clients that expired, are disabled or are cut off with their owner are left
-  as they are.
+  as they are. Days on which a client was cut off because its
+  [data](#limits-of-data-and-speed) was used up do not count.
 
 ### Limits of data and speed
 
@@ -1091,9 +1092,16 @@ who is cut off or slowed down.
 - It is counted together with the
   [history of connections](#history-of-connections), which must be on and
   cannot be turned off while there is a limit of data.
+- The count of a client goes on when it gets another owner, so that operators
+  cannot start it from zero. The new owner sees the limit, but not how much
+  was used, until the next period. The limit of a user counts what clients
+  move while they are that user's: an operator who takes a client from its
+  owner takes it out of that limit.
 - In [distributed mode](#distributed-mode) all locations count together. A
-  worker without contact to the main server goes on with what it had, and
-  what its clients moved is counted when it is back.
+  worker without contact to the main server goes on with what it had. What
+  its clients moved is counted when it is back, for the day on which contact
+  was lost, and the same holds for the time in which the service was stopped:
+  nobody begins a new day or month with it.
 
 **Speed** is limited by the [firewall](#firewall), nftables or iptables, on
 each server: packets above the limit are dropped, which makes connections
@@ -1103,8 +1111,10 @@ slow down to about that speed. *Upload* is what a client sends.
   can get the speed twice.
 - With iptables, IPv4 and IPv6 are also counted apart. With nftables they are
   not.
-- With the firewall backend `none`, or when the host's kernel cannot do it,
-  speeds are not limited. The dashboard then says so, and nobody is
+- With the firewall backend `none`, or when the host's kernel cannot do it
+  (iptables needs the `hashlimit` module), speeds are not limited. The
+  dashboard, or the location's page, then says so, and so does an
+  [alert](#alerts) about settings that are not applied. Nobody is
   disconnected because of it.
 
 ### Administration from some networks only
@@ -1292,7 +1302,7 @@ something stops working, and another one when it works again:
 | Problem | A message is sent |
 |---|---|
 | Location without contact (distributed mode) | about 7 minutes after the last contact |
-| Settings not applied: the VPN or firewall settings of a server failed | after 1 minute |
+| Settings not applied: the VPN or firewall settings of a server failed, or it cannot limit speeds | after 1 minute |
 | Scheduled backup failed | at once |
 | Audit log not forwarded | after 5 minutes |
 | Accounts locked after wrong passwords | at once, then no more until it was quiet for an hour |
@@ -1868,13 +1878,16 @@ test email* button to check the settings; it sends to your own address.
 wireguard-simpleUI manages only its own rules, so existing firewall setups
 stay intact:
 
-- **nftables**: an `inet wgsimpleui` table, replaced atomically on every change.
+- **nftables**: an `inet wgsimpleui` table, replaced atomically on every change,
+  and `inet wgsimpleui_limits` with the
+  [speeds](#limits-of-data-and-speed), if any are set.
 - **iptables**: chains whose names start with `WGSUI-` (IPv4 and IPv6),
   loaded with `iptables-restore --noflush`, plus jump rules. Those in the
   `mangle` table restrict clients; a packet passes them before the `filter`
   table, so whatever Docker or others accept there cannot bypass them. Those
   in the `filter` and `nat` tables let clients through and hide their
-  addresses. Each table is replaced atomically, the restrictions first.
+  addresses. Each table is replaced atomically, the restrictions first. The
+  speeds are in the chain `WGSUILIMIT` of the `mangle` table.
 - **Many clients**: a packet is compared with a few dozen rules to find its
   client, also with thousands of them, and clients with the same allowed
   destinations share one list.
@@ -1918,11 +1931,11 @@ stay intact:
   restrict are disconnected until they can.
 - Rules stay in place when the service stops, so filtering is still enforced
   while it restarts (the interface also stays up). To remove everything:
-  `ip link del wg0`, then `nft delete table inet wgsimpleui`, or with
-  iptables:
+  `ip link del wg0`, then `nft delete table inet wgsimpleui` and
+  `nft delete table inet wgsimpleui_limits`, or with iptables:
 
   ```bash
-  for t in iptables ip6tables; do sudo $t-save | grep -v WGSUI- | sudo $t-restore; done
+  for t in iptables ip6tables; do sudo $t-save | grep -v WGSUI | sudo $t-restore; done
   ```
 
 Per-client filtering: enable *Restrict this client* and list allowed

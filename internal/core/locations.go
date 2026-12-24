@@ -861,6 +861,7 @@ type Report struct {
 	Implementation string
 	Applied        string // hash of the snapshot it runs
 	Error          string // its last error applying it
+	LimitsError    string // why the speed limits do not hold there
 	Peers          []wg.PeerStat
 }
 
@@ -871,6 +872,7 @@ type LocationStatus struct {
 	Implementation string
 	Applied        string
 	Error          string
+	LimitsError    string
 	// Complete is whether the last report had no error, and clients if the
 	// location serves any: its worker does what it should and can tell who
 	// is connected.
@@ -929,7 +931,7 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 	if len(r.Applied) != 64 || !idRe.MatchString(r.Applied) {
 		r.Applied = ""
 	}
-	r.Error = reportedError(r.Error)
+	r.Error, r.LimitsError = reportedError(r.Error), reportedError(r.LimitsError)
 	if len(r.Peers) > MaxReportPeers {
 		r.Peers = r.Peers[:MaxReportPeers]
 	}
@@ -972,7 +974,7 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 		svc.remote = map[string]*wg.Collector{}
 	}
 	prev := svc.locStatus[l.ID]
-	svc.locStatus[l.ID] = &LocationStatus{LastSeen: now, Version: r.Version, Implementation: r.Implementation, Applied: r.Applied, Error: r.Error, Complete: complete}
+	svc.locStatus[l.ID] = &LocationStatus{LastSeen: now, Version: r.Version, Implementation: r.Implementation, Applied: r.Applied, Error: r.Error, LimitsError: r.LimitsError, Complete: complete}
 	c := svc.remote[l.ID]
 	if c == nil {
 		c = wg.NewCollector(nil, svc.Cfg.WireGuard.StatsInterval, time.Hour, svc.Log)

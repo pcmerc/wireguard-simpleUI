@@ -455,7 +455,9 @@ func (s *Store) moved(ctx context.Context, q querier, day int64, where string, a
 	return out, rows.Err()
 }
 
-// countBandwidth adds what b says to what clients and users moved.
+// countBandwidth adds usage to what clients and users moved. What a client
+// moved goes on to count when it gets another owner: whoever may give it
+// away could begin the count anew otherwise.
 func (s *Store) countBandwidth(ctx context.Context, tx *sql.Tx, usage []Usage) error {
 	type key struct {
 		subject string
@@ -483,6 +485,9 @@ func (s *Store) countBandwidth(ctx context.Context, tx *sql.Tx, usage []Usage) e
 		}
 		return int(a.day - b.day)
 	})
+	// Counts that begin later than tomorrow are of a server whose clock was
+	// wrong: they would keep those of today from being kept.
+	tomorrow := now()/86400 + 1
 	for _, k := range keys {
 		n := sum[k]
 		set, args := "", []any{}
@@ -490,11 +495,12 @@ func (s *Store) countBandwidth(ctx context.Context, tx *sql.Tx, usage []Usage) e
 		for i, period := range Periods {
 			start := PeriodStart(period, k.day)
 			// The bytes first: MySQL compares with what it has set so far.
-			set += fmt.Sprintf(`%[1]s_bytes = CASE WHEN %[1]s_start = ? THEN %[1]s_bytes + ? WHEN %[1]s_start < ? THEN ? ELSE %[1]s_bytes END, %[1]s_start = CASE WHEN %[1]s_start < ? THEN ? ELSE %[1]s_start END`, period)
+			set += fmt.Sprintf(`%[1]s_bytes = CASE WHEN %[1]s_start = ? THEN %[1]s_bytes + ? WHEN %[1]s_start < ? OR %[1]s_start > ? THEN ? ELSE %[1]s_bytes END, %[1]s_start = CASE WHEN %[1]s_start < ? OR %[1]s_start > ? THEN ? ELSE %[1]s_start END`, period)
 			if i < len(Periods)-1 {
 				set += ", "
 			}
-			args = append(args, start, n, start, n, start, start)
+			last := max(start, PeriodStart(period, tomorrow))
+			args = append(args, start, n, start, last, n, start, last, start)
 			starts = append(starts, start, n)
 		}
 		if err := s.putRow(ctx, tx, `bandwidth_usage WHERE subject = ?`, []any{k.subject},

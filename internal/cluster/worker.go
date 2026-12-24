@@ -1074,12 +1074,14 @@ func (w *Worker) report(ctx context.Context) {
 	}
 	w.mu.Lock()
 	sr := statusRequest{Version: w.Version, Implementation: w.Implementation, Applied: w.applied, Peers: peers, Time: at}
-	if w.applyErr != nil {
-		sr.Error = w.applyErr.Error()
-		if len(sr.Error) > maxReportError {
-			sr.Error = strings.ToValidUTF8(sr.Error[:maxReportError], "")
+	short := func(err error) string {
+		if s := errText(err); len(s) > maxReportError {
+			return strings.ToValidUTF8(s[:maxReportError], "")
+		} else {
+			return s
 		}
 	}
+	sr.Error, sr.LimitsError = short(w.applyErr), short(w.Applier.Firewall.LimitsErr())
 	client, addr := w.client, w.mainAddress(w.st)
 	w.mu.Unlock()
 	if sr.Peers == nil {
@@ -1150,7 +1152,7 @@ func (w *Worker) watchdog(ctx context.Context) {
 				core.LogRestored(w.Log, err)
 			}
 			if err == nil {
-				if gone, err = w.Applier.RestoreLimits(ctx); gone {
+				if gone, err := w.Applier.RestoreLimits(ctx); gone {
 					core.LogLimitsRestored(w.Log, err)
 				}
 			}

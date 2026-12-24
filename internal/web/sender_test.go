@@ -81,7 +81,7 @@ func TestSenderCheck(t *testing.T) {
 		{"a group more", "op", groups("op", g.ID, h.ID), false},
 		{"a group less", "op", groups("op"), false},
 		{"deleted", "op", func() {
-			if err := e.svc.Store.DeleteUser(ctx, e.users["op"].ID); err != nil {
+			if _, err := e.svc.Store.DeleteUser(ctx, e.users["op"].ID); err != nil {
 				t.Fatal(err)
 			}
 		}, false},

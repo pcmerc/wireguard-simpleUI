@@ -68,15 +68,15 @@
     <button type="submit" class="btn">{{.T "action.filter"}}</button>
   </form>
 </div>
-<p class="hint">{{.T "activity.unused_hint"}} {{if $v.Began}}{{.T "activity.began"}} <time datetime="{{.ISO $v.Began}}" data-local>{{.When $v.Began}}</time>.{{end}}</p>
+<p class="hint">{{.T "activity.unused_hint"}} {{if $v.Auto}}{{.T "activity.unused_auto" $v.AutoDays}} {{end}}{{if $v.Began}}{{.T "activity.began"}} <time datetime="{{.ISO $v.Began}}" data-local>{{.When $v.Began}}</time>.{{end}}</p>
 <div class="card card-flush">
 {{if $v.Unused}}
 <div class="table-wrap">
 <table class="table">
-  <thead><tr><th>{{.T "client.title"}}</th><th>{{.T "client.owner"}}</th><th>{{.T "activity.last_connected"}}</th></tr></thead>
+  <thead><tr><th>{{.T "client.title"}}</th><th>{{.T "client.owner"}}</th><th>{{.T "activity.last_connected"}}</th>{{if $v.Auto}}<th>{{.T "activity.unused_left"}}</th>{{end}}</tr></thead>
   <tbody>
   {{range $v.Unused}}
-  <tr><td><a href="/clients/{{.ID}}"><b>{{.Name}}</b></a></td><td>{{.OwnerName}}</td><td class="nowrap">{{$.AgoUnix .Last}}</td></tr>
+  <tr><td><a href="/clients/{{.ID}}"><b>{{.Name}}</b></a></td><td>{{.OwnerName}}</td><td class="nowrap">{{$.AgoUnix .Last}}</td>{{if $v.Auto}}<td class="nowrap">{{if lt .Left 0}}{{$.T "client.never"}}{{else if .Left}}{{$.T "activity.days" .Left}}{{else}}{{$.T "activity.unused_now"}}{{end}}</td>{{end}}</tr>
   {{end}}
   </tbody>
 </table>

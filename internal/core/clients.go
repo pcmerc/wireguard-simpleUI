@@ -97,6 +97,9 @@ type ClientInput struct {
 	ExpiresAt     int64
 	// SignInExempt serves the client without its owner's sign-in.
 	SignInExempt bool
+	// KeepWithoutOwner and KeepUnused: see store.Client.
+	KeepWithoutOwner bool
+	KeepUnused       bool
 	// Locations narrows the client to some of its group's locations (none:
 	// all of them). Only applied with SetLocations.
 	Locations    []string `json:",omitempty"`
@@ -388,7 +391,7 @@ func apply(c *store.Client, in *ClientInput) {
 	c.MTU, c.Keepalive = in.MTU, in.Keepalive
 	c.FilterEnabled, c.FilterRules = in.FilterEnabled, in.FilterRules
 	c.GroupID, c.OwnerID, c.ExpiresAt = in.GroupID, in.OwnerID, in.ExpiresAt
-	c.SignInExempt = in.SignInExempt
+	c.SignInExempt, c.KeepWithoutOwner, c.KeepUnused = in.SignInExempt, in.KeepWithoutOwner, in.KeepUnused
 }
 
 // InputFromClient returns the editable fields of an existing client.
@@ -398,7 +401,7 @@ func InputFromClient(c *store.Client) ClientInput {
 		Addresses: c.Addresses, AllowedIPs: c.AllowedIPs, RoutedIPs: c.RoutedIPs, DNS: c.DNS,
 		MTU: c.MTU, Keepalive: c.Keepalive, FilterEnabled: c.FilterEnabled, FilterRules: c.FilterRules,
 		GroupID: c.GroupID, OwnerID: c.OwnerID, ExpiresAt: c.ExpiresAt,
-		SignInExempt: c.SignInExempt,
+		SignInExempt: c.SignInExempt, KeepWithoutOwner: c.KeepWithoutOwner, KeepUnused: c.KeepUnused,
 	}
 }
 

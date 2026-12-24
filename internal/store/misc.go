@@ -218,15 +218,30 @@ const MaxActiveLinks = 20
 // ErrTooManyLinks is returned when a client already has MaxActiveLinks.
 var ErrTooManyLinks = errors.New("store: the client has as many one-time links as it can have")
 
+// ErrOwnerDisabled is returned for a client that is cut off with its owner's
+// account: nobody is given it meanwhile.
+var ErrOwnerDisabled = errors.New("store: the account of the client's owner is disabled")
+
 // CreateOneTimeLink stores a link to the client c, with the errors of
-// SetClientKeys and ErrTooManyLinks, and writes e (when not nil) in the same transaction: a
-// link whose creation cannot be recorded is not created. Like every
+// SetClientKeys, ErrTooManyLinks and ErrOwnerDisabled, and writes e (when
+// not nil) in the same transaction: a link whose creation cannot be recorded
+// is not created. Like every
 // change to one-time links, it is run again after a deadlock.
 func (s *Store) CreateOneTimeLink(ctx context.Context, l *OneTimeLink, c *Client, e *AuditEntry) error {
 	l.CreatedAt, l.ClientID = now(), c.ID
 	return s.retryTx(ctx, func(tx *sql.Tx) error {
 		if err := s.checkClientScope(ctx, tx, c); err != nil {
 			return err
+		}
+		if c.OwnerID != "" && !c.KeepWithoutOwner {
+			var off bool
+			err := s.queryRow(ctx, tx, `SELECT disabled FROM app_users WHERE id = ?`+s.forUpdate(), c.OwnerID).Scan(&off)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if off {
+				return ErrOwnerDisabled
+			}
 		}
 		var n int
 		if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM one_time_links WHERE client_id = ? AND used_at = 0 AND expires_at > ?`, c.ID, l.CreatedAt).Scan(&n); err != nil {

@@ -18,6 +18,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
 type ctxKey struct{}
@@ -30,6 +31,9 @@ type reqCtx struct {
 	rawToken string
 	user     *store.User
 	subject  rbac.Subject
+	// away: the role of the account cannot be used from this address (see
+	// Server.subjectOf).
+	away     bool
 	settings *core.Settings
 	lang     string
 	// bodyErr is why the body of a change could not be read
@@ -155,7 +159,76 @@ func (s *Server) loadSession(w http.ResponseWriter, r *http.Request, rc *reqCtx)
 		return
 	}
 	rc.session, rc.rawToken, rc.user = sess, c.Value, u
-	rc.subject = rbac.Subject{UserID: u.ID, Role: u.Role, GroupIDs: groups}
+	rc.subject, rc.away = s.subjectOf(ctx, u, groups, rc.ip)
+}
+
+// subjectOf returns what the account u, a member of groups, may do in a
+// request from the address ip, and whether that is less than its role gives:
+// administrators (and operators, if the settings say so) can be limited to
+// networks. Settings that cannot be read refuse the role: a database error
+// must not lift the limit.
+func (s *Server) subjectOf(ctx context.Context, u *store.User, groups []string, ip string) (_ rbac.Subject, away bool) {
+	sub := rbac.Subject{UserID: u.ID, Role: u.Role, GroupIDs: groups}
+	if u.Role != rbac.RoleAdmin && u.Role != rbac.RoleOperator {
+		return sub, false
+	}
+	if st, err := s.svc.Settings(ctx); err != nil || !s.mayWorkFrom(&st, u.Role, ip) {
+		return sub.Elsewhere(), true
+	}
+	return sub, false
+}
+
+// auditSignIn records that u signed in, and how.
+func (s *Server) auditSignIn(r *http.Request, u *store.User, how string) {
+	if _, away := s.subjectOf(r.Context(), u, nil, getRC(r).ip); away {
+		how += "; from outside the networks its role can be used from"
+	}
+	s.audit(r, "login.success", u.Username, how)
+}
+
+// mayWorkFrom reports whether st lets accounts with role use it from the
+// address ip. The networks of the configuration come before those of the
+// settings page: a taken-over account cannot change them, and whoever runs
+// the server gets back in with them.
+func (s *Server) mayWorkFrom(st *core.Settings, role, ip string) bool {
+	if role != rbac.RoleAdmin && !(role == rbac.RoleOperator && st.AdminNetworksOperators) {
+		return true
+	}
+	list := s.cfg.AdminNetworks
+	if len(list) == 0 {
+		list = st.AdminNetworks
+	}
+	if len(list) == 0 {
+		return true
+	}
+	nets, err := wg.ParsePrefixes(list)
+	addr, aerr := netip.ParseAddr(ip)
+	return err == nil && aerr == nil && slices.ContainsFunc(nets, func(n netip.Prefix) bool { return n.Contains(addr) })
+}
+
+// shutsOut returns why the administrator who sent r must not save the
+// networks in st, which were had before ("" when they may): they would shut
+// themselves out, or nobody, as every request seems to come from a proxy.
+func (s *Server) shutsOut(r *http.Request, st, had *core.Settings) string {
+	rc := getRC(r)
+	if len(st.AdminNetworks) == 0 || slices.Equal(st.AdminNetworks, had.AdminNetworks) {
+		return ""
+	}
+	if _, err := wg.ParsePrefixes(st.AdminNetworks); err != nil {
+		return "" // said when they are validated
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	addr, _ := netip.ParseAddr(host)
+	if (r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != "") && !s.cfg.TrustedProxy(addr.Unmap()) {
+		return "settings.err_admin_proxy"
+	}
+	if !s.mayWorkFrom(st, rc.subject.Role, rc.ip) {
+		return "settings.err_admin_self"
+	}
+	return ""
 }
 
 // polls reports whether r is made by an open page again and again. It does
@@ -205,16 +278,20 @@ func (s *Server) sameSender(ctx context.Context, rc *reqCtx) bool {
 		return false
 	}
 	u, err := s.svc.Store.GetUser(ctx, rc.user.ID)
-	if err != nil || u.Disabled || u.Role != rc.subject.Role {
+	if err != nil || u.Disabled {
 		return false
 	}
-	switch u.Role {
+	groups, err := s.svc.Store.UserGroupIDs(ctx, u.ID)
+	if err != nil {
+		return false
+	}
+	now, _ := s.subjectOf(ctx, u, groups, rc.ip)
+	if now.Role != rc.subject.Role {
+		return false
+	}
+	switch now.Role {
 	case rbac.RoleOperator, rbac.RoleViewer:
-		groups, err := s.svc.Store.UserGroupIDs(ctx, u.ID)
-		if err != nil {
-			return false
-		}
-		a, b := slices.Clone(groups), slices.Clone(rc.subject.GroupIDs)
+		a, b := slices.Clone(now.GroupIDs), slices.Clone(rc.subject.GroupIDs)
 		slices.Sort(a)
 		slices.Sort(b)
 		if !slices.Equal(slices.Compact(a), slices.Compact(b)) {
@@ -505,7 +582,7 @@ func (s *Server) authed(h http.HandlerFunc) http.Handler {
 				return
 			}
 		}
-		if rc.user.Role != rbac.RoleAdmin && changes(r) {
+		if !rc.subject.IsAdmin() && changes(r) {
 			limit, key := s.writes, rc.user.ID
 			if ownAccount(r.URL.Path) {
 				limit, key = s.ownWrites, rc.session.IDHash
@@ -585,7 +662,7 @@ func (s *Server) audit(r *http.Request, action, target, details string) {
 // request fails.
 func (s *Server) auditSecret(w http.ResponseWriter, r *http.Request, action, target, details string) bool {
 	rc := getRC(r)
-	if rc.user != nil && rc.user.Role != rbac.RoleAdmin && !s.secrets.Allow(rc.user.ID) {
+	if rc.user != nil && !rc.subject.IsAdmin() && !s.secrets.Allow(rc.user.ID) {
 		s.errorPage(w, r, http.StatusTooManyRequests, "error.rate_limited")
 		return false
 	}

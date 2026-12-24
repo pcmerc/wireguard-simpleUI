@@ -190,7 +190,7 @@ func TestLinkCreatorLostAccess(t *testing.T) {
 			t.Fatal(err)
 		}
 		works(http.StatusNotFound, "not in the group any more")
-		if err := e.svc.Store.DeleteUser(ctx, op.ID); err != nil {
+		if _, err := e.svc.Store.DeleteUser(ctx, op.ID); err != nil {
 			t.Fatal(err)
 		}
 		works(http.StatusNotFound, "deleted")

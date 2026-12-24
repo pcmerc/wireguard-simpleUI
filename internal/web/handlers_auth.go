@@ -161,7 +161,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.markRecentAuth(r)
-	s.audit(r, "login.success", username, "password")
+	s.auditSignIn(r, u, "password")
 	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 
@@ -252,7 +252,7 @@ func (s *Server) handleMFA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.markRecentAuth(r)
-	s.audit(r, "login.success", u.Username, "second factor: "+method)
+	s.auditSignIn(r, u, "second factor: "+method)
 	http.Redirect(w, r, safeNext(r.PostFormValue("next")), http.StatusSeeOther)
 }
 
@@ -469,7 +469,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		s.markRecentAuth(r)
 		s.audit(r, "reauth.success", u.Username, "sso: "+p.Cfg.ID)
 	}
-	s.audit(r, "login.success", u.Username, "sso: "+p.Cfg.ID)
+	s.auditSignIn(r, u, "sso: "+p.Cfg.ID)
 	http.Redirect(w, r, safeNext(st.Next), http.StatusSeeOther)
 }
 

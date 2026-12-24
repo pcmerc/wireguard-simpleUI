@@ -209,6 +209,7 @@ func (s *Store) PurgeHistory(ctx context.Context, before int64) error {
 		{`DELETE FROM client_connections WHERE last_seen < ? OR` + gone, []any{before}},
 		{`DELETE FROM client_usage WHERE day < ? OR` + gone, []any{before / 86400}},
 		{`DELETE FROM client_activity WHERE client_id <> ? AND` + gone, []any{historyBegan}},
+		{`DELETE FROM watched_days WHERE day < ?`, []any{now()/86400 - MaxUnusedDays - 1}},
 	} {
 		if err := s.retryTx(ctx, func(tx *sql.Tx) error { _, err := s.exec(ctx, tx, q.sql, q.args...); return err }); err != nil {
 			return err
@@ -217,13 +218,53 @@ func (s *Store) PurgeHistory(ctx context.Context, before int64) error {
 	return nil
 }
 
-// historyTables hold the history.
+// historyTables hold the history of the clients.
 var historyTables = []string{"client_connections", "client_usage", "client_activity"}
+
+// MaxUnusedDays is the most days without a connection that clients can be
+// disabled after.
+const MaxUnusedDays = 365
+
+// WatchedDay records that the history of the locations was kept on day.
+func (s *Store) WatchedDay(ctx context.Context, locations []string, day int64) error {
+	return s.retryTx(ctx, func(tx *sql.Tx) error {
+		for _, l := range locations {
+			if err := s.putRow(ctx, tx, `watched_days WHERE location_id = ? AND day = ?`, []any{l, day},
+				``, nil, `INSERT INTO watched_days (location_id, day) VALUES (?, ?)`, []any{l, day}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// WatchedDays returns the days on which the history of each location was
+// kept.
+func (s *Store) WatchedDays(ctx context.Context) (map[string]map[int64]bool, error) {
+	rows, err := s.query(ctx, s.db, `SELECT location_id, day FROM watched_days`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]map[int64]bool{}
+	for rows.Next() {
+		var l string
+		var day int64
+		if err := rows.Scan(&l, &day); err != nil {
+			return nil, err
+		}
+		if out[l] == nil {
+			out[l] = map[int64]bool{}
+		}
+		out[l][day] = true
+	}
+	return out, rows.Err()
+}
 
 // ClearHistory deletes the whole history.
 func (s *Store) ClearHistory(ctx context.Context) error {
 	return s.retryTx(ctx, func(tx *sql.Tx) error {
-		for _, t := range historyTables {
+		for _, t := range append(historyTables[:len(historyTables):len(historyTables)], "watched_days") {
 			if _, err := s.exec(ctx, tx, `DELETE FROM `+t); err != nil { //nolint:gosec // fixed names
 				return err
 			}

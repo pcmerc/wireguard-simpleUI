@@ -58,7 +58,10 @@
           {{range $f.Users}}<option value="{{.ID}}" {{if eq .ID $f.In.OwnerID}}selected{{end}}>{{.Username}}{{if .DisplayName}} ({{.DisplayName}}){{end}}</option>{{end}}
         </select></label>
     </div>
-    {{if $f.CanExempt}}<label class="check"><input type="checkbox" name="sign_in_exempt" {{if $f.In.SignInExempt}}checked{{end}}> {{.T "client.sign_in_exempt"}}</label>{{end}}
+    {{if $f.CanExempt}}<label class="check"><input type="checkbox" name="sign_in_exempt" {{if $f.In.SignInExempt}}checked{{end}}> {{.T "client.sign_in_exempt"}}</label>
+    <label class="check"><input type="checkbox" name="keep_without_owner" {{if $f.In.KeepWithoutOwner}}checked{{end}}> {{.T "client.keep_without_owner"}}</label>
+    <p class="hint">{{.T "client.without_owner_sign_in"}}</p>
+    <label class="check"><input type="checkbox" name="keep_unused" {{if $f.In.KeepUnused}}checked{{end}}> {{.T "client.keep_unused"}}</label>{{end}}
   </section>
   {{end}}
 

@@ -68,7 +68,7 @@ func TestAccountTokens(t *testing.T) {
 	if err := s.CreateAccountToken(ctx, &AccountToken{TokenHash: "third", UserID: u.ID, Purpose: TokenReset, ExpiresAt: now + 60}, LinkFor{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteUser(ctx, u.ID); err != nil {
+	if _, err := s.DeleteUser(ctx, u.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.GetAccountToken(ctx, "third", now); err == nil {

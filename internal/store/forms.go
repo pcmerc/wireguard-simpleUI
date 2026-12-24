@@ -168,8 +168,9 @@ type address struct {
 // It returns ErrNotFound for a deleted account, ErrConflict for a username
 // that exists, ErrEmailInUse for another account's address, and
 // ErrLastAdmin when the save would leave no enabled administrator. A new
-// address, a disable and an enable revoke the account's pending links, and
-// a new role and a disable end its sessions, in the same transaction.
+// address, a disable and an enable revoke the account's pending links, a
+// disable also those to its clients, and a new role and a disable end its
+// sessions, in the same transaction.
 func (s *Store) UpdateUserForm(ctx context.Context, id string, shown, want UserFields) (before, after *User, groups []string, err error) {
 	t := now()
 	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
@@ -218,6 +219,18 @@ func (s *Store) UpdateUserForm(ctx context.Context, id string, shown, want UserF
 		// disable would work again once the account is enabled.
 		if u.Email != cur.Email || u.Disabled != cur.Disabled {
 			if _, err := s.exec(ctx, tx, `DELETE FROM account_tokens WHERE user_id = ?`, id); err != nil {
+				return err
+			}
+		}
+		// Nor must links to the clients that are cut off with the account.
+		if u.Disabled && !cur.Disabled {
+			if err := s.revokeLinksOf(ctx, tx, `owner_id = ?`, id); err != nil {
+				return err
+			}
+		}
+		// They could not be used meanwhile: that counts anew.
+		if !u.Disabled && cur.Disabled {
+			if _, err := s.exec(ctx, tx, `UPDATE clients SET idle_from = ? WHERE owner_id = ?`, t, id); err != nil {
 				return err
 			}
 		}

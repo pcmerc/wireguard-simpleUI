@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
@@ -52,6 +53,19 @@ type Settings struct {
 	// HistoryDays is for how long it is kept when and from where clients
 	// connected and what they moved; 0: it is not recorded.
 	HistoryDays int `json:"history_days"`
+	// UnusedDays is after how many days without a connection a client is
+	// disabled (0: never), and UnusedWarnDays how long before its owner is
+	// told: every client has at least these days left when it becomes known
+	// that it will be disabled. UnusedFrom is since when it is that few days;
+	// what was known before does not count.
+	UnusedDays     int   `json:"unused_days"`
+	UnusedWarnDays int   `json:"unused_warn_days"`
+	UnusedFrom     int64 `json:"unused_from"`
+	// AdminNetworks are the networks administrators may work from (none:
+	// all), and with AdminNetworksOperators operators too. Elsewhere they
+	// only see and unlock their own clients.
+	AdminNetworks          []string `json:"admin_networks"`
+	AdminNetworksOperators bool     `json:"admin_networks_operators"`
 
 	// Email. SMTP fields set in the configuration file override these.
 	SMTP                  SMTPSettings `json:"smtp"`
@@ -101,6 +115,7 @@ func DefaultSettings(cfg *config.Config) Settings {
 		Require2FARoles:     []string{rbac.RoleAdmin},
 		AuditRetentionDays:  365,
 		HistoryDays:         90,
+		UnusedWarnDays:      7,
 
 		InviteLinkHours:       72,
 		SelfServiceReset:      true,
@@ -179,7 +194,7 @@ func encodeSettings(s Settings) (string, error) {
 func (s *Settings) Validate() error {
 	var errs []error
 	add := func(f string, a ...any) { errs = append(errs, fmt.Errorf(f, a...)) }
-	checkListSizes(add, map[string][]string{"server address": s.Addresses, "DNS": s.DNS, "allowed IPs": s.AllowedIPs})
+	checkListSizes(add, map[string][]string{"server address": s.Addresses, "DNS": s.DNS, "allowed IPs": s.AllowedIPs, "administration network": s.AdminNetworks})
 	s.Endpoint = strings.TrimSpace(s.Endpoint)
 	if s.Endpoint != "" && !wg.ValidEndpoint(s.Endpoint) {
 		add("endpoint must be a hostname or IP address, optionally with :port (IPv6 in brackets)")
@@ -233,6 +248,11 @@ func (s *Settings) Validate() error {
 	} else {
 		s.AllowedIPs = wg.MaskedStrings(ips)
 	}
+	if nets, err := wg.ParsePrefixes(s.AdminNetworks); err != nil {
+		add("networks for administration: %v", err)
+	} else {
+		s.AdminNetworks = wg.MaskedStrings(nets)
+	}
 	switch s.FirewallBackend {
 	case firewall.BackendAuto, firewall.BackendIPTables, firewall.BackendNFTables, firewall.BackendNone:
 	default:
@@ -272,6 +292,18 @@ func (s *Settings) Validate() error {
 	}
 	if s.HistoryDays < 0 || s.HistoryDays > store.MaxHistoryDays {
 		add("the history of connections must be kept between 0 (off) and %d days", store.MaxHistoryDays)
+	}
+	switch {
+	case s.UnusedDays == 0:
+	case s.UnusedDays < MinUnusedDays || s.UnusedDays > store.MaxUnusedDays:
+		add("unused clients must be disabled after %d to %d days, or never (0)", MinUnusedDays, store.MaxUnusedDays)
+	case s.HistoryDays == 0:
+		add("disabling unused clients needs the history of connections; keep it for at least a day")
+	case s.UnusedWarnDays >= s.UnusedDays:
+		add("the warning before an unused client is disabled must be shorter than the time after which it is")
+	}
+	if s.UnusedWarnDays < 0 || s.UnusedWarnDays > 90 {
+		add("the warning before an unused client is disabled must be between 0 (off) and 90 days")
 	}
 	if s.InviteLinkHours < 1 || s.InviteLinkHours > 24*30 {
 		add("invitation link lifetime must be between 1 and 720 hours")
@@ -362,6 +394,9 @@ func (svc *Service) updateSettings(ctx context.Context, change func(*Settings) e
 	}
 	if err := change(&after); err != nil {
 		return before, after, err
+	}
+	if after.UnusedDays > 0 && (before.UnusedDays == 0 || after.UnusedDays < before.UnusedDays) {
+		after.UnusedFrom = time.Now().Unix()
 	}
 	if err := after.Validate(); err != nil {
 		return before, after, &ValidationError{Errs: []string{err.Error()}}

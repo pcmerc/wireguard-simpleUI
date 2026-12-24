@@ -2,6 +2,7 @@ package web
 
 import (
 	"cmp"
+	"errors"
 	"html/template"
 	"net/http"
 	"net/url"
@@ -32,6 +33,7 @@ type usageRow struct {
 	ID, Name, OwnerName string
 	Rx, Tx, Total       int64
 	Last                int64 // last connected; 0: not since the history began
+	Left                int   // days until it is disabled for it; -1: it will not be
 }
 
 type activityView struct {
@@ -55,6 +57,8 @@ type activityView struct {
 	Usage        []usageRow
 	SumRx, SumTx int64
 	UnusedDays   int
+	Auto         bool // unused clients are disabled, after AutoDays
+	AutoDays     int
 	Unused       []usageRow
 }
 
@@ -257,10 +261,25 @@ func (s *Server) activityUnused(r *http.Request, v *activityView, now time.Time)
 	}
 	v.Began = began
 	_, owners, _ := s.nameMaps(r)
+	st := s.settings(r)
+	if st == nil {
+		return errors.New("the settings cannot be read")
+	}
+	soon, err := s.svc.UnusedClients(ctx, st, now)
+	if err != nil {
+		return err
+	}
+	if v.Auto = soon != nil; v.Auto {
+		v.AutoDays = st.UnusedDays
+	}
 	before := now.AddDate(0, 0, -v.UnusedDays).Unix()
 	for _, c := range clients {
 		if since := core.UnusedSince(c, getRC(r).subject.Scope(), seen, began); c.Enabled && since > 0 && since <= before {
-			v.Unused = append(v.Unused, usageRow{ID: c.ID, Name: c.Name, OwnerName: owners[c.OwnerID], Last: seen[c.ID]})
+			row := usageRow{ID: c.ID, Name: c.Name, OwnerName: owners[c.OwnerID], Last: seen[c.ID], Left: -1}
+			if u, ok := soon[c.ID]; ok {
+				row.Left = u.Left
+			}
+			v.Unused = append(v.Unused, row)
 		}
 	}
 	slices.SortStableFunc(v.Unused, func(a, b usageRow) int { return cmp.Compare(a.Last, b.Last) })

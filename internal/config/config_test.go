@@ -411,3 +411,15 @@ func TestSampleMetricsToken(t *testing.T) {
 		}
 	}
 }
+
+// An entry that a request could not be compared with would shut out every
+// administrator.
+func TestAdminNetworksValid(t *testing.T) {
+	for s, want := range map[string]bool{"10.8.0.0/24": true, "0.0.0.0/0": true, "::/0": true, "fd42::7": true, "fe80::1": true, "fe80::1%eth0": false, "fe80::/64%eth0": false, "vpn": false, "": false} {
+		c := Default()
+		c.AdminNetworks = []string{"127.0.0.0/8", s}
+		if err := c.Validate(); (err == nil) != want {
+			t.Errorf("%q: %v", s, err)
+		}
+	}
+}

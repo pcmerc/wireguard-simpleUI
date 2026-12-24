@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-24
+
+Ties VPN clients to their owner's account, disables clients that nobody uses, and limits where the server can be administered from. The database gains four columns and a table, created automatically at start. **Clients of accounts that are already disabled stop working with the upgrade**: see the upgrade notes in the README.
+
+### Added
+- **Unused clients** can be disabled automatically after 7 to 365 days without a connection (Settings; off by default), with an email to their owners before. Days on which the server or a worker was not watching do not count. The client's page and the Activity page show the days left, and administrators can exempt a client.
+- **Administration only from some networks**, such as the VPN (Settings, or `WGSUI_ADMIN_NETWORKS`; off by default). From elsewhere, administrators, and operators if you choose so, only see and unlock their own clients. The settings page refuses networks that would shut you out, and `WGSUI_ADMIN_NETWORKS` is the way back in.
+- A client can work **without its owner**, for servers and shared devices: also while the owner's account is disabled, and after it was deleted.
+- The user page lists the clients an account owns, and the client list can be filtered by those whose owner is disabled.
+
+### Changed
+- **Disabling an account cuts off its VPN clients**, at every location, until the account is enabled again or the client has another owner. Before, only the user was signed out.
+- **Deleting an account disables its clients.** They are kept without an owner, as before.
+- One-time links to a client end when its owner's account is disabled, and none can be made while it is.
+- The audit log names the clients that were cut off, work again or were disabled with an account, and marks sign-ins from outside the networks for administration.
+
 ## [0.11.2] - 2026-12-24
 
 Security and reliability fixes; upgrading is recommended. The database schema stays as it is, and backups can be exchanged with 0.11.1. **A server whose metrics token is the sample of `.env.example` no longer starts**, and with SQLite the first start rewrites the database file once, for which it needs free space of about twice its size (see the upgrade notes in the README).

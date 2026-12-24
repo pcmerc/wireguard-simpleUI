@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -170,6 +171,8 @@ type userForm struct {
 	MailReady      bool
 	Sessions       []sessionRow
 	Invite         bool // "send invitation" checked on the new-user form
+	// Clients are those the account owns: disabling it cuts them off.
+	Clients []clientRow
 	// Shown is the account's fields as the form shows them (encodeShown of
 	// store.FormFields), sent back with the form.
 	Shown string
@@ -188,6 +191,13 @@ func (s *Server) userFormPage(w http.ResponseWriter, r *http.Request, status int
 			s.serverError(w, r, err)
 			return
 		}
+		clients, err := s.svc.Store.ListClients(r.Context(), store.ClientScope{OwnerID: f.U.ID})
+		if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		f.Clients = s.rows(r, clients)
+		sortRows(f.Clients, "name", false)
 	}
 	title := "user.edit"
 	if f.IsNew {
@@ -465,8 +475,43 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	d.fields(store.FormFields(before, nil), store.FormFields(after, nil))
 	gm, _, _ := s.nameMaps(r)
 	d.change("groups", names(gm, shown.Groups), names(gm, want.Groups))
+	if before.Disabled != after.Disabled {
+		if err := s.offboarded(ctx, d, after); err != nil {
+			s.log.Error("listing the clients of an account failed", "user", after.ID, "err", err)
+		}
+	}
 	s.auditAll(r, "user.updated", after.Username, d)
 	redirect(w, r, "/users/"+u.ID+"?flash=flash.user_updated")
+}
+
+// offboarded adds to d which clients are cut off with the account u, or work
+// again with it.
+func (s *Server) offboarded(ctx context.Context, d *auditDetails, u *store.User) error {
+	clients, err := s.svc.Store.ListClients(ctx, store.ClientScope{OwnerID: u.ID})
+	if err != nil {
+		return err
+	}
+	a, err := s.svc.Store.ReadAccess(ctx)
+	if err != nil {
+		return err
+	}
+	var list []string
+	for _, c := range clients {
+		// One that works without its owner still needs their sign-in when its
+		// group does.
+		if c.Enabled && !c.Expired(time.Now()) && (!c.KeepWithoutOwner || u.Disabled && a.SignInHours(c) > 0) {
+			list = append(list, auditText(c.Name))
+		}
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	label := "clients cut off"
+	if !u.Disabled {
+		label = "clients work again"
+	}
+	d.list(label, list)
+	return nil
 }
 
 func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
@@ -595,7 +640,8 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		}
 		// The store refuses to delete the last enabled administrator,
 		// counted in the same transaction.
-		switch err := s.svc.Store.DeleteUser(ctx, u.ID); {
+		disabled, err := s.svc.Store.DeleteUser(ctx, u.ID)
+		switch {
 		case errors.Is(err, store.ErrLastAdmin):
 			redirect(w, r, "/users/"+u.ID+"?flash=flash.err_last_admin")
 			return
@@ -606,7 +652,16 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 			s.serverError(w, r, err)
 			return
 		}
-		s.audit(r, "user.deleted", u.Username, "")
+		d := &auditDetails{}
+		if len(disabled) > 0 {
+			for i, name := range disabled {
+				disabled[i] = auditText(name)
+			}
+			d.list("clients disabled", disabled)
+			// Synced after the answer (lockWatch): it may be for someone
+			// who is connected through the VPN.
+		}
+		s.auditAll(r, "user.deleted", u.Username, d)
 		redirect(w, r, "/users?flash=flash.user_deleted")
 	default:
 		s.errorPage(w, r, http.StatusBadRequest, "error.bad_request")
@@ -910,6 +965,15 @@ type settingsData struct {
 	Securities     []string
 	Version        string // see settingsVersion
 	MailVersion    string
+
+	// Unused is how many clients are about to be disabled for not being
+	// used (-1: unknown, or none is).
+	Unused int
+	// AdminNetworks are where administrators may work from; AdminLocked:
+	// by the configuration. Address is the sender's as the server sees it.
+	AdminNetworks []string
+	AdminLocked   bool
+	Address       string
 }
 
 // settingsVersion identifies what the first form of the settings page shows
@@ -946,6 +1010,19 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request, status int
 	d := settingsData{S: st, Version: settingsVersion(stored), MailVersion: mailVersion(stored), Implementation: s.cfg.WireGuard.Implementation, Interface: s.svc.Device.Name(), Roles: rbac.Roles,
 		LocalLogin: s.cfg.Auth.LocalLogin, Providers: ssoProviderViews(s.cfg.Auth.Providers, s.cfg.BaseURL), Passkeys: s.passkeys != nil}
 	d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
+	d.AdminNetworks, d.AdminLocked, d.Address = st.AdminNetworks, len(s.cfg.AdminNetworks) > 0, getRC(r).ip
+	if d.AdminLocked {
+		d.AdminNetworks = s.cfg.AdminNetworks
+	}
+	d.Unused = -1
+	if unused, err := s.svc.UnusedClients(r.Context(), &stored, time.Now()); err == nil && unused != nil {
+		d.Unused = 0
+		for _, u := range unused {
+			if u.Noted > 0 {
+				d.Unused++
+			}
+		}
+	}
 	d.Locks, d.BaseURL = s.svc.SMTPLocks(), s.cfg.BaseURL
 	d.Securities = []string{mail.SecurityStartTLS, mail.SecurityTLS, mail.SecurityNone}
 	if mc, err := s.svc.MailConfig(r.Context()); err != nil {
@@ -1021,6 +1098,15 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		atoi("audit_retention_days", &st.AuditRetentionDays)
 		if atoi("history_days", &st.HistoryDays); strings.TrimSpace(r.PostFormValue("history_days")) == "" {
 			errs = append(errs, "history_days must be a number") // 0 deletes the history
+		}
+		atoi("unused_days", &st.UnusedDays)
+		atoi("unused_warn_days", &st.UnusedWarnDays)
+		if len(s.cfg.AdminNetworks) == 0 {
+			st.AdminNetworks = splitList(r.PostFormValue("admin_networks"))
+		}
+		st.AdminNetworksOperators = r.PostFormValue("admin_networks_operators") == "on"
+		if key := s.shutsOut(r, st, &had); key != "" {
+			errs = append(errs, key)
 		}
 		st.Require2FARoles = nil
 		for _, role := range r.PostForm["require_2fa"] {

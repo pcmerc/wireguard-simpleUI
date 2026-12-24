@@ -19,6 +19,11 @@ log_level: info            # debug, info, warn, error
 # Reverse proxies whose X-Forwarded-For / X-Real-IP headers are trusted.
 trusted_proxies: ["127.0.0.1/32", "::1/128"]
 
+# Networks from which administrators can use their role. Replaces the ones of
+# the Settings page and cannot be changed there; ["0.0.0.0/0", "::/0"] lets
+# you back in after shutting yourself out.
+# admin_networks: ["10.8.0.0/24"]
+
 # Master key protecting private keys, preshared keys and TOTP secrets at rest
 # (AES-256-GCM). Default: generated once at <data_dir>/secret.key. Backups
 # include it; without it the stored keys cannot be decrypted.

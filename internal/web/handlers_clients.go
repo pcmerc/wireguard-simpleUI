@@ -3,6 +3,7 @@ package web
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,7 +46,12 @@ type clientRow struct {
 	SignInHours   int64
 	UnlockedUntil int64
 	Locked        bool
+	// OwnerOff: it is cut off, as its owner's account is disabled.
+	OwnerOff bool
 }
+
+// CutOff reports whether the client would work but for its owner's account.
+func (r clientRow) CutOff() bool { return r.OwnerOff && r.Enabled && !r.Expired }
 
 type clientList struct {
 	Rows                         []clientRow
@@ -162,6 +168,7 @@ func (s *Server) rows(r *http.Request, clients []*store.Client) []clientRow {
 		if access != nil {
 			row.GroupHours, row.SignInHours = access.SignIn[access.PolicyGroup(c.GroupID)], access.SignInHours(c)
 			row.UnlockedUntil, row.Locked = access.UnlockedUntil(c, now), access.Locked(c, now)
+			row.OwnerOff = access.OwnerOff(c)
 		}
 		row.Stat, row.HasStat = stats[c.PublicKey]
 		row.Stat, row.NoTotals = statSince(row.Stat, shownFrom(r, c))
@@ -188,7 +195,7 @@ func (s *Server) buildClientList(r *http.Request) (*clientList, error) {
 	if len(l.Q) > 100 {
 		l.Q = l.Q[:100]
 	}
-	if !slices.Contains([]string{"enabled", "disabled", "connected", "offline", "locked", "expired", "expiring"}, l.Status) {
+	if !slices.Contains([]string{"enabled", "disabled", "connected", "offline", "locked", "owner_off", "expired", "expiring"}, l.Status) {
 		l.Status = ""
 	}
 	if !slices.Contains([]string{"name", "address", "status", "rx", "tx", "handshake", "created", "expires"}, l.Sort) {
@@ -256,6 +263,10 @@ func (s *Server) buildClientList(r *http.Request) (*clientList, error) {
 			}
 		case "locked":
 			if !row.Locked || !row.Enabled || row.Expired {
+				continue
+			}
+		case "owner_off":
+			if !row.CutOff() {
 				continue
 			}
 		case "expired":
@@ -345,7 +356,7 @@ func statusRank(r clientRow) int {
 	switch {
 	case r.Connected:
 		return 0
-	case r.Enabled && !r.Expired:
+	case r.Enabled && !r.Expired && !r.OwnerOff:
 		return 1
 	case r.Expired:
 		return 2
@@ -417,6 +428,15 @@ type clientDetail struct {
 	Locations   []clientLocationRow
 	// History is nil when none is kept.
 	History *clientHistory
+	// UnusedAfter is after how many days without a connection the client is
+	// disabled (0: never), and Unused how close it is (nil: unknown).
+	UnusedAfter int
+	Unused      *core.Unused
+}
+
+// UnusedSoon reports whether the client is about to be disabled.
+func (d *clientDetail) UnusedSoon() bool {
+	return d.Unused != nil && d.Unused.Noted > 0
 }
 
 // clientLocationRow is one location of a client on its detail page.
@@ -476,6 +496,19 @@ func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *sto
 	if d.History, err = s.historyOf(r, c, st.HistoryDays); err != nil {
 		s.serverError(w, r, err)
 		return
+	}
+	if st.HistoryDays > 0 {
+		d.UnusedAfter = st.UnusedDays
+	}
+	if d.UnusedAfter > 0 && c.Enabled {
+		all, err := s.svc.UnusedClients(r.Context(), &st, time.Now())
+		if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		if u, ok := all[c.ID]; ok {
+			d.Unused = &u
+		}
 	}
 	d.ServerKey, _ = s.svc.ServerPublicKey(r.Context())
 	d.Amnezia = s.cfg.WireGuard.Implementation == "amneziawg"
@@ -712,9 +745,11 @@ func (s *Server) applyForm(r *http.Request, in *core.ClientInput, can func(rbac.
 	}
 	if can(rbac.ResourcesManage) {
 		in.SignInExempt = r.PostFormValue("sign_in_exempt") == "on"
+		in.KeepWithoutOwner = r.PostFormValue("keep_without_owner") == "on"
+		in.KeepUnused = r.PostFormValue("keep_unused") == "on"
 	} else if in.GroupID != group || in.OwnerID != owner {
-		// It was allowed for the owner and the group of before.
-		in.SignInExempt = false
+		// They were allowed for the owner and the group of before.
+		in.SignInExempt, in.KeepWithoutOwner, in.KeepUnused = false, false, false
 	}
 	if can(rbac.ClientsNetwork) {
 		in.Addresses = splitList(r.PostFormValue("addresses"))
@@ -859,6 +894,12 @@ func (s *Server) handleClientCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if c.SignInExempt {
 		details += "; works without a sign-in"
+	}
+	if c.KeepWithoutOwner {
+		details += "; works without its owner's account"
+	}
+	if c.KeepUnused {
+		details += "; is not disabled for not being used"
 	}
 	s.audit(r, "client.created", c.Name, details)
 	redirect(w, r, "/clients/"+c.ID+"?flash=flash.client_created")
@@ -1405,6 +1446,13 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setup := r.PostFormValue("setup") == "on"
+	if off, err := s.ownerOff(r.Context(), c); err != nil {
+		s.serverError(w, r, err)
+		return
+	} else if off {
+		redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_link_disabled")
+		return
+	}
 	if r.PostFormValue("action") == "email" {
 		rc := getRC(r)
 		if !c.Enabled || c.Expired(time.Now()) {
@@ -1422,6 +1470,9 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := s.svc.SendClientLink(r.Context(), c, setup, rc.user, rc.ip, s.i18n.Resolve(rc.user.Language, r)); errors.Is(err, store.ErrTooManyLinks) {
 			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_too_many_links")
+			return
+		} else if errors.Is(err, store.ErrOwnerDisabled) {
+			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_link_disabled")
 			return
 		} else if err != nil {
 			s.log.Warn("one-time link email not sent", "client", c.ID, "err", err)
@@ -1443,6 +1494,9 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, store.ErrTooManyLinks):
 		redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_too_many_links")
 		return
+	case errors.Is(err, store.ErrOwnerDisabled):
+		redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_link_disabled")
+		return
 	case err != nil:
 		s.serverError(w, r, err)
 		return
@@ -1452,6 +1506,20 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 	// origin (app.js), so a forged Host header can't redirect the link.
 	d := &clientDetail{NewLink: s.cfg.BaseURL + "/l/" + link.Token, NewLinkExp: link.Expires.Unix(), NewLinkIsPath: s.cfg.BaseURL == "", NewLinkSetup: link.Setup}
 	s.clientDetailPage(w, r, c, http.StatusOK, &Page{Data: d})
+}
+
+// ownerOff reports whether the client c is cut off because its owner's
+// account is disabled: no link to it works, and none is made (see
+// store.CreateOneTimeLink).
+func (s *Server) ownerOff(ctx context.Context, c *store.Client) (bool, error) {
+	if c.OwnerID == "" || c.KeepWithoutOwner {
+		return false, nil
+	}
+	u, err := s.svc.Store.GetUser(ctx, c.OwnerID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil && u.Disabled, err
 }
 
 func (s *Server) handleClientStats(w http.ResponseWriter, r *http.Request) {

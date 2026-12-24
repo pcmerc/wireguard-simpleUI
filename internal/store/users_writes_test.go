@@ -254,7 +254,7 @@ func TestLinkSSOIdentityDuringDelete(t *testing.T) {
 		u := newUser(t, s, &User{Username: fmt.Sprintf("u%d", i), Email: fmt.Sprintf("u%d@example.test", i), EmailVerified: true, Role: "user"})
 		sub := fmt.Sprintf("sub-%d", i)
 		errs := at(
-			func() error { return s.DeleteUser(ctx, u.ID) },
+			func() error { _, err := s.DeleteUser(ctx, u.ID); return err },
 			func() error {
 				return s.LinkSSOIdentityByEmail(ctx, &SSOIdentity{Provider: "corp", Subject: sub, UserID: u.ID, Email: u.Email}, u.Email)
 			},

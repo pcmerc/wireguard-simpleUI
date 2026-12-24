@@ -75,7 +75,11 @@
       <label class="field"><span>{{.T "settings.default_quota"}}</span><input type="number" name="default_user_quota" value="{{$s.DefaultUserQuota}}" min="-1" max="10000"><small>{{.T "settings.default_quota_hint"}}</small></label>
       <label class="field"><span>{{.T "settings.audit_retention"}}</span><input type="number" name="audit_retention_days" value="{{$s.AuditRetentionDays}}" min="1" max="3650"></label>
       <label class="field"><span>{{.T "settings.history_days"}}</span><input type="number" name="history_days" value="{{$s.HistoryDays}}" min="0" max="365" required><small>{{.T "settings.history_hint"}}</small></label>
+      <label class="field"><span>{{.T "settings.unused_days"}}</span><input type="number" name="unused_days" value="{{$s.UnusedDays}}" min="0" max="365"><small>{{.T "settings.unused_hint"}}{{if ge $d.Unused 0}} {{.T "settings.unused_count" $d.Unused}} <a href="/activity?tab=unused">{{.T "activity.unused"}}</a>{{end}}</small></label>
+      <label class="field"><span>{{.T "settings.unused_warn_days"}}</span><input type="number" name="unused_warn_days" value="{{$s.UnusedWarnDays}}" min="0" max="90"><small>{{.T "settings.unused_warn_hint"}}</small></label>
     </div>
+    <label class="field"><span>{{.T "settings.admin_networks"}}</span><input type="text" name="admin_networks" value="{{join $d.AdminNetworks ", "}}" class="mono" placeholder="10.8.0.0/24, 203.0.113.7" {{if $d.AdminLocked}}disabled{{end}}><small>{{.T "settings.admin_networks_hint"}} {{.T "settings.admin_address" $d.Address}}{{if $d.AdminLocked}} {{.T "settings.admin_locked" "WGSUI_ADMIN_NETWORKS"}}{{end}}</small></label>
+    <label class="check"><input type="checkbox" name="admin_networks_operators" {{if $s.AdminNetworksOperators}}checked{{end}}> {{.T "settings.admin_networks_operators"}}</label>
     <label class="check"><input type="checkbox" name="device_keys_only" {{if $s.DeviceKeysOnly}}checked{{end}}> {{.T "settings.device_keys_only"}}</label>
     <p class="hint">{{.T "settings.device_keys_only_hint"}}</p>
     <label class="check"><input type="checkbox" name="gravatar" {{if $s.Gravatar}}checked{{end}}> {{.T "settings.gravatar"}}</label>

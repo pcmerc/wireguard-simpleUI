@@ -477,7 +477,7 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 
 // serves reports whether a location serves a client at time now.
 func (svc *Service) serves(a *assignments, c *store.Client, loc string, now time.Time) bool {
-	return c.Enabled && !c.Expired(now) && !a.access.Locked(c, now) && (!svc.Distributed() || a.allows(c, loc))
+	return c.Enabled && !c.Expired(now) && !a.access.OwnerOff(c) && !a.access.Locked(c, now) && (!svc.Distributed() || a.allows(c, loc))
 }
 
 // servedKeys returns the public keys of the clients a location serves.
@@ -870,6 +870,10 @@ type LocationStatus struct {
 	Implementation string
 	Applied        string
 	Error          string
+	// Complete is whether the last report had no error, and clients if the
+	// location serves any: its worker does what it should and can tell who
+	// is connected.
+	Complete bool
 }
 
 // Online reports whether the worker was in contact in the last two minutes.
@@ -941,6 +945,8 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 		}
 	}
 	r.Peers = peers
+	// One that cannot read its interface sends none.
+	complete := err == nil && r.Error == "" && (len(peers) > 0 || len(keys) == 0)
 	// A join changes the key, then resets the status: the report counts
 	// only if its worker is still the location's after this reading and
 	// no reset came in between. The database is read without the lock,
@@ -965,7 +971,7 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 		svc.remote = map[string]*wg.Collector{}
 	}
 	prev := svc.locStatus[l.ID]
-	svc.locStatus[l.ID] = &LocationStatus{LastSeen: now, Version: r.Version, Implementation: r.Implementation, Applied: r.Applied, Error: r.Error}
+	svc.locStatus[l.ID] = &LocationStatus{LastSeen: now, Version: r.Version, Implementation: r.Implementation, Applied: r.Applied, Error: r.Error, Complete: complete}
 	c := svc.remote[l.ID]
 	if c == nil {
 		c = wg.NewCollector(nil, svc.Cfg.WireGuard.StatsInterval, time.Hour, svc.Log)

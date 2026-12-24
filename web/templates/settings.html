@@ -84,6 +84,14 @@
     <label class="check"><input type="checkbox" name="device_keys_only" {{if $s.DeviceKeysOnly}}checked{{end}}> {{.T "settings.device_keys_only"}}</label>
     <p class="hint">{{.T "settings.device_keys_only_hint"}}</p>
     <label class="check"><input type="checkbox" name="gravatar" {{if $s.Gravatar}}checked{{end}}> {{.T "settings.gravatar"}}</label>
+    {{$u := $d.Update}}
+    <label class="check"><input type="checkbox" name="update_check" {{if $s.UpdateCheck}}checked{{end}}> {{.T "settings.update_check"}}</label>
+    <p class="hint">{{.T "settings.update_check_hint"}}
+      {{if not $u.Current}}<b>{{.T "update.unknown"}}</b>
+      {{else if $u.On}}
+        {{if $u.Latest}}{{if $u.Newer}}<b>{{.T "update.newer" $u.Latest $u.Current}}</b> <a href="{{$u.URL}}" rel="noopener noreferrer" target="_blank">{{.T "update.notes"}}</a>{{else}}{{.T "update.none" $u.Current}}{{end}} <time datetime="{{.ISO $u.At}}" data-local>{{.When $u.At}}</time>{{else if not $u.Err}}{{.T "update.soon"}}{{end}}
+        {{if $u.Err}}<b>{{.T "update.failed"}}</b> <code>{{$u.Err}}</code>{{end}}
+      {{end}}</p>
   </section>
 
   <div class="form-actions">

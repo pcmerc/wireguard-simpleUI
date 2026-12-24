@@ -501,6 +501,9 @@ func TestBackupLeavesOutTokensAndInstances(t *testing.T) {
 	if err := s.SetLocationJoin(ctx, l.ID, "pending-hash", 1<<40); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.SaveRelease(ctx, Release{Version: "9.9.9", At: 1}); err != nil {
+		t.Fatal(err)
+	}
 	raw, d := exportJSON(t, s)
 	for _, row := range d.Tables["locations"] {
 		if row["join_hash"] != "" || row["join_expires"] != int64(0) {
@@ -508,8 +511,8 @@ func TestBackupLeavesOutTokensAndInstances(t *testing.T) {
 		}
 	}
 	for _, row := range d.Tables["app_settings"] {
-		if name, _ := row["name"].(string); strings.HasPrefix(name, "instance:") {
-			t.Fatalf("exported a running service: %v", row)
+		if name, _ := row["name"].(string); strings.HasPrefix(name, "instance:") || name == "release" {
+			t.Fatalf("exported a running service or the latest release: %v", row)
 		}
 	}
 
@@ -517,7 +520,7 @@ func TestBackupLeavesOutTokensAndInstances(t *testing.T) {
 	old := reload(t, raw)
 	old.Tables["locations"][0]["join_hash"] = "pending-hash"
 	old.Tables["locations"][0]["join_expires"] = json.Number("1099511627776")
-	old.Tables["app_settings"] = append(old.Tables["app_settings"], map[string]any{"name": "instance:b", "val": `{"host":"x","pid":2,"at":200}`})
+	old.Tables["app_settings"] = append(old.Tables["app_settings"], map[string]any{"name": "instance:b", "val": `{"host":"x","pid":2,"at":200}`}, map[string]any{"name": "release", "val": `{"version":"9.9.9","at":1}`})
 	if err := s.Import(ctx, old, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -530,6 +533,9 @@ func TestBackupLeavesOutTokensAndInstances(t *testing.T) {
 	}
 	if all, err := s.Instances(ctx); err != nil || len(all) != 0 {
 		t.Fatalf("running services after a restore: %v %v", all, err)
+	}
+	if r, err := s.Release(ctx); err != nil || r != (Release{}) {
+		t.Fatalf("restored the latest release: %v %v", r, err)
 	}
 }
 

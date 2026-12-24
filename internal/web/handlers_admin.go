@@ -40,6 +40,7 @@ type dashboard struct {
 	Locations                           []locationRow
 	Gated                               []clientRow // the user's own clients that need a sign-in
 	Alerts                              int         // problems that last
+	Update                              core.Update
 }
 
 func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
@@ -91,7 +92,14 @@ func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
 		if err != nil {
 			return nil, err
 		}
-		d.Alerts = len(open)
+		for _, a := range open {
+			if a.Kind != core.AlertUpdate { // shown by itself
+				d.Alerts++
+			}
+		}
+		if d.Update, err = s.svc.Update(r.Context()); err != nil {
+			return nil, err
+		}
 	}
 	if s.svc.Distributed() && rc.subject.Can(rbac.LocationsManage) {
 		if d.Locations, err = s.locationRows(r); err != nil {
@@ -996,6 +1004,8 @@ type settingsData struct {
 	// Unused is how many clients are about to be disabled for not being
 	// used (-1: unknown, or none is).
 	Unused int
+	// Update is what is known about newer versions.
+	Update core.Update
 	// AdminNetworks are where administrators may work from; AdminLocked:
 	// by the configuration. Address is the sender's as the server sees it.
 	AdminNetworks []string
@@ -1040,6 +1050,11 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request, status int
 	d.AdminNetworks, d.AdminLocked, d.Address = st.AdminNetworks, len(s.cfg.AdminNetworks) > 0, getRC(r).ip
 	if d.AdminLocked {
 		d.AdminNetworks = s.cfg.AdminNetworks
+	}
+	var err error
+	if d.Update, err = s.svc.Update(r.Context()); err != nil {
+		s.serverError(w, r, err)
+		return
 	}
 	d.Unused = -1
 	if unused, err := s.svc.UnusedClients(r.Context(), &stored, time.Now()); err == nil && unused != nil {
@@ -1122,6 +1137,7 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		atoi("default_user_quota", &quota)
 		st.DefaultUserQuota = int64(quota)
 		st.Gravatar = r.PostFormValue("gravatar") == "on"
+		st.UpdateCheck = r.PostFormValue("update_check") == "on"
 		atoi("audit_retention_days", &st.AuditRetentionDays)
 		if atoi("history_days", &st.HistoryDays); strings.TrimSpace(r.PostFormValue("history_days")) == "" {
 			errs = append(errs, "history_days must be a number") // 0 deletes the history

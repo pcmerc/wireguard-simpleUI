@@ -326,7 +326,7 @@ func (s *Store) Export(ctx context.Context, lim ExportLimits) (*Dump, error) {
 					row[c.Name] = *v
 				}
 			}
-			if table == "app_settings" && isInstanceRow(row) {
+			if table == "app_settings" && isPassingRow(row) {
 				continue
 			}
 			voidRow(table, row)
@@ -422,7 +422,7 @@ func (s *Store) Import(ctx context.Context, d *Dump, running func([]*Instance) e
 			kinds[c.Name] = c.Kind
 		}
 		for i, row := range d.Tables[table] {
-			if table == "app_settings" && isInstanceRow(row) {
+			if table == "app_settings" && isPassingRow(row) {
 				continue
 			}
 			voidRow(table, row)

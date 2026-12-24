@@ -81,6 +81,7 @@ type Service struct {
 	notices       noticeLimits
 	webhookOnce   sync.Once
 	webhookSender *webhook.Sender
+	updates       updateState
 }
 
 const (
@@ -348,6 +349,7 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.applySetups(ctx, setupGrace)
 	go svc.watchHistory(ctx)
 	go svc.watchAlerts(ctx)
+	go svc.watchUpdate(ctx)
 	if svc.Mailer != nil {
 		go svc.Mailer.Run(ctx)
 	}

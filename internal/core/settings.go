@@ -64,6 +64,9 @@ type Settings struct {
 	// BandwidthWarnPercent is how much of a limit of data has to be used
 	// for the user to be told, before it is used up; 0: they are not.
 	BandwidthWarnPercent int `json:"bandwidth_warn_percent"`
+	// UpdateCheck lets the server ask once a day which release is the latest
+	// (see checkUpdate).
+	UpdateCheck bool `json:"update_check"`
 	// AdminNetworks are the networks administrators may work from (none:
 	// all), and with AdminNetworksOperators operators too. Elsewhere they
 	// only see and unlock their own clients.

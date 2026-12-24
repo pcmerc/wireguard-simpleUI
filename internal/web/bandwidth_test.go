@@ -246,7 +246,12 @@ func TestGroupBandwidth(t *testing.T) {
 	}
 
 	// The history that counts cannot be turned off now.
-	if r := admin.saveSettings("/settings", url.Values{"history_days": {"0"}}); r.StatusCode == http.StatusSeeOther {
-		t.Error("turned off")
+	form := settingsForm(t, admin)
+	form.Set("history_days", "0")
+	if r := admin.saveSettings("/settings", form); r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "history") {
+		t.Error("turned off", r.StatusCode)
+	}
+	if set, err := e.svc.Settings(context.Background()); err != nil || set.HistoryDays == 0 {
+		t.Error("turned off", err)
 	}
 }

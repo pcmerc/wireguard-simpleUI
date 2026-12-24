@@ -203,6 +203,20 @@ func FormatEndpoint(host string, port int) string {
 	return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))
 }
 
+// WithPort is endpoint, which may name a port already, with port.
+func WithPort(endpoint string, port int) string {
+	if h, p, ok := splitEndpoint(strings.TrimSpace(endpoint)); ok && p != "" {
+		endpoint = h
+	}
+	return FormatEndpoint(endpoint, port)
+}
+
+// HasPort reports whether endpoint names a port.
+func HasPort(endpoint string) bool {
+	_, p, ok := splitEndpoint(strings.TrimSpace(endpoint))
+	return ok && p != ""
+}
+
 // ValidEndpoint reports whether s is a hostname, an IPv4 address or a
 // bracketed IPv6 address, optionally followed by :port. IPv6 zones are
 // refused: they may contain any character, including line breaks.

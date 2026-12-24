@@ -31,6 +31,7 @@
 {{else if not .Online}}<span class="badge badge-idle"><span class="dot"></span>{{$p.T "status.offline"}}</span>
 {{else if .Status.Error}}<span class="badge badge-warn" title="{{.Status.Error}}">{{$p.T "location.error"}}</span>
 {{else if .LimitsErr}}<span class="badge badge-warn" title="{{.LimitsErr}}">{{$p.T "location.no_limits"}}</span>
+{{else if .RouteErr}}<span class="badge badge-warn" title="{{.RouteErr}}">{{$p.T "location.no_routes"}}</span>
 {{else if not .Current}}<span class="badge badge-warn">{{$p.T "location.updating"}}</span>
 {{else}}<span class="badge badge-ok"><span class="dot"></span>{{$p.T "location.online"}}</span>{{end}}
 {{end}}{{end}}

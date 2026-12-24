@@ -393,11 +393,21 @@ func (svc *Service) RunBackground(ctx context.Context) {
 // tried, as on workers.
 const retryInterval = 30 * time.Second
 
+// RouteErr returns why this server has no route to some networks behind
+// clients, or nil. It does not affect anything else.
+func (svc *Service) RouteErr() error { return svc.applier.RouteErr() }
+
 // retrySync synchronises again when that failed: clients may be left out.
+// Whether another server still has the interface is for restoreRules to see.
 func (svc *Service) retrySync(ctx context.Context) {
-	if _, err := svc.Status(); err != nil {
+	if _, err := svc.Status(); err != nil && !svc.applier.Foreign() {
 		_ = svc.Sync(ctx)
 	}
+}
+
+// LogLost logs why the configuration is applied again (see Applier.Lost).
+func LogLost(log *slog.Logger) {
+	log.Warn("the WireGuard interface is not the one that this server made last: something else on this host removed it, set it down or changed it, or another server no longer has it; applying the configuration again")
 }
 
 // LogRestored logs what RestoreRules did.
@@ -424,6 +434,13 @@ func LogLimitsRestored(log *slog.Logger, err error) {
 // restoreRules applies the firewall rules again if they are gone. If that
 // fails, retrySync connects the clients again that need none.
 func (svc *Service) restoreRules(ctx context.Context) {
+	svc.applyMu.Lock()
+	lost := svc.applier.Lost(ctx)
+	svc.applyMu.Unlock()
+	if lost {
+		LogLost(svc.Log)
+		_ = svc.Sync(ctx)
+	}
 	svc.applyMu.Lock()
 	gone, err := svc.applier.RestoreRules(ctx)
 	svc.applyMu.Unlock()

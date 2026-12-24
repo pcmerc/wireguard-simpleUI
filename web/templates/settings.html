@@ -9,11 +9,13 @@
       <dt>{{.T "dashboard.interface"}}</dt><dd><code>{{$d.Interface}}</code> <span class="badge badge-muted">{{$d.Implementation}}</span></dd>
       <dt>{{.T "settings.public_key"}}</dt><dd><code class="break">{{$d.ServerKey}}</code></dd>
     </dl>
+    <p class="hint"><a href="/settings/takeover">{{.T "takeover.link"}}</a></p>
     <div class="grid-2">
       <label class="field"><span>{{.T "settings.endpoint"}} *</span><input type="text" name="endpoint" value="{{$s.Endpoint}}" placeholder="vpn.example.com" maxlength="255"><small>{{.T "settings.endpoint_hint"}}</small></label>
       <label class="field"><span>{{.T "settings.listen_port"}}</span><input type="number" name="listen_port" value="{{$s.ListenPort}}" min="1" max="65535" required></label>
       <label class="field"><span>{{.T "settings.addresses"}}</span><input type="text" name="addresses" value="{{join $s.Addresses ", "}}" class="mono" required><small>{{.T "settings.addresses_hint"}}</small></label>
       <label class="field"><span>{{.T "client.allowed_ips"}}</span><input type="text" name="allowed_ips" value="{{join $s.AllowedIPs ", "}}" class="mono"><small>{{.T "settings.allowed_ips_hint"}}</small></label>
+      <label class="field"><span>{{.T "settings.routed_networks"}}</span><input type="text" name="routed_networks" value="{{join $s.RoutedNetworks ", "}}" class="mono" placeholder="192.168.50.0/24"><small>{{.T "settings.routed_networks_hint"}}</small></label>
       <label class="field"><span>{{.T "settings.dns"}}</span><input type="text" name="dns" value="{{join $s.DNS ", "}}" class="mono"></label>
       <div class="grid-2 tight">
         <label class="field"><span>{{.T "settings.mtu"}}</span><input type="number" name="mtu" value="{{if $s.MTU}}{{$s.MTU}}{{end}}" min="1280" max="9000" placeholder="auto"></label>

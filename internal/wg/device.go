@@ -9,9 +9,11 @@ import (
 	"log/slog"
 	"math"
 	"math/rand/v2"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,11 +44,23 @@ func AddBytes(a, b int64) int64 {
 type Device interface {
 	Name() string
 	Kind() string
-	// Up ensures the interface exists with the given addresses and MTU.
+	// Check says whose the interface is. The error is a *ForeignError when
+	// it belongs to another WireGuard server: one with clients, a key other
+	// than publicKey, and no mark of Up. One that is not managed here is
+	// always the right one.
+	Check(ctx context.Context, publicKey string) (Presence, error)
+	// Up ensures the interface exists with the given addresses and MTU, and
+	// marks it as one of this program.
 	Up(ctx context.Context, addrs []netip.Prefix, mtu int) error
 	// Sync applies a full device configuration without disrupting
 	// unchanged peers.
 	Sync(ctx context.Context, cfg DeviceConfig) error
+	// Route makes the host send what is for nets to the interface, and no
+	// longer what an earlier call had. Of the host's own routes, those to
+	// the same or a smaller network go first. Networks inside one of the
+	// host are left out and named in the error. It does nothing when
+	// interfaces are not managed here.
+	Route(ctx context.Context, nets []netip.Prefix) error
 	// Peers returns runtime statistics.
 	Peers(ctx context.Context) ([]PeerStat, error)
 	// Down removes the interface.
@@ -64,6 +78,10 @@ type Device interface {
 	// left up, under the name it had then. If interfaces are not managed
 	// here, only their peers are removed.
 	RemoveOthers(ctx context.Context, publicKey string) ([]string, error)
+	// Marked returns the names of the other interfaces that have the mark
+	// of Up, and clients: of an earlier installation of this program on the
+	// host, or of a second one, with another key.
+	Marked(ctx context.Context) ([]string, error)
 }
 
 // NewDevice returns the device for implementation (wireguard, amneziawg or
@@ -92,6 +110,9 @@ type cliDevice struct {
 	manage    bool
 	log       *slog.Logger
 	mu        sync.Mutex
+	absent    bool // there was no interface when Check looked last
+	readable  bool // the interface is one of tool
+	noMark    bool // marking it failed
 }
 
 func (d *cliDevice) Name() string { return d.name }
@@ -110,13 +131,124 @@ func run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	return out, nil
 }
 
+// ownerMark is the alias of the interfaces that Up brought up.
+const ownerMark = "wireguard-simpleui"
+
+// Presence is whose the interface is that has the device's name.
+type Presence int
+
+const (
+	Absent  Presence = iota // there is none
+	Vacant                  // one without clients that is not known to be of this server
+	Stale                   // one of this server's that Up did not bring up, or that was set down since
+	Present                 // the one that Up brought up
+)
+
+// ForeignError says that the interface belongs to another WireGuard server
+// on this host.
+type ForeignError struct {
+	Interface, PublicKey string
+	Peers                int
+}
+
+func (e *ForeignError) Error() string {
+	return fmt.Sprintf("the interface %s belongs to another WireGuard server on this host (public key %s, peers: %d) and was left alone; choose another name for the interface of this server (WGSUI_WG_INTERFACE) or, if it is no longer used, remove it (ip link del %s)",
+		e.Interface, e.PublicKey, e.Peers, e.Interface)
+}
+
+// noDevice reports whether err is that of ip for an interface that does not
+// exist, and no other failure.
+func noDevice(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "does not exist") || strings.Contains(err.Error(), "Cannot find device"))
+}
+
+func (d *cliDevice) Check(ctx context.Context, publicKey string) (Presence, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.manage {
+		return Present, nil
+	}
+	d.absent = false
+	out, err := run(ctx, "ip", "-d", "link", "show", "dev", d.name)
+	if noDevice(err) {
+		d.absent, d.readable = true, false
+		return Absent, nil
+	} else if err != nil {
+		return Absent, fmt.Errorf("wg: looking for the interface %s: %w", d.name, err)
+	}
+	up, marked, sameType := false, false, false
+	if _, flags, ok := strings.Cut(string(out), "<"); ok {
+		flags, _, _ = strings.Cut(flags, ">")
+		up = slices.Contains(strings.Split(flags, ","), "UP")
+	}
+	present := Present
+	if !up {
+		present = Stale
+	}
+	for line := range strings.Lines(string(out)) {
+		line = strings.TrimSpace(line)
+		marked = marked || line == "alias "+ownerMark
+		sameType = sameType || line == d.linkType || strings.HasPrefix(line, d.linkType+" ")
+	}
+	if marked && d.readable {
+		return present, nil
+	}
+	key, err := run(ctx, d.tool, "show", d.name, "public-key")
+	switch {
+	case err == nil:
+		d.readable = true
+	case marked && !sameType && ctx.Err() == nil:
+		// The other implementation made it, before the setting was
+		// changed. Its clients could not be removed any more.
+		d.log.Warn("removing the interface that this server made with another implementation", "interface", d.name, "err", err)
+		if _, err := run(ctx, "ip", "link", "del", "dev", d.name); err != nil {
+			return Present, err
+		}
+		d.absent = true
+		return Absent, nil
+	default:
+		if !marked && !d.noMark {
+			present = Vacant // not known to be of this server
+		}
+		return present, fmt.Errorf("wg: the interface %s exists, but is not one of %s, or cannot be read: %w", d.name, d.linkType, err)
+	}
+	if marked {
+		return present, nil
+	}
+	// One that a version without the mark brought up has the key, or no peers.
+	switch k := strings.TrimSpace(string(key)); {
+	case k == publicKey && d.noMark:
+		return present, nil
+	case k == publicKey:
+		return Stale, nil
+	case ValidKey(k):
+		peers, err := run(ctx, d.tool, "show", d.name, "peers")
+		if err != nil {
+			return Vacant, err
+		}
+		if n := len(strings.Fields(string(peers))); n > 0 {
+			return Vacant, &ForeignError{Interface: d.name, PublicKey: k, Peers: n}
+		}
+	}
+	return Vacant, nil
+}
+
 func (d *cliDevice) Up(ctx context.Context, addrs []netip.Prefix, mtu int) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if !d.manage {
 		return nil
 	}
-	if _, err := run(ctx, "ip", "link", "show", "dev", d.name); err != nil {
+	// Where Check found none, one that is there by now is not this server's.
+	absent := d.absent
+	if !absent {
+		if _, err := run(ctx, "ip", "link", "show", "dev", d.name); noDevice(err) {
+			absent = true
+		} else if err != nil {
+			return fmt.Errorf("wg: looking for the interface %s: %w", d.name, err)
+		}
+	}
+	if absent {
 		if _, err := run(ctx, "ip", "link", "add", "dev", d.name, "type", d.linkType); err != nil {
 			// Fall back to the userspace implementation when the kernel
 			// module is unavailable.
@@ -129,6 +261,7 @@ func (d *cliDevice) Up(ctx context.Context, addrs []netip.Prefix, mtu int) error
 				return fmt.Errorf("wg: create interface: %w", err)
 			}
 		}
+		d.absent = false
 	}
 	if _, err := run(ctx, "ip", "address", "flush", "dev", d.name); err != nil {
 		return err
@@ -143,8 +276,223 @@ func (d *cliDevice) Up(ctx context.Context, addrs []netip.Prefix, mtu int) error
 			return err
 		}
 	}
-	_, err := run(ctx, "ip", "link", "set", "dev", d.name, "up")
+	_, err := run(ctx, "ip", "link", "set", "dev", d.name, "alias", ownerMark)
+	if d.noMark = err != nil; d.noMark {
+		d.log.Warn("marking the interface failed", "interface", d.name, "err", err)
+	}
+	_, err = run(ctx, "ip", "link", "set", "dev", d.name, "up")
 	return err
+}
+
+// The routes of Route are told apart from others by their protocol number,
+// one that no program is known to use, and the metric lets every other route
+// to the same network go first. A route to a smaller network goes before all
+// of them, whatever its metric: a network that is listed also goes before
+// the host's default route.
+const (
+	routeProto  = "167"
+	routeMetric = "30000"
+)
+
+// Routable reports whether Route takes n: a network, not most of the
+// internet. A default route into the tunnel would cut the host off.
+func Routable(n netip.Prefix) bool {
+	if n.Addr().Is4() {
+		return n.Bits() >= 8
+	}
+	return n.Bits() >= 7 // fc00::/7
+}
+
+// routeErrors collects the networks that got no route, by why.
+type routeErrors struct {
+	why  []string
+	nets map[string][]string
+}
+
+func (e *routeErrors) add(n netip.Prefix, why string) {
+	if e.nets == nil {
+		e.nets = map[string][]string{}
+	}
+	if e.nets[why] == nil {
+		e.why = append(e.why, why)
+	}
+	e.nets[why] = append(e.nets[why], n.String())
+}
+
+func (e *routeErrors) err() error {
+	var out []string
+	for i, why := range e.why {
+		nets := e.nets[why]
+		if i == 3 {
+			out = append(out, "…")
+			break
+		}
+		if len(nets) > 5 {
+			nets = append(nets[:5:5], fmt.Sprintf("%d more", len(nets)-5))
+		}
+		out = append(out, strings.Join(nets, ", ")+": "+why)
+	}
+	if out == nil {
+		return nil
+	}
+	return errors.New(strings.Join(out, "; "))
+}
+
+func (d *cliDevice) Route(ctx context.Context, nets []netip.Prefix) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.manage {
+		return nil
+	}
+	var failed routeErrors
+	want := map[netip.Prefix]bool{}
+	if len(nets) > 0 {
+		own, err := HostNetworks(d.name)
+		if err != nil {
+			return fmt.Errorf("wg: reading the networks of the host: %w", err)
+		}
+		for _, n := range nets {
+			n = n.Masked()
+			if !Routable(n) {
+				failed.add(n, "the network is too large")
+			} else if ContainedIn(n, own) {
+				failed.add(n, "this server is itself in the network")
+			} else {
+				want[n] = true
+			}
+		}
+	}
+	for _, family := range []string{"-4", "-6"} {
+		out, err := run(ctx, "ip", family, "route", "show", "dev", d.name, "proto", routeProto)
+		if err != nil {
+			// Without IPv6 there are none.
+			if family == "-4" {
+				return err
+			}
+			continue
+		}
+		for line := range strings.Lines(string(out)) {
+			f := strings.Fields(line)
+			if len(f) == 0 {
+				continue
+			}
+			n, err := ParsePrefix(f[0])
+			if err != nil {
+				continue
+			}
+			if want[n] {
+				delete(want, n)
+			} else if _, err := run(ctx, "ip", family, "route", "del", n.String(), "dev", d.name, "proto", routeProto, "metric", routeMetric); err != nil {
+				failed.add(n, "removing the route failed: "+lastPart(err))
+			}
+		}
+	}
+	for _, n := range nets {
+		n = n.Masked()
+		if !want[n] {
+			continue
+		}
+		delete(want, n)
+		family := "-6"
+		if n.Addr().Is4() {
+			family = "-4"
+		}
+		if _, err := run(ctx, "ip", family, "route", "add", n.String(), "dev", d.name, "proto", routeProto, "metric", routeMetric); err != nil {
+			failed.add(n, lastPart(err))
+		}
+	}
+	return failed.err()
+}
+
+// lastPart is what a command said, without the command.
+func lastPart(err error) string {
+	s := err.Error()
+	if i := strings.Index(s, "exit status "); i >= 0 {
+		if _, said, ok := strings.Cut(s[i:], ": "); ok {
+			return said
+		}
+	}
+	return s
+}
+
+func (d *cliDevice) Marked(ctx context.Context) ([]string, error) {
+	if !d.manage {
+		return nil, nil
+	}
+	out, err := run(ctx, "ip", "link", "show")
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	name := ""
+	for line := range strings.Lines(string(out)) {
+		if !strings.HasPrefix(line, " ") { // 7: wg0: <…, or 7: wg0@if3: <…
+			if f := strings.Fields(line); len(f) > 1 {
+				name, _, _ = strings.Cut(strings.TrimSuffix(f[1], ":"), "@")
+			}
+		} else if strings.TrimSpace(line) == "alias "+ownerMark && name != d.name && !d.noPeers(ctx, name) {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
+// noPeers reports whether the interface name is known to have no peers.
+func (d *cliDevice) noPeers(ctx context.Context, name string) bool {
+	for _, tool := range []string{"wg", "awg"} {
+		if out, err := run(ctx, tool, "show", name, "peers"); err == nil {
+			return len(bytes.Fields(out)) == 0
+		}
+	}
+	return false
+}
+
+// Tunnelled reports whether the host sends what is for a to the WireGuard
+// interface name, or to the one with the key publicKey, if there is any.
+func Tunnelled(ctx context.Context, a netip.Addr, name, publicKey string) bool {
+	out, err := run(ctx, "ip", "route", "get", a.String())
+	if err != nil {
+		return false
+	}
+	_, dev, ok := strings.Cut(string(out), " dev ")
+	if f := strings.Fields(dev); !ok || len(f) == 0 {
+		return false
+	} else if dev = f[0]; dev == name {
+		return true
+	}
+	if !ValidKey(publicKey) {
+		return false
+	}
+	for _, tool := range []string{"wg", "awg"} {
+		if out, err := run(ctx, tool, "show", dev, "public-key"); err == nil && strings.TrimSpace(string(out)) == publicKey {
+			return true
+		}
+	}
+	return false
+}
+
+// HostNetworks returns the networks of the host's interfaces but name.
+func HostNetworks(name string) ([]netip.Prefix, error) {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.Prefix
+	for _, i := range ifs {
+		if i.Name == name {
+			continue
+		}
+		addrs, err := i.Addrs()
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range addrs {
+			if p, err := ParsePrefix(a.String()); err == nil {
+				out = append(out, p.Masked())
+			}
+		}
+	}
+	return out, nil
 }
 
 func (d *cliDevice) Sync(ctx context.Context, cfg DeviceConfig) error {
@@ -234,32 +582,41 @@ func ParseDump(out []byte) ([]PeerStat, error) {
 func (d *cliDevice) ClearPeers(ctx context.Context) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	_, err := d.clearPeers(ctx)
+	return err
+}
+
+// clearPeers is ClearPeers, and returns how many there were (d.mu held).
+func (d *cliDevice) clearPeers(ctx context.Context) (int, error) {
 	out, err := run(ctx, d.tool, "show", d.name, "peers")
 	if err != nil {
-		if _, lerr := run(ctx, "ip", "link", "show", "dev", d.name); lerr != nil && strings.Contains(lerr.Error(), "does not exist") {
-			return nil
+		if _, lerr := run(ctx, "ip", "link", "show", "dev", d.name); noDevice(lerr) {
+			return 0, nil
 		}
-		return err
+		return 0, err
 	}
-	for _, key := range strings.Fields(string(out)) {
-		if !ValidKey(key) {
-			return fmt.Errorf("wg: unexpected peer key %q", key)
-		}
-		if _, err := run(ctx, d.tool, "set", d.name, "peer", key, "remove"); err != nil {
-			return err
-		}
-	}
-	return nil
+	keys := strings.Fields(string(out))
+	return len(keys), d.removePeers(ctx, keys)
 }
 
 func (d *cliDevice) RemovePeers(ctx context.Context, keys []string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for _, key := range keys {
-		if !ValidKey(key) {
-			return fmt.Errorf("wg: unexpected peer key %q", key)
+	return d.removePeers(ctx, keys)
+}
+
+// removePeers removes the peers with these keys, many at once: a worker
+// that stops has little time.
+func (d *cliDevice) removePeers(ctx context.Context, keys []string) error {
+	for some := range slices.Chunk(keys, 250) {
+		args := []string{"set", d.name}
+		for _, key := range some {
+			if !ValidKey(key) {
+				return fmt.Errorf("wg: unexpected peer key %q", key)
+			}
+			args = append(args, "peer", key, "remove")
 		}
-		if _, err := run(ctx, d.tool, "set", d.name, "peer", key, "remove"); err != nil {
+		if _, err := run(ctx, d.tool, args...); err != nil {
 			return err
 		}
 	}
@@ -292,8 +649,10 @@ func (d *cliDevice) RemoveOthers(ctx context.Context, publicKey string) ([]strin
 			}
 			old := &cliDevice{name: name, tool: tool, manage: d.manage}
 			if err := old.Down(ctx); err != nil || !d.manage {
-				if err := old.ClearPeers(ctx); err != nil {
+				if n, err := old.clearPeers(ctx); err != nil {
 					return removed, err
+				} else if n == 0 {
+					continue // it stays, without clients
 				}
 			}
 			removed = append(removed, name)
@@ -323,9 +682,13 @@ func newMockDevice(name string) *mockDevice {
 	return &mockDevice{name: name, peers: map[string]*PeerStat{}, rng: rand.New(rand.NewPCG(1, 2))}
 }
 
-func (m *mockDevice) Name() string                                  { return m.name }
-func (m *mockDevice) Kind() string                                  { return "mock" }
+func (m *mockDevice) Name() string { return m.name }
+func (m *mockDevice) Kind() string { return "mock" }
+func (m *mockDevice) Check(context.Context, string) (Presence, error) {
+	return Present, nil
+}
 func (m *mockDevice) Up(context.Context, []netip.Prefix, int) error { return nil }
+func (m *mockDevice) Route(context.Context, []netip.Prefix) error   { return nil }
 func (m *mockDevice) Down(ctx context.Context) error                { return m.ClearPeers(ctx) }
 
 func (m *mockDevice) ClearPeers(context.Context) error {
@@ -336,6 +699,7 @@ func (m *mockDevice) ClearPeers(context.Context) error {
 }
 
 func (m *mockDevice) RemoveOthers(context.Context, string) ([]string, error) { return nil, nil }
+func (m *mockDevice) Marked(context.Context) ([]string, error)               { return nil, nil }
 
 func (m *mockDevice) RemovePeers(_ context.Context, keys []string) error {
 	m.mu.Lock()

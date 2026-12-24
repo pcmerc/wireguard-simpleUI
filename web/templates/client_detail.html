@@ -60,7 +60,7 @@
     <h3>{{.T "client.details"}}</h3>
     <dl class="kv">
       <dt>{{.T "client.addresses"}}</dt><dd><code>{{join $c.Addresses ", "}}</code></dd>
-      {{if $c.RoutedIPs}}<dt>{{.T "client.routed_ips"}}</dt><dd><code>{{join $c.RoutedIPs ", "}}</code></dd>{{end}}
+      {{if $c.RoutedIPs}}<dt>{{.T "client.routed_ips"}}</dt><dd><code>{{join $c.RoutedIPs ", "}}</code>{{if $d.NoRoute}}<div class="hint">{{.T "client.no_route" (join $d.NoRoute ", ")}}</div>{{end}}</dd>{{end}}
       <dt>{{.T "client.allowed_ips"}}</dt><dd><code>{{if $c.AllowedIPs}}{{join $c.AllowedIPs ", "}}{{else}}{{join $d.Settings.AllowedIPs ", "}} <span class="muted">({{.T "client.default"}})</span>{{end}}</code></dd>
       <dt>{{.T "client.endpoint"}}</dt><dd>{{if $c.Stat.Endpoint}}<code>{{$c.Stat.Endpoint}}</code>{{else}}—{{end}}</dd>
       <dt>{{.T "client.public_key"}}</dt><dd><code class="break">{{$c.PublicKey}}</code> <button type="button" class="btn btn-xs" data-copy="{{$c.PublicKey}}">{{.T "action.copy"}}</button></dd>

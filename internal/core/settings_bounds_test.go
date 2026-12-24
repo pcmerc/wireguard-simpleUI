@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 func prefixes(n int) []string {
@@ -145,4 +146,7 @@ func TestUpdateSettingsTogether(t *testing.T) {
 	if after, err := svc.Settings(ctx); err != nil || !reflect.DeepEqual(after, s) {
 		t.Errorf("%+v %v", after, err)
 	}
+	// An address that does not fit is not in the way of other settings.
+	storetest.Exec(t, svc.Store, `UPDATE clients SET addresses = '["10.99.0.2/32"]'`)
+	changeSettings(t, svc, func(s *Settings) { s.HistoryDays = 10 })
 }

@@ -337,16 +337,18 @@ func (svc *Service) UpdateSettings(ctx context.Context, change func(*Settings) e
 		return before, after, &ValidationError{Errs: []string{err.Error()}}
 	}
 	// Changing server networks must not orphan existing client addresses.
-	clients, err := svc.Store.ListClients(ctx, storeAll)
-	if err != nil {
-		return before, after, err
-	}
-	nets := after.ServerNetworks()
-	for _, c := range clients {
-		addrs, _ := wg.ParsePrefixes(c.Addresses)
-		for _, a := range addrs {
-			if !wg.ContainedIn(a, nets) {
-				return before, after, &ValidationError{Errs: []string{fmt.Sprintf("client %q address %s is outside the new server networks; change it first", c.Name, a)}}
+	if !slices.Equal(before.Addresses, after.Addresses) {
+		clients, err := svc.Store.ListClients(ctx, storeAll)
+		if err != nil {
+			return before, after, err
+		}
+		nets := after.ServerNetworks()
+		for _, c := range clients {
+			addrs, _ := wg.ParsePrefixes(c.Addresses)
+			for _, a := range addrs {
+				if !wg.ContainedIn(a, nets) {
+					return before, after, &ValidationError{Errs: []string{fmt.Sprintf("client %q address %s is outside the new server networks; change it first", c.Name, a)}}
+				}
 			}
 		}
 	}

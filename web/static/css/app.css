@@ -207,7 +207,8 @@ td .plain code { white-space: nowrap; }
 .table tfoot td { border-top: 1px solid var(--border); }
 .table-hover tbody tr:hover { background: var(--bg-sunk); }
 .table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.table .check { width: 36px; padding-right: 0; }
+.table .check { display: table-cell; width: 36px; padding-right: 0; }
+.table td input[type=text] { min-width: 150px; }
 .table th a { color: inherit; }
 .sortable::after { content: "↕"; opacity: .35; margin-left: 4px; }
 .sorted-asc::after { content: "↑"; opacity: 1; color: var(--accent); }

@@ -27,6 +27,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/metrics"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 	assets "github.com/pcmerc/wireguard-simpleui/web"
 )
 
@@ -183,6 +184,7 @@ func (s *Server) loadTemplates() error {
 	funcs := template.FuncMap{
 		"bytes":    core.FormatBytes,
 		"join":     strings.Join,
+		"prefixes": wg.Strings,
 		"add":      func(a, b int) int { return a + b },
 		"sub":      func(a, b int) int { return a - b },
 		"contains": func(list []string, v string) bool { return containsStr(list, v) },
@@ -357,6 +359,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("GET /settings", s.perm(rbac.SettingsManage, s.handleSettings))
 	mux.Handle("POST /settings", s.perm(rbac.SettingsManage, s.handleSettingsSave))
 	mux.Handle("POST /settings/amnezia/randomize", s.perm(rbac.SettingsManage, s.handleAmneziaRandomize))
+	mux.Handle("GET /settings/takeover", s.perm(rbac.SettingsManage, s.handleTakeOver))
+	mux.Handle("POST /settings/takeover", s.perm(rbac.SettingsManage, s.handleTakeOverPreview))
+	mux.Handle("POST /settings/takeover/confirm", s.perm(rbac.SettingsManage, s.handleTakeOverPost))
 	mux.Handle("POST /settings/mail", s.perm(rbac.SettingsManage, s.handleSMTPSave))
 	mux.Handle("POST /settings/mail/test", s.perm(rbac.SettingsManage, s.handleSMTPTest))
 	mux.Handle("GET /backup", s.perm(rbac.BackupDownload, s.handleBackupPage))

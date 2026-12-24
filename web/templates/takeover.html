@@ -1,0 +1,99 @@
+{{define "content"}}
+{{$f := .Data}}{{$p := $f.Plan}}
+{{if $f.Done}}
+<div class="alert alert-success" role="status">{{if $f.Made}}{{.T "takeover.done" $f.Made}}{{else}}{{.T "takeover.done_before"}}{{end}}</div>
+{{if $f.Steps}}<section class="card">
+  <h2>{{.T "takeover.next"}}</h2>
+  <ol class="hint">
+    <li>{{.T "takeover.next_stop"}}</li>
+    <li>{{.T "takeover.next_port" $p.Port}}</li>
+    <li>{{.T "takeover.next_endpoint" $p.Port}}</li>
+    <li>{{.T "takeover.next_dns"}}</li>
+    <li>{{.T "takeover.next_check"}}</li>
+    <li>{{.T "takeover.next_delete"}}</li>
+  </ol>
+</section>{{end}}
+<div class="form-actions">
+  <a class="btn" href="/settings">{{.T "nav.settings"}}</a>
+  <a class="btn btn-primary" href="/clients">{{.T "clientimport.to_clients"}}</a>
+</div>
+{{else if $p}}
+<form method="post" action="/settings/takeover/confirm" class="form form-wide" autocomplete="off">
+  {{template "csrf" .}}
+  <input type="hidden" name="config" value="{{$f.Sealed}}">
+  <input type="hidden" name="at" value="{{$f.At}}">
+  <input type="hidden" name="peers" value="{{len $f.Rows}}">
+  <section class="card">
+    <h2>{{.T "settings.server"}}</h2>
+    {{if $p.NewKey}}
+    <p class="hint">{{.T "takeover.settings_hint"}}</p>
+    <dl class="kv">
+      <dt>{{.T "settings.public_key"}}</dt><dd><code class="break">{{$p.PublicKey}}</code></dd>
+      <dt>{{.T "settings.listen_port"}}</dt><dd>{{$p.Port}}{{if ne $p.Before.ListenPort $p.Port}} <small class="muted">({{.T "takeover.before"}} {{$p.Before.ListenPort}})</small>{{end}}</dd>
+      <dt>{{.T "settings.addresses"}}</dt><dd><code>{{join $p.After.Addresses ", "}}</code> <small class="muted">({{.T "takeover.before"}} {{join $p.Before.Addresses ", "}})</small></dd>
+      {{if ne $p.Before.MTU $p.After.MTU}}<dt>{{.T "settings.mtu"}}</dt><dd>{{$p.After.MTU}} <small class="muted">({{.T "takeover.before"}} {{$p.Before.MTU}})</small></dd>{{end}}
+      {{if $p.After.Amnezia.Enabled}}{{with $p.After.Amnezia}}<dt>AmneziaWG</dt><dd><code class="break">Jc={{.Jc}} Jmin={{.Jmin}} Jmax={{.Jmax}} S1={{.S1}} S2={{.S2}} H1={{.H1}} H2={{.H2}} H3={{.H3}} H4={{.H4}}</code></dd>{{end}}{{end}}
+    </dl>
+    {{if ne $p.Before.ListenPort $p.Port}}<label class="check"><input type="checkbox" name="keep_port" {{if $p.KeepPort}}checked{{end}}> {{.T "takeover.keep_port" $p.Before.ListenPort}}</label>
+    <p class="hint">{{.T "takeover.keep_port_hint" $p.Port $p.Before.ListenPort}}</p>{{end}}
+    {{if $p.OwnAddress}}<p class="hint">{{.T "takeover.address_changed" (join $p.OwnAddress ", ")}}</p>{{end}}
+    {{if $p.Ignored}}<p class="hint">{{.T "takeover.ignored" (join $p.Ignored ", ")}}</p>{{end}}
+    {{else}}
+    <p class="hint">{{.T "takeover.same_key"}}</p>
+    {{end}}
+  </section>
+
+  <section class="card">
+    <h2>{{.T "nav.clients"}}</h2>
+    <p class="hint">{{.T "takeover.peers_hint"}}</p>
+    {{if $f.HasRouted}}<p class="hint">{{.T "takeover.routes_hint"}}</p>{{end}}
+    <label class="field"><span>{{.T "client.group"}}</span>
+      <select name="group_id">
+        {{range $f.Groups}}<option value="{{.ID}}" {{if eq .ID $f.GroupID}}selected{{end}}>{{.Name}}{{if .Restricted}} ({{$.T "access.listed"}}){{end}}</option>{{end}}
+      </select><small>{{.T "takeover.group_hint"}}</small></label>
+    <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th class="check"><input type="checkbox" data-check-all checked aria-label="{{.T "clients.select_all"}}"></th><th>{{.T "client.name"}}</th><th>{{.T "client.addresses"}}</th><th class="hide-sm">{{.T "client.public_key"}}</th></tr></thead>
+      <tbody>
+      {{range $i, $c := $f.Rows}}
+      <tr>
+        <td class="check">{{if not $c.Known}}<input type="checkbox" name="take_{{$i}}" data-check {{if $c.Take}}checked{{end}} aria-label="{{$c.As}}">{{end}}</td>
+        <td>{{if $c.Known}}<span class="muted">{{$.T "takeover.known"}}</span>{{else}}<input type="text" name="name_{{$i}}" value="{{$c.As}}" maxlength="64" aria-label="{{$.T "client.name"}}">{{end}}
+          {{if and $c.Email (not $c.Known)}}<div class="hint">{{$c.Email}}</div>{{end}}
+          {{if and $c.Endpoint (not $c.Known)}}<div class="hint">{{$.T "takeover.endpoint"}}</div>{{end}}</td>
+        <td>{{if not $c.Known}}{{range $c.Addresses}}<code>{{.Addr}}</code> {{else}}<span class="muted">{{$.T "takeover.new_address"}}</span> {{end}}{{range $c.Routed}}<code>{{.}}</code> {{end}}{{if $c.NoRoute}}<div class="hint">{{$.T "takeover.no_route" (join (prefixes $c.NoRoute) ", ")}}</div>{{end}}{{end}}</td>
+        <td class="hide-sm"><code class="break">{{$c.PublicKey}}</code>{{if $c.PSK}} <span class="tag">PSK</span>{{end}}</td>
+      </tr>
+      {{end}}
+      </tbody>
+    </table>
+    </div>
+  </section>
+
+  <div class="form-actions">
+    <a class="btn" href="/settings/takeover">{{.T "action.cancel"}}</a>
+    <button type="submit" class="btn btn-primary">{{.T "takeover.confirm"}}</button>
+  </div>
+</form>
+{{else}}
+<form method="post" action="/settings/takeover" enctype="multipart/form-data" class="form form-wide" autocomplete="off">
+  {{template "csrf" .}}
+  <section class="card">
+    <h2>{{.T "takeover.file"}}</h2>
+    <p class="hint">{{.T "takeover.intro"}}</p>
+    <ul class="hint">
+      <li>{{.T "takeover.intro_key"}}</li>
+      <li>{{.T "takeover.intro_peers" $f.MaxPeers}}</li>
+      <li>{{.T "takeover.intro_not"}}</li>
+      <li>{{.T "takeover.intro_empty"}}</li>
+    </ul>
+    <label class="field"><span>{{.T "takeover.upload"}}</span><input type="file" name="file" accept=".conf,text/plain"></label>
+    <label class="field"><span>{{.T "takeover.paste"}}</span><textarea name="config" rows="10" class="mono" spellcheck="false" placeholder="[Interface]&#10;Address = 10.7.0.1/24&#10;PrivateKey = …&#10;&#10;[Peer]&#10;…"></textarea><small>{{.T "takeover.paste_hint"}}</small></label>
+  </section>
+  <div class="form-actions">
+    <a class="btn" href="/settings">{{.T "action.cancel"}}</a>
+    <button type="submit" class="btn btn-primary">{{.T "takeover.preview"}}</button>
+  </div>
+</form>
+{{end}}
+{{end}}

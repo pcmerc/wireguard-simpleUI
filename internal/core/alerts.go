@@ -116,6 +116,9 @@ func (svc *Service) problems(ctx context.Context, now time.Time) (wrong map[aler
 			if err == nil {
 				err = svc.LimitsErr()
 			}
+			if err == nil {
+				err = svc.RouteErr()
+			}
 			if err != nil {
 				p.detail = err.Error()
 				wrong[notApplied] = p

@@ -150,3 +150,42 @@ func TestUpdateSettingsTogether(t *testing.T) {
 	storetest.Exec(t, svc.Store, `UPDATE clients SET addresses = '["10.99.0.2/32"]'`)
 	changeSettings(t, svc, func(s *Settings) { s.HistoryDays = 10 })
 }
+
+// The networks behind clients are ones that a host can have routes to.
+func TestRoutedNetworks(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                                 "",
+		"192.168.9.1/24, 10.9.0.0/16":      "10.9.0.0/16 192.168.9.0/24",
+		"192.168.9.0/24, 192.168.0.0/16":   "192.168.0.0/16",
+		"10.0.0.0/8":                       "?overlaps the VPN network",
+		"10.8.0.7/32":                      "?overlaps the VPN network",
+		"0.0.0.0/0":                        "?too large",
+		"128.0.0.0/7":                      "?too large",
+		"2000::/3":                         "?too large",
+		"fc00::/7, 2001:db8::/32, 1.2.3.4": "1.2.3.4/32 2001:db8::/32 fc00::/7",
+		"x":                                "?networks behind clients",
+	} {
+		s := DefaultSettings(config.Default())
+		s.Addresses = []string{"10.8.0.1/24"}
+		for n := range strings.SplitSeq(in, ", ") {
+			if n != "" {
+				s.RoutedNetworks = append(s.RoutedNetworks, n)
+			}
+		}
+		err := s.Validate()
+		if want, wrong := strings.CutPrefix(want, "?"); wrong {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: %v, want %s", in, err, want)
+			}
+		} else if err != nil || strings.Join(s.RoutedNetworks, " ") != want {
+			t.Errorf("%s: %v %v, want %s", in, err, s.RoutedNetworks, want)
+		}
+	}
+	s := DefaultSettings(config.Default())
+	for i := range 300 {
+		s.RoutedNetworks = append(s.RoutedNetworks, fmt.Sprintf("192.168.%d.%d/32", i/250, i%250))
+	}
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "too many networks behind clients") {
+		t.Errorf("300 networks: %v", err)
+	}
+}

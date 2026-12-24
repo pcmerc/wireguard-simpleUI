@@ -20,7 +20,9 @@
 Description=wireguard-simpleUI (WireGuard server and web UI)
 Documentation=https://github.com/pcmerc/wireguard-simpleUI
 Wants=network-online.target
-After=network-online.target nftables.service
+# wg-quick@wg0: another WireGuard server with the default interface name keeps
+# it until it is taken over.
+After=network-online.target nftables.service wg-quick@wg0.service
 
 [Service]
 Type=exec

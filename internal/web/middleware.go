@@ -206,6 +206,53 @@ func (s *Server) mayWorkFrom(st *core.Settings, role, ip string) bool {
 	return err == nil && aerr == nil && slices.ContainsFunc(nets, func(n netip.Prefix) bool { return n.Contains(addr) })
 }
 
+// sentFrom returns the address that the connection of r comes from: that of
+// a proxy, if there is one.
+func sentFrom(r *http.Request) netip.Addr {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	addr, _ := netip.ParseAddr(host)
+	return addr.Unmap()
+}
+
+// cutsOff names the networks of the VPN and behind clients in st, and not in
+// had, that rt finds to cut this server off, in the language lang.
+func (s *Server) cutsOff(rt *core.Routing, st, had *core.Settings, lang string) []string {
+	var out []string
+	added := false
+	check := func(now, before []string, cuts func(netip.Prefix) (netip.Addr, bool)) {
+		old, _ := wg.ParsePrefixes(before)
+		for _, n := range now {
+			p, err := wg.ParsePrefix(n)
+			if err != nil || slices.ContainsFunc(old, func(o netip.Prefix) bool { return o.Masked() == p.Masked() }) {
+				continue // the former is said when they are validated
+			}
+			added = true
+			if a, cut := cuts(p.Masked()); cut {
+				out = append(out, s.i18n.T(lang, "settings.err_routed_cut", p.Masked().String(), a.String()))
+			}
+		}
+	}
+	check(st.Addresses, had.Addresses, rt.CutsOffVPN)
+	check(st.RoutedNetworks, had.RoutedNetworks, rt.CutsOff)
+	if added && rt.Unknown {
+		out = append(out, s.i18n.T(lang, "settings.err_routed_database"))
+	}
+	return out
+}
+
+// routeErrors says that the host has no route to some networks behind
+// clients, in the language of r.
+func (s *Server) routeErrors(r *http.Request) []string {
+	err := s.svc.RouteErr()
+	if err == nil {
+		return nil
+	}
+	return []string{s.i18n.T(s.i18n.Resolve(getRC(r).user.Language, r), "dashboard.route_error") + " " + err.Error()}
+}
+
 // shutsOut returns why the administrator who sent r must not save the
 // networks in st, which were had before ("" when they may): they would shut
 // themselves out, or nobody, as every request seems to come from a proxy.
@@ -217,12 +264,7 @@ func (s *Server) shutsOut(r *http.Request, st, had *core.Settings) string {
 	if _, err := wg.ParsePrefixes(st.AdminNetworks); err != nil {
 		return "" // said when they are validated
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	addr, _ := netip.ParseAddr(host)
-	if (r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != "") && !s.cfg.TrustedProxy(addr.Unmap()) {
+	if (r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != "") && !s.cfg.TrustedProxy(sentFrom(r)) {
 		return "settings.err_admin_proxy"
 	}
 	if !s.mayWorkFrom(st, rc.subject.Role, rc.ip) {

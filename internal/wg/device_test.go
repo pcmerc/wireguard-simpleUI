@@ -50,9 +50,12 @@ func TestClearPeersUnmanaged(t *testing.T) {
 	}
 	got, _ := os.ReadFile(calls)
 	for _, k := range []string{a, b} {
-		if !strings.Contains(string(got), "set wg0 peer "+k+" remove") {
+		if !strings.Contains(string(got), " peer "+k+" remove") {
 			t.Errorf("peer %s not removed; calls:\n%s", k, got)
 		}
+	}
+	if n := strings.Count(string(got), "set wg0"); n != 1 {
+		t.Errorf("%d calls", n)
 	}
 }
 

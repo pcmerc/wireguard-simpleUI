@@ -446,6 +446,8 @@ type clientDetail struct {
 	UnusedAfter int
 	Unused      *core.Unused
 	Bandwidth   []bandwidthRow
+	// NoRoute are the client's networks that this server makes no route to.
+	NoRoute []string
 }
 
 // UnusedSoon reports whether the client is about to be disabled.
@@ -503,7 +505,7 @@ func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *sto
 	d.CanState = rc.subject.CanOnClient(rbac.ClientsState, c)
 	d.CanNetwork = rc.subject.CanOnClient(rbac.ClientsNetwork, c)
 	d.Mine, d.UnlockURL = c.OwnerID != "" && c.OwnerID == rc.user.ID, s.unlockURL()
-	d.Settings = st
+	d.Settings, d.NoRoute = st, s.svc.WithoutRoute(&st, c)
 	if d.Reach, err = s.svc.ClientReach(r.Context(), c); err != nil {
 		s.serverError(w, r, err)
 		return

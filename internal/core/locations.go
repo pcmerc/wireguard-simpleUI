@@ -399,6 +399,25 @@ func (svc *Service) locationPSK(c *store.Client, loc string) (string, error) {
 
 // ---- snapshots ----
 
+// WithoutRoute returns the networks routed to c that the main server makes
+// no route to (see Settings.RoutedNetworks).
+func (svc *Service) WithoutRoute(s *Settings, c *store.Client) []string {
+	if !svc.Cfg.WireGuard.ManageInterface || svc.Distributed() && s.MainLocationOff {
+		return nil
+	}
+	have, err := wg.ParsePrefixes(s.RoutedNetworks)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, r := range c.RoutedIPs {
+		if p, err := wg.ParsePrefix(r); err == nil && wg.Routable(p) && !wg.ContainedIn(p, have) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // buildSnapshot returns the snapshot of a location. The main server's
 // network settings are the defaults of every location.
 func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationInfo) (*Snapshot, error) {
@@ -437,6 +456,9 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 	snap.unlocked = newUnlockState(clients, a.access, now)
 	if !snap.Enabled {
 		return snap, nil
+	}
+	if li.Main {
+		snap.Routes = s.RoutedNetworks
 	}
 	nets := s.ServerNetworks()
 	for _, c := range clients {

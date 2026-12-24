@@ -362,6 +362,12 @@ private keys, so the web UI is treated as a high-value target.
   The page and its script come from the server, so this protects the keys
   from whoever gets the database, a backup or an account later, not from a
   server that is compromised while a device is set up.
+- The configuration of a server that is taken over holds its private key. It
+  is read in memory, never written to disk or shown, and travels between the
+  preview and the confirmation only encrypted, bound to the session that
+  uploaded it, which needs a recent sign-in, and valid for one hour. Its
+  commands (`PostUp` and the like)
+  are never run, and messages about mistakes name the line, not its content.
 - With *Private keys are only made and kept on the devices*, no path stores
   a new private key: the forms, imports and key rotation all leave the
   client waiting for its device, or refuse.
@@ -665,6 +671,28 @@ private keys, so the web UI is treated as a high-value target.
   the same private key, is removed before the rules are replaced (its clients
   are disconnected when the interface is not managed here), so none stays
   connected without rules.
+- An interface of the same name that belongs to another WireGuard server on
+  the host (it has clients, another key, and not the alias that this server
+  gives its own) is left alone: nothing is changed on it, and no rules are
+  made for it. Rules from before, when the name was this server's, stay.
+  Whose the interface is, is looked at every 10 seconds and before each
+  change. Once another server had the name, it stays that server's while the
+  interface is there, also without clients, and is left free for 5 minutes
+  after that.
+- An interface that another installation of this program left on the host, with
+  another key and clients, cannot be told from that of a second one that runs.
+  The server changes nothing while it is there, so that the rules that
+  restrict those clients stay, and the dashboard and the log name it. An
+  administrator has to remove it.
+- An interface with this server's key that it did not make itself, such as one
+  that the service of a server that was taken over brought up again, is made
+  this server's within about 10 seconds, and has only its clients then.
+- The host has routes only to the networks behind clients that an
+  administrator listed in the settings. Who may edit the networks of a client
+  cannot draw traffic for others into the VPN with that right alone. A network
+  that contains the administrator's own address or the database's is refused,
+  so that a route does not cut the server off. This also holds for the
+  networks of the VPN itself.
 - An address belongs to the client with the longest matching network, as in
   WireGuard itself: a client inside a network routed to another one has its
   own rules, not those of the other. The network of the other one is cut

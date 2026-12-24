@@ -35,6 +35,7 @@
   <section class="card">
     <h2>{{.T "import.file"}}</h2>
     <p class="hint">{{.T "clientimport.intro" $f.MaxRows}}</p>
+    {{if .Can "settings:manage"}}<p class="hint"><a href="/settings/takeover">{{.T "takeover.link"}}</a></p>{{end}}
     <pre class="code">{{range $i, $c := $f.Columns}}{{if $i}},{{end}}{{$c}}{{end}}
 alice-laptop,alice,alice@example.com,Engineering,,2030-06-30
 lobby-kiosk,,,,Front desk,</pre>

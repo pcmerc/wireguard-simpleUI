@@ -193,7 +193,7 @@ func TestRenamedInterface(t *testing.T) {
 			t.Fatalf("%d peers, %v", peers(), err)
 		}
 	}
-	if want := []string{"remove others", "remove others", "rules", "rules"}; !slices.Equal(did, want) {
+	if want := []string{"remove others", "remove others", "rules", "remove others", "rules"}; !slices.Equal(did, want) {
 		t.Errorf("did %v, want %v", did, want)
 	}
 }

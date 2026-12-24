@@ -548,6 +548,16 @@ func (w *Worker) startOffline() {
 // its clients, within the time the binary waits for Run.
 const stopDropTimeout = 3 * time.Second
 
+// dropPeers disconnects every client of this worker, whose key is that of
+// w.st if it has one.
+func (w *Worker) dropPeers(ctx context.Context) error {
+	var public string
+	if w.st != nil {
+		public, _ = wg.PublicKey(w.st.WGKey)
+	}
+	return w.Applier.DropPeers(ctx, public)
+}
+
 // dropOnStop disconnects every client of a worker that stops: with no
 // process left to enforce the offline limit or a removal on the main
 // server, the interface must not go on serving them, whoever added them.
@@ -556,7 +566,7 @@ const stopDropTimeout = 3 * time.Second
 func (w *Worker) dropOnStop() {
 	ctx, cancel := context.WithTimeout(context.Background(), stopDropTimeout)
 	defer cancel()
-	if err := w.Applier.DropPeers(ctx); err != nil {
+	if err := w.dropPeers(ctx); err != nil {
 		w.Log.Error("the worker stops and could not disconnect its clients", "err", err)
 		return
 	}
@@ -568,7 +578,7 @@ func (w *Worker) dropOnStop() {
 func (w *Worker) dropOnError(err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if derr := w.Applier.DropPeers(ctx); derr != nil {
+	if derr := w.dropPeers(ctx); derr != nil {
 		w.Log.Error("the worker stops and could not disconnect its clients", "err", err, "disconnect_err", derr)
 		return
 	}
@@ -661,7 +671,7 @@ func (w *Worker) reconcile(ctx context.Context, how int) {
 		// clients are disconnected, and again when forced, so a peer left
 		// by an earlier run, or added to the interface since, goes too.
 		if w.serving || w.lastKey != keyDropped || how == applyForce {
-			if err := w.Applier.DropPeers(ctx); err != nil {
+			if err := w.dropPeers(ctx); err != nil {
 				w.Log.Error("disconnecting the clients failed", "err", err)
 				return
 			}
@@ -699,7 +709,7 @@ func (w *Worker) reconcile(ctx context.Context, how int) {
 		// Apply removes the clients that must go even when it fails; a
 		// worker that must not serve makes sure none is left.
 		if !serving {
-			if err := w.Applier.DropPeers(ctx); err != nil {
+			if err := w.dropPeers(ctx); err != nil {
 				w.Log.Error("disconnecting the clients failed", "err", err)
 			}
 		}
@@ -718,7 +728,13 @@ func (w *Worker) dropUnconfigured(ctx context.Context, how int) {
 	if w.lastKey == keyDropped && w.applyErr == nil && how != applyForce {
 		return
 	}
-	if err := w.Applier.DropPeers(ctx); err != nil {
+	if err := w.dropPeers(ctx); w.Applier.Foreign() {
+		if errText(err) != errText(w.applyErr) {
+			w.Log.Error("the worker has no configuration yet, and will not be able to apply it", "err", err)
+		}
+		w.applyErr = err
+		return
+	} else if err != nil {
 		w.applyErr = fmt.Errorf("disconnecting the clients failed: %w", err)
 		w.Log.Error("the worker has no configuration yet and could not disconnect the clients on its interface", "err", err)
 		return
@@ -1063,7 +1079,7 @@ func (w *Worker) statusLoop(ctx context.Context) {
 func (w *Worker) report(ctx context.Context) {
 	var peers []peerStat
 	at := time.Now().Unix()
-	if stats, err := w.Device.Peers(ctx); err == nil {
+	if stats, err := w.Device.Peers(ctx); err == nil && !w.Applier.Foreign() {
 		for _, s := range stats {
 			p := peerStat{PublicKey: s.PublicKey, Endpoint: s.Endpoint, Rx: s.RxBytes, Tx: s.TxBytes}
 			if !s.LatestHandshake.IsZero() {
@@ -1147,6 +1163,10 @@ func (w *Worker) watchdog(ctx context.Context) {
 		unrestored := false
 		if unchecked >= w.rulesCheck {
 			unchecked = 0
+			lost := w.Applier.Lost(ctx)
+			if lost {
+				core.LogLost(w.Log)
+			}
 			gone, err := w.Applier.RestoreRules(ctx)
 			if gone {
 				core.LogRestored(w.Log, err)
@@ -1156,7 +1176,7 @@ func (w *Worker) watchdog(ctx context.Context) {
 					core.LogLimitsRestored(w.Log, err)
 				}
 			}
-			unrestored = err != nil
+			unrestored = lost || err != nil
 		}
 		if !regular && !resumed && !ended && !unrestored {
 			continue

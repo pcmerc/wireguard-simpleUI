@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,7 +32,7 @@ type dashboard struct {
 	Live                                []clientRow
 	SyncedAt                            time.Time
 	SyncErr                             string
-	LimitsErr                           string
+	LimitsErr, RouteErr                 string
 	FirewallBackend                     string
 	FirewallErr                         string
 	Device                              string
@@ -80,6 +81,9 @@ func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
 		}
 		if err := s.svc.LimitsErr(); err != nil {
 			d.LimitsErr = err.Error()
+		}
+		if err := s.svc.RouteErr(); err != nil {
+			d.RouteErr = err.Error()
 		}
 		var fwErr error
 		d.FirewallBackend, fwErr = s.svc.Firewall.Status()
@@ -1121,6 +1125,7 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		}
 		*dst = n
 	}
+	rt, lang := s.svc.Routing(r.Context(), sentFrom(r), ""), s.i18n.Resolve(getRC(r).user.Language, r)
 	fill := func(st *core.Settings) {
 		had := *st
 		st.Endpoint = r.PostFormValue("endpoint")
@@ -1130,6 +1135,8 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		atoi("mtu", &st.MTU)
 		atoi("persistent_keepalive", &st.PersistentKeepalive)
 		st.AllowedIPs = splitList(r.PostFormValue("allowed_ips"))
+		st.RoutedNetworks = splitList(r.PostFormValue("routed_networks"))
+		errs = append(errs, s.cutsOff(rt, st, &had, lang)...)
 		st.FirewallBackend = r.PostFormValue("firewall_backend")
 		st.WANInterface = strings.TrimSpace(r.PostFormValue("wan_interface"))
 		st.NAT = r.PostFormValue("nat") == "on"
@@ -1227,6 +1234,10 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 	// They are saved, and tried again, whether or not they work now.
 	if err := s.svc.Sync(r.Context()); err != nil {
 		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, st, strings.Split(err.Error(), "\n"), "")
+		return
+	}
+	if errs := s.routeErrors(r); errs != nil && !slices.Equal(before.RoutedNetworks, st.RoutedNetworks) {
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, st, errs, "")
 		return
 	}
 	redirect(w, r, "/settings?flash=flash.settings_saved")

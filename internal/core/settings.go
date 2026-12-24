@@ -28,6 +28,11 @@ type Settings struct {
 	MTU                 int      `json:"mtu"`
 	PersistentKeepalive int      `json:"persistent_keepalive"`
 	AllowedIPs          []string `json:"allowed_ips"`
+	// RoutedNetworks are the networks behind clients that the main server
+	// sends into the VPN. Only administrators choose them: traffic of
+	// every client, and of the server itself, goes to the client that has
+	// one of them, or a part of it, as its routed network.
+	RoutedNetworks []string `json:"routed_networks,omitempty"`
 
 	FirewallBackend string `json:"firewall_backend"`
 	WANInterface    string `json:"wan_interface"`
@@ -172,8 +177,10 @@ func (s *Settings) ServerNetworks() []netip.Prefix {
 // the 65,535 bytes a MySQL TEXT column holds, so they save and restore on
 // every database.
 const (
-	maxListEntries   = 64
-	maxSettingsBytes = 32 << 10
+	maxListEntries = 64
+	// maxRoutedNetworks: each is a route of the host.
+	maxRoutedNetworks = 256
+	maxSettingsBytes  = 32 << 10
 )
 
 // checkListSizes reports lists longer than maxListEntries.
@@ -254,6 +261,22 @@ func (s *Settings) Validate() error {
 		add("allowed IPs: %v", err)
 	} else {
 		s.AllowedIPs = wg.MaskedStrings(ips)
+	}
+	if routed, err := wg.ParsePrefixes(s.RoutedNetworks); err != nil {
+		add("networks behind clients: %v", err)
+	} else {
+		if len(routed) > maxRoutedNetworks {
+			add("too many networks behind clients (at most %d)", maxRoutedNetworks)
+		}
+		for _, n := range routed {
+			if !wg.Routable(n) {
+				add("the network %s behind clients is too large (at most /8, or /7 for IPv6)", n.Masked())
+			}
+		}
+		if a, b, ok := wg.Overlaps(routed, nets); ok {
+			add("the network %s behind clients overlaps the VPN network %s", a.Masked(), b.Masked())
+		}
+		s.RoutedNetworks = wg.MaskedStrings(outermost(routed))
 	}
 	if nets, err := wg.ParsePrefixes(s.AdminNetworks); err != nil {
 		add("networks for administration: %v", err)

@@ -88,19 +88,24 @@ func (s *Store) CreateClientWithin(ctx context.Context, c *Client, maxOwned int6
 				return ErrQuota
 			}
 		}
-		_, err := s.exec(ctx, tx, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(30)+`)`,
-			c.ID, c.Name, c.Email, c.Notes, c.Enabled, c.PublicKey, c.PrivateKey, c.PresharedKey,
-			encodeList(c.Addresses), encodeList(c.AllowedIPs), encodeList(c.RoutedIPs), encodeList(c.DNS),
-			c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID,
-			c.ExpiresAt, c.SignInExempt, c.KeepWithoutOwner, c.KeepUnused, c.IdleFrom, c.IdleNoted, c.KeyPending, c.HandedAt, c.CreatedBy, c.CreatedAt, c.UpdatedAt, c.Bandwidth.encode())
-		if err != nil {
-			return wrapErr(err)
+		if err := s.insertClient(ctx, tx, c); err != nil {
+			return err
 		}
 		if len(locations) == 0 {
 			return nil
 		}
 		return s.setClientLocations(ctx, tx, c.ID, locations)
 	})
+}
+
+// insertClient writes the row of a new client.
+func (s *Store) insertClient(ctx context.Context, tx *sql.Tx, c *Client) error {
+	_, err := s.exec(ctx, tx, `INSERT INTO clients (`+clientColumns+`) VALUES (`+placeholders(30)+`)`,
+		c.ID, c.Name, c.Email, c.Notes, c.Enabled, c.PublicKey, c.PrivateKey, c.PresharedKey,
+		encodeList(c.Addresses), encodeList(c.AllowedIPs), encodeList(c.RoutedIPs), encodeList(c.DNS),
+		c.MTU, c.Keepalive, c.FilterEnabled, encodeList(c.FilterRules), c.GroupID, c.OwnerID,
+		c.ExpiresAt, c.SignInExempt, c.KeepWithoutOwner, c.KeepUnused, c.IdleFrom, c.IdleNoted, c.KeyPending, c.HandedAt, c.CreatedBy, c.CreatedAt, c.UpdatedAt, c.Bandwidth.encode())
+	return wrapErr(err)
 }
 
 // ErrChanged is returned when a client changed after it was loaded, so

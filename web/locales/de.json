@@ -4,6 +4,7 @@
   "access.group_hint": "Das gilt für die Clients in dieser Gruppe. Clients, die Mitglieder selbst anlegen, haben keine Gruppe; ihr Zugriff wird gesondert festgelegt:",
   "access.listed": "eingeschränkt",
   "access.no_group_hint": "Das gilt für jeden Client ohne Gruppe, auch für die, die Benutzer selbst anlegen.",
+  "access.no_group_no_sign_in": "Clients einiger Gruppen brauchen eine Anmeldung ihres Besitzers, Clients ohne Gruppe aber nicht.",
   "access.no_group_open": "Einige Gruppen sind eingeschränkt, aber Clients ohne Gruppe erreichen alles.",
   "access.no_resources": "Es gibt noch keine Ressourcen. Ein eingeschränkter Client erreicht dann nichts.",
   "access.resources_hint": "Alles andere wird blockiert, auch der VPN-Server selbst, außer dessen DNS. Nutzen Ihre Clients einen anderen DNS-Server, legen Sie auch ihn als Ressource an. Änderungen gelten sofort, auch für offene Verbindungen.",

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -220,14 +221,37 @@ func TestSettingsAudit(t *testing.T) {
 	after.DeviceKeysOnly, after.HistoryDays, after.DNS = true, 0, []string{"9.9.9.9"}
 	after.SMTP.Host, after.SMTP.Username, after.SMTP.Password = "mail.example.com", "t0ken", "sealed"
 	after.Amnezia.Jc = 4
-	got := strings.Join(changedSettings(&s, &after), "; ")
-	want := `dns: [1.1.1.1, 2606:4700:4700::1111] -> [9.9.9.9]; amnezia.jc: 0 -> 4; device_keys_only: false -> true; history_days: 90 -> 0; ` +
+	diff := func(after core.Settings) string {
+		d := &auditDetails{}
+		d.fields(s, after)
+		return strings.Join(d.entries(), "\n")
+	}
+	got := diff(after)
+	want := `dns: [1.1.1.1, 2606:4700:4700::1111] -> [9.9.9.9]; amnezia.Jc: 0 -> 4; device_keys_only: false -> true; history_days: 90 -> 0; ` +
 		`smtp.host: "" -> mail.example.com; smtp.username changed; smtp.password changed`
 	if got != want {
 		t.Errorf("%s", got)
 	}
-	if c := changedSettings(&s, &s); len(c) != 0 {
-		t.Error(c)
+	if got := diff(s); got != "" {
+		t.Error(got)
+	}
+	// A list that is long is not written twice, and never cut.
+	for i := range 300 {
+		s.DNS = append(s.DNS, fmt.Sprintf("2001:db8:1111:2222:3333:4444:5555:%x", i))
+	}
+	after = s
+	after.DNS = append(slices.Clone(s.DNS[1:]), "192.0.2.53")
+	if got := diff(after); got != "dns added=[192.0.2.53]; dns removed=[1.1.1.1]" {
+		t.Error(got)
+	}
+	after.DNS = slices.Clone(s.DNS)
+	slices.Reverse(after.DNS)
+	if got := diff(after); got != "dns: in another order" {
+		t.Error(got)
+	}
+	after.DNS = nil
+	if got := diff(after); strings.Count(got, "2001:db8") != 300 || strings.Contains(got, "[cut]") {
+		t.Error(got)
 	}
 
 	admin := e.login("admin")

@@ -206,7 +206,7 @@ func TestExemptFromSignIn(t *testing.T) {
 	if x := e.reload(c); !x.SignInExempt || e.locked(c) {
 		t.Fatal("not exempt")
 	}
-	if x := lastAudit(t, e, "client.updated"); !strings.Contains(x.Details, "SignInExempt=true") {
+	if x := lastAudit(t, e, "client.updated"); !strings.Contains(x.Details, "SignInExempt: false -> true") {
 		t.Errorf("audit %q", x.Details)
 	}
 	admin.post("/clients", form("new-server"))
@@ -228,6 +228,43 @@ func TestExemptFromSignIn(t *testing.T) {
 	admin.saveClient(c.ID, without())
 	if e.reload(c).SignInExempt {
 		t.Error("still exempt")
+	}
+}
+
+// The exemption is for the client's owner and group: whoever may not exempt a
+// client ends it when they hand it on.
+func TestExemptionEndsWithHandover(t *testing.T) {
+	e := newEnv(t)
+	staff, sales := e.group("staff"), e.group("sales")
+	e.signInEvery(staff.ID, 12)
+	e.signInEvery(sales.ID, 12)
+	e.user("op", rbac.RoleOperator, "staff", "sales")
+	bob := e.user("bob", rbac.RoleUser, "sales")
+	op, admin := e.login("op"), e.login("admin")
+	form := func(group, owner string) url.Values {
+		return url.Values{"name": {"server"}, "enabled": {"on"}, "group_id": {group}, "owner_id": {owner}, "sign_in_exempt": {"on"}}
+	}
+	for name, to := range map[string]url.Values{"owner": form(staff.ID, bob.ID), "group": form(sales.ID, "")} {
+		c := e.client(name, staff.ID, "")
+		admin.saveClient(c.ID, form(staff.ID, ""))
+		op.saveClient(c.ID, form(staff.ID, ""))
+		if !e.reload(c).SignInExempt {
+			t.Fatalf("%s: not exempt", name)
+		}
+		if r := op.saveClient(c.ID, to); r.StatusCode != http.StatusSeeOther {
+			t.Fatalf("%s: %d", name, r.StatusCode)
+		}
+		if e.reload(c).SignInExempt || !e.locked(c) {
+			t.Errorf("another %s: still exempt", name)
+		}
+		if x := lastAudit(t, e, "client.updated"); !strings.Contains(x.Details, "SignInExempt: true -> false") {
+			t.Errorf("another %s: audit %q", name, x.Details)
+		}
+		// Administrators see the box, and decide.
+		admin.saveClient(c.ID, form(staff.ID, ""))
+		if admin.saveClient(c.ID, to); !e.reload(c).SignInExempt {
+			t.Errorf("another %s: an administrator's tick is ignored", name)
+		}
 	}
 }
 

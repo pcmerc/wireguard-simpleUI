@@ -347,7 +347,8 @@ func (s *Store) SetPasswordWithToken(ctx context.Context, tokenHash, userID, has
 // nothing else. It returns ErrUserChanged when the account's role is no
 // longer from or the account is disabled, so a role sync that started
 // before an administrator changed or disabled the account does not undo
-// that, and ErrNotFound for a deleted account.
+// that, and ErrNotFound for a deleted account. As in UpdateUserForm, the
+// account's sessions end: they were made with the other role.
 //
 // It returns ErrLastAdmin, writing nothing, when the change would leave no
 // enabled administrator; the count runs in the same locked transaction as
@@ -364,8 +365,10 @@ func (s *Store) SetUserRole(ctx context.Context, id, from, to string) error {
 		if err := s.keepAnAdmin(ctx, tx, cur, to, false); err != nil {
 			return err
 		}
-		_, err = s.exec(ctx, tx, `UPDATE app_users SET role = ?, updated_at = ? WHERE id = ?`, to, now(), id)
-		return err
+		if _, err = s.exec(ctx, tx, `UPDATE app_users SET role = ?, updated_at = ? WHERE id = ?`, to, now(), id); err != nil || to == from {
+			return err
+		}
+		return s.endSessions(ctx, tx, id, "")
 	})
 }
 

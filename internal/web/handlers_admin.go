@@ -1,11 +1,9 @@
 package web
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -458,7 +456,12 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	if !mail.SameAddress(before.Email, after.Email) {
 		s.notifyEmailChange(r, before, after)
 	}
-	s.audit(r, "user.updated", after.Username, fmt.Sprintf("role=%s disabled=%t groups=%d", after.Role, after.Disabled, len(saved)))
+	d := &auditDetails{}
+	d.text(fmt.Sprintf("role=%s disabled=%t groups=%d", after.Role, after.Disabled, len(saved)))
+	d.fields(store.FormFields(before, nil), store.FormFields(after, nil))
+	gm, _, _ := s.nameMaps(r)
+	d.change("groups", names(gm, shown.Groups), names(gm, want.Groups))
+	s.auditAll(r, "user.updated", after.Username, d)
 	redirect(w, r, "/users/"+u.ID+"?flash=flash.user_updated")
 }
 
@@ -475,9 +478,10 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		keep = getRC(r).session.IDHash
 	}
 	switch r.PostFormValue("action") {
-	case "reset_password", "reset_2fa", "send_link", "unlink_sso", "delete":
+	case "reset_password", "reset_2fa", "send_link", "unlink_sso", "unlock", "delete":
 		// Actions that hand over or remove someone's access need a recent
-		// sign-in.
+		// sign-in, and so does lifting a lock: it is what holds up guesses of
+		// the password.
 		if !s.requireRecentAuth(w, r, "/users/"+u.ID) {
 			return
 		}
@@ -1042,7 +1046,7 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 	d := &auditDetails{}
 	d.text(fmt.Sprintf("endpoint=%s port=%d firewall=%s nat=%t isolation=%t",
 		st.Endpoint, st.ListenPort, st.FirewallBackend, st.NAT, st.ClientIsolation))
-	d.settings(&before, &st)
+	d.fields(before, st)
 	s.auditAll(r, "settings.updated", "server", d)
 	// They are saved, and tried again, whether or not they work now.
 	if err := s.svc.Sync(r.Context()); err != nil {
@@ -1054,59 +1058,6 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 
 // errFormInvalid ends saving a form with mistakes.
 var errFormInvalid = errors.New("web: the form has mistakes")
-
-// settings adds what changedSettings finds.
-func (d *auditDetails) settings(before, after *core.Settings) {
-	for _, c := range changedSettings(before, after) {
-		d.text(c)
-	}
-}
-
-// changedSettings describes each setting that differs between before and
-// after, for the audit log: under its name there, with both values. The
-// credentials of the mail server are only named: with some providers the
-// username is as secret as the password.
-func changedSettings(before, after *core.Settings) []string {
-	var out []string
-	var walk func(name string, a, b reflect.Value)
-	walk = func(name string, a, b reflect.Value) {
-		if a.Kind() == reflect.Struct {
-			if name != "" {
-				name += "."
-			}
-			for i := range a.NumField() {
-				f := a.Type().Field(i)
-				walk(name+cmp.Or(f.Tag.Get("json"), strings.ToLower(f.Name)), a.Field(i), b.Field(i))
-			}
-			return
-		}
-		x, y := auditValue(a), auditValue(b)
-		switch {
-		case x == y:
-		case name == "smtp.password" || name == "smtp.username":
-			out = append(out, name+" changed")
-		default:
-			out = append(out, fmt.Sprintf("%s: %s -> %s", name, x, y))
-		}
-	}
-	walk("", reflect.ValueOf(*before), reflect.ValueOf(*after))
-	return out
-}
-
-// auditValue is a setting as changedSettings writes it.
-func auditValue(v reflect.Value) string {
-	if v.Kind() == reflect.Slice {
-		var items []string
-		for i := range v.Len() {
-			items = append(items, fmt.Sprint(v.Index(i)))
-		}
-		return "[" + strings.Join(items, ", ") + "]"
-	}
-	if s := fmt.Sprint(v); s != "" {
-		return s
-	}
-	return `""`
-}
 
 func (s *Server) handleAmneziaRandomize(w http.ResponseWriter, r *http.Request) {
 	st, err := s.svc.Settings(r.Context())

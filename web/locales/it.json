@@ -4,6 +4,7 @@
   "access.group_hint": "Vale per i client di questo gruppo. I client creati dai membri stessi non hanno gruppo; il loro accesso si imposta a parte:",
   "access.listed": "limitato",
   "access.no_group_hint": "Vale per ogni client senza gruppo, compresi quelli creati dagli utenti stessi.",
+  "access.no_group_no_sign_in": "I client di alcuni gruppi richiedono l'accesso del proprietario, quelli senza gruppo no.",
   "access.no_group_open": "Alcuni gruppi sono limitati, ma i client senza gruppo raggiungono tutto.",
   "access.no_resources": "Non ci sono ancora risorse. Un client limitato non raggiunge quindi nulla.",
   "access.resources_hint": "Tutto il resto è bloccato, compreso il server VPN, tranne il suo DNS. Se i client usano un altro server DNS, aggiungi anche quello come risorsa. Le modifiche valgono subito, anche per le connessioni aperte.",

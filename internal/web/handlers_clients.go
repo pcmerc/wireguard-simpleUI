@@ -659,6 +659,7 @@ func (s *Server) applyForm(r *http.Request, in *core.ClientInput, errs *[]string
 	in.Name = r.PostFormValue("name")
 	in.Email = r.PostFormValue("email")
 	in.Notes = r.PostFormValue("notes")
+	group, owner := in.GroupID, in.OwnerID
 	if rc.subject.Can(rbac.ClientsState) {
 		in.Enabled = r.PostFormValue("enabled") == "on"
 		exp, err := parseExpiry(r)
@@ -671,6 +672,9 @@ func (s *Server) applyForm(r *http.Request, in *core.ClientInput, errs *[]string
 	}
 	if rc.subject.Can(rbac.ResourcesManage) {
 		in.SignInExempt = r.PostFormValue("sign_in_exempt") == "on"
+	} else if in.GroupID != group || in.OwnerID != owner {
+		// It was allowed for the owner and the group of before.
+		in.SignInExempt = false
 	}
 	if rc.subject.Can(rbac.ClientsNetwork) {
 		in.Addresses = splitList(r.PostFormValue("addresses"))
@@ -871,7 +875,7 @@ func (s *Server) handleClientUpdate(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, http.StatusUnprocessableEntity, "client_form", &Page{Title: "client.edit", Active: "clients", Data: f, Errors: errs})
 		return
 	}
-	s.audit(r, "client.updated", c.Name, diffInputs(before, core.InputFromClient(c))+locationsDetail(in))
+	s.auditAll(r, "client.updated", c.Name, clientDiff(before, core.InputFromClient(c), in))
 	redirect(w, r, "/clients/"+c.ID+"?flash=flash.client_updated")
 }
 
@@ -886,23 +890,17 @@ func locationsDetail(in core.ClientInput) string {
 	return " locations=" + strings.Join(in.Locations, ",")
 }
 
-func diffInputs(a, b core.ClientInput) string {
-	ja, _ := json.Marshal(a)
-	jb, _ := json.Marshal(b)
-	var ma, mb map[string]any
-	_ = json.Unmarshal(ja, &ma)
-	_ = json.Unmarshal(jb, &mb)
-	var changed []string
-	for k, v := range mb {
-		if fmt.Sprint(ma[k]) != fmt.Sprint(v) && k != "Notes" {
-			changed = append(changed, fmt.Sprintf("%s=%v", k, v))
-		}
+// clientDiff says what an update of a client changed.
+func clientDiff(before, after, sent core.ClientInput) *auditDetails {
+	d := &auditDetails{}
+	d.fields(before, after)
+	if l := strings.TrimSpace(locationsDetail(sent)); l != "" {
+		d.text(l)
 	}
-	sort.Strings(changed)
-	if len(changed) == 0 {
-		return "no changes"
+	if d.cur == "" {
+		d.text("no changes")
 	}
-	return strings.Join(changed, " ")
+	return d
 }
 
 func (s *Server) handleClientDelete(w http.ResponseWriter, r *http.Request) {
@@ -1032,7 +1030,12 @@ func (s *Server) handleClientsBulk(w http.ResponseWriter, r *http.Request) {
 		for i, c := range changed {
 			names[i] = c.Name
 		}
-		s.audit(r, "client.bulk_"+action, fmt.Sprintf("%d clients", len(changed)), strings.Join(names, ", ")+note)
+		d := &auditDetails{}
+		if note != "" {
+			d.text(strings.TrimSpace(note))
+		}
+		d.list("clients", names)
+		s.auditAll(r, "client.bulk_"+action, fmt.Sprintf("%d clients", len(changed)), d)
 	}
 	if sender.stopped {
 		if err != nil && !errors.Is(err, store.ErrChanged) && !errors.Is(err, store.ErrNotFound) {

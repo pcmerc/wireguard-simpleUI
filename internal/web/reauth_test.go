@@ -44,8 +44,8 @@ func TestSensitiveAdminActionsNeedRecentAuth(t *testing.T) {
 		t.Fatal("promoted without re-authentication")
 	}
 	// Harmless actions still work.
-	if r := admin.post("/users/"+bob.ID+"/action", url.Values{"action": {"unlock"}}); strings.HasPrefix(r.Header.Get("Location"), "/reauth") {
-		t.Fatal("unlock asked for re-authentication")
+	if r := admin.post("/users/"+bob.ID+"/action", url.Values{"action": {"revoke_sessions"}}); strings.HasPrefix(r.Header.Get("Location"), "/reauth") {
+		t.Fatal("ending the sessions asked for re-authentication")
 	}
 
 	if r := admin.get("/reauth?next=/users/" + bob.ID); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, `name="password"`) {

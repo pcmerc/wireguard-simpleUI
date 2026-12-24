@@ -4,6 +4,7 @@
   "access.group_hint": "适用于此分组中的客户端。成员自己创建的客户端没有分组,其访问权限单独设置:",
   "access.listed": "受限",
   "access.no_group_hint": "适用于所有无分组的客户端,包括用户自己创建的客户端。",
+  "access.no_group_no_sign_in": "部分分组的客户端需要其所有者登录,但无分组的客户端不需要。",
   "access.no_group_open": "部分分组受限,但无分组的客户端可以访问所有内容。",
   "access.no_resources": "尚无资源。受限的客户端将无法访问任何内容。",
   "access.resources_hint": "其他一切都会被阻止,包括 VPN 服务器本身(其 DNS 除外)。如果客户端使用其他 DNS 服务器,请将其也添加为资源。更改立即生效,也包括已打开的连接。",

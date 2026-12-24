@@ -4,6 +4,7 @@
   "access.group_hint": "Dit geldt voor de clients in deze groep. Clients die leden zelf aanmaken hebben geen groep; hun toegang stelt u apart in:",
   "access.listed": "beperkt",
   "access.no_group_hint": "Dit geldt voor elke client zonder groep, ook die gebruikers zelf aanmaken.",
+  "access.no_group_no_sign_in": "Clients van sommige groepen hebben een login van hun eigenaar nodig, maar clients zonder groep niet.",
   "access.no_group_open": "Sommige groepen zijn beperkt, maar clients zonder groep bereiken alles.",
   "access.no_resources": "Er zijn nog geen bronnen. Een beperkte client bereikt dan niets.",
   "access.resources_hint": "Al het andere wordt geblokkeerd, ook de VPN-server zelf, behalve de DNS ervan. Gebruiken uw clients een andere DNS-server, voeg die dan ook als bron toe. Wijzigingen gelden direct, ook voor open verbindingen.",

@@ -1,8 +1,11 @@
 package web
 
 import (
+	"cmp"
 	"fmt"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -64,6 +67,71 @@ func (d *auditDetails) change(label string, before, after []string) {
 	}
 	diff("added", after, before)
 	diff("removed", before, after)
+}
+
+// maxListDiff is how long both values of a list may be to be written whole.
+const maxListDiff = 1000
+
+// fields adds each field that differs between two values of the same struct
+// type, under its name there, with both values. The credentials of the mail
+// server are only named: with some providers the username is as secret as the
+// password. So are notes, which are not for the log.
+func (d *auditDetails) fields(before, after any) {
+	var walk func(name string, a, b reflect.Value)
+	walk = func(name string, a, b reflect.Value) {
+		if a.Kind() == reflect.Struct {
+			if name != "" {
+				name += "."
+			}
+			for i := range a.NumField() {
+				f := a.Type().Field(i)
+				tag, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+				if tag == "-" {
+					continue
+				}
+				walk(name+cmp.Or(tag, f.Name), a.Field(i), b.Field(i))
+			}
+			return
+		}
+		if reflect.DeepEqual(a.Interface(), b.Interface()) {
+			return
+		}
+		x, y := auditValue(a), auditValue(b)
+		switch {
+		case x == y: // both empty lists
+		case name == "smtp.password" || name == "smtp.username" || name == "Notes":
+			d.text(name + " changed")
+		case a.Kind() == reflect.Slice && len(x)+len(y) > maxListDiff:
+			added := auditItems(b)
+			d.change(name, auditItems(a), added)
+			if slices.Equal(slices.Sorted(slices.Values(auditItems(a))), slices.Sorted(slices.Values(added))) {
+				d.text(name + ": in another order")
+			}
+		default:
+			d.text(fmt.Sprintf("%s: %s -> %s", name, x, y))
+		}
+	}
+	walk("", reflect.ValueOf(before), reflect.ValueOf(after))
+}
+
+func auditItems(v reflect.Value) []string {
+	var items []string
+	for i := range v.Len() {
+		items = append(items, auditValue(v.Index(i)))
+	}
+	return items
+}
+
+// auditValue is a value as fields writes it: quoted when it could be taken
+// for more than one.
+func auditValue(v reflect.Value) string {
+	if v.Kind() == reflect.Slice {
+		return "[" + strings.Join(auditItems(v), ", ") + "]"
+	}
+	if s := fmt.Sprint(v); s != "" && (v.Kind() != reflect.String || !strings.ContainsAny(s, "\",;>=[]\n")) {
+		return s
+	}
+	return strconv.Quote(fmt.Sprint(v))
 }
 
 // entries returns the details of each entry to write.

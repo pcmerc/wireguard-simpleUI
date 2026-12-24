@@ -230,7 +230,7 @@ func (s *Server) handleSMTPSave(w http.ResponseWriter, r *http.Request) {
 	mc, _ := s.svc.MailConfig(ctx)
 	d := &auditDetails{}
 	d.text("host=" + mc.Host + " port=" + strconv.Itoa(mc.Port) + " security=" + mc.Security + " from=" + mc.From)
-	d.settings(&before, &after)
+	d.fields(before, after)
 	s.auditAll(r, "settings.smtp_updated", "smtp", d)
 	redirect(w, r, "/settings?flash=flash.settings_saved#email")
 }

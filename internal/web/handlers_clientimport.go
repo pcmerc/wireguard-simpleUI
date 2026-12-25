@@ -154,6 +154,10 @@ func (s *Server) handleClientsImportPost(w http.ResponseWriter, r *http.Request)
 	}
 	f.Results = rows
 	f.CSV = ""
+	if sender.err != nil {
+		s.clientImportPage(w, r, http.StatusInternalServerError, f, []string{"error.internal"})
+		return
+	}
 	s.clientImportPage(w, r, http.StatusOK, f, nil)
 }
 
@@ -248,7 +252,8 @@ func (s *Server) parseClientImport(r *http.Request, data []byte, link bool, tz *
 
 		if name := core.NormalizeUsername(get(rec, "owner")); name != "" {
 			u, seen := owners[name]
-			if !seen {
+			// PostgreSQL gives an error for a name that nobody can have.
+			if !seen && plainText(name) {
 				if u, err = s.svc.Store.GetUserByUsername(ctx, name); errors.Is(err, store.ErrNotFound) {
 					u = nil
 				} else if err != nil {

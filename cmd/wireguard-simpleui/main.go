@@ -123,7 +123,9 @@ func run(configPath string) error {
 		keyPath = cfg.SecretKeyFile
 	}
 	var keyErr error // of a worker, which disconnects its clients before it stops
-	if _, err := os.Lstat(keyPath); cfg.SecretKey == "" && errors.Is(err, os.ErrNotExist) {
+	if cfg.SecretKeyErr != nil {
+		keyErr = fmt.Errorf("secret key: %w", cfg.SecretKeyErr)
+	} else if _, err := os.Lstat(keyPath); cfg.SecretKey == "" && errors.Is(err, os.ErrNotExist) {
 		// Not a first start: a new key would be the wrong one.
 		if state := filepath.Join(cfg.DataDir, cluster.StateFile); cfg.Worker() {
 			if _, err := os.Lstat(state); !errors.Is(err, os.ErrNotExist) {

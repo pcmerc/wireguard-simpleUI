@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"math"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
@@ -786,5 +788,39 @@ func TestChanges(t *testing.T) {
 	svc.Cfg.Cluster.Address = "10.0.0.1:7000"
 	if addr, _ := svc.ClusterAddress(ctx); addr != "10.0.0.1:7000" {
 		t.Fatalf("configured cluster address %q", addr)
+	}
+}
+
+// Locations that cannot be read are not said not to exist.
+func TestClientLocationsWhileTheDatabaseFails(t *testing.T) {
+	if os.Getenv("WGSUI_TEST_DB_DRIVER") != "" {
+		t.Skip("breaks a table in the way of SQLite")
+	}
+	svc := mainService(t)
+	c := mkClient(t, svc, "laptop", "")
+	storetest.Exec(t, svc.Store, "ALTER TABLE locations RENAME TO gone")
+	in := InputFromClient(c)
+	in.SetLocations, in.Locations = true, []string{"main"}
+	_, err := svc.CreateClient(t.Context(), ClientInput{Name: "phone", Enabled: true, Keepalive: -1, SetLocations: true, Locations: in.Locations}, "")
+	for _, err := range []error{err, svc.UpdateClient(t.Context(), c, in)} {
+		if ve := new(ValidationError); err == nil || errors.As(err, &ve) {
+			t.Errorf("%v", err)
+		}
+	}
+	// Neither is the address for workers said not to be set.
+	st, err := svc.Settings(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Endpoint = ""
+	if err := svc.SaveSettingsRaw(t.Context(), st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ClusterAddress(t.Context()); !errors.Is(err, ErrNoClusterAddress) {
+		t.Errorf("without an endpoint: %v", err)
+	}
+	storetest.Exec(t, svc.Store, "UPDATE app_settings SET val = '{' WHERE name = 'settings'")
+	if _, err := svc.ClusterAddress(t.Context()); err == nil || errors.Is(err, ErrNoClusterAddress) {
+		t.Errorf("settings that cannot be read: %v", err)
 	}
 }

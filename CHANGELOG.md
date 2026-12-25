@@ -8,14 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **Import of users**: when the database fails in the middle, the page shows which accounts were made, their clients work at once and the import is in the audit log.
-- **Email settings**: when the SMTP server is changed, the password has to be entered again. The saved one is no longer sent to another server than the one that it was entered for.
+- When the database fails in the middle of an import or a bulk action, the page and the audit log no longer say that the administrator was signed out.
+- **Email settings**: when the SMTP server is changed, the password has to be entered again. The saved one is no longer sent to the new server. A server that is set in the environment or the configuration file still gets the saved one unless a password is set there too.
 - An audit log retention of more than 100 years counts as 100 years. With some centuries, every entry was deleted.
 - The server cannot be given an address that a client has: that client could not reach anything any more.
 - The log says when old entries, such as those of the audit log, cannot be deleted.
 - A server that has data but no secret key says that the key is missing, and no longer makes a new one, which cannot be the right one, before it stops. So does a worker that joined.
-- **Workers**: a worker whose secret key is missing or damaged disconnects its clients before it stops, as with a state that it cannot read.
+- **Workers**: a worker whose secret key, or its file (`WGSUI_SECRET_KEY_FILE`), is missing or damaged disconnects its clients before it stops, as with a state that it cannot read.
 - The file with the first administrator's password (`WGSUI_ADMIN_PASSWORD_FILE`) can be deleted once there is an account.
-- While the database fails, a group, an owner or a location of a client is no longer said not to exist, also when clients are imported, and the address of the main server not to be set.
+- While the database fails, no page says any more that the group, the owner or a location of a client does not exist, or that the address of the main server is not set. The audit log no longer says that a request to reset a password was for an account that does not exist.
 
 ## [0.14.5] - 2026-12-25
 

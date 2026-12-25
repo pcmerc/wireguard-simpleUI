@@ -161,7 +161,9 @@ func (s *Server) handleAuditExport(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	sender := s.senderCheck(r.WithContext(ctx))
 	err := s.svc.Store.EachAudit(ctx, f, auditExportPage, func(page []*store.AuditEntry) error {
-		if !sender.ok() {
+		if !sender.ok() && sender.err != nil {
+			return sender.err
+		} else if sender.stopped {
 			return errors.New("the sender was signed out or their account changed")
 		}
 		// The server's own limit on the whole answer would cut long ones.

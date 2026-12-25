@@ -60,17 +60,24 @@ func (s *Server) handleForgot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) processResetRequest(ctx context.Context, ident, lang, ip string) {
-	var u *store.User
-	if found, err := s.svc.Store.GetUserByUsername(ctx, core.NormalizeUsername(ident)); err == nil {
-		u = found
-	} else if core.ValidEmail(ident) {
-		if matches, err := s.svc.Store.FindUsersByEmail(ctx, ident); err == nil && len(matches) == 1 {
+	u, err := s.svc.Store.GetUserByUsername(ctx, core.NormalizeUsername(ident))
+	if errors.Is(err, store.ErrNotFound) && core.ValidEmail(ident) {
+		var matches []*store.User
+		if matches, err = s.svc.Store.FindUsersByEmail(ctx, ident); err == nil && len(matches) == 1 {
 			u = matches[0]
+		} else if err == nil {
+			err = store.ErrNotFound
 		}
 	}
 	// Anyone can ask: recorded within the limits of failed sign-ins.
-	if u == nil {
-		s.auditLimited(ctx, nil, ip, "password.reset_requested", truncateStr(ident, 100), "no matching account", "")
+	if err != nil {
+		detail := "no matching account"
+		// PostgreSQL gives another error for a name that nobody can have.
+		if !errors.Is(err, store.ErrNotFound) && plainText(ident) {
+			s.log.Error("a password reset was requested, and the accounts cannot be read", "err", err)
+			detail = "not sent (the accounts could not be read)"
+		}
+		s.auditLimited(ctx, nil, ip, "password.reset_requested", truncateStr(ident, 100), detail, "")
 		return
 	}
 	detail := "email sent"

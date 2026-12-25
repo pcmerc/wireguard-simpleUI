@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -271,10 +272,21 @@ func TestAssignmentWhileTheDatabaseFails(t *testing.T) {
 	// The same for the owner of a client that is imported.
 	a := e.login("admin")
 	e.unreadable("app_users", bob.ID, "username", func() {
-		if r := a.post("/clients/import", url.Values{"csv": {"name,owner\nphone,bob\n"}}); r.StatusCode == http.StatusOK || strings.Contains(r.Body, e.svc.I18n.T("en", "clientimport.err_owner", "bob")) {
+		if r := a.post("/clients/import", url.Values{"csv": {"name,owner\nphone,bob\n"}}); r.StatusCode == http.StatusOK || strings.Contains(r.Body, htmlText(e.svc.I18n.T("en", "clientimport.err_owner", "bob"))) {
 			t.Errorf("import: %d", r.StatusCode)
 		}
 	})
+	// An owner whose groups cannot be read, for an operator.
+	admin := r
+	r = r.WithContext(context.WithValue(r.Context(), ctxKey{}, &reqCtx{user: bob, subject: rbac.Subject{Role: rbac.RoleOperator, GroupIDs: []string{g.ID}}}))
+	errs = nil
+	storetest.Exec(t, e.svc.Store, "ALTER TABLE group_members RENAME TO away")
+	errs = check(core.ClientInput{GroupID: g.ID, OwnerID: bob.ID})
+	storetest.Exec(t, e.svc.Store, "ALTER TABLE away RENAME TO group_members")
+	if !slices.Equal(errs, []string{"error.internal"}) {
+		t.Errorf("the owner's groups cannot be read: %q", errs)
+	}
+	r = admin
 	errs = append(check(core.ClientInput{GroupID: "00"}), check(core.ClientInput{OwnerID: "00"})...)
 	if strings.Join(errs, ",") != "group does not exist,owner does not exist" {
 		t.Errorf("neither exists: %q", errs)
@@ -310,5 +322,89 @@ func TestImportStopsInTheMiddle(t *testing.T) {
 	}
 	if e.auditCount("users.imported", "2 users") != 1 {
 		t.Error("the import is not in the audit log")
+	}
+}
+
+// The sender of an import or a bulk action cannot be checked any more: it
+// stops, and does not say that the administrator was signed out.
+func TestSenderWhileTheDatabaseFails(t *testing.T) {
+	e := newEnv(t)
+	e.sqliteOnly()
+	e.enableMail()
+	broken := func(table, column string, f func()) {
+		t.Helper()
+		storetest.Exec(t, e.svc.Store, "CREATE TRIGGER brk AFTER INSERT ON "+table+" WHEN NEW."+column+" LIKE '%-2' BEGIN UPDATE sessions SET expires_at = 'x'; END")
+		f()
+		storetest.Exec(t, e.svc.Store, "DROP TRIGGER brk")
+	}
+	const stopped = "(stopped: the database failed)"
+	internal := e.svc.I18n.T("en", "error.internal")
+	a := e.login("admin")
+	broken("app_users", "username", func() {
+		r := a.post("/users/import", url.Values{"access": {"invite"}, "email_verified": {"on"}, "create_client": {"on"},
+			"csv": {"username,email\nu-1,u1@example.com\nu-2,u2@example.com\nu-3,u3@example.com\n"}})
+		if r.StatusCode != http.StatusInternalServerError || !strings.Contains(r.Body, internal) || !strings.Contains(r.Body, e.svc.I18n.T("en", "import.done", 2, 3)) {
+			t.Errorf("import of users: %d %s", r.StatusCode, r.Header.Get("Location"))
+		}
+		if d := lastAudit(t, e, "users.imported"); d == nil || !strings.Contains(d.Details, stopped) {
+			t.Errorf("import of users: %+v", d)
+		}
+	})
+	a = e.login("admin")
+	broken("clients", "name", func() {
+		r := a.post("/clients/import", url.Values{"csv": {"name\nc-1\nc-2\nc-3\n"}})
+		if r.StatusCode != http.StatusInternalServerError || !strings.Contains(r.Body, internal) || !strings.Contains(r.Body, "c-2") {
+			t.Errorf("import of clients: %d %s", r.StatusCode, r.Header.Get("Location"))
+		}
+		if d := lastAudit(t, e, "clients.imported"); d == nil || !strings.Contains(d.Details, stopped) {
+			t.Errorf("import of clients: %+v", d)
+		}
+	})
+	a = e.login("admin")
+	list, err := e.svc.Store.ListClients(t.Context(), store.ClientScope{All: true})
+	if err != nil || len(list) != 4 {
+		t.Fatalf("%d clients (%v)", len(list), err)
+	}
+	form := url.Values{"action": {"disable"}}
+	for _, c := range list {
+		form.Add("ids", c.ID)
+	}
+	storetest.Exec(t, e.svc.Store, "CREATE TRIGGER brk AFTER UPDATE ON clients WHEN NEW.enabled = 0 BEGIN UPDATE sessions SET expires_at = 'x'; END")
+	r := a.post("/clients/bulk", form)
+	storetest.Exec(t, e.svc.Store, "DROP TRIGGER brk")
+	if loc := r.Header.Get("Location"); !strings.Contains(loc, "flash.err_bulk_failed") {
+		t.Errorf("bulk action: %d %s", r.StatusCode, loc)
+	}
+	if d := lastAudit(t, e, "client.bulk_disable"); d == nil || d.Target != "1 clients" || !strings.Contains(d.Details, "(failed)") {
+		t.Errorf("bulk action: %+v", d)
+	}
+	// The same for the export, and for the networks of administrators.
+	req := e.login("admin").senderRequest()
+	storetest.Exec(t, e.svc.Store, "UPDATE app_settings SET val = '{' WHERE name = 'settings'")
+	if chk := e.srv.senderCheck(req); chk.ok() || chk.ok() || chk.stopped || chk.err == nil {
+		t.Errorf("settings that cannot be read: %+v", chk)
+	}
+}
+
+// An account that cannot be read is not recorded as one that does not exist.
+func TestResetWhileTheDatabaseFails(t *testing.T) {
+	e := newEnv(t)
+	e.sqliteOnly()
+	e.enableMail()
+	bob := e.user("bob", rbac.RoleUser)
+	e.setEmail(bob, "bob@example.test")
+	for _, ident := range []string{"bob", "bob@example.test"} {
+		e.unreadable("app_users", bob.ID, "username", func() { e.srv.processResetRequest(t.Context(), ident, "en", "192.0.2.1") })
+		if a := lastAudit(t, e, "password.reset_requested"); a == nil || a.Target != ident || !strings.Contains(a.Details, "could not be read") {
+			t.Errorf("%s: %+v", ident, a)
+		}
+	}
+	for i, x := range [][3]string{{"nobody", "nobody", "no matching account"}, {"no@example.test", "no@example.test", "no matching account"}, {"bob@example.test", "bob", "email sent"}} {
+		ip := fmt.Sprintf("192.0.2.%d", i+2)
+		e.srv.processResetRequest(t.Context(), x[0], "en", ip)
+		list, _, err := e.svc.Store.ListAudit(t.Context(), store.AuditFilter{}, 50, 0)
+		if err != nil || !slices.ContainsFunc(list, func(a *store.AuditEntry) bool { return a.IP == ip && a.Target == x[1] && a.Details == x[2] }) {
+			t.Errorf("%q is not recorded as %q (%v)", x[0], x[2], err)
+		}
 	}
 }

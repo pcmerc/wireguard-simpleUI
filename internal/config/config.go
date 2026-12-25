@@ -34,22 +34,25 @@ type Config struct {
 	TrustedProxies []string `yaml:"trusted_proxies"`
 	// AdminNetworks are the networks administrators may work from. They
 	// replace those of the settings page.
-	AdminNetworks []string        `yaml:"admin_networks"`
-	SecretKey     string          `yaml:"secret_key"`
-	SecretKeyFile string          `yaml:"secret_key_file"`
-	TLS           TLSConfig       `yaml:"tls"`
-	Database      DatabaseConfig  `yaml:"database"`
-	Session       SessionConfig   `yaml:"session"`
-	WireGuard     WireGuardConfig `yaml:"wireguard"`
-	Firewall      FirewallConfig  `yaml:"firewall"`
-	Auth          AuthConfig      `yaml:"auth"`
-	Metrics       MetricsConfig   `yaml:"metrics"`
-	SMTP          SMTPConfig      `yaml:"smtp"`
-	Backup        BackupConfig    `yaml:"backup"`
-	Audit         AuditConfig     `yaml:"audit"`
-	Alerts        AlertsConfig    `yaml:"alerts"`
-	Cluster       ClusterConfig   `yaml:"cluster"`
-	Bootstrap     BootstrapConfig `yaml:"bootstrap"`
+	AdminNetworks []string `yaml:"admin_networks"`
+	SecretKey     string   `yaml:"secret_key"`
+	SecretKeyFile string   `yaml:"secret_key_file"`
+	// SecretKeyErr says why a worker's SecretKeyFile could not be read: the
+	// worker disconnects its clients before it stops.
+	SecretKeyErr error           `yaml:"-"`
+	TLS          TLSConfig       `yaml:"tls"`
+	Database     DatabaseConfig  `yaml:"database"`
+	Session      SessionConfig   `yaml:"session"`
+	WireGuard    WireGuardConfig `yaml:"wireguard"`
+	Firewall     FirewallConfig  `yaml:"firewall"`
+	Auth         AuthConfig      `yaml:"auth"`
+	Metrics      MetricsConfig   `yaml:"metrics"`
+	SMTP         SMTPConfig      `yaml:"smtp"`
+	Backup       BackupConfig    `yaml:"backup"`
+	Audit        AuditConfig     `yaml:"audit"`
+	Alerts       AlertsConfig    `yaml:"alerts"`
+	Cluster      ClusterConfig   `yaml:"cluster"`
+	Bootstrap    BootstrapConfig `yaml:"bootstrap"`
 	// Warnings are what the configuration says that has no effect.
 	Warnings []string `yaml:"-"`
 
@@ -546,7 +549,9 @@ func (c *Config) resolveFiles() error {
 		*dst = strings.TrimSpace(string(b))
 		return nil
 	}
-	if err := read(c.SecretKeyFile, &c.SecretKey); err != nil {
+	if err := read(c.SecretKeyFile, &c.SecretKey); err != nil && c.Worker() {
+		c.SecretKeyErr = err
+	} else if err != nil {
 		return err
 	}
 	if err := read(c.Database.DSNFile, &c.Database.DSN); err != nil {

@@ -558,4 +558,26 @@ func TestSMTPPasswordStaysWithItsServer(t *testing.T) {
 			t.Errorf("%+v: %q for %q (%v, %v)", step, mc.Password, mc.Host, err, merr)
 		}
 	}
+	// While the configuration has a password, nothing is asked: the saved one
+	// must not come back for another server when that is taken out again.
+	save := func(host, password string) {
+		t.Helper()
+		if _, _, err := svc.UpdateSettings(t.Context(), func(st *Settings) error {
+			return svc.SetSMTP(st, SMTPSettings{Host: host, From: from, Security: mail.SecurityNone}, password, false)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("127.0.0.1", "secret")
+	for _, host := range []string{"127.0.0.1", "localhost"} {
+		svc.Cfg.SMTP.Password = "configured"
+		save(host, "")
+		if mc, err := svc.MailConfig(t.Context()); err != nil || mc.Password != "configured" {
+			t.Errorf("%s: %q (%v)", host, mc.Password, err)
+		}
+		svc.Cfg.SMTP.Password = ""
+		if mc, err := svc.MailConfig(t.Context()); err != nil || (mc.Password == "secret") != (host == "127.0.0.1") {
+			t.Errorf("%s afterwards: %q (%v)", host, mc.Password, err)
+		}
+	}
 }

@@ -1260,6 +1260,9 @@ func (s *Server) handleClientsBulk(w http.ResponseWriter, r *http.Request) {
 		redirect(w, r, "/login")
 		return
 	}
+	if sender.err != nil {
+		err = sender.err // also when the clients left out count as changed
+	}
 	flash := "flash.bulk_done"
 	switch {
 	case errors.Is(err, store.ErrChanged) || errors.Is(err, store.ErrNotFound):

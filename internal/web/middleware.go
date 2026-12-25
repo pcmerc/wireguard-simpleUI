@@ -241,14 +241,21 @@ func (s *Server) loadSession(w http.ResponseWriter, r *http.Request, rc *reqCtx)
 // networks. Settings that cannot be read refuse the role: a database error
 // must not lift the limit.
 func (s *Server) subjectOf(ctx context.Context, u *store.User, groups []string, rc *reqCtx) (_ rbac.Subject, away bool) {
+	sub, away, _ := s.subjectNow(ctx, u, groups, rc)
+	return sub, away
+}
+
+// subjectNow is subjectOf, and returns the error of settings that cannot be
+// read too.
+func (s *Server) subjectNow(ctx context.Context, u *store.User, groups []string, rc *reqCtx) (_ rbac.Subject, away bool, _ error) {
 	sub := rbac.Subject{UserID: u.ID, Role: u.Role, GroupIDs: groups}
 	if u.Role != rbac.RoleAdmin && u.Role != rbac.RoleOperator {
-		return sub, false
+		return sub, false, nil
 	}
 	if st, err := s.svc.Settings(ctx); err != nil || !s.mayWorkFrom(&st, u.Role, rc) {
-		return sub.Elsewhere(), true
+		return sub.Elsewhere(), true, err
 	}
-	return sub, false
+	return sub, false, nil
 }
 
 // auditSignIn records that u signed in, and how.
@@ -394,21 +401,30 @@ func polls(r *http.Request) bool {
 // and for a role scoped by groups the groups, it was authorized with.
 // Signing the account out, disabling it or changing its role or groups
 // then stops a request that is already running, after the write in
-// progress.
+// progress. So does a database error (err), which says nothing about the
+// sender.
 type senderCheck struct {
 	s       *Server
 	r       *http.Request
 	stopped bool
+	err     error
 }
 
 func (s *Server) senderCheck(r *http.Request) *senderCheck { return &senderCheck{s: s, r: r} }
 
 // ok reports whether the sender may still write; once false it stays false.
 func (c *senderCheck) ok() bool {
-	if !c.stopped && !c.s.sameSender(c.r.Context(), getRC(c.r)) {
-		c.stopped = true
+	if c.stopped || c.err != nil {
+		return false
 	}
-	return !c.stopped
+	same, err := c.s.sameSender(c.r.Context(), getRC(c.r))
+	if err != nil {
+		c.s.log.Error("checking whether the sender of a request may still write failed; nothing more is written", "err", err)
+		c.err = err
+		return false
+	}
+	c.stopped = !same
+	return same
 }
 
 // stoppedNote marks the audit entry of a request that the sender check
@@ -417,28 +433,40 @@ func stoppedNote(c *senderCheck) string {
 	if c.stopped {
 		return " (stopped: the sender was signed out or their account changed)"
 	}
+	if c.err != nil {
+		return " (stopped: the database failed)"
+	}
 	return ""
 }
 
-func (s *Server) sameSender(ctx context.Context, rc *reqCtx) bool {
+func (s *Server) sameSender(ctx context.Context, rc *reqCtx) (bool, error) {
 	if rc.session == nil || rc.user == nil {
-		return false
+		return false, nil
 	}
 	sess, err := s.svc.Store.GetSession(ctx, rc.session.IDHash)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return false, err
+	}
 	if err != nil || sess.UserID != rc.user.ID || sess.MFAPending || time.Now().Unix() >= sess.ExpiresAt || sess.Ahead(time.Now()) {
-		return false
+		return false, nil
 	}
 	u, err := s.svc.Store.GetUser(ctx, rc.user.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return false, err
+	}
 	if err != nil || u.Disabled {
-		return false
+		return false, nil
 	}
 	groups, err := s.svc.Store.UserGroupIDs(ctx, u.ID)
 	if err != nil {
-		return false
+		return false, err
 	}
-	now, _ := s.subjectOf(ctx, u, groups, rc)
+	now, _, err := s.subjectNow(ctx, u, groups, rc)
+	if err != nil {
+		return false, err
+	}
 	if now.Role != rc.subject.Role {
-		return false
+		return false, nil
 	}
 	switch now.Role {
 	case rbac.RoleOperator, rbac.RoleViewer:
@@ -446,10 +474,10 @@ func (s *Server) sameSender(ctx context.Context, rc *reqCtx) bool {
 		slices.Sort(a)
 		slices.Sort(b)
 		if !slices.Equal(slices.Compact(a), slices.Compact(b)) {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
 
 func (s *Server) clearSessionCookie(w http.ResponseWriter) {

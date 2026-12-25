@@ -120,9 +120,11 @@ func (svc *Service) smtpRootCAs() (*x509.CertPool, error) {
 
 // SetSMTP puts the UI-editable SMTP settings into st, for UpdateSettings.
 // Locked fields keep their stored value. The password is replaced only when
-// newPassword is not empty, and removed when clearPassword is set: it is never
-// sent to another server than the one that it was entered for. The resulting
-// effective configuration must be valid.
+// newPassword is not empty, and removed when clearPassword is set. Another
+// server that is entered here does not get the one saved for the server before:
+// it has to be entered again. A server that the configuration sets gets the
+// saved one, whoever changes that. The resulting effective configuration must
+// be valid.
 func (svc *Service) SetSMTP(st *Settings, in SMTPSettings, newPassword string, clearPassword bool) error {
 	l := svc.SMTPLocks()
 	cur := st.SMTP
@@ -139,7 +141,10 @@ func (svc *Service) SetSMTP(st *Settings, in SMTPSettings, newPassword string, c
 	if !l.Port {
 		cur.Port = in.Port
 	}
-	if !l.Password {
+	moved := cur.Password != "" && cur.Host != "" && !strings.EqualFold(cur.Host, st.SMTP.Host)
+	if l.Password && moved {
+		cur.Password = "" // of the server before; the configuration's is used
+	} else if !l.Password {
 		switch {
 		case newPassword != "":
 			if strings.ContainsAny(newPassword, "\r\n") || len(newPassword) > 512 {
@@ -152,7 +157,7 @@ func (svc *Service) SetSMTP(st *Settings, in SMTPSettings, newPassword string, c
 			cur.Password = sealed
 		case clearPassword:
 			cur.Password = ""
-		case cur.Password != "" && cur.Host != "" && !strings.EqualFold(cur.Host, st.SMTP.Host):
+		case moved:
 			return &ValidationError{Errs: []string{"settings.err_smtp_password_again"}}
 		}
 	}

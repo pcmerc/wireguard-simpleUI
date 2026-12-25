@@ -946,6 +946,27 @@ func TestWorkerKeyMissing(t *testing.T) {
 			t.Errorf("a key was made: %v", err)
 		}
 	}
+	// The same for a file that is configured, and is missing or no file.
+	for _, file := range []string{filepath.Join(dir, "elsewhere"), t.TempDir()} {
+		t.Setenv("WGSUI_SECRET_KEY_FILE", file)
+		var err error
+		s := log(func() { err = run("") })
+		if err == nil || !strings.Contains(err.Error(), "secret key") || !strings.Contains(err.Error(), file) || !strings.Contains(s, "the worker stops; its clients were disconnected") {
+			t.Errorf("%s: %v: %s", file, err, s)
+		}
+	}
+	// Before it joined too: no key is made in the place of a file that
+	// somebody else provides.
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "elsewhere")
+	t.Setenv("WGSUI_SECRET_KEY_FILE", file)
+	var err error
+	log(func() { err = run("") })
+	if _, serr := os.Lstat(file); err == nil || !strings.Contains(err.Error(), file) || !errors.Is(serr, os.ErrNotExist) {
+		t.Errorf("before it joined: %v, %v", err, serr)
+	}
 }
 
 // The file of the first administrator's password can be deleted once there is

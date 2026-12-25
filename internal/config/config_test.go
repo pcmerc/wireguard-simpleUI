@@ -480,9 +480,16 @@ func TestJoinTokenFileGone(t *testing.T) {
 		t.Error("a main server does without it")
 	}
 	t.Setenv("WGSUI_CLUSTER_MODE", "worker")
+	// Its secret key is asked for where the worker can still disconnect its
+	// clients.
 	t.Setenv("WGSUI_SECRET_KEY_FILE", file+"3")
-	if _, err := Load(""); err == nil {
-		t.Error("a worker does without its secret key")
+	if c, err := Load(""); err != nil || c.SecretKeyErr == nil || !strings.Contains(c.SecretKeyErr.Error(), file+"3") {
+		t.Errorf("a worker without its secret key: %v", err)
+	}
+	t.Setenv("WGSUI_CLUSTER_MODE", "main")
+	t.Setenv("WGSUI_CLUSTER_JOIN_TOKEN_FILE", "")
+	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), file+"3") {
+		t.Errorf("a main server without its secret key: %v", err)
 	}
 }
 

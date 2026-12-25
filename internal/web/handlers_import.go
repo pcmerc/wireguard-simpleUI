@@ -240,7 +240,7 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 	}
 	f.Results = rows
 	f.CSV = ""
-	if failed {
+	if failed || sender.err != nil {
 		s.importPage(w, r, http.StatusInternalServerError, f, []string{"error.internal"})
 		return
 	}

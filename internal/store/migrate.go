@@ -3,10 +3,13 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 // migrations are applied in order. Each entry is a list of statements written
@@ -402,9 +405,97 @@ var migrations = [][]string{
 	},
 }
 
+// migrateWait is how long a server waits for another one that changes the
+// schema of the same database.
+const migrateWait = 5 * time.Minute
+
+// lockMigrations keeps other servers from changing the schema meanwhile:
+// several that start at the same moment on an empty database, or with a new
+// version, would get in each other's way. A database that has no such locks
+// is used without.
+func (s *Store) lockMigrations(ctx context.Context) (unlock func(), err error) {
+	none := func() {}
+	if s.d == dialectSQLite {
+		return none, nil
+	}
+	c, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// The lock ends with the transaction on PostgreSQL, where a session can
+	// belong to somebody else after it (behind a pooler), and with the session
+	// on MySQL, where a change of the schema ends the transaction.
+	try := `SELECT GET_LOCK(CONCAT('wgsui-', LEFT(SHA2(DATABASE(), 256), 40)), 5)`
+	end := `DO RELEASE_LOCK(CONCAT('wgsui-', LEFT(SHA2(DATABASE(), 256), 40)))`
+	if s.d == dialectPostgres {
+		try, end = `SELECT CASE WHEN pg_try_advisory_xact_lock(hashtext('wireguard-simpleui'), hashtext(COALESCE(current_schema(), ''))) THEN 1 ELSE 0 END`, `ROLLBACK`
+		if _, err := c.ExecContext(ctx, `BEGIN`); err != nil {
+			c.Close()
+			return nil, err
+		}
+	}
+	unlock = func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_, err := c.ExecContext(ctx, end)
+		if err != nil { // not back to the others with the lock
+			_ = c.Raw(func(any) error { return driver.ErrBadConn })
+		}
+		c.Close()
+	}
+	for start := time.Now(); ; {
+		var got sql.NullInt64
+		if err := c.QueryRowContext(ctx, try).Scan(&got); ctx.Err() != nil {
+			unlock()
+			return nil, ctx.Err()
+		} else if err != nil || !got.Valid {
+			unlock()
+			return none, nil
+		} else if got.Int64 == 1 {
+			return unlock, nil
+		}
+		if time.Since(start) > migrateWait {
+			unlock()
+			return nil, errors.New("another server has been changing the schema of the database for minutes")
+		}
+		if s.d == dialectPostgres {
+			select {
+			case <-ctx.Done():
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+	}
+}
+
+// checkOwnSchema refuses a database of another program that keeps the version
+// of its schema in a table of the same name.
+func (s *Store) checkOwnSchema(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT * FROM schema_migrations WHERE 1 = 0`)
+	if err != nil {
+		return fmt.Errorf("store: read schema version: %w", err)
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return fmt.Errorf("store: read schema version: %w", err)
+	}
+	if !slices.Equal(cols, []string{"version"}) {
+		return errors.New("store: the database belongs to another program: its table schema_migrations is not one of this program; use a database of its own")
+	}
+	return nil
+}
+
 func (s *Store) migrate(ctx context.Context) error {
+	unlock, err := s.lockMigrations(ctx)
+	if err != nil {
+		return fmt.Errorf("store: %w", err)
+	}
+	defer unlock()
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT NOT NULL PRIMARY KEY)`); err != nil {
 		return fmt.Errorf("store: create schema_migrations: %w", err)
+	}
+	if err := s.checkOwnSchema(ctx); err != nil {
+		return err
 	}
 	var current int64
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&current); err != nil {

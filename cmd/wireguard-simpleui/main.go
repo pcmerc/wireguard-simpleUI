@@ -197,7 +197,11 @@ func run(configPath string) error {
 		return err
 	}
 	left := filepath.Join(cfg.DataDir, "secret.key") + restoringExt
-	if _, err := os.Lstat(left); err == nil {
+	if _, err := os.Lstat(left); err != nil {
+		// No restore was interrupted.
+	} else if key, err := secure.LoadOrCreateMasterKey(left, ""); err == nil && secure.Equal(string(key), string(master)) {
+		log.Warn("an interrupted restore left a copy of the secret key in use, which can be removed", "file", left)
+	} else {
 		log.Warn("a restore was interrupted before it replaced any data; restore again if you still want to, and remove the key that it left", "file", left)
 	}
 	var clusterID *cluster.Identity
@@ -402,7 +406,7 @@ func warnUpgrade(ctx context.Context, cfg *config.Config, log *slog.Logger) {
 		log.Warn("cannot tell whether another server uses the database that is upgraded", "err", err)
 	}
 	for _, in := range all {
-		if !stoppedHere(in) {
+		if !core.Stopped(in) {
 			log.Warn("the database is upgraded, and another server recorded that it uses it: stop every server of an earlier version, which may not apply all rules",
 				"host", hostName(in), "pid", in.PID, "last_seen", time.Unix(in.At, 0).UTC().Format(time.RFC3339))
 		}
@@ -569,8 +573,8 @@ func healthcheck() int {
 // file to fix, wherever it is.
 func restrictDataPermissions(log *slog.Logger, dataDir, keyFile string) {
 	paths := []string{dataDir, filepath.Join(dataDir, "secret.key")}
-	if db, _ := filepath.Glob(filepath.Join(dataDir, "wireguard-simpleui.db*")); len(db) > 0 {
-		paths = append(paths, db...)
+	for _, end := range []string{"", "-wal", "-shm", "-journal"} {
+		paths = append(paths, filepath.Join(dataDir, "wireguard-simpleui.db"+end))
 	}
 	for _, p := range paths {
 		if loose, err := secure.RestrictPermissions(p, true); err != nil {

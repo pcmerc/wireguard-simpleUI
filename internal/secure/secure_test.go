@@ -1,8 +1,10 @@
 package secure
 
 import (
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -132,6 +134,19 @@ func TestRestrictPermissions(t *testing.T) {
 	}
 }
 
+func TestCommandEnv(t *testing.T) {
+	t.Setenv("WGSUI_SECRET_KEY", "x")
+	t.Setenv("WGSUI_BACKUP_PASSPHRASE", "x")
+	t.Setenv("SOMETHING", "WGSUI_y")
+	env := CommandEnv()
+	if !slices.Contains(env, "SOMETHING=WGSUI_y") || !slices.ContainsFunc(env, func(v string) bool { return strings.HasPrefix(v, "PATH=") }) {
+		t.Error("missing", env)
+	}
+	if slices.ContainsFunc(env, func(v string) bool { return strings.HasPrefix(v, "WGSUI_") }) {
+		t.Error("has a setting")
+	}
+}
+
 func TestMasterKeyFileIsWhole(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "data", "secret.key")
 	key, err := LoadOrCreateMasterKey(path, "")
@@ -148,8 +163,22 @@ func TestMasterKeyFileIsWhole(t *testing.T) {
 		t.Errorf("%d files", len(list))
 	}
 	// One that is there is never replaced.
-	if err := writeNew(path, []byte("x")); !os.IsExist(err) {
+	if err := WriteNew(path, func(io.Writer) error { return nil }); !os.IsExist(err) {
 		t.Errorf("written over: %v", err)
+	}
+	// Nor is one that came meanwhile, and what fails leaves nothing.
+	other := filepath.Join(filepath.Dir(path), "other")
+	if err := WriteNew(other, func(io.Writer) error { return os.WriteFile(other, []byte("theirs"), 0o600) }); !os.IsExist(err) {
+		t.Errorf("written over: %v", err)
+	}
+	if b, _ := os.ReadFile(other); string(b) != "theirs" {
+		t.Errorf("%q", b)
+	}
+	if err := WriteNew(path+"2", func(w io.Writer) error { _, _ = w.Write([]byte("a part")); return io.ErrShortWrite }); err != io.ErrShortWrite {
+		t.Error(err)
+	}
+	if list, _ := os.ReadDir(filepath.Dir(path)); len(list) != 2 {
+		t.Errorf("%d files", len(list))
 	}
 	// An error says which file it is about.
 	for _, content := range []string{"", "\n", "short"} {

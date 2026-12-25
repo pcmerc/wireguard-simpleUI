@@ -2,9 +2,12 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
@@ -101,14 +104,63 @@ func (svc *Service) markRunning(ctx context.Context) error {
 		return nil
 	}
 	now := time.Now()
+	host, space := Here()
 	if r.id == "" {
 		r.id = secure.RandomID()
+		svc.forgetStopped(ctx, host, space)
 		if err := svc.Store.PurgeInstances(ctx, now.Add(-runningStale).Unix()); err != nil {
 			svc.Log.Warn("removing old records of stopped services failed", "err", err)
 		}
 	}
-	host, _ := os.Hostname()
-	return svc.Store.MarkRunning(ctx, &store.Instance{ID: r.id, Host: host, PID: os.Getpid(), At: now.Unix()})
+	return svc.Store.MarkRunning(ctx, &store.Instance{ID: r.id, Host: host, PID: os.Getpid(), Space: space, At: now.Unix()})
+}
+
+// Here returns the name of this host, and what tells its process ids apart
+// from those of another host of the same name, of an earlier start, and of
+// other containers: the ids of the start and of the process id namespace.
+func Here() (host, space string) {
+	host, _ = os.Hostname()
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return host, ""
+	}
+	ns, err := os.Readlink("/proc/self/ns/pid")
+	if err != nil {
+		return host, ""
+	}
+	return host, strings.TrimSpace(string(boot)) + " " + ns
+}
+
+// Stopped reports whether in is certainly the record of a process that no
+// longer runs: one of this host, since it started, that is gone.
+func Stopped(in *store.Instance) bool {
+	host, space := Here()
+	return host != "" && in.Host == host && space != "" && in.Space == space && in.PID > 0 && !processRuns(in.PID)
+}
+
+// processRuns reports whether a process of this host runs.
+func processRuns(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+// forgetStopped removes the records that earlier processes under this host's
+// name left when they were killed. If one of them still runs, on another host
+// of the same name, it records that again within RunningInterval.
+func (svc *Service) forgetStopped(ctx context.Context, host, space string) {
+	all, err := svc.Store.Instances(ctx)
+	if err != nil || host == "" || space == "" {
+		return // the record that is written next tells whether the database can be used
+	}
+	for _, in := range all {
+		if in.Host != host || in.Space == space && !Stopped(in) {
+			continue
+		}
+		if err := svc.Store.MarkStopped(ctx, in.ID); err != nil {
+			svc.Log.Warn("removing the record of an earlier start failed", "err", err)
+			return
+		}
+	}
 }
 
 // markStopped removes the record of this service; it records no more.

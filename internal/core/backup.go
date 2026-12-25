@@ -15,11 +15,16 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/backup"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
 // ErrNoServerKey is returned for data without the private key of the server,
 // which is made before anything else.
 var ErrNoServerKey = errors.New("core: the server's private key is missing in the data")
+
+// ErrBadServerKey is returned for data whose private key of the server can be
+// decrypted, but is not a key: a server with it would not start.
+var ErrBadServerKey = errors.New("core: the server's private key in the data is not a key")
 
 // MakeBackup returns the contents of a backup of st, once it is sure that
 // master decrypts the secrets in it.
@@ -56,8 +61,12 @@ func checkServerKey(sealed string, master []byte) error {
 	if err != nil {
 		return err
 	}
-	if _, err := box.OpenString(sealed, "server:private_key"); err != nil {
+	key, err := box.OpenString(sealed, "server:private_key")
+	if err != nil {
 		return errors.New("core: the secret key does not decrypt the server key")
+	}
+	if _, err := wg.PublicKey(key); err != nil {
+		return ErrBadServerKey
 	}
 	return nil
 }
@@ -185,7 +194,10 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 		svc.Log.Warn("ignoring backups dated in the future; check the clock, or move them away", "dir", b.Dir, "files", strings.Join(future, ", "))
 	}
 	if ignored, _ := backup.Ignored(b.Dir); len(ignored) > 0 {
-		svc.Log.Warn("ignoring files named like backups that do not look like the backup their name says (last written before that time, or further hard links to another file); they are not counted or removed, check who made them", "dir", b.Dir, "files", strings.Join(ignored, ", "))
+		svc.Log.Warn("ignoring files named like backups that do not look like the backup their name says (last written before that time, or empty or another kind of file); they are not counted or removed, check who made them", "dir", b.Dir, "files", strings.Join(ignored, ", "))
+	}
+	if err := backup.RemoveUnfinished(b.Dir, now); err != nil {
+		svc.Log.Warn("removing unfinished backups failed", "dir", b.Dir, "err", err)
 	}
 	removed, err := backup.Prune(b.Dir, b.Keep, now)
 	if err != nil {

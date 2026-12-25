@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/crypto/hkdf"
@@ -182,22 +183,25 @@ func LoadOrCreateMasterKey(path, envValue string) ([]byte, error) {
 	}
 	key := RandomBytes(MasterKeySize)
 	enc := base64.StdEncoding.EncodeToString(key)
-	if err := writeNew(path, []byte(enc+"\n")); err != nil {
+	if err := WriteNew(path, func(w io.Writer) error { _, err := io.WriteString(w, enc+"\n"); return err }); err != nil {
 		return nil, err
 	}
 	return key, nil
 }
 
-// writeNew writes the file path, which must not exist yet, for the owner
+// WriteNew writes the file path, which must not exist yet, for the owner
 // alone: all of it or none, also when the disk is full or the process is
-// killed meanwhile.
-func writeNew(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*") // mode 0600
+// killed meanwhile, which can leave a file named UnfinishedName.
+func WriteNew(path string, write func(io.Writer) error) error {
+	if _, err := os.Lstat(path); err == nil { // before the work, and again below
+		return &os.PathError{Op: "create", Path: path, Err: os.ErrExist}
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), UnfinishedName(filepath.Base(path))) // mode 0600
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	_, err = f.Write(data)
+	err = write(f)
 	if err == nil {
 		err = f.Sync()
 	}
@@ -226,6 +230,17 @@ func writeNew(path string, data []byte) error {
 	defer d.Close()
 	return d.Sync()
 }
+
+// CommandEnv returns the environment for a command that this program runs:
+// its own without its settings, some of which are secrets. A userspace
+// implementation of WireGuard keeps running with it.
+func CommandEnv() []string {
+	return slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(strings.ToUpper(v), "WGSUI_") })
+}
+
+// UnfinishedName is the pattern of the names that WriteNew gives to the file
+// base until it is complete.
+func UnfinishedName(base string) string { return "." + base + "-*" }
 
 func decodeKey(s string) ([]byte, error) {
 	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {

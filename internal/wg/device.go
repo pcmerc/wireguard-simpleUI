@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 )
 
 // PeerStat is the runtime state of a peer.
@@ -32,6 +34,8 @@ type PeerStat struct {
 	// Added is when this program added the peer, so its counters began at 0
 	// then; zero: it was there before, or that is not known.
 	Added time.Time
+	// Run tells apart the runs of a worker's program that report the peer.
+	Run string
 }
 
 // AddBytes adds traffic counters, stopping at the largest int64: a worker
@@ -147,7 +151,7 @@ func run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	// With LOG_LEVEL the userspace implementation writes to the output of the
 	// command that started it for as long as it runs, instead of closing it.
-	cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "LOG_LEVEL=") })
+	cmd.Env = slices.DeleteFunc(secure.CommandEnv(), func(v string) bool { return strings.HasPrefix(v, "LOG_LEVEL=") })
 	cmd.WaitDelay = 5 * time.Second
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

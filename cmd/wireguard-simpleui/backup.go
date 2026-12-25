@@ -247,9 +247,12 @@ func runRestore(o restoreOptions) error {
 	if o.passFile == "-" && !o.yes {
 		return errors.New("-passphrase-file - reads standard input, so the confirmation cannot: add -yes")
 	}
+	keyIsOut := false
 	if o.keyOut != "" {
-		if _, err := os.Lstat(o.keyOut); err == nil {
+		if fi, err := os.Lstat(o.keyOut); err == nil && !fi.Mode().IsRegular() {
 			return fmt.Errorf("-key-out: %s already exists", o.keyOut)
+		} else if err == nil {
+			keyIsOut = true // which is fine when it has that key already
 		}
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
@@ -272,11 +275,19 @@ func runRestore(o restoreOptions) error {
 	}
 	if err := core.CheckBackupKey(&c.Dump, c.MasterKey); errors.Is(err, core.ErrNoServerKey) {
 		return errors.New("the backup is incomplete: it has no private key of the server; nothing was changed")
+	} else if errors.Is(err, core.ErrBadServerKey) {
+		return errors.New("the backup is damaged: the private key of the server in it is not a key; nothing was changed")
 	} else if err != nil {
 		return errors.New("the secret key in the backup does not decrypt its data")
 	}
 	if err := c.Dump.Check(); err != nil {
 		return fmt.Errorf("%w; nothing was changed", err)
+	}
+	if keyIsOut {
+		// Written by a restore whose end is not known.
+		if out, err := secure.LoadOrCreateMasterKey(o.keyOut, ""); err != nil || subtle.ConstantTimeCompare(out, c.MasterKey) != 1 {
+			return fmt.Errorf("-key-out: %s already exists, with something else than the backup's secret key", o.keyOut)
+		}
 	}
 	cur, keyPath, keyErr := currentKey(cfg)
 	configured := cfg.SecretKey != ""
@@ -448,25 +459,32 @@ func runRestore(o restoreOptions) error {
 	}
 	// Without the data of the backup, its key is of no use.
 	var keyFiles []string
+	var newKey, leftKey string
 	defer func() {
 		for _, f := range keyFiles {
 			os.Remove(f)
 		}
+		if leftKey != "" {
+			_ = os.Rename(leftKey, newKey)
+		}
 	}()
-	if o.keyOut != "" {
+	if o.keyOut != "" && !keyIsOut {
 		if err := writeKey(o.keyOut, c.MasterKey); err != nil {
 			return upgraded(fmt.Errorf("-key-out: %w", err))
 		}
 		keyFiles = append(keyFiles, o.keyOut)
 	}
-	var newKey string
 	if !configured && !sameKey {
 		newKey = keyPath + restoringExt
-		if err := os.Remove(newKey); err != nil && !errors.Is(err, os.ErrNotExist) {
+		// What an interrupted restore left may be the only key of the data
+		// that is there: it stays until that is replaced.
+		if err := os.Rename(newKey, newKey+"-"+stamp); err == nil {
+			leftKey = newKey + "-" + stamp
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return upgraded(fmt.Errorf("secret key: %w; no data was changed", err))
 		}
 		if err := writeKey(newKey, c.MasterKey); err != nil {
-			return upgraded(fmt.Errorf("secret key: %w", err))
+			return upgraded(fmt.Errorf("secret key: %w; no data was changed", err))
 		}
 		keyFiles = append(keyFiles, newKey)
 	}
@@ -479,11 +497,22 @@ func runRestore(o restoreOptions) error {
 			err = fmt.Errorf("%w; until then, the backup's secret key is kept as %s", err, strings.Join(keyFiles, " and "))
 			keyFiles = nil
 		}
+		if leftKey != "" {
+			err = fmt.Errorf("%w, and the key of an earlier restore as %s", err, leftKey)
+			leftKey = ""
+		}
 		return err
 	} else if err != nil {
 		return upgraded(fmt.Errorf("%w; no data was changed", err))
 	}
 	keyFiles = nil
+	if leftKey != "" {
+		_ = os.Remove(leftKey)
+		leftKey = ""
+	}
+	// On the disk before the key is replaced: with a power failure in
+	// between, the data of before would have the key of the backup.
+	_ = st.EmptyLog(ctx)
 	if o.keyOut != "" {
 		fmt.Fprintf(stderr, "The backup's secret key was written to %s.\n", o.keyOut)
 	}
@@ -506,11 +535,12 @@ func runRestore(o restoreOptions) error {
 
 // refuseRunning refuses while a service recorded that it uses the database,
 // unless forced; warn prints the records that -force ignores. A record left
-// by a process of this host that no longer runs does not count. Records are
-// not judged by their age: the clocks of the hosts may differ.
+// by a process of this host that no longer runs does not count, but one of
+// another host of the same name does. Records are not judged by their age:
+// the clocks of the hosts may differ.
 func refuseRunning(all []*store.Instance, force, warn bool) error {
 	for _, in := range all {
-		if stoppedHere(in) {
+		if core.Stopped(in) {
 			if warn {
 				fmt.Fprintf(stderr, "Ignoring the record of process %d of this host, which no longer runs.\n", in.PID)
 			}
@@ -528,25 +558,12 @@ func refuseRunning(all []*store.Instance, force, warn bool) error {
 	return nil
 }
 
-// stoppedHere reports whether in is the record of a process of this host that
-// no longer runs.
-func stoppedHere(in *store.Instance) bool {
-	self, _ := os.Hostname()
-	return self != "" && in.Host == self && in.PID > 0 && !processRuns(in.PID)
-}
-
 // hostName returns the host of in as it can be shown.
 func hostName(in *store.Instance) string {
 	if !hostRe.MatchString(in.Host) {
 		return "an unknown host"
 	}
 	return in.Host
-}
-
-// processRuns reports whether a process of this host runs.
-func processRuns(pid int) bool {
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 var hostRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$`)
@@ -614,7 +631,7 @@ const restoringExt = ".restoring"
 func afterRestore(ctx context.Context, cfg *config.Config, keyPath string) (string, error) {
 	left := keyPath + restoringExt
 	if _, err := os.Lstat(left); err != nil {
-		return "", nil
+		return keptKey(ctx, cfg, keyPath), nil
 	}
 	cannotTell := func(err error) (string, error) {
 		return "", fmt.Errorf("a restore was interrupted, and whether it replaced the data cannot be told: %w", err)
@@ -636,15 +653,51 @@ func afterRestore(ctx context.Context, cfg *config.Config, keyPath string) (stri
 		return fmt.Sprintf("a restore was interrupted before the data of its backup was in the database, which is empty: restore again. To start a new server instead, remove %s", left), nil
 	}
 	if core.CheckKey(ctx, st, key) != nil {
-		return "", nil
+		return keptKey(ctx, cfg, keyPath), nil
 	}
 	return fmt.Sprintf("a restore was interrupted before it was done: the database has the data of its backup already, whose key is %s: move that file to %s (keep the key that is there under another name, if there is one), or restore again with -no-safety-copy", left, keyPath), nil
 }
 
+// keptKey says that a key which a restore kept beside keyPath decrypts the
+// data: the power failed before the restored data was on the disk, or the
+// data was put back. It returns "" when none does.
+func keptKey(ctx context.Context, cfg *config.Config, keyPath string) string {
+	entries, err := os.ReadDir(filepath.Dir(keyPath))
+	if err != nil {
+		return ""
+	}
+	var kept []string
+	for _, e := range entries {
+		if n, ok := strings.CutPrefix(e.Name(), filepath.Base(keyPath)); ok && (strings.HasPrefix(n, replacedExt) || strings.HasPrefix(n, restoringExt+"-")) {
+			kept = append(kept, filepath.Join(filepath.Dir(keyPath), e.Name()))
+		}
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	st, _, err := store.OpenAsIs(ctx, cfg.Database.Driver, cfg.Database.DSN, cfg.DataDir)
+	if err != nil {
+		return ""
+	}
+	defer st.Close()
+	if has, err := core.HasServerKey(ctx, st); err != nil || !has {
+		return ""
+	}
+	for _, path := range kept {
+		if key, err := secure.LoadOrCreateMasterKey(path, ""); err == nil && core.CheckKey(ctx, st, key) == nil {
+			return fmt.Sprintf("the data in the database is that of the key that a restore kept as %s: move that file to %s (keep the key that is there under another name, if there is one)", path, keyPath)
+		}
+	}
+	return ""
+}
+
+// replacedExt begins what installKey adds to the name of the old key.
+const replacedExt = ".replaced-"
+
 // installKey moves the new key file into place, keeping the old one.
 func installKey(newKey, keyPath, stamp string) error {
 	if _, err := os.Lstat(keyPath); err == nil {
-		old := keyPath + ".replaced-" + stamp
+		old := keyPath + replacedExt + stamp
 		if err := os.Rename(keyPath, old); err != nil {
 			return err
 		}
@@ -670,21 +723,10 @@ func currentKey(cfg *config.Config) (key []byte, path string, err error) {
 
 // writeKey writes a key file the way the service creates one.
 func writeKey(path string, key []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
+	return secure.WriteNew(path, func(w io.Writer) error {
+		_, err := io.WriteString(w, base64.StdEncoding.EncodeToString(key)+"\n")
 		return err
-	}
-	if _, err := f.WriteString(base64.StdEncoding.EncodeToString(key) + "\n"); err != nil {
-		f.Close()
-		os.Remove(path)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		os.Remove(path)
-		return err
-	}
-	return f.Close()
+	})
 }
 
 // passphrase returns the passphrase for a new backup (confirm) or for

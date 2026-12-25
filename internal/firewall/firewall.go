@@ -26,6 +26,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 )
 
 // Backend names.
@@ -322,6 +324,7 @@ func runFor(ctx context.Context, limit time.Duration, stdin, name string, args .
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = secure.CommandEnv()
 	cmd.WaitDelay = time.Second // what it started may keep the output open
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)

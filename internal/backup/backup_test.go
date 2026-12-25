@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 )
 
@@ -433,13 +435,13 @@ func TestPrune(t *testing.T) {
 	for i := range 10 {
 		n := FileName(base.Add(time.Duration(i) * 24 * time.Hour))
 		names = append(names, n)
-		if err := os.WriteFile(filepath.Join(dir, n), nil, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte(magic), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	others := []string{"notes.txt", "wireguard-simpleui-backup-latest.wgsbk", "wireguard-simpleui-backup-20261201-030000.wgsbk.bak", "manual" + Ext}
 	for _, n := range others {
-		if err := os.WriteFile(filepath.Join(dir, n), nil, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte(magic), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -452,7 +454,7 @@ func TestPrune(t *testing.T) {
 	future := []string{FileName(now.Add(FutureSlack + time.Minute)), FileName(now.AddDate(1, 0, 0)), "wireguard-simpleui-backup-20371231-235959.wgsbk"}
 	// Written while the clock was ahead: last written then, too.
 	for _, n := range future {
-		if err := os.WriteFile(filepath.Join(dir, n), nil, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte(magic), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		at, _ := FileTime(n)
@@ -462,7 +464,7 @@ func TestPrune(t *testing.T) {
 	}
 	others = append(others, future...)
 	soon := FileName(now.Add(FutureSlack))
-	if err := os.WriteFile(filepath.Join(dir, soon), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, soon), []byte(magic), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(filepath.Join(dir, soon), now.Add(FutureSlack), now.Add(FutureSlack)); err != nil {
@@ -545,20 +547,25 @@ func TestListOwnFilesOnly(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	mine := FileName(now.Add(-48 * time.Hour))
-	if err := os.WriteFile(filepath.Join(dir, mine), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, mine), []byte(magic), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	loose := FileName(now.Add(-time.Hour))
-	if err := os.WriteFile(filepath.Join(dir, loose), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, loose), []byte(magic), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(filepath.Join(dir, loose), 0o664); err != nil {
 		t.Fatal(err)
 	}
-	planted := []string{loose}
+	// What a version before 0.14.4 left when it was killed meanwhile.
+	empty := FileName(now.Add(-30 * time.Minute))
+	if err := os.WriteFile(filepath.Join(dir, empty), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	planted := []string{loose, empty}
 	if os.Geteuid() == 0 {
 		other := FileName(now.Add(-2 * time.Hour))
-		if err := os.WriteFile(filepath.Join(dir, other), nil, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, other), []byte(magic), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Chown(filepath.Join(dir, other), 65534, 65534); err != nil {
@@ -579,6 +586,48 @@ func TestListOwnFilesOnly(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, n)); err != nil {
 			t.Fatalf("%s: %v", n, err)
 		}
+	}
+}
+
+// A process that is killed while it writes a backup leaves nothing that
+// counts as one, and it is removed later.
+func TestRemoveUnfinished(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	name := FileName(now)
+	err := secure.WriteNew(filepath.Join(dir, name), func(w io.Writer) error {
+		if _, err := io.WriteString(w, magic); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 1 || !unfinishedRe.MatchString(entries[0].Name()) {
+			t.Fatalf("%v, %v", entries, err)
+		}
+		if files, err := List(dir, now); err != nil || len(files) > 0 {
+			t.Errorf("counts already: %v, %v", files, err)
+		}
+		// As if killed: a second name of it stays.
+		return os.Link(filepath.Join(dir, entries[0].Name()), filepath.Join(dir, "."+name+"-1"))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range []string{".wireguard-simpleui-notes", "." + name, "." + name + "-x", name + "-1"} {
+		if err := os.WriteFile(filepath.Join(dir, other), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := func() int { e, _ := os.ReadDir(dir); return len(e) }
+	for age, want := range map[time.Duration]int{0: 6, time.Hour: 6} {
+		if err := RemoveUnfinished(dir, now.Add(age)); err != nil || count() != want {
+			t.Errorf("after %s: %d, %v", age, count(), err)
+		}
+	}
+	if err := RemoveUnfinished(dir, now.Add(25*time.Hour)); err != nil || count() != 5 {
+		t.Errorf("%d, %v", count(), err)
+	}
+	if files, err := List(dir, now); err != nil || len(files) != 1 || files[0].Name() != name {
+		t.Errorf("%v, %v", files, err)
 	}
 }
 

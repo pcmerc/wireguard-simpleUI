@@ -13,7 +13,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -580,11 +579,20 @@ func TestRestoreRunningElsewhere(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	self, _ := os.Hostname()
+	self, space := core.Here()
 	// A process of this host that no longer runs: a high PID nothing uses.
-	mark(&store.Instance{ID: "gone", Host: self, PID: 1 << 22, At: time.Now().Unix()})
-	mark(&store.Instance{ID: "old", Host: "vpn3.example.com", PID: 7, At: time.Now().Add(-48 * time.Hour).Unix()})
+	mark(&store.Instance{ID: "gone", Host: self, PID: 1 << 22, Space: space, At: time.Now().Unix()})
 	o := restoreOptions{passFile: passFile(t, testPass), yes: true, file: file}
+	// The same process id of another host of the same name, or of an earlier
+	// version, which does not tell, can be one that runs.
+	for _, in := range []*store.Instance{{ID: "clone", Host: self, PID: 1 << 22, Space: "another start"}, {ID: "clone", Host: self, PID: 1 << 22}} {
+		mark(in)
+		if err := runRestore(o); err == nil || !strings.Contains(err.Error(), "process 4194304") {
+			t.Fatalf("restored under a service on a host of the same name: %v", err)
+		}
+	}
+	mark(&store.Instance{ID: "clone", Host: self, PID: 1 << 22, Space: space})
+	mark(&store.Instance{ID: "old", Host: "vpn3.example.com", PID: 7, At: time.Now().Add(-48 * time.Hour).Unix()})
 	if err := runRestore(o); err == nil || !strings.Contains(err.Error(), "vpn3.example.com, process 7") || !strings.Contains(err.Error(), "-force") {
 		t.Fatalf("restored under a service elsewhere: %v", err)
 	}
@@ -843,53 +851,149 @@ func TestStartAfterInterruptedRestore(t *testing.T) {
 	}
 }
 
-// A backup without the server's private key is refused: nobody could connect.
+// A backup without the server's private key, or with something else in its
+// place, is refused: the service would not start, or nobody could connect.
 func TestRestoreWithoutServerKey(t *testing.T) {
 	src := t.TempDir()
 	startServer(t, src, "laptop")
-	c, err := backup.ReadFile(makeBackup(t, src), testPass)
+	file := makeBackup(t, src)
+	for want, change := range map[string]func(c *backup.Contents, row map[string]any){
+		"incomplete": func(_ *backup.Contents, row map[string]any) { row["name"] = "other" },
+		"damaged":    func(_ *backup.Contents, row map[string]any) { row["val"] = "" },
+		"is damaged": func(c *backup.Contents, row map[string]any) {
+			box, err := secure.NewBox(c.MasterKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if row["val"], err = box.SealString("no key", "server:private_key"); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		c, err := backup.ReadFile(file, testPass)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range c.Tables["app_settings"] {
+			if row["name"] == "server_private_key" {
+				change(c, row)
+			}
+		}
+		bad := filepath.Join(t.TempDir(), "bad.wgsbk")
+		if err := backup.WriteFile(bad, c, testPass); err != nil {
+			t.Fatal(err)
+		}
+		dst := t.TempDir()
+		cli(t, dst)
+		if err := runRestore(restoreOptions{passFile: passFile(t, testPass), yes: true, file: bad}); err == nil || !strings.Contains(err.Error(), want) {
+			t.Error(err)
+		}
+		if left, err := os.ReadDir(dst); err != nil || len(left) > 1 { // the lock
+			t.Errorf("%v, %v", left, err)
+		}
+	}
+}
+
+// A restore that stops before replacing anything removes the -key-out file
+// it wrote, and keeps the key that an interrupted restore left: it can be
+// the only one of the data that is there.
+func TestRestoreKeyOutRemovedOnFailure(t *testing.T) {
+	src := t.TempDir()
+	startServer(t, src, "laptop")
+	file := makeBackup(t, src)
+	c, err := backup.ReadFile(file, testPass)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.Tables["app_settings"] = slices.DeleteFunc(c.Tables["app_settings"], func(row map[string]any) bool { return row["name"] == "server_private_key" })
+	// Refused by the database, once the key files are written.
+	c.Tables["clients"] = append(c.Tables["clients"], c.Tables["clients"][0])
 	bad := filepath.Join(t.TempDir(), "bad.wgsbk")
 	if err := backup.WriteFile(bad, c, testPass); err != nil {
 		t.Fatal(err)
 	}
 	dst := t.TempDir()
-	cli(t, dst)
-	if err := runRestore(restoreOptions{passFile: passFile(t, testPass), yes: true, file: bad}); err == nil || !strings.Contains(err.Error(), "incomplete") {
-		t.Fatal(err)
-	}
-	if left, err := os.ReadDir(dst); err != nil || len(left) > 1 { // the lock
-		t.Errorf("%v, %v", left, err)
-	}
-}
-
-// A restore that stops before replacing anything removes the -key-out file
-// it wrote.
-func TestRestoreKeyOutRemovedOnFailure(t *testing.T) {
-	src := t.TempDir()
-	startServer(t, src, "laptop")
-	file := makeBackup(t, src)
-	dst := t.TempDir()
 	startServer(t, dst, "phone")
 	cli(t, dst)
-	// A leftover that cannot be removed: a directory that is not empty.
-	if err := os.MkdirAll(filepath.Join(dst, "secret.key.restoring", "x"), 0o700); err != nil {
+	left := filepath.Join(dst, "secret.key.restoring")
+	if err := writeKey(left, bytes.Repeat([]byte{3}, 32)); err != nil {
 		t.Fatal(err)
 	}
+	before, _ := os.ReadFile(left)
 	keyOut := filepath.Join(t.TempDir(), "restored.key")
-	err := runRestore(restoreOptions{passFile: passFile(t, testPass), yes: true, file: file, keyOut: keyOut})
-	if err == nil || !strings.Contains(err.Error(), "no data was changed") {
+	o := restoreOptions{passFile: passFile(t, testPass), yes: true, file: bad, keyOut: keyOut}
+	if err := runRestore(o); err == nil || !strings.Contains(err.Error(), "no data was changed") {
 		t.Fatalf("restore: %v", err)
 	}
 	if _, err := os.Lstat(keyOut); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("-key-out left behind: %v", err)
 	}
+	if after, _ := os.ReadFile(left); !bytes.Equal(before, after) {
+		t.Fatalf("the key left by an interrupted restore: %q", after)
+	}
+	if m, _ := filepath.Glob(left + "-*"); len(m) != 0 {
+		t.Fatalf("left behind: %v", m)
+	}
 	if _, clients, _ := state(t, dst); clients[0] != "phone" {
 		t.Fatalf("changed: %v", clients)
 	}
+	// One that replaces the data needs it no more.
+	o.file = file
+	if err := runRestore(o); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := filepath.Glob(left + "*"); len(m) != 0 {
+		t.Fatalf("left behind: %v", m)
+	}
+	// "Run the restore again": the file with the same key is no obstacle, and
+	// one with something else is.
+	if err := runRestore(o); err != nil {
+		t.Fatalf("again: %v", err)
+	}
+	if err := os.WriteFile(keyOut, []byte("notes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runRestore(o); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("over another file: %v", err)
+	}
+	if b, _ := os.ReadFile(keyOut); string(b) != "notes\n" {
+		t.Fatalf("%q", b)
+	}
+}
+
+// A service whose key does not decrypt the data names the one that a restore
+// kept, when that does: the power failed before the restored data was on the
+// disk, or an older copy of the database was put back.
+func TestStartWithKeptKey(t *testing.T) {
+	t.Setenv("WGSUI_FIREWALL_BACKEND", "none")
+	t.Setenv("WGSUI_LISTEN", "127.0.0.1:0")
+	dir := t.TempDir()
+	right := startServer(t, dir, "laptop")
+	key := filepath.Join(dir, "secret.key")
+	kept := key + ".replaced-20261225-100000"
+	if err := os.Rename(key, kept); err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range []string{key, key + ".replaced-20261224-100000", key + ".restoring"} {
+		if err := writeKey(name, bytes.Repeat([]byte{byte(i + 1)}, 32)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := run(""); err == nil || !strings.Contains(err.Error(), "kept as "+kept+": move that file to "+key) {
+			t.Fatal(err)
+		}
+		if err := os.Remove(key); err != nil && !errors.Is(err, os.ErrNotExist) { // and without any
+			t.Fatal(err)
+		}
+	}
+	if err := os.Rename(kept, key); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initService(t, cfg, right).Close()
 }
 
 // What the commands record goes to the log server too, but never to
@@ -1158,8 +1262,8 @@ func TestWarnUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	self, _ := os.Hostname()
-	for _, in := range []*store.Instance{{ID: "a", Host: "vpn2", PID: 7, At: 1e9}, {ID: "b", Host: self, PID: 1 << 30, At: 1e9}} {
+	self, space := core.Here()
+	for _, in := range []*store.Instance{{ID: "a", Host: "vpn2", PID: 7, At: 1e9}, {ID: "b", Host: self, PID: 1 << 30, Space: space, At: 1e9}} {
 		if err := st.MarkRunning(ctx, in); err != nil {
 			t.Fatal(err)
 		}

@@ -39,6 +39,7 @@ import (
 
 	"golang.org/x/crypto/argon2"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 )
 
@@ -482,26 +483,9 @@ func FileTime(name string) (time.Time, bool) {
 }
 
 // WriteFile writes an encrypted backup to path, which must not exist yet.
-// The file is readable by its owner only; it is removed again if writing
-// fails.
-func WriteFile(path string, c *Contents, passphrase string) (err error) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil {
-			f.Close()
-			os.Remove(path)
-		}
-	}()
-	if err := Encrypt(f, c, passphrase); err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	return f.Close()
+// The file is readable by its owner only, and there once it is complete.
+func WriteFile(path string, c *Contents, passphrase string) error {
+	return secure.WriteNew(path, func(w io.Writer) error { return Encrypt(w, c, passphrase) })
 }
 
 // ReadFile decrypts the backup at path.
@@ -524,10 +508,9 @@ const FutureSlack = time.Hour
 // List returns the backups in dir named by FileName, newest first,
 // leaving out those dated more than FutureSlack after now. Only files that
 // this process could have written count: regular files of its user that
-// no one else may read or write (WriteFile makes them so), and that were
-// last written after the time in their name. A file with further hard
-// links counts only if it also begins like a backup, and a file with
-// several names in dir counts once, by the newest of them that passes
+// no one else may read or write (WriteFile makes them so), that were last
+// written after the time in their name, and that begin like a backup. A file
+// with several names in dir counts once, by the newest of them that passes
 // these checks. Files others put in a shared directory, by linking files
 // of this user, neither delay the next backup nor make Prune remove real
 // ones.
@@ -564,14 +547,40 @@ func Future(dir string, now time.Time) ([]string, error) {
 // Ignored returns the names of files in dir that are named like backups
 // and belong to this process's user, but that List leaves out because they
 // do not look like the backup their name says: they were last written
-// before that time, or have further hard links and do not begin like a
-// backup. Prune removes them only as further names of a backup it removes.
+// before that time, or do not begin like a backup. Prune removes them only
+// as further names of a backup it removes.
 func Ignored(dir string) ([]string, error) {
 	l, err := list(dir)
 	if err != nil {
 		return nil, err
 	}
 	return l.ignored, nil
+}
+
+// unfinishedAge is when a file that WriteFile did not complete is removed.
+const unfinishedAge = 24 * time.Hour
+
+var unfinishedRe = regexp.MustCompile(`^\.wireguard-simpleui-[A-Za-z0-9-]+\` + Ext + `-[0-9]+$`)
+
+// RemoveUnfinished removes the files in dir that WriteFile did not complete
+// because the process was killed meanwhile.
+func RemoveUnfinished(dir string, now time.Time) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !unfinishedRe.MatchString(e.Name()) {
+			continue
+		}
+		if fi, err := e.Info(); err != nil || !own(fi) || now.Sub(fi.ModTime()) < unfinishedAge {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // listing is what list found in a directory.
@@ -610,7 +619,7 @@ func list(dir string) (*listing, error) {
 		// to another file of this user that begins differently.
 		st := fi.Sys().(*syscall.Stat_t)
 		key := inode{uint64(st.Dev), uint64(st.Ino)} //nolint:unconvert // the field types differ between platforms
-		if fi.ModTime().Before(t.Add(-time.Minute)) || st.Nlink > 1 && !isBackup(filepath.Join(dir, e.Name()), st) {
+		if fi.ModTime().Before(t.Add(-time.Minute)) || !isBackup(filepath.Join(dir, e.Name()), st) {
 			l.ignored = append(l.ignored, e.Name())
 			links[key] = append(links[key], e.Name())
 			continue

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -117,6 +118,9 @@ func open(ctx context.Context, driver, dsn, dataDir string, migrate bool) (*Stor
 		s.d = dialectSQLite
 		if dsn == "" {
 			path := filepath.Join(dataDir, "wireguard-simpleui.db")
+			if err := checkMovedFile(path); err != nil {
+				return nil, err
+			}
 			if migrate {
 				if err := os.MkdirAll(dataDir, 0o700); err != nil {
 					return nil, err
@@ -126,7 +130,7 @@ func open(ctx context.Context, driver, dsn, dataDir string, migrate bool) (*Stor
 					f.Close()
 				}
 			}
-			dsn = "file:" + path
+			dsn = fileURI(path)
 		}
 		sep := "?"
 		if strings.Contains(dsn, "?") {
@@ -181,6 +185,32 @@ func open(ctx context.Context, driver, dsn, dataDir string, migrate bool) (*Stor
 		}
 	}
 	return s, nil
+}
+
+// fileURI returns path for SQLite, which would take a ?, # or % in it for the
+// end of the name or an escape.
+func fileURI(path string) string { return "file:" + (&url.URL{Path: path}).EscapedPath() }
+
+// checkMovedFile returns an error when the database that belongs at path is
+// where versions before 0.14.4 made it, with one of those characters in path.
+func checkMovedFile(path string) error {
+	old := path
+	if i := strings.IndexAny(old, "?#"); i >= 0 {
+		old = old[:i]
+	}
+	if s, err := url.PathUnescape(old); err == nil {
+		old = s
+	}
+	size := func(name string) int64 {
+		if fi, err := os.Stat(name); err == nil && fi.Mode().IsRegular() {
+			return fi.Size()
+		}
+		return 0
+	}
+	if old == path || size(path) > 0 || size(old) == 0 {
+		return nil
+	}
+	return fmt.Errorf("store: an earlier version may have put the database of this server in %s, as the name of its data directory has a ?, # or %%: move that file there, as %s, with those next to it that end in -wal and -shm; or, if it is something else, use another data directory", old, path)
 }
 
 // Close closes the database.

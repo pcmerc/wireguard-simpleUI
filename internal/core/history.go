@@ -107,11 +107,40 @@ func (h *historian) reset() {
 	}
 }
 
+// clock tells whether the time of day can be relied on: with one that is ahead
+// for a moment, what is moved then would count for a day to come, and what was
+// moved before for days that are over.
+type clock struct {
+	wall time.Time     // the time when it was right last,
+	up   time.Duration // and for how long the program ran then
+	odd  bool
+	from time.Duration // when it was not right first
+}
+
+const (
+	clockJump   = 10 * time.Minute // what a clock does not gain or lose by itself
+	clockSettle = 5 * time.Minute  // after that it is right: it was set, or the host was asleep
+)
+
+// right reports whether wall is the time, up after the program started.
+func (c *clock) right(wall time.Time, up time.Duration) bool {
+	if gained := wall.Sub(c.wall) - (up - c.up); c.wall.IsZero() || gained.Abs() <= clockJump || c.odd && up-c.from >= clockSettle {
+		*c = clock{wall: wall, up: up}
+		return true
+	}
+	if !c.odd {
+		c.odd, c.from = true, up
+	}
+	return false
+}
+
 func (svc *Service) watchHistory(ctx context.Context) {
 	t := time.NewTicker(historyTick)
 	defer t.Stop()
 	failing := false
 	var checked time.Time
+	var clock clock
+	start := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
@@ -119,6 +148,12 @@ func (svc *Service) watchHistory(ctx context.Context) {
 		case <-t.C:
 		}
 		now := time.Now()
+		if odd := clock.odd; !clock.right(now.Round(0), now.Sub(start)) {
+			if !odd {
+				svc.Log.Warn("the clock of this host jumped; what clients move is counted again when it is back, or in some minutes", "now", now.UTC().Format(time.RFC3339))
+			}
+			continue
+		}
 		err := svc.recordHistory(ctx, now, false)
 		if err == nil && (now.Sub(checked) >= historySave || now.Before(checked)) {
 			err = svc.watchBandwidth(ctx)
@@ -152,6 +187,17 @@ func (svc *Service) recordHistory(ctx context.Context, now time.Time, save bool)
 		h.reset()
 		h.cleared = true
 		return nil
+	}
+	if h.unsure {
+		// Before anything else is counted, also of peers that are gone:
+		// their statistics are there only once.
+		last, err := svc.Store.HistoryMark(ctx, h.host)
+		if err != nil {
+			return err
+		}
+		if h.unsure = false; last == h.mark {
+			h.loaded = false // it was saved after all: go on from there
+		}
 	}
 	if !h.loaded {
 		if err := svc.loadHistory(ctx, h, now); err != nil {
@@ -258,15 +304,25 @@ func (svc *Service) countAgain(ctx context.Context, h *historian, read map[strin
 	return nil
 }
 
+// handoverSlack is for how many seconds what a client moves can still count for
+// the owner it had.
+const handoverSlack = 60
+
+// readBefore returns when the counters of a location were read before now:
+// zero, if that is not known.
+func (h *historian) readBefore(loc string) time.Time {
+	if last := h.read[loc]; !last.IsZero() {
+		return last
+	}
+	return h.from
+}
+
 // movedOn returns the day that what a location's counters say more at time
 // now counts for: the one of the reading before, so that a day, or a month,
 // does not begin with what was moved while nobody counted.
 func (h *historian) movedOn(loc string, now time.Time) int64 {
 	day := now.Unix() / 86400
-	last := h.read[loc]
-	if last.IsZero() {
-		last = h.from
-	}
+	last := h.readBefore(loc)
 	if last.IsZero() {
 		return day
 	}
@@ -451,11 +507,17 @@ func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, now tim
 		if first {
 			h.handed[at] = now.Unix()
 		}
-		// Mostly from before: the first reading, and those after it until
-		// the device made a new handshake, as one in use does every few
-		// minutes. Until then they can be of what its last owner's did.
-		if first || st.LatestHandshake.Unix() <= c.HandedAt {
+		switch {
+		case st.LatestHandshake.Unix() <= c.HandedAt, first && (now.Unix()-c.HandedAt <= handoverSlack || now.Sub(h.readBefore(loc)) <= handoverSlack*time.Second):
+			// Mostly from before: the first reading, and those after it
+			// until the device made a new handshake, as one in use does
+			// every few minutes. Until then they can be of what its last
+			// owner's did.
 			owner = last.OwnerID
+		case first:
+			// Nobody knows how much of it is whose, as after the worker
+			// had no contact for a while.
+			owner = ""
 		}
 	}
 	h.use(usageKey{at, owner, day}, rx, tx)
@@ -538,18 +600,6 @@ func endpointAddress(endpoint string) (address, network string) {
 // saveHistory writes what happened since the last time. When that fails it
 // is kept for the next.
 func (svc *Service) saveHistory(ctx context.Context, h *historian, now time.Time) error {
-	if h.unsure {
-		last, err := svc.Store.HistoryMark(ctx, h.host)
-		if err != nil {
-			return err
-		}
-		if h.unsure = false; last == h.mark {
-			// It was saved after all. Go on from there: what was moved
-			// since then is what the counters say.
-			h.loaded = false
-			return nil
-		}
-	}
 	h.mark = max(h.mark+1, now.UnixNano())
 	b := &store.HistoryBatch{Mark: h.mark, Server: h.host}
 	var conns []*openConn

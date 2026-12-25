@@ -190,6 +190,12 @@ func TestDataOfRemovedPeersAtWorker(t *testing.T) {
 			t.Errorf("%s: %d, want %d", when, got, want)
 		}
 	}
+	current := func() *store.Client {
+		t.Helper()
+		cur, err := svc.Store.GetClient(ctx, c.ID)
+		must(err)
+		return cur
+	}
 	first := c.PublicKey
 	report("r1", 100)
 	counted("a new client", 100)
@@ -238,15 +244,99 @@ func TestDataOfRemovedPeersAtWorker(t *testing.T) {
 	report("r2", 5)
 	counted("there again", 195)
 	must(svc.Store.SetLocationGroups(ctx, store.MainLocation, []string{""}))
-	cur, err := svc.Store.GetClient(ctx, c.ID)
-	must(err)
-	must(svc.SetClientLocations(ctx, cur, []string{store.MainLocation}))
+	must(svc.SetClientLocations(ctx, current(), []string{store.MainLocation}))
 	send([]wg.PeerStat{stat(kp.Public, 1<<20)})
 	counted("as if it were connected", 195)
 	send(nil, RemovedPeer{PeerStat: stat(kp.Public, 7), N: 4})
 	counted("taken from the location", 197)
 	send(nil, RemovedPeer{PeerStat: stat(kp.Public, 1<<20), N: 5})
 	counted("again", 197)
+
+	// Nor can a worker go on counting for a client that may use the
+	// location, but whose access is off.
+	must(svc.SetClientLocations(ctx, current(), nil))
+	for name, off := range map[string]func(bool){
+		"disabled": func(off bool) {
+			_, err := svc.SetClientsEnabled(ctx, []*store.Client{current()}, !off, nil)
+			must(err)
+		},
+		"its owner's account is": func(off bool) {
+			u, err := svc.Store.GetUser(ctx, alice.ID)
+			must(err)
+			u.Disabled = off
+			must(svc.Store.UpdateUser(ctx, u))
+		},
+	} {
+		run, is := name, movedBy(t, svc, store.UserSubject(alice.ID))
+		sendAs := func(live int64, removed ...RemovedPeer) {
+			t.Helper()
+			var peers []wg.PeerStat
+			if live > 0 {
+				peers = append(peers, stat(kp.Public, live))
+			}
+			must(svc.LocationReport(ctx, loc, Report{Version: "1.0.0", Implementation: "wireguard", Run: run, Peers: peers, Removed: removed}))
+			now = now.Add(10 * time.Second)
+			must(svc.recordHistory(ctx, now, true))
+		}
+		given := func() {
+			t.Helper()
+			snap, err := svc.LocationSnapshot(ctx, loc)
+			must(err)
+			svc.NoteGiven(loc.ID, snap)
+		}
+		given()
+		sendAs(1)
+		is = movedBy(t, svc, store.UserSubject(alice.ID))
+		off(true)
+		sendAs(1 << 20)
+		counted(name+": as if it were connected", is)
+		// It was removed and added again before, and is still there.
+		sendAs(5, RemovedPeer{PeerStat: stat(kp.Public, 11), N: 1})
+		counted(name+": what it moved before", is+10)
+		given()
+		sendAs(0, RemovedPeer{PeerStat: stat(kp.Public, 12), N: 2}, RemovedPeer{PeerStat: stat(kp.Public, 3), N: 3})
+		counted(name+": what it moved last", is+25)
+		sendAs(5, RemovedPeer{PeerStat: stat(kp.Public, 1<<20), N: 4})
+		run += "2"
+		sendAs(5, RemovedPeer{PeerStat: stat(kp.Public, 1<<20), N: 1})
+		counted(name+": again", is+25)
+
+		// After a start of the main server nothing is known of before: once,
+		// and for a while.
+		svc.served, svc.removals, svc.remote, svc.locStatus, svc.givenFrom = nil, nil, nil, nil, nil
+		svc.history.reset()
+		given()
+		sendAs(0, RemovedPeer{PeerStat: stat(kp.Public, 30), N: 2})
+		after := movedBy(t, svc, store.UserSubject(alice.ID))
+		if after == is+25 {
+			t.Errorf("%s: not counted after a start", name)
+		}
+		sendAs(0, RemovedPeer{PeerStat: stat(kp.Public, 1<<20), N: 3})
+		counted(name+": again after a start", after)
+		delete(svc.served[loc.ID], kp.Public)
+		svc.givenFrom[loc.ID] = time.Now().Add(-servedAfter)
+		sendAs(0, RemovedPeer{PeerStat: stat(kp.Public, 1<<20), N: 4})
+		counted(name+": long after a start", after)
+
+		// On again it counts as before, and once more when it is off again,
+		// also if the location did not hear of either.
+		off(false)
+		run += "3"
+		given()
+		sendAs(1)
+		is = movedBy(t, svc, store.UserSubject(alice.ID))
+		off(true)
+		sendAs(0, RemovedPeer{PeerStat: stat(kp.Public, 3), N: 1})
+		counted(name+": off again", is+2)
+		off(false)
+		sendAs(1)
+		off(true)
+		is = movedBy(t, svc, store.UserSubject(alice.ID))
+		sendAs(0, RemovedPeer{PeerStat: stat(kp.Public, 4), N: 2})
+		counted(name+": and once more", is+3)
+		off(false)
+	}
+
 	// Another worker in its place begins with nothing.
 	if svc.resetLocationStats(loc.ID); len(svc.served[loc.ID]) != 0 || svc.removals[loc.ID].n != 0 {
 		t.Errorf("%v %v", svc.served, svc.removals)

@@ -842,6 +842,10 @@ func (svc *Service) resetLocationStats(id string) {
 	delete(svc.locStatus, id)
 	delete(svc.removals, id)
 	delete(svc.served, id)
+	if svc.givenFrom == nil {
+		svc.givenFrom = map[string]time.Time{}
+	}
+	svc.givenFrom[id] = time.Unix(0, 0) // another worker was given nothing before
 	if svc.statsGen == nil {
 		svc.statsGen = map[string]uint64{}
 	}
@@ -918,6 +922,7 @@ type servedKey struct {
 	client *store.Client
 	until  time.Time // when it was no longer given; zero: it still is
 	told   bool      // the worker said since then what it moved last
+	before bool      // or, once, what it moved before it was added again
 }
 
 // servedAfter is how long after that what the key moved still counts: a
@@ -932,6 +937,12 @@ func (svc *Service) NoteGiven(id string, snap *Snapshot) {
 	defer svc.statsMu.Unlock()
 	if svc.served == nil {
 		svc.served = map[string]map[string]servedKey{}
+	}
+	if svc.givenFrom == nil {
+		svc.givenFrom = map[string]time.Time{}
+	}
+	if svc.givenFrom[id].IsZero() {
+		svc.givenFrom[id] = now
 	}
 	next := make(map[string]servedKey, len(clients))
 	for _, c := range clients {
@@ -1036,7 +1047,9 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 		svc.Log.Warn("cannot check a worker's statistics; ignoring them", "location", l.ID, "err", err)
 	}
 	peers := make([]wg.PeerStat, 0, len(r.Peers))
+	listed := make(map[string]bool, len(r.Peers))
 	for _, p := range r.Peers {
+		listed[p.PublicKey] = true
 		if keys[p.PublicKey] {
 			peers = append(peers, p)
 		}
@@ -1082,39 +1095,56 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 		seen = removals{run: r.Run}
 	}
 	// What a client moved last counts also when the location does not serve
-	// it now, as after its access ended, and of one that may not use the
-	// location any more only once, not long after that.
-	given := svc.served[l.ID]
-	gone := map[string]bool{}
-	for k, s := range given {
-		if may != nil && !may[k] {
-			if s.until.IsZero() {
-				s.until = now
-				given[k] = s
-			}
-			gone[k] = true
+	// it any more, as after its access ended, but only once and not long
+	// after that: a worker cannot go on counting for it. Nothing is known of
+	// what the location was given before this server was started, so there
+	// it is enough that the client may use it.
+	given, from := svc.served[l.ID], svc.givenFrom[l.ID]
+	if given == nil {
+		given = map[string]servedKey{}
+		if svc.served == nil {
+			svc.served = map[string]map[string]servedKey{}
 		}
+		svc.served[l.ID] = given
+	}
+	for k, s := range given {
+		if keys == nil {
+			break
+		}
+		if keys[k] {
+			s.until, s.told, s.before = time.Time{}, false, false
+		} else if s.until.IsZero() {
+			s.until = now
+		}
+		given[k] = s
 	}
 	var removed []wg.PeerStat
-	var told []string
+	last := map[string]bool{} // whether a key's counts, though it is not served
 	for _, p := range r.Removed {
 		if p.N <= seen.n {
 			continue
 		}
 		seen.n = p.N
-		s, ok := given[p.PublicKey]
-		if !may[p.PublicKey] && (!ok || s.told || !s.until.IsZero() && now.Sub(s.until) >= servedAfter) {
-			continue
+		counts, known := last[p.PublicKey]
+		if !known && !keys[p.PublicKey] {
+			s, ok := given[p.PublicKey]
+			if !ok && may[p.PublicKey] && (from.IsZero() || now.Sub(from) < servedAfter) {
+				s, ok = servedKey{until: now}, true
+			}
+			counts = ok && !s.told && (s.until.IsZero() || now.Sub(s.until) < servedAfter)
+			last[p.PublicKey] = counts
+			if counts && keys != nil {
+				if listed[p.PublicKey] && !s.before {
+					s.before = true // it was added again, and is removed once more
+				} else {
+					s.told = true
+				}
+				given[p.PublicKey] = s
+			}
 		}
-		if gone[p.PublicKey] {
-			told = append(told, p.PublicKey)
+		if counts || keys[p.PublicKey] {
+			removed = append(removed, p.PeerStat)
 		}
-		removed = append(removed, p.PeerStat)
-	}
-	for _, k := range told {
-		s := given[k]
-		s.told = true
-		given[k] = s
 	}
 	svc.removals[l.ID] = seen
 	svc.statsMu.Unlock()
@@ -1276,6 +1306,7 @@ type statsState struct {
 	locStatus map[string]*LocationStatus
 	statsGen  map[string]uint64               // per location, counts the resets
 	served    map[string]map[string]servedKey // per location, by public key
+	givenFrom map[string]time.Time            // per location: when it was given something first, as far as known here
 	removals  map[string]removals
 
 	changeMu sync.Mutex

@@ -150,7 +150,7 @@ func (svc *Service) watchBandwidth(ctx context.Context) error {
 	snap := svc.applied
 	svc.statusMu.RUnlock()
 	if over, _ := bandwidthOver(clients, as.access); snap != nil && !maps.Equal(over, snap.unlocked.over) {
-		_ = svc.Sync(ctx)
+		_ = svc.resync(ctx)
 	}
 	return svc.noteBandwidth(ctx, clients, as.access)
 }

@@ -202,6 +202,18 @@ func (svc *Service) ServerPublicKey(ctx context.Context) (string, error) {
 
 // Sync brings the WireGuard device and firewall in line with the database.
 func (svc *Service) Sync(ctx context.Context) error {
+	// Without it the other servers see the change when they apply everything
+	// again.
+	nctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	if err := svc.Store.NoteChange(nctx); err != nil {
+		svc.Log.Warn("other servers with this database apply the change later: it could not be announced", "err", err)
+	}
+	cancel()
+	return svc.resync(ctx)
+}
+
+// resync is Sync when nothing was changed here.
+func (svc *Service) resync(ctx context.Context) error {
 	svc.syncMu.Lock()
 	defer svc.syncMu.Unlock()
 	err := svc.sync(ctx)
@@ -255,6 +267,11 @@ const readTimeout = 30 * time.Second
 func (svc *Service) ownSnapshot(ctx context.Context) (*Snapshot, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
+	// First: what follows then has that change.
+	change, err := svc.Store.LastChange(ctx)
+	if err != nil {
+		return nil, "", err
+	}
 	s, err := svc.Settings(ctx)
 	if err != nil {
 		return nil, "", err
@@ -271,6 +288,7 @@ func (svc *Service) ownSnapshot(ctx context.Context) (*Snapshot, string, error) 
 	if err != nil {
 		return nil, "", err
 	}
+	snap.unlocked.change = change
 	svc.NoteGiven(store.MainLocation, snap)
 	return snap, priv, nil
 }
@@ -418,7 +436,7 @@ func (svc *Service) RunBackground(ctx context.Context) {
 		case <-resync.C:
 			// Periodically re-assert state in case something else changed
 			// the interface or firewall.
-			_ = svc.Sync(ctx)
+			_ = svc.resync(ctx)
 		}
 	}
 }
@@ -435,7 +453,7 @@ func (svc *Service) RouteErr() error { return svc.applier.RouteErr() }
 // Whether another server still has the interface is for restoreRules to see.
 func (svc *Service) retrySync(ctx context.Context) {
 	if _, err := svc.Status(); err != nil && !svc.applier.Foreign() {
-		_ = svc.Sync(ctx)
+		_ = svc.resync(ctx)
 	}
 }
 
@@ -470,7 +488,7 @@ func (svc *Service) restoreRules(ctx context.Context) {
 		// First without the database, which may not answer: until then
 		// clients could be connected that no rule restricts.
 		_ = svc.applyLast(ctx)
-		_ = svc.Sync(ctx)
+		_ = svc.resync(ctx)
 	}
 	svc.applyMu.Lock()
 	gone, err := svc.applier.RestoreRules(ctx)

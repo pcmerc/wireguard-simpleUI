@@ -41,7 +41,7 @@ func TestPurgeChecksClock(t *testing.T) {
 // Names that look like others, or like nothing, are refused.
 func TestCleanTextHidden(t *testing.T) {
 	for text, ok := range map[string]bool{
-		"": true, "Jo's Laptop": true, "ноутбук": true, "می‌خواهم": true, "👩‍💻": true, "❤️": true, "한글": true, "a\u3164b": true,
+		"": true, "Jo's Laptop": true, "ноутбук": true, "می\u200cخواهم": true, "👩‍💻": true, "❤️": true, "한글": true, "a\u3164b": true,
 		"a\tb": false, "phone\u202egpj.exe": false, "ad\u200bmin": false, "soft\u00adhyphen": false, "x\u2028y": false, "\ufeffx": false,
 		"\u3164": false, "\u2800 \u115f": false, "\u200d": false, "a\u009bb": false,
 	} {

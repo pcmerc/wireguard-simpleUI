@@ -23,10 +23,16 @@ const RunningInterval = time.Minute
 // removing it is removed.
 const runningStale = 24 * time.Hour
 
+// unclearTicks is after how many of its intervals a service removes the
+// records of others under its host's name that did not change meanwhile.
+const unclearTicks = 3
+
 type runningState struct {
 	mu      sync.Mutex
 	id      string
 	stopped bool
+	unclear map[string]int64 // records at the start, and when they were written
+	ticks   int
 }
 
 // RecordRunning records in the database that this service uses it: now,
@@ -107,9 +113,15 @@ func (svc *Service) markRunning(ctx context.Context) error {
 	host, space := Here()
 	if r.id == "" {
 		r.id = secure.RandomID()
-		svc.forgetStopped(ctx, host, space)
+		r.unclear = svc.forgetStopped(ctx, host, space)
 		if err := svc.Store.PurgeInstances(ctx, now.Add(-runningStale).Unix()); err != nil {
 			svc.Log.Warn("removing old records of stopped services failed", "err", err)
+		}
+	}
+	if r.unclear != nil {
+		if r.ticks++; r.ticks > unclearTicks {
+			svc.forgetUnchanged(ctx, r.unclear)
+			r.unclear = nil
 		}
 	}
 	return svc.Store.MarkRunning(ctx, &store.Instance{ID: r.id, Host: host, PID: os.Getpid(), Space: space, At: now.Unix()})
@@ -131,11 +143,13 @@ func Here() (host, space string) {
 	return host, strings.TrimSpace(string(boot)) + " " + ns
 }
 
-// Stopped reports whether in is certainly the record of a process that no
-// longer runs: one of this host, since it started, that is gone.
+// Stopped reports whether in, a record that this process did not write, is
+// certainly the one of a process that no longer runs: one of this host, since
+// it started, that is gone. One with the id of this process is gone too: a
+// container that starts again often gives the same ids.
 func Stopped(in *store.Instance) bool {
 	host, space := Here()
-	return host != "" && in.Host == host && space != "" && in.Space == space && in.PID > 0 && !processRuns(in.PID)
+	return host != "" && in.Host == host && space != "" && in.Space == space && in.PID > 0 && (in.PID == os.Getpid() || !processRuns(in.PID))
 }
 
 // processRuns reports whether a process of this host runs.
@@ -144,21 +158,44 @@ func processRuns(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-// forgetStopped removes the records that earlier processes under this host's
-// name left when they were killed. If one of them still runs, on another host
-// of the same name, it records that again within RunningInterval.
-func (svc *Service) forgetStopped(ctx context.Context, host, space string) {
+// forgetStopped removes the records that earlier processes of this host left
+// when they were killed. It returns the others under this host's name, by when
+// they were written: of an earlier start of the host, or of a server that runs
+// on another host of the same name.
+func (svc *Service) forgetStopped(ctx context.Context, host, space string) map[string]int64 {
 	all, err := svc.Store.Instances(ctx)
-	if err != nil || host == "" || space == "" {
-		return // the record that is written next tells whether the database can be used
+	if err != nil || host == "" {
+		return nil // the record that is written next tells whether the database can be used
+	}
+	unclear := map[string]int64{}
+	for _, in := range all {
+		if in.Host != host {
+			continue
+		}
+		if Stopped(in) {
+			if err := svc.Store.MarkStopped(ctx, in.ID); err != nil {
+				svc.Log.Warn("removing the record of an earlier start failed", "err", err)
+			}
+		} else if in.Space != space {
+			unclear[in.ID] = in.At
+		}
+	}
+	return unclear
+}
+
+// forgetUnchanged removes those of the records that are as they were: who
+// runs writes its own again every RunningInterval.
+func (svc *Service) forgetUnchanged(ctx context.Context, unclear map[string]int64) {
+	all, err := svc.Store.Instances(ctx)
+	if err != nil {
+		return // they are removed after runningStale
 	}
 	for _, in := range all {
-		if in.Host != host || in.Space == space && !Stopped(in) {
+		if at, ok := unclear[in.ID]; !ok || at != in.At {
 			continue
 		}
 		if err := svc.Store.MarkStopped(ctx, in.ID); err != nil {
 			svc.Log.Warn("removing the record of an earlier start failed", "err", err)
-			return
 		}
 	}
 }

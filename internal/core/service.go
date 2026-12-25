@@ -481,7 +481,11 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	defer purge.Stop()
 	defer resync.Stop()
 	defer backups.Stop()
-	svc.purge(ctx)
+	// The clock may be set only now, when the host has just started.
+	svc.purgeFrom = time.Now()
+	svc.purgeClock.right(svc.purgeFrom.Round(0), 0)
+	first := time.NewTimer(firstPurge)
+	defer first.Stop()
 	svc.scheduledBackup(ctx, time.Now())
 	for {
 		select {
@@ -490,6 +494,8 @@ func (svc *Service) RunBackground(ctx context.Context) {
 		case <-expiry.C:
 			svc.expire(ctx)
 		case <-purge.C:
+			svc.purge(ctx)
+		case <-first.C:
 			svc.purge(ctx)
 		case <-backups.C:
 			svc.scheduledBackup(ctx, time.Now())
@@ -587,6 +593,9 @@ func (svc *Service) expire(ctx context.Context) {
 	}
 	_ = svc.Sync(ctx)
 }
+
+// firstPurge is how long after the start purge runs first.
+const firstPurge = 10 * time.Minute
 
 // purge deletes what is old, unless the clock jumped just now: with one that is
 // ahead for a moment, that would be everything.

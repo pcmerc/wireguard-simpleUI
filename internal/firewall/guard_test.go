@@ -126,8 +126,8 @@ func (c *Client) has(a netip.Addr) bool {
 func (s *Spec) want(f flow) bool {
 	if f.hook == guardArrive {
 		// Nobody can seem to be who is elsewhere, towards a client that is
-		// restricted, nor another client.
-		return f.in || !f.astray || f.conn != newConn || s.clientAt(f.dst) == nil && !(s.ClientIsolation && s.filters(f.src.Is6()) &&
+		// restricted, nor a client, but for answers.
+		return f.in || !f.astray || f.conn == answer || !(f.conn == newConn && s.clientAt(f.dst) != nil) && !(s.filters(f.src.Is6()) &&
 			(slices.ContainsFunc(s.Networks, func(p netip.Prefix) bool { return p.Contains(f.src) }) || s.within(f.src)))
 	}
 	if f.hook != guardInput && f.out && f.conn == newConn && (f.midStart && f.proto == "tcp" || f.proto == "sctp") && s.clientAt(f.dst) != nil {
@@ -361,7 +361,7 @@ func TestGuardSharesLists(t *testing.T) {
 
 // A client with a short list of its own has one chain, with the DNS.
 func TestGuardChains(t *testing.T) {
-	s := &Spec{Interface: "wg0"}
+	s := &Spec{Interface: "wg0", Networks: []netip.Prefix{netip.MustParsePrefix("10.8.0.1/16")}}
 	a := netip.MustParseAddr("10.8.0.2")
 	for i := range 2000 {
 		s.Clients = append(s.Clients, Client{ID: fmt.Sprintf("%x", i+1), Sources: []netip.Prefix{netip.PrefixFrom(a, 32)}, Filter: true,

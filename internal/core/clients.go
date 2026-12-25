@@ -39,23 +39,30 @@ func (v *ValidationError) err() error {
 	return v
 }
 
-// CleanText validates a single line of free text: no control characters and
-// none that make it look like another (invisible ones, or those that change the
-// direction of the text), bounded length. It returns the trimmed value.
+// CleanText validates a single line of free text: no control characters,
+// something to see, bounded length. It returns the trimmed value, without the
+// characters that make it look like another: invisible ones, and those that
+// change the direction of the text.
 func CleanText(s string, max int) (string, bool) {
-	s = strings.TrimSpace(s)
-	if !utf8.ValidString(s) || utf8.RuneCountInString(s) > max {
+	if !utf8.ValidString(s) {
+		return s, false
+	}
+	s = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) && r != '\u200c' && r != '\u200d' { // joiners, which some scripts and emoji need
+			return -1
+		}
+		return r
+	}, s))
+	if utf8.RuneCountInString(s) > max {
 		return s, false
 	}
 	blank := true
 	for _, r := range s {
 		switch r {
-		case '\u200c', '\u200d': // joiners, which some scripts and emoji need
-			continue
-		case '\u115f', '\u1160', '\u2800', '\u3164', '\uffa0': // letters and symbols that show nothing
+		case '\u200c', '\u200d', '\u115f', '\u1160', '\u2800', '\u3164', '\uffa0': // these show nothing by themselves
 			continue
 		}
-		if unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) {
+		if unicode.IsControl(r) {
 			return s, false
 		}
 		blank = blank && unicode.IsSpace(r)

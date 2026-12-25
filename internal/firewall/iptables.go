@@ -128,6 +128,7 @@ func (b *IPTables) applyFamily(ctx context.Context, s *Spec, f family) error {
 		err = load()
 	}
 	if err != nil {
+		*anywhere = false // that is not all that is missing
 		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, tidyTimeout+timeLimit(len(script))-commandTimeout)
@@ -271,7 +272,14 @@ func RenderIPTables(s *Spec, v6 bool, jumps []iptHook) (tables []string, mark st
 		w(":%s%s - [0:0]", iptMark, mark)
 		w("-A %s%s -j %s%s", iptPrefix, iptMarked[table], iptMark, mark)
 		for _, h := range jumps {
-			if h.table == table {
+			if h.table != table {
+				continue
+			}
+			if h.chain == guardArrive {
+				// After the marks that the host's own rules set: they can
+				// choose the interface by which a sender is reached.
+				w("-A %s -j %s%s", h.chain, iptPrefix, h.chain)
+			} else {
 				w("-I %s 1 -j %s%s", h.chain, iptPrefix, h.chain)
 			}
 		}

@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"slices"
 	"strings"
@@ -416,7 +417,7 @@ const migrateWait = 5 * time.Minute
 func (s *Store) lockMigrations(ctx context.Context) (unlock func(), err error) {
 	none := func() {}
 	if s.d == dialectSQLite {
-		return none, nil
+		return none, nil // several programs with one file are not supported
 	}
 	c, err := s.db.Conn(ctx)
 	if err != nil {
@@ -425,7 +426,7 @@ func (s *Store) lockMigrations(ctx context.Context) (unlock func(), err error) {
 	// The lock ends with the transaction on PostgreSQL, where a session can
 	// belong to somebody else after it (behind a pooler), and with the session
 	// on MySQL, where a change of the schema ends the transaction.
-	try := `SELECT GET_LOCK(CONCAT('wgsui-', LEFT(SHA2(DATABASE(), 256), 40)), 5)`
+	try := `SELECT GET_LOCK(CONCAT('wgsui-', LEFT(SHA2(DATABASE(), 256), 40)), 0)`
 	end := `DO RELEASE_LOCK(CONCAT('wgsui-', LEFT(SHA2(DATABASE(), 256), 40)))`
 	if s.d == dialectPostgres {
 		try, end = `SELECT CASE WHEN pg_try_advisory_xact_lock(hashtext('wireguard-simpleui'), hashtext(COALESCE(current_schema(), ''))) THEN 1 ELSE 0 END`, `ROLLBACK`
@@ -443,6 +444,7 @@ func (s *Store) lockMigrations(ctx context.Context) (unlock func(), err error) {
 		}
 		c.Close()
 	}
+	waits := false
 	for start := time.Now(); ; {
 		var got sql.NullInt64
 		if err := c.QueryRowContext(ctx, try).Scan(&got); ctx.Err() != nil {
@@ -450,19 +452,22 @@ func (s *Store) lockMigrations(ctx context.Context) (unlock func(), err error) {
 			return nil, ctx.Err()
 		} else if err != nil || !got.Valid {
 			unlock()
+			slog.Warn("the database has no lock for changes of its schema: start only one server until it is upgraded", "err", err)
 			return none, nil
 		} else if got.Int64 == 1 {
 			return unlock, nil
 		}
 		if time.Since(start) > migrateWait {
 			unlock()
-			return nil, errors.New("another server has been changing the schema of the database for minutes")
+			return nil, errors.New("another server has been changing the schema of the database for minutes, or was cut off meanwhile: end its session in the database if it no longer runs")
 		}
-		if s.d == dialectPostgres {
-			select {
-			case <-ctx.Done():
-			case <-time.After(200 * time.Millisecond):
-			}
+		if !waits && time.Since(start) > 5*time.Second {
+			waits = true
+			slog.Warn("waiting for another server that is changing the schema of the database", "at_most", migrateWait)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(200 * time.Millisecond):
 		}
 	}
 }
@@ -486,6 +491,12 @@ func (s *Store) checkOwnSchema(ctx context.Context) error {
 }
 
 func (s *Store) migrate(ctx context.Context) error {
+	// With nothing to change, no other server is waited for.
+	if err := s.checkOwnSchema(ctx); err == nil {
+		if v, err := s.version(ctx); err == nil && v == SchemaVersion() {
+			return nil
+		}
+	}
 	unlock, err := s.lockMigrations(ctx)
 	if err != nil {
 		return fmt.Errorf("store: %w", err)
@@ -497,8 +508,8 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.checkOwnSchema(ctx); err != nil {
 		return err
 	}
-	var current int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&current); err != nil {
+	current, err := s.version(ctx)
+	if err != nil {
 		return fmt.Errorf("store: read schema version: %w", err)
 	}
 	if current > int64(len(migrations)) {
@@ -545,6 +556,12 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// version returns the version of the schema that the database has.
+func (s *Store) version(ctx context.Context) (v int64, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&v)
+	return v, err
 }
 
 // begun reports whether the first migration began in this MySQL database and

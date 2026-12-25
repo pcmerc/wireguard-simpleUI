@@ -223,12 +223,34 @@ func WriteNew(path string, write func(io.Writer) error) error {
 			return err
 		}
 	}
-	d, err := os.Open(filepath.Dir(path))
+	os.Remove(f.Name()) // before the names are on the disk: it can be a key
+	// The file is complete and has its name. That some file systems cannot do
+	// this, such as network shares, is no reason to say that it failed.
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = d.Sync()
+		d.Close()
+	}
+	return nil
+}
+
+// RemoveUnfinished removes what a process that was killed in WriteNew left
+// beside path. No other may be in it meanwhile.
+func RemoveUnfinished(path string) error {
+	entries, err := os.ReadDir(filepath.Dir(path))
 	if err != nil {
 		return err
 	}
-	defer d.Close()
-	return d.Sync()
+	prefix := strings.TrimSuffix(UnfinishedName(filepath.Base(path)), "*")
+	for _, e := range entries {
+		n, ok := strings.CutPrefix(e.Name(), prefix)
+		if !ok || n == "" || strings.Trim(n, "0123456789") != "" || !e.Type().IsRegular() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(filepath.Dir(path), e.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // CommandEnv returns the environment for a command that this program runs:

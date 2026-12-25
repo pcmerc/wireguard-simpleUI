@@ -118,6 +118,13 @@ func run(configPath string) error {
 	if err != nil {
 		return fmt.Errorf("secret key: %w", err)
 	}
+	if lock != nil {
+		// Second names of a key, or a part of one, from a process that was killed.
+		own := filepath.Join(cfg.DataDir, "secret.key")
+		if err := errors.Join(secure.RemoveUnfinished(own), secure.RemoveUnfinished(own+restoringExt)); err != nil {
+			log.Warn("removing unfinished files of the secret key failed", "err", err)
+		}
+	}
 	restrictDataPermissions(log, cfg.DataDir, cfg.SecretKeyFile)
 	box, err := secure.NewBox(master)
 	if err != nil {

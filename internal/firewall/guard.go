@@ -80,7 +80,8 @@ const (
 	guardTo     = "TO-"    // finds the client an answer is for
 	guardBack   = "BACK-"  // answers from what clients may reach
 	guardLost   = "LOST-"  // finds the client of a lost connection
-	guardStray  = "STRAY-" // finds the network of a client that cannot be the sender
+	guardStray  = "STRAY-" // finds the network of a client that seems to be the sender
+	guardAstray = "ASTRAY" // from a client, but not by the interface
 	guardError  = "ERROR-" // finds the client that sent an ICMP error
 	guardParty  = "PARTY-" // errors about the connections of a client
 	guardNone   = "NONE"   // nothing passes
@@ -104,18 +105,18 @@ func (s *Spec) guard(v6 bool) []gChain {
 			}
 			from = append(from, leaf{prefix: src.Masked(), chain: allow.client(c.Within, c.HostDNS), client: c.ID})
 			lost = append(lost, leaf{prefix: src.Masked(), chain: guardNone, client: c.ID})
+			if !slices.ContainsFunc(s.Networks, func(n netip.Prefix) bool { return n.Bits() <= src.Bits() && n.Contains(src.Addr()) }) {
+				stray = append(stray, leaf{prefix: src.Masked(), chain: guardAstray, client: c.ID})
+			}
 			if s.ClientIsolation {
 				to = append(to, leaf{prefix: src.Masked(), chain: back.client(c.Within, nil), client: c.ID})
-				if !slices.ContainsFunc(s.Networks, func(n netip.Prefix) bool { return n.Bits() <= src.Bits() && n.Contains(src.Addr()) }) {
-					stray = append(stray, leaf{prefix: src.Masked(), chain: guardNone, client: c.ID})
-				}
 			}
 		}
 	}
 	filtered := len(from) > 0
 	for _, n := range s.Networks {
 		if n.Addr().Is6() == v6 {
-			stray = append(stray, leaf{prefix: n.Masked(), chain: guardNone})
+			stray = append(stray, leaf{prefix: n.Masked(), chain: guardAstray})
 		}
 	}
 	others := ""
@@ -145,11 +146,13 @@ func (s *Spec) guard(v6 bool) []gChain {
 		// What a client sends to who opened a connection to it passes. So
 		// one is only opened by who can be the sender: not by a packet that
 		// the client itself, or a friend, sends the server from outside in
-		// the name of what it may not reach.
+		// the name of what it may not reach. This cannot be told when that is
+		// behind the same interface as the one who sends it.
 		add(&arrive, gRule{notIn: true, conn: newConn, astray: true, verdict: jump, chain: guardLost + "0"})
-		if s.ClientIsolation { // nor in that of another client
-			add(&arrive, gRule{notIn: true, conn: newConn, astray: true, verdict: goTo, chain: guardStray + "0"})
-		}
+		// Nor does a client get past its rules by sending from outside, with
+		// its address in the VPN, what it may not send by the interface; the
+		// answers come that way. Its own answers may take another way.
+		add(&arrive, gRule{conn: answer, verdict: pass}, gRule{notIn: true, verdict: goTo, chain: guardStray + "0"})
 	}
 	if filtered {
 		// A client that lost access to a server cannot tell it to close
@@ -212,8 +215,9 @@ func (s *Spec) guard(v6 bool) []gChain {
 	if len(inside) > 0 {
 		out = append(out, gChain{guardOpen, []gRule{{verdict: pass}}})
 	}
-	if s.ClientIsolation && !s.anywhere {
+	if !s.anywhere {
 		out = append(out, lookup(guardStray, false, stray, "")...)
+		out = append(out, gChain{guardAstray, []gRule{{astray: true, verdict: drop}}})
 	}
 	if s.ClientIsolation {
 		out = append(out, gChain{guardOthers, []gRule{{out: true, verdict: drop}}})

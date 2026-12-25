@@ -21,7 +21,7 @@ func TestDatabaseInDataDirectory(t *testing.T) {
 		return s.Close()
 	}
 	for name, old := range map[string]string{
-		"data#1": "data", "a?b": "a", "100%25": "100%/wireguard-simpleui.db", "with space": "", "50% [x]": "",
+		"data#1": "data", "a?b": "a", "100%25": "100%/wireguard-simpleui.db", "with space": "", "50% [x]": "", "a%zz%41": "a%zzA/wireguard-simpleui.db", "b%00c": "b",
 	} {
 		top := t.TempDir()
 		dir := filepath.Join(top, name)

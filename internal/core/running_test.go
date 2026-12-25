@@ -52,10 +52,12 @@ func TestForgetStopped(t *testing.T) {
 	now := time.Now().Unix()
 	for _, in := range []*store.Instance{
 		{ID: "a-gone", Host: host, PID: 1 << 22, Space: space, At: now},
+		{ID: "a-same-ids", Host: host, PID: os.Getpid(), Space: space, At: now},
 		{ID: "b-earlier-start", Host: host, PID: 1, Space: "earlier", At: now},
 		{ID: "c-earlier-version", Host: host, PID: 1, At: now},
 		{ID: "d-runs", Host: host, PID: os.Getppid(), Space: space, At: now},
 		{ID: "e-elsewhere", Host: "vpn2", PID: 1 << 22, Space: "other", At: now},
+		{ID: "f-clone", Host: host, PID: 1, Space: "other", At: now},
 	} {
 		if err := svc.Store.MarkRunning(ctx, in); err != nil {
 			t.Fatal(err)
@@ -64,34 +66,47 @@ func TestForgetStopped(t *testing.T) {
 	if err := svc.markRunning(ctx); err != nil {
 		t.Fatal(err)
 	}
-	all, err := svc.Store.Instances(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var left []string
-	for _, in := range all {
-		if in.ID == svc.running.id {
-			if in.Host != host || in.Space != space {
-				t.Errorf("%+v", in)
-			}
-			continue
+	check := func(step string, want ...string) {
+		t.Helper()
+		all, err := svc.Store.Instances(ctx)
+		if err != nil {
+			t.Fatal(err)
 		}
-		left = append(left, in.ID)
+		var left []string
+		for _, in := range all {
+			if in.ID == svc.running.id {
+				if in.Host != host || in.Space != space {
+					t.Errorf("%s: %+v", step, in)
+				}
+				continue
+			}
+			left = append(left, in.ID)
+		}
+		slices.Sort(left)
+		if !slices.Equal(left, want) {
+			t.Errorf("%s: %v", step, left)
+		}
 	}
-	slices.Sort(left)
-	if !slices.Equal(left, []string{"d-runs", "e-elsewhere"}) {
-		t.Error(left)
+	check("at the start", "b-earlier-start", "c-earlier-version", "d-runs", "e-elsewhere", "f-clone")
+	// One that runs on another host of the same name records again meanwhile,
+	// and one that starts later is not looked at.
+	for _, id := range []string{"f-clone", "g-later"} {
+		if err := svc.Store.MarkRunning(ctx, &store.Instance{ID: id, Host: host, PID: 1, Space: "other", At: now + 60}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	// Only the first time: one that runs under the same name records again.
-	if err := svc.Store.MarkRunning(ctx, &store.Instance{ID: "clone", Host: host, PID: 1, Space: "other", At: now}); err != nil {
-		t.Fatal(err)
+	for range unclearTicks - 1 {
+		if err := svc.markRunning(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := svc.markRunning(ctx); err != nil {
-		t.Fatal(err)
+	check("before", "b-earlier-start", "c-earlier-version", "d-runs", "e-elsewhere", "f-clone", "g-later")
+	for range 3 {
+		if err := svc.markRunning(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if all, _ := svc.Store.Instances(ctx); len(all) != 4 {
-		t.Errorf("%d records", len(all))
-	}
+	check("after some intervals", "d-runs", "e-elsewhere", "f-clone", "g-later")
 }
 
 // RecordRunning records at once, and its stop function removes the record

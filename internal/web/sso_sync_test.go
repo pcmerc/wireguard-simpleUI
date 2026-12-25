@@ -16,6 +16,8 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 // oidcProvider is an OpenID Connect provider at which jo signs in.
@@ -171,4 +173,99 @@ func TestSSOGroupsUnknown(t *testing.T) {
 		t.Error("not signed in with nothing mapped")
 	}
 	check("nothing mapped", rbac.RoleUser, 0)
+}
+
+// A provider can say that there are groups without telling them: that is not
+// an answer. The groups that the userinfo has then are.
+func TestSSOGroupsElsewhere(t *testing.T) {
+	type m = map[string]any
+	none := m{"sub": "s1"}
+	elsewhere := func(claim string) m {
+		return m{"_claim_names": m{claim: "src1"}, "_claim_sources": m{"src1": m{"endpoint": "https://graph.example/groups"}}}
+	}
+	for step, c := range map[string]struct {
+		claims, userinfo m
+		in               bool
+		groups           int
+	}{
+		"too many":                  {elsewhere("groups"), none, false, 1},
+		"too many, short":           {m{"hasgroups": true}, none, false, 1},
+		"too many in the userinfo":  {nil, m{"sub": "s1", "_claim_names": m{"groups": "src1"}}, false, 1},
+		"not a list":                {m{"groups": m{"guests": true}}, none, false, 1},
+		"a list of something else":  {m{"groups": []any{m{"name": "guests"}}}, none, false, 1},
+		"too many, but in userinfo": {m{"hasgroups": true}, m{"sub": "s1", "groups": []string{"guests", "sales"}}, true, 1},
+		"others are elsewhere":      {elsewhere("roles"), none, true, 0},
+		"null":                      {m{"groups": nil}, none, true, 0},
+	} {
+		p := newOIDCProvider(t, newEnv(t), config.ProviderConfig{
+			RoleMappings:  []config.ClaimMapping{{Claim: "guests", Value: rbac.RoleViewer}},
+			GroupMappings: []config.ClaimMapping{{Claim: "sales", Value: "Sales"}},
+		})
+		p.claims, p.userinfo = m{"groups": []string{"guests", "sales"}}, none
+		if !p.signIn() {
+			t.Fatal("not signed in")
+		}
+		p.claims, p.userinfo = c.claims, c.userinfo
+		in := p.signIn()
+		role, groups := p.jo()
+		if in != c.in || groups != c.groups || (role == rbac.RoleViewer) != (c.groups > 0) {
+			t.Errorf("%s: signed in %v, %s, %d groups", step, in, role, groups)
+		}
+	}
+}
+
+// The last administrator gets in without an answer, and stays one.
+func TestSSOLastAdminGroupsUnknown(t *testing.T) {
+	e := newEnv(t)
+	p := newOIDCProvider(t, e, config.ProviderConfig{RoleMappings: []config.ClaimMapping{{Claim: "guests", Value: rbac.RoleViewer}}})
+	p.claims = map[string]any{"groups": []string{}}
+	if !p.signIn() {
+		t.Fatal("not signed in")
+	}
+	jo, err := e.svc.Store.GetUserByUsername(t.Context(), "jo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.Store.SetUserRole(t.Context(), jo.ID, jo.Role, rbac.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	p.claims = nil
+	if p.signIn() {
+		t.Error("signed in as one of two administrators")
+	}
+	storetest.Exec(t, e.svc.Store, "UPDATE app_users SET disabled = (1=1) WHERE role = 'admin' AND username <> 'jo'")
+	if !p.signIn() {
+		t.Error("the last administrator is locked out")
+	}
+	if role, _ := p.jo(); role != rbac.RoleAdmin {
+		t.Error(role)
+	}
+}
+
+// A group from before 0.14.4 can have a name that new ones cannot have.
+func TestSSOGroupWithHiddenCharacters(t *testing.T) {
+	const name = "\u202bمبيعات\u200f"
+	e := newEnv(t)
+	g := &store.Group{Name: name, ClientQuota: -1}
+	if err := e.svc.Store.CreateGroup(t.Context(), g); err != nil {
+		t.Fatal(err)
+	}
+	p := newOIDCProvider(t, e, config.ProviderConfig{GroupMappings: []config.ClaimMapping{{Claim: "sales", Value: name}}})
+	p.claims = map[string]any{"groups": []string{"sales"}, "name": "Ali\u200f"}
+	in := func(step string) {
+		t.Helper()
+		if !p.signIn() {
+			t.Fatalf("%s: not signed in", step)
+		}
+		jo, err := e.svc.Store.GetUserByUsername(t.Context(), "jo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ids, err := e.svc.Store.UserGroupIDs(t.Context(), jo.ID); err != nil || len(ids) != 1 || ids[0] != g.ID || jo.DisplayName != "Ali" {
+			t.Errorf("%s: groups %v, %v, name %q", step, ids, err, jo.DisplayName)
+		}
+	}
+	in("as it was")
+	storetest.Exec(t, e.svc.Store, "UPDATE app_groups SET name = 'مبيعات'") // saved since
+	in("saved since")
 }

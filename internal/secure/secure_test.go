@@ -190,3 +190,28 @@ func TestMasterKeyFileIsWhole(t *testing.T) {
 		}
 	}
 }
+
+// What a process that was killed left of a key goes, and nothing else.
+func TestRemoveUnfinished(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secret.key")
+	for _, name := range []string{"secret.key", ".secret.key-123", ".secret.key-", ".secret.key-1x", ".secret.key.restoring-7", "secret.key-1", ".secret.keys-1"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names := func() string {
+		var out []string
+		list, _ := os.ReadDir(dir)
+		for _, e := range list {
+			out = append(out, e.Name())
+		}
+		return strings.Join(out, " ")
+	}
+	if err := RemoveUnfinished(path); err != nil || names() != ".secret.key- .secret.key-1x .secret.key.restoring-7 .secret.keys-1 secret.key secret.key-1" {
+		t.Errorf("%v: %s", err, names())
+	}
+	if err := RemoveUnfinished(path + ".restoring"); err != nil || strings.Contains(names(), "-7") {
+		t.Errorf("%v: %s", err, names())
+	}
+}

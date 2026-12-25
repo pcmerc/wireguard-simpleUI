@@ -14,8 +14,11 @@ func TestDatabaseErrorKeepsSession(t *testing.T) {
 	b := e.login("admin")
 	for _, table := range []string{"sessions", "app_users", "group_members"} {
 		storetest.Exec(t, e.svc.Store, "ALTER TABLE "+table+" RENAME TO gone")
-		r := b.get("/profile")
+		r, out := b.get("/profile"), b.post("/logout", nil)
 		storetest.Exec(t, e.svc.Store, "ALTER TABLE gone RENAME TO "+table)
+		if out.StatusCode != http.StatusInternalServerError || out.Header.Get("Set-Cookie") != "" {
+			t.Errorf("%s: seems signed out: %d %q", table, out.StatusCode, out.Header.Get("Set-Cookie"))
+		}
 		if r.StatusCode != http.StatusInternalServerError {
 			t.Errorf("%s: %d %s", table, r.StatusCode, r.Header.Get("Location"))
 		}
@@ -75,9 +78,14 @@ func TestInvalidTextInAddress(t *testing.T) {
 func TestNamesWithHiddenCharacters(t *testing.T) {
 	e := newEnv(t)
 	admin := e.login("admin")
-	for _, name := range []string{"phone\u202egpj.exe", "ad\u200bmin", "\u3164"} {
-		if r := admin.post("/groups", map[string][]string{"name": {name}, "client_quota": {"-1"}}); r.StatusCode != http.StatusUnprocessableEntity {
-			t.Errorf("%q: %d", name, r.StatusCode)
+	for name, want := range map[string]string{"phone\u202egpj.exe": "phonegpj.exe", "ad\u200bmin": "admin", "\u3164": "", "\u200b": ""} {
+		r := admin.post("/groups", map[string][]string{"name": {name}, "client_quota": {""}})
+		if want == "" {
+			if r.StatusCode != http.StatusUnprocessableEntity {
+				t.Errorf("%q: %d", name, r.StatusCode)
+			}
+		} else if _, err := e.svc.Store.GetGroupByName(t.Context(), want); r.StatusCode != http.StatusSeeOther || err != nil {
+			t.Errorf("%q: %d, %v", name, r.StatusCode, err)
 		}
 	}
 }

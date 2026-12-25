@@ -106,6 +106,9 @@ type backupState struct {
 	mu    sync.Mutex
 	err   error
 	errAt time.Time
+	// looked is set once this service looked whether a backup is due: only
+	// before that can one it began have been interrupted.
+	looked bool
 	// warnedLoose is set once the loose permissions of the backup
 	// directory were logged.
 	warnedLoose atomic.Bool
@@ -119,6 +122,8 @@ type backupState struct {
 // backupRetry is how long a failed scheduled backup waits before the next
 // attempt.
 const backupRetry = time.Hour
+
+var errBackupInterrupted = errors.New("the service was stopped or killed while it wrote the last backup, which can be for want of memory; the next one is tried an hour after that")
 
 // BackupStatus returns the state of the scheduled backups.
 func (svc *Service) BackupStatus() BackupStatus {
@@ -149,6 +154,8 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 	}
 	svc.backups.mu.Lock()
 	failed, errAt, last := svc.backups.err != nil, svc.backups.errAt, svc.backups.last
+	first := !svc.backups.looked
+	svc.backups.looked = true
 	svc.backups.mu.Unlock()
 	if failed && now.Sub(errAt) < backupRetry {
 		return
@@ -166,7 +173,19 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 	if !last.IsZero() && now.Sub(last) < b.Interval-5*time.Minute {
 		return
 	}
-	name, size, note, err := svc.writeBackup(ctx, now)
+	var name, note string
+	var size int64
+	var err error
+	if at, ok := backup.Interrupted(b.Dir, now); first && ok {
+		// Not again at once: when a backup needs more memory than there is,
+		// the service would never get further than this.
+		now, err = at, errBackupInterrupted
+	} else {
+		if err := backup.RemoveUnfinished(b.Dir, now); err != nil && !errors.Is(err, os.ErrNotExist) {
+			svc.Log.Warn("removing unfinished backups failed", "dir", b.Dir, "err", err)
+		}
+		name, size, note, err = svc.writeBackup(ctx, now)
+	}
 	svc.backups.mu.Lock()
 	wasFailing := svc.backups.err != nil
 	if err != nil {
@@ -195,9 +214,6 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 	}
 	if ignored, _ := backup.Ignored(b.Dir); len(ignored) > 0 {
 		svc.Log.Warn("ignoring files named like backups that do not look like the backup their name says (last written before that time, or empty or another kind of file); they are not counted or removed, check who made them", "dir", b.Dir, "files", strings.Join(ignored, ", "))
-	}
-	if err := backup.RemoveUnfinished(b.Dir, now); err != nil {
-		svc.Log.Warn("removing unfinished backups failed", "dir", b.Dir, "err", err)
 	}
 	removed, err := backup.Prune(b.Dir, b.Keep, now)
 	if err != nil {

@@ -557,10 +557,35 @@ func Ignored(dir string) ([]string, error) {
 	return l.ignored, nil
 }
 
-// unfinishedAge is when a file that WriteFile did not complete is removed.
-const unfinishedAge = 24 * time.Hour
+// unfinishedAge is how long after the last write a file that WriteFile did not
+// complete is removed: nobody writes it any more.
+const unfinishedAge = time.Hour
 
 var unfinishedRe = regexp.MustCompile(`^\.wireguard-simpleui-[A-Za-z0-9-]+\` + Ext + `-[0-9]+$`)
+
+// Interrupted returns when a process that was killed while it wrote a backup
+// made by FileName to dir wrote last, if that is less than unfinishedAge ago.
+// One of another process that runs looks the same.
+func Interrupted(dir string, now time.Time) (at time.Time, ok bool) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return at, false
+	}
+	for _, e := range entries {
+		if !unfinishedRe.MatchString(e.Name()) || !strings.HasPrefix(e.Name(), ".wireguard-simpleui-backup-") {
+			continue
+		}
+		// Not a link that somebody else made to a file of this user.
+		fi, err := e.Info()
+		if err != nil || !own(fi) || fi.Sys().(*syscall.Stat_t).Nlink != 1 {
+			continue
+		}
+		if t := fi.ModTime(); now.Sub(t).Abs() < unfinishedAge && t.After(at) {
+			at, ok = t, true
+		}
+	}
+	return at, ok
+}
 
 // RemoveUnfinished removes the files in dir that WriteFile did not complete
 // because the process was killed meanwhile.

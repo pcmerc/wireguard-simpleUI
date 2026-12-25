@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,6 +60,31 @@ func TestKernelWithoutOrigin(t *testing.T) {
 		if err := apply(); err != nil || !strings.Contains(last, word) || gone(ctx, m) {
 			t.Errorf("%s: after a failure: %v, loaded %q", backend, err, last)
 		}
+	}
+}
+
+// Without IPv6 in the kernel, nothing is said about what it cannot do there.
+func TestNoIPv6NoOrigin(t *testing.T) {
+	var log bytes.Buffer
+	mem, all := NewMemoryRunner(), ""
+	m := NewManager(func(ctx context.Context, stdin, name string, args ...string) (string, error) {
+		if strings.HasPrefix(name, "ip6tables") {
+			return "", errors.New("exit status 3: can't initialize ip6tables table `mangle': Table does not exist")
+		}
+		all += stdin
+		return mem(ctx, stdin, name, args...)
+	}, slog.New(slog.NewTextHandler(&log, nil)))
+	s := &Spec{Interface: "wg0", ClientIsolation: true, Networks: []netip.Prefix{netip.MustParsePrefix("10.8.0.1/24")},
+		Clients: []Client{{ID: "a", Filter: true, Sources: []netip.Prefix{netip.MustParsePrefix("10.8.0.2/32")}}}}
+	if err := m.Apply(t.Context(), BackendIPTables, s); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(log.String(), "cannot tell") {
+		t.Error(log.String())
+	}
+	// The marks that the host's own rules set come before the check.
+	if !strings.Contains(all, "\n-A PREROUTING -j WGSUI-PREROUTING\n") || !strings.Contains(all, "\n-I FORWARD 1 -j WGSUI-FORWARD\n") {
+		t.Errorf("loaded %s", all)
 	}
 }
 

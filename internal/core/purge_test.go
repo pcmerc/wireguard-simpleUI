@@ -1,6 +1,7 @@
 package core
 
 import (
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -38,15 +39,20 @@ func TestPurgeChecksClock(t *testing.T) {
 	})
 }
 
-// Names that look like others, or like nothing, are refused.
+// Characters that make a name look like another are left out, and names that
+// look like nothing are refused.
 func TestCleanTextHidden(t *testing.T) {
-	for text, ok := range map[string]bool{
-		"": true, "Jo's Laptop": true, "ноутбук": true, "می\u200cخواهم": true, "👩‍💻": true, "❤️": true, "한글": true, "a\u3164b": true,
-		"a\tb": false, "phone\u202egpj.exe": false, "ad\u200bmin": false, "soft\u00adhyphen": false, "x\u2028y": false, "\ufeffx": false,
-		"\u3164": false, "\u2800 \u115f": false, "\u200d": false, "a\u009bb": false,
+	for text, want := range map[string]string{
+		"": "", "Jo's Laptop": "Jo's Laptop", "ноутбук": "ноутбук", "می\u200cخواهم": "می\u200cخواهم", "👩‍💻": "👩‍💻", "❤️": "❤️", "한글": "한글", "a\u3164b": "a\u3164b",
+		"phone\u202egpj.exe": "phonegpj.exe", " ad\u200bmin ": "admin", "soft\u00adhyphen": "softhyphen", "x\u2028y": "xy", "\ufeff x": "x", "\u202bمبيعات\u200f": "مبيعات", "\u200b": "",
+		"a\tb": "-", "\u3164": "-", "\u2800 \u115f": "-", "\u200d": "-", "a\u009bb": "-", "a\xff": "-", strings.Repeat("a", 64) + "\u200b": strings.Repeat("a", 64), strings.Repeat("a", 65): "-",
 	} {
-		if _, got := CleanText(text, 64); got != ok {
-			t.Errorf("%q: %v", text, got)
+		got, ok := CleanText(text, 64)
+		if !ok {
+			got = "-"
+		}
+		if got != want {
+			t.Errorf("%q: %q, want %q", text, got, want)
 		}
 	}
 }

@@ -506,13 +506,17 @@ func runRestore(o restoreOptions) error {
 		return upgraded(fmt.Errorf("%w; no data was changed", err))
 	}
 	keyFiles = nil
+	// On the disk before a key is replaced or removed: with a power failure in
+	// between, the data of before would have the key of the backup, or none.
+	logErr := st.EmptyLog(ctx)
 	if leftKey != "" {
-		_ = os.Remove(leftKey)
+		if logErr == nil {
+			_ = os.Remove(leftKey)
+		} else {
+			fmt.Fprintf(stderr, "The key of an earlier restore stays as %s: remove it when the service runs.\n", leftKey)
+		}
 		leftKey = ""
 	}
-	// On the disk before the key is replaced: with a power failure in
-	// between, the data of before would have the key of the backup.
-	_ = st.EmptyLog(ctx)
 	if o.keyOut != "" {
 		fmt.Fprintf(stderr, "The backup's secret key was written to %s.\n", o.keyOut)
 	}
@@ -549,7 +553,7 @@ func refuseRunning(all []*store.Instance, force, warn bool) error {
 		msg := fmt.Sprintf("a service using this database (on %s, process %d) recorded that it runs, last at %s by its clock, and has not recorded that it stopped",
 			hostName(in), in.PID, time.Unix(in.At, 0).UTC().Format(time.RFC3339))
 		if !force {
-			return fmt.Errorf("%s: stop it before restoring. If it no longer runs (it was killed, or its host is gone), run again with -force", msg)
+			return fmt.Errorf("%s: stop it before restoring. If it no longer runs (it was killed, or its host is gone or was started again since), run again with -force", msg)
 		}
 		if warn {
 			fmt.Fprintln(stderr, "warning:", msg)

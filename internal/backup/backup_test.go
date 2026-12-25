@@ -618,12 +618,29 @@ func TestRemoveUnfinished(t *testing.T) {
 		}
 	}
 	count := func() int { e, _ := os.ReadDir(dir); return len(e) }
-	for age, want := range map[time.Duration]int{0: 6, time.Hour: 6} {
-		if err := RemoveUnfinished(dir, now.Add(age)); err != nil || count() != want {
-			t.Errorf("after %s: %d, %v", age, count(), err)
+	// A second name of a whole file is not one that was interrupted.
+	if at, ok := Interrupted(dir, now); ok {
+		t.Error(at)
+	}
+	left := filepath.Join(dir, "."+name+"-2")
+	for file, mode := range map[string]os.FileMode{left: 0o600, left + "3": 0o644, filepath.Join(dir, ".wireguard-simpleui-before-restore-x.wgsbk-4"): 0o600} {
+		if err := errors.Join(os.WriteFile(file, nil, mode), os.Chmod(file, mode)); err != nil {
+			t.Fatal(err)
+		}
+		if at, ok := Interrupted(dir, now); ok != (file == left) || ok && now.Sub(at).Abs() > time.Minute {
+			t.Errorf("%s: %v %v", file, at, ok)
+		}
+		if _, ok := Interrupted(dir, now.Add(61*time.Minute)); ok {
+			t.Errorf("%s: an hour later", file)
+		}
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if err := RemoveUnfinished(dir, now.Add(25*time.Hour)); err != nil || count() != 5 {
+	if err := RemoveUnfinished(dir, now.Add(50*time.Minute)); err != nil || count() != 6 {
+		t.Errorf("%d, %v", count(), err)
+	}
+	if err := RemoveUnfinished(dir, now.Add(61*time.Minute)); err != nil || count() != 5 {
 		t.Errorf("%d, %v", count(), err)
 	}
 	if files, err := List(dir, now); err != nil || len(files) != 1 || files[0].Name() != name {

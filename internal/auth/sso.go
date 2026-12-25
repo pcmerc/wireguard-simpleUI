@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -250,7 +251,7 @@ func (p *Provider) oidcIdentity(ctx context.Context, tok *oauth2.Token, st *Logi
 	id.EmailVerified = claimBool(claims["email_verified"])
 	id.Name, _ = claims["name"].(string)
 	id.Username, _ = claims["preferred_username"].(string)
-	id.Groups = claimStrings(claims[p.Cfg.GroupsClaim])
+	unread := id.readGroups(claims, p.Cfg.GroupsClaim)
 	if hd, ok := claims["hd"].(string); ok {
 		// A domain that lower-cases to another domain's spelling stays
 		// empty, so it matches no allowed domain.
@@ -269,11 +270,13 @@ func (p *Provider) oidcIdentity(ctx context.Context, tok *oauth2.Token, st *Logi
 				id.EmailVerified = ui.EmailVerified
 			}
 			if len(id.Groups) == 0 {
-				id.Groups = claimStrings(uc[p.Cfg.GroupsClaim])
+				unread = cmp.Or(id.readGroups(uc, p.Cfg.GroupsClaim), unread)
 			}
 		}
-		if _, told := claims[p.Cfg.GroupsClaim]; !told {
-			id.GroupsErr = err
+		if _, told := claims[p.Cfg.GroupsClaim]; len(id.Groups) == 0 {
+			if id.GroupsErr = unread; !told && unread == nil {
+				id.GroupsErr = err
+			}
 		}
 	}
 	return finishIdentity(id)
@@ -479,6 +482,22 @@ func getJSON(ctx context.Context, c *http.Client, url string, v any) error {
 		return fmt.Errorf("status %d", resp.StatusCode)
 	}
 	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(v)
+}
+
+// readGroups takes the groups from claims. It returns an error when these say
+// that there are some, but not which: Entra ID leaves them out when there are
+// too many, and says where to ask instead.
+func (id *Identity) readGroups(claims map[string]any, name string) error {
+	v := claims[name]
+	id.Groups = claimStrings(v)
+	elsewhere, _ := claims["_claim_names"].(map[string]any)
+	if _, ok := elsewhere[name]; ok || name == "groups" && claimBool(claims["hasgroups"]) {
+		return errors.New("the user has too many groups for the provider to list them; let it send only those that are assigned to the application")
+	}
+	if list, ok := v.([]any); len(id.Groups) == 0 && v != nil && v != "" && !(ok && len(list) == 0) {
+		return fmt.Errorf("the claim %q is not a list of names", name)
+	}
+	return nil
 }
 
 func claimBool(v any) bool {

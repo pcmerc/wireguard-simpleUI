@@ -277,6 +277,10 @@ func (s *Server) handleMFA(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
+	if rc.sessionErr != nil {
+		s.serverError(w, r, rc.sessionErr) // as below
+		return
+	}
 	if rc.session != nil {
 		// A session that could not be ended still works: say so, rather
 		// than clear the cookie and seem signed out.
@@ -633,6 +637,16 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 				return nil, err
 			}
 			if (d.Role != "" && d.Role != u.Role) || (len(p.Cfg.GroupMappings) > 0 && len(had) > 0) {
+				if u.Role == rbac.RoleAdmin {
+					// The last one would keep the role in any case, and
+					// could not get in to put this right.
+					if n, err := s.svc.Store.CountActiveAdmins(ctx); err != nil {
+						return nil, err
+					} else if n == 1 {
+						s.log.Warn("the provider did not tell the groups of the last administrator; role and groups stay as they are", "provider", p.Cfg.ID, "user", u.Username, "err", id.GroupsErr)
+						return u, nil
+					}
+				}
 				return nil, &ssoAccountError{u, s.ssoGroupsUnknown(p, u.Username, id.GroupsErr).Error()}
 			}
 		}
@@ -647,7 +661,7 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 // because of err.
 func (s *Server) ssoGroupsUnknown(p *auth.Provider, who string, err error) error {
 	s.log.Warn("the provider did not tell the groups of a user; the sign-in was refused, as roles and groups depend on them", "provider", p.Cfg.ID, "err", err)
-	return errors.New("the provider did not tell the groups of " + who + "; try again")
+	return errors.New("the provider did not tell the groups of " + who + "; the log of the service says why")
 }
 
 // applySSOMappings applies the role and group claim mappings. Group
@@ -678,12 +692,17 @@ func (s *Server) applySSOMappings(r *http.Request, u *store.User, d auth.Decisio
 		return nil
 	}
 	var ids []string
-	for _, name := range d.GroupNames {
-		name, ok := core.CleanText(name, 128)
+	for _, given := range d.GroupNames {
+		name, ok := core.CleanText(given, 128)
 		if !ok || name == "" {
+			s.log.Warn("a group mapping of single sign-on is ignored: groups cannot have this name", "group", given)
 			continue
 		}
-		g, err := s.svc.Store.GetGroupByName(ctx, name)
+		// It can be from before 0.14.4, with characters that are left out now.
+		g, err := s.svc.Store.GetGroupByName(ctx, strings.TrimSpace(given))
+		if errors.Is(err, store.ErrNotFound) {
+			g, err = s.svc.Store.GetGroupByName(ctx, name)
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			// Nobody decided what its clients reach: nothing, until an
 			// administrator does. It may stand in for a restricted group

@@ -94,8 +94,8 @@ func OpenAsIs(ctx context.Context, driver, dsn, dataDir string) (*Store, int64, 
 	if err != nil {
 		return nil, 0, err
 	}
-	var v int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&v); err != nil && !isNoTable(err) {
+	v, err := s.version(ctx)
+	if err != nil && !isNoTable(err) {
 		s.Close()
 		return nil, 0, fmt.Errorf("store: read the version of the database schema: %w", err)
 	} else if v == 0 {
@@ -198,9 +198,7 @@ func checkMovedFile(path string) error {
 	if i := strings.IndexAny(old, "?#"); i >= 0 {
 		old = old[:i]
 	}
-	if s, err := url.PathUnescape(old); err == nil {
-		old = s
-	}
+	old = unescape(old)
 	size := func(name string) int64 {
 		if fi, err := os.Stat(name); err == nil && fi.Mode().IsRegular() {
 			return fi.Size()
@@ -211,6 +209,26 @@ func checkMovedFile(path string) error {
 		return nil
 	}
 	return fmt.Errorf("store: an earlier version may have put the database of this server in %s, as the name of its data directory has a ?, # or %%: move that file there, as %s, with those next to it that end in -wal and -shm; or, if it is something else, use another data directory", old, path)
+}
+
+// unescape returns the file that SQLite takes the path of a URI for: with the
+// escapes that are none left as they are, and until one of a zero byte.
+func unescape(path string) string {
+	var b strings.Builder
+	for i := 0; i < len(path); i++ {
+		if path[i] == '%' && i+2 < len(path) {
+			if n, err := strconv.ParseUint(path[i+1:i+3], 16, 8); err == nil {
+				if n == 0 {
+					break
+				}
+				b.WriteByte(byte(n))
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(path[i])
+	}
+	return b.String()
 }
 
 // Close closes the database.

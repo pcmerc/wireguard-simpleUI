@@ -46,13 +46,7 @@ func (p *Page) init(s *Server, r *http.Request) {
 	p.Ver = s.assetVer
 	p.AppVersion = Version
 	p.Code = p.rc.user != nil && s.totpAccepted(r, p.rc.user)
-	if p.rc.lang == "" {
-		pref := ""
-		if p.rc.user != nil {
-			pref = p.rc.user.Language
-		}
-		p.rc.lang = s.i18n.Resolve(pref, r)
-	}
+	_ = s.lang(r)
 	if p.Flash == "" {
 		// Flash keys arrive via the query string; only known flash.* keys
 		// are honoured, so links cannot inject arbitrary text.
@@ -64,6 +58,25 @@ func (p *Page) init(s *Server, r *http.Request) {
 			}
 		}
 	}
+}
+
+// lang returns the language of the pages that answer r.
+func (s *Server) lang(r *http.Request) string {
+	rc := getRC(r)
+	if rc.lang == "" {
+		pref := ""
+		if rc.user != nil {
+			pref = rc.user.Language
+		}
+		rc.lang = s.i18n.Resolve(pref, r)
+	}
+	return rc.lang
+}
+
+// tr translates key into the language of r. It is for what a page shows: the
+// audit log is in one language.
+func (s *Server) tr(r *http.Request, key string, args ...any) string {
+	return s.i18n.T(s.lang(r), key, args...)
 }
 
 // T translates a key.

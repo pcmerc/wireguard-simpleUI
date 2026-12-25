@@ -631,6 +631,7 @@ func (svc *Service) purge(ctx context.Context) {
 // interface stays up would fail open). The rules are replaced atomically on
 // the next start.
 func (svc *Service) Shutdown(ctx context.Context) {
+	svc.waitBackup(ctx)
 	hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	if err := svc.recordHistory(hctx, time.Now(), true); err != nil {
 		svc.Log.Warn("saving the history of connections failed", "err", err)

@@ -2,7 +2,10 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -64,15 +67,31 @@ func (s *Store) CreateLocation(ctx context.Context, l *Location, groupIDs ...str
 	})
 }
 
+// LocationVersion identifies what the form of a location shows and saves of
+// it: what UpdateLocation writes. The groups are those that may use it.
+func LocationVersion(l *Location, groupIDs []string) string {
+	g := append([]string{}, groupIDs...)
+	slices.Sort(g)
+	b, _ := json.Marshal([]any{l.ID, l.Name, l.Enabled, l.Settings, g})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16])
+}
+
 // UpdateLocation writes the name, the enabled state and the settings, and
 // replaces the groups that may use the location, as SetLocationGroups does.
-// On an error it stored nothing.
-func (s *Store) UpdateLocation(ctx context.Context, l *Location, groupIDs []string) error {
+// version is LocationVersion of the location as the form showed it; when it is
+// another by now, ErrChanged is returned. On an error it stored nothing.
+func (s *Store) UpdateLocation(ctx context.Context, l *Location, version string, groupIDs []string) error {
 	l.UpdatedAt = now()
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
-		var one int
-		if err := s.queryRow(ctx, tx, `SELECT 1 FROM locations WHERE id = ?`, l.ID).Scan(&one); err != nil {
-			return wrapErr(err)
+		cur, err := scanLocation(s.queryRow(ctx, tx, `SELECT `+locationColumns+` FROM locations WHERE id = ?`, l.ID))
+		if err != nil {
+			return err
+		}
+		if was, err := s.locationGroupIDs(ctx, tx, l.ID); err != nil {
+			return err
+		} else if LocationVersion(cur, was) != version {
+			return ErrChanged
 		}
 		if _, err := s.exec(ctx, tx, `UPDATE locations SET name = ?, enabled = ?, settings = ?, updated_at = ? WHERE id = ?`,
 			l.Name, l.Enabled, l.Settings, l.UpdatedAt, l.ID); err != nil {
@@ -338,6 +357,23 @@ func (s *Store) pairsIn(ctx context.Context, db querier, q string, args ...any) 
 		out[k] = append(out[k], v)
 	}
 	return out, rows.Err()
+}
+
+// locationGroupIDs returns the groups that may use a location.
+func (s *Store) locationGroupIDs(ctx context.Context, tx *sql.Tx, id string) ([]string, error) {
+	rows, err := s.query(ctx, tx, `SELECT group_id FROM group_locations WHERE location_id = ?`, id)
+	if err != nil {
+		return nil, err
+	}
+	return scanStrings(rows)
+}
+
+// sameIDs reports whether a and b have the same IDs, in any order.
+func sameIDs(a, b []string) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
 }
 
 // SetLocationGroups replaces the groups that may use a location. The group

@@ -207,6 +207,16 @@ let the earlier version use a new, empty database. Then
 [restore](#backup-and-restore) the backup made before the upgrade with the
 earlier version. What was changed since then is lost.
 
+**Upgrading to 0.14.5.** Security and reliability fixes. The database does not
+change: 0.14.1 to 0.14.4 can use it again. Coming from 0.14.3 or earlier, read
+the notes for 0.14.4 below too.
+
+- **Distributed mode**: a server that runs without `WGSUI_CLUSTER_MODE=main`,
+  but was a main server before, no longer serves the clients that may not use
+  it. If you see this in the log or on the dashboard, set the mode again, or go
+  [back to one server](#distributed-mode) as described there. A server that
+  never had locations is not affected.
+
 **Upgrading to 0.14.4.** Security and reliability fixes; upgrading is
 recommended. The database does not change: 0.14.1 to 0.14.3 can use it again.
 Coming from 0.14.2 or earlier, read the notes below too.
@@ -255,7 +265,7 @@ Coming from 0.14.2 or earlier, read the notes below too.
   upgraded in any order.
 - **Distributed mode**: when the log says at the start that distributed mode is
   off although the data has [locations](#distributed-mode), set
-  `WGSUI_CLUSTER_MODE=main`. Until then this server serves every client, also
+  `WGSUI_CLUSTER_MODE=main`. Until then 0.14.4 serves every client, also
   those that may use only other locations.
 - With `docker-compose.yml` or `docker-compose.worker.yml` on a host whose
   kernel has no WireGuard, take over the two new lines under `tmpfs`: the
@@ -1431,6 +1441,9 @@ slow down to about that speed. *Upload* is what a client sends.
   can get the speed twice.
 - With iptables, IPv4 and IPv6 are also counted apart. With nftables they are
   not.
+- With iptables, each packet is compared with the limits one after the other,
+  which costs time when there are thousands of them. Use nftables then: it
+  looks the client up.
 - With the firewall backend `none`, or when the host's kernel cannot do it
   (iptables needs the `hashlimit` module), speeds are not limited. The
   dashboard, or the location's page, then says so, and so does an
@@ -1802,8 +1815,9 @@ restore fail and leaves that database as it was. Sessions, one-time links, invit
 tokens are left out, and so are the settings outside the database (`.env`,
 `/etc/wireguard-simpleui/env` or `config.yaml`): keep a copy of them, and take
 over `WGSUI_CLUSTER_MODE=main` above all. Without it, a server restored from
-one with [locations](#distributed-mode) serves every client itself, also those
-that may use only other locations; it warns of that at the start. The file is encrypted with AES-256-GCM under a key derived from a
+one with [locations](#distributed-mode) sends its workers nothing, and serves
+only the clients that may use the main server; the log and the dashboard say
+so. The file is encrypted with AES-256-GCM under a key derived from a
 passphrase with Argon2id. It holds every secret of the server (client keys,
 password hashes, 2FA secrets, passkeys), so choose a long passphrase and keep it as
 safe as the file, but not next to it: without the passphrase a backup cannot
@@ -2001,6 +2015,12 @@ connected to each other.
   locations. The **Locations** page shows whether each worker is online and
   up to date, and its version. When a worker cannot apply its configuration,
   the location's page shows its error.
+- **Back to one server**: on the main server's location page, turn it on and
+  tick every group, delete the other locations, and take
+  `WGSUI_CLUSTER_MODE` out. What clients may use does not depend on the mode:
+  a server that runs without `WGSUI_CLUSTER_MODE=main` on the data of a main
+  server does not serve those that may use only other locations, and sends its
+  workers nothing.
 - Only administrators manage locations, and creating, changing or deleting
   one needs a recent sign-in. A location is saved together with its groups,
   or not at all.
@@ -2049,9 +2069,10 @@ WGSUI_CLUSTER_JOIN_TOKEN_FILE=/etc/wireguard-simpleui/join_token
 ```
 
 The worker joins, and the location shows it as online within seconds. From
-then on it is known by its own key, and the token is spent. Before you delete
-the token's file, take `WGSUI_CLUSTER_JOIN_TOKEN_FILE` out, or the worker does
-not start again. In Docker, keep
+then on it is known by its own key, and the token is spent: its file can be
+deleted. A worker that did not join yet does not start without it. In Docker,
+the file must exist, but may be empty, as long as `docker-compose.worker.yml`
+names it. Keep
 the location's listen port at 51820, the container side of the port mapping;
 if `WGSUI_WG_PORT` publishes another port, add it to the location's endpoint.
 
@@ -2459,8 +2480,11 @@ unauthenticated health check (it reports only `ok`/`unhealthy`).
   }
   ```
 - **Certificate files**: `WGSUI_TLS_MODE=file` with `WGSUI_TLS_CERT_FILE` and `WGSUI_TLS_KEY_FILE`.
-  They are read at the start only, so restart the service when they are renewed, with
-  certbot by `--deploy-hook "systemctl restart wireguard-simpleui"`.
+  When they are renewed, new connections use the new certificate without a
+  restart. Until both files are there and belong together, the last one stays
+  in use, and the log says why. The service must be able to read the new files
+  too, as its own user. In Docker, mount the directory they are in: a file that
+  is mounted by itself stays the old one when another takes its place.
 - **Let's Encrypt**: `WGSUI_TLS_MODE=acme`, `WGSUI_ACME_DOMAINS=vpn.example.com`,
   `WGSUI_LISTEN=:443` and `WGSUI_HTTP_REDIRECT_LISTEN=:80`.
 

@@ -21,6 +21,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -282,12 +283,15 @@ func run(configPath string) error {
 		httpSrv.TLSConfig.NextProtos = append([]string{"h2", "http/1.1"}, httpSrv.TLSConfig.NextProtos...)
 		httpSrv.TLSConfig.NextProtos = append(httpSrv.TLSConfig.NextProtos, "acme-tls/1")
 		redirectSrv = newRedirectServer(cfg.TLS.HTTPRedirectListen, m.HTTPHandler(redirectHTTPS(cfg.BaseURL)))
-		go func() { errCh <- serveTLS(httpSrv, "", "") }()
+		go func() { errCh <- serveTLS(httpSrv) }()
 	case "file":
 		if cfg.TLS.HTTPRedirectListen != "" {
 			redirectSrv = newRedirectServer(cfg.TLS.HTTPRedirectListen, redirectHTTPS(cfg.BaseURL))
 		}
-		go func() { errCh <- serveTLS(httpSrv, cfg.TLS.CertFile, cfg.TLS.KeyFile) }()
+		if httpSrv.TLSConfig.GetCertificate, err = certificateFiles(cfg.TLS.CertFile, cfg.TLS.KeyFile, log); err != nil {
+			return err
+		}
+		go func() { errCh <- serveTLS(httpSrv) }()
 	default:
 		go func() { errCh <- httpSrv.ListenAndServe() }()
 	}
@@ -365,6 +369,9 @@ func runWorker(ctx context.Context, cfg *config.Config, log *slog.Logger, box *s
 	dev, err := wg.NewDevice(cfg.WireGuard.Implementation, cfg.WireGuard.Interface, filepath.Join(cfg.DataDir, "run"), cfg.WireGuard.ManageInterface, log)
 	if err != nil {
 		return err
+	}
+	if cfg.Cluster.JoinTokenGone {
+		log.Warn("the file of the join token does not exist; the worker goes on with the location that it joined", "file", cfg.Cluster.JoinTokenFile)
 	}
 	w := &cluster.Worker{
 		DataDir:        cfg.DataDir,
@@ -461,17 +468,12 @@ func warnTrustedProxies(log *slog.Logger, cfg *config.Config, hasInterface func(
 }
 
 // locationsIgnored says that the database is one of a distributed main server
-// and cfg not that of one: without WGSUI_CLUSTER_MODE=main, which is not in a
-// backup, clients are served here whatever locations they may use.
+// and cfg not that of one (see core.MainRestricted).
 func locationsIgnored(ctx context.Context, cfg *config.Config, st *store.Store) (string, error) {
-	if cfg.Main() {
-		return "", nil
-	}
-	ls, err := st.ListLocations(ctx)
-	if err != nil || len(ls) == 0 {
+	if on, err := core.MainRestricted(ctx, cfg, st); err != nil || !on {
 		return "", err
 	}
-	return fmt.Sprintf("the data has %d location(s) with a worker, but distributed mode is off: this server serves every client, also those that may use only other locations; set WGSUI_CLUSTER_MODE=main", len(ls)), nil
+	return "the data has locations, but distributed mode is off: no worker gets its configuration, and clients that may not use this server are not served; set WGSUI_CLUSTER_MODE=main", nil
 }
 
 // checkRoles warns of roles for single sign-on that do not exist. Instead of
@@ -574,13 +576,64 @@ func workerHealth(w *cluster.Worker) http.Handler {
 	})
 }
 
-func serveTLS(s *http.Server, cert, key string) error {
+// serveTLS serves s with the certificates of its TLSConfig.
+func serveTLS(s *http.Server) error {
 	ln, err := net.Listen("tcp", s.Addr)
 	if err != nil {
 		return err
 	}
-	return s.ServeTLS(ln, cert, key)
+	return s.ServeTLS(ln, "", "")
 }
+
+// certificateFiles returns the certificate in the files, which are read again
+// when one of them changed: something else renews them, and an old certificate
+// that expires would keep everybody out. A pair that cannot be used, such as
+// one of which only one file is written yet, leaves the last one in use.
+func certificateFiles(cert, key string, log *slog.Logger) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), error) {
+	look := func() (is [2]os.FileInfo) {
+		for i, name := range []string{cert, key} {
+			is[i], _ = os.Stat(name)
+		}
+		return is
+	}
+	same := func(a, b os.FileInfo) bool {
+		if a == nil || b == nil {
+			return a == nil && b == nil
+		}
+		return os.SameFile(a, b) && a.ModTime().Equal(b.ModTime()) && a.Size() == b.Size()
+	}
+	was := look() // before they are read
+	pair, err := tls.LoadX509KeyPair(cert, key)
+	if err != nil {
+		return nil, err
+	}
+	var mu sync.Mutex
+	last, looked := &pair, time.Now()
+	return func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if d := time.Since(looked); d >= 0 && d < certificateEvery {
+			return last, nil
+		}
+		looked = time.Now()
+		is := look()
+		if same(is[0], was[0]) && same(is[1], was[1]) {
+			return last, nil
+		}
+		was = is
+		if pair, err := tls.LoadX509KeyPair(cert, key); err != nil {
+			log.Error("the TLS certificate files changed, but cannot be used; the last certificate stays in use", "err", err)
+		} else {
+			last = &pair
+			log.Info("the TLS certificate was read again, as its files changed")
+		}
+		return last, nil
+	}, nil
+}
+
+// certificateEvery is how often the files of the certificate are looked at,
+// when there are connections.
+var certificateEvery = time.Second
 
 func newRedirectServer(addr string, h http.Handler) *http.Server {
 	if addr == "" {

@@ -46,27 +46,41 @@ func TestLocationWithGroups(t *testing.T) {
 	if got := groups(l.ID); !slices.Equal(got, []string{"", g.ID}) {
 		t.Fatalf("groups %q", got)
 	}
-	l.Name, l.Settings = "ber", `{"mtu":1400}`
-	if err := s.UpdateLocation(ctx, l, []string{"missing"}); !errors.Is(err, ErrNoGroup) {
+	version := LocationVersion(l, []string{g.ID, ""}) // in any order
+	if err := s.UpdateLocation(ctx, &Location{ID: l.ID, Name: "x", Settings: "{}"}, LocationVersion(l, []string{g.ID}), nil); !errors.Is(err, ErrChanged) {
+		t.Fatalf("changed with an old version: %v", err)
+	}
+	was := *l
+	if err := s.UpdateLocation(ctx, &Location{ID: l.ID, Name: "ber", Settings: `{"mtu":1400}`}, version, []string{"missing"}); !errors.Is(err, ErrNoGroup) {
 		t.Fatalf("changed for a missing group: %v", err)
 	}
 	if got, err := s.GetLocation(ctx, l.ID); err != nil || got.Name != "fra" || got.Settings != "{}" || len(groups(l.ID)) != 2 {
 		t.Fatalf("stored: %+v %q %v", got, groups(l.ID), err)
 	}
-	if err := s.UpdateLocation(ctx, l, []string{g.ID}); err != nil {
+	l.Name, l.Settings = "ber", `{"mtu":1400}`
+	if err := s.UpdateLocation(ctx, l, version, []string{g.ID}); err != nil {
 		t.Fatal(err)
+	}
+	if err := s.UpdateLocation(ctx, &was, version, []string{g.ID, ""}); !errors.Is(err, ErrChanged) {
+		t.Fatalf("changed back with the version before: %v", err)
 	}
 	if got, err := s.GetLocation(ctx, l.ID); err != nil || got.Name != "ber" || !slices.Equal(groups(l.ID), []string{g.ID}) {
 		t.Fatalf("stored: %+v %q %v", got, groups(l.ID), err)
 	}
 
-	if err := s.ReplaceSetting(ctx, "x", "", false, "1", &[]string{"missing"}, nil); !errors.Is(err, ErrNoGroup) {
+	if err := s.ReplaceSetting(ctx, "x", "", false, "1", &MainGroups{Was: groups(MainLocation), Is: []string{"missing"}}, nil); !errors.Is(err, ErrNoGroup) {
 		t.Fatalf("setting with a missing group: %v", err)
 	}
 	if _, had, err := s.GetSetting(ctx, "x"); had || err != nil {
 		t.Fatalf("setting stored: %t %v", had, err)
 	}
-	if err := s.ReplaceSetting(ctx, "x", "", false, "1", &[]string{""}, nil); err != nil {
+	if err := s.ReplaceSetting(ctx, "x", "", false, "1", &MainGroups{Was: []string{g.ID}, Is: []string{""}}, nil); !errors.Is(err, ErrChanged) {
+		t.Fatalf("setting with other groups than there are: %v", err)
+	}
+	if _, had, err := s.GetSetting(ctx, "x"); had || err != nil || len(groups(MainLocation)) != 2 {
+		t.Fatalf("setting stored: %t %v", had, err)
+	}
+	if err := s.ReplaceSetting(ctx, "x", "", false, "1", &MainGroups{Was: []string{g.ID, ""}, Is: []string{""}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if v, _, err := s.GetSetting(ctx, "x"); v != "1" || err != nil || !slices.Equal(groups(MainLocation), []string{""}) {
@@ -88,15 +102,16 @@ func TestLocations(t *testing.T) {
 	if err != nil || got.Name != "Frankfurt" || !got.Enabled || got.Settings != l.Settings || got.Joined() {
 		t.Fatalf("get: %+v %v", got, err)
 	}
+	version := LocationVersion(got, nil)
 	got.Name, got.Enabled, got.Settings = "FRA", false, "{}"
-	if err := s.UpdateLocation(ctx, got, nil); err != nil {
+	if err := s.UpdateLocation(ctx, got, version, nil); err != nil {
 		t.Fatal(err)
 	}
 	// An update that changes nothing (MySQL then counts no rows) still works.
-	if err := s.UpdateLocation(ctx, got, nil); err != nil {
+	if err := s.UpdateLocation(ctx, got, LocationVersion(got, nil), nil); err != nil {
 		t.Fatalf("unchanged update: %v", err)
 	}
-	if err := s.UpdateLocation(ctx, &Location{ID: "missing"}, nil); !errors.Is(err, ErrNotFound) {
+	if err := s.UpdateLocation(ctx, &Location{ID: "missing"}, "", nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("update missing: %v", err)
 	}
 	list, err := s.ListLocations(ctx)

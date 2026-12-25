@@ -605,12 +605,16 @@ func (s *Store) AddSettings(ctx context.Context, vals map[string]string, unless 
 	return first && err == nil, err
 }
 
+// MainGroups are the groups that may use the main server's location, as the
+// caller read them and as they shall be.
+type MainGroups struct{ Was, Is []string }
+
 // ReplaceSetting sets a setting to val if it still is what the caller read:
 // old, or not there (had is false). Otherwise it returns ErrChanged. With
 // mainGroups it also replaces the groups that may use the main server's
-// location (see SetLocationGroups), in the same transaction, and with check
-// it stores nothing when that returns an error for the clients there are.
-func (s *Store) ReplaceSetting(ctx context.Context, name, old string, had bool, val string, mainGroups *[]string, check func(all []*Client) error) error {
+// location (see SetLocationGroups), in the same transaction, if they still
+// are what the caller read too, and with check it stores nothing when that returns an error for the clients there are.
+func (s *Store) ReplaceSetting(ctx context.Context, name, old string, had bool, val string, mainGroups *MainGroups, check func(all []*Client) error) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		if check != nil {
 			all, err := s.listClients(ctx, tx, ClientScope{All: true})
@@ -632,7 +636,12 @@ func (s *Store) ReplaceSetting(ctx context.Context, name, old string, had bool, 
 		if err := s.setSetting(ctx, tx, name, val); err != nil || mainGroups == nil {
 			return err
 		}
-		return s.setLocationGroups(ctx, tx, MainLocation, *mainGroups)
+		if was, err := s.locationGroupIDs(ctx, tx, MainLocation); err != nil {
+			return err
+		} else if !sameIDs(was, mainGroups.Was) {
+			return ErrChanged
+		}
+		return s.setLocationGroups(ctx, tx, MainLocation, mainGroups.Is)
 	})
 }
 

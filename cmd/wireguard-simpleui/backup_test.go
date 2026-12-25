@@ -380,7 +380,7 @@ func TestRestoreRefusals(t *testing.T) {
 	}
 	c.MasterKey = bytes.Repeat([]byte{9}, 32)
 	forged := filepath.Join(t.TempDir(), "forged.wgsbk")
-	if err := backup.WriteFile(forged, c, testPass); err != nil {
+	if err := backup.WriteFile(context.Background(), forged, c, testPass); err != nil {
 		t.Fatal(err)
 	}
 	o = opts()
@@ -392,7 +392,7 @@ func TestRestoreRefusals(t *testing.T) {
 	c.MasterKey = dstKey
 	c.SchemaVersion = store.SchemaVersion() + 1
 	newer := filepath.Join(t.TempDir(), "newer.wgsbk")
-	if err := backup.WriteFile(newer, c, testPass); err != nil {
+	if err := backup.WriteFile(context.Background(), newer, c, testPass); err != nil {
 		t.Fatal(err)
 	}
 	o = opts()
@@ -714,7 +714,7 @@ func TestRestoreWorkers(t *testing.T) {
 	if ls["fra"].TLSPin != joined.TLSPin || ls["ams"].JoinHash != "" || ls["ams"].JoinExpires != 0 {
 		t.Fatalf("restored: %+v %+v", ls["fra"], ls["ams"])
 	}
-	if !strings.Contains(out.String(), "1 worker(s) joined") || !strings.Contains(out.String(), "2 location(s) with a worker, but distributed mode is off") {
+	if !strings.Contains(out.String(), "1 worker(s) joined") || !strings.Contains(out.String(), "the data has locations, but distributed mode is off") {
 		t.Fatalf("output: %s", out)
 	}
 	t.Setenv("WGSUI_CLUSTER_MODE", "main")
@@ -750,7 +750,7 @@ func TestRestoreKeyOutCleanedUp(t *testing.T) {
 		}
 		tt.change(c.Tables)
 		bad := filepath.Join(t.TempDir(), "bad.wgsbk")
-		if err := backup.WriteFile(bad, c, testPass); err != nil {
+		if err := backup.WriteFile(context.Background(), bad, c, testPass); err != nil {
 			t.Fatal(err)
 		}
 		dst := t.TempDir()
@@ -884,7 +884,7 @@ func TestRestoreWithoutServerKey(t *testing.T) {
 			}
 		}
 		bad := filepath.Join(t.TempDir(), "bad.wgsbk")
-		if err := backup.WriteFile(bad, c, testPass); err != nil {
+		if err := backup.WriteFile(context.Background(), bad, c, testPass); err != nil {
 			t.Fatal(err)
 		}
 		dst := t.TempDir()
@@ -912,7 +912,7 @@ func TestRestoreKeyOutRemovedOnFailure(t *testing.T) {
 	// Refused by the database, once the key files are written.
 	c.Tables["clients"] = append(c.Tables["clients"], c.Tables["clients"][0])
 	bad := filepath.Join(t.TempDir(), "bad.wgsbk")
-	if err := backup.WriteFile(bad, c, testPass); err != nil {
+	if err := backup.WriteFile(context.Background(), bad, c, testPass); err != nil {
 		t.Fatal(err)
 	}
 	dst := t.TempDir()

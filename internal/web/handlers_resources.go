@@ -24,7 +24,7 @@ func (s *Server) groupChoices(r *http.Request, a *store.Access) ([]groupChoice, 
 	if err != nil {
 		return nil, err
 	}
-	out := []groupChoice{{Name: s.i18n.T(getRC(r).lang, "location.no_group"), Restricted: a.Restricted[""]}}
+	out := []groupChoice{{Name: s.tr(r, "location.no_group"), Restricted: a.Restricted[""]}}
 	for _, g := range groups {
 		out = append(out, groupChoice{g.ID, g.Name, a.Restricted[g.ID]})
 	}

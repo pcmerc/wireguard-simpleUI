@@ -17,6 +17,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
 const backupPass = "scheduled passphrase"
@@ -383,4 +384,54 @@ func TestBackupInterrupted(t *testing.T) {
 	if svc.scheduledBackup(ctx, now); backups() != 1 {
 		t.Errorf("%d backups", backups())
 	}
+}
+
+// A backup that is being written when the service stops leaves no part of it
+// behind, is no failure, and the next start makes it.
+func TestBackupWhileStopping(t *testing.T) {
+	svc := backupService(t)
+	dir := svc.Cfg.Backup.Dir
+	dev, err := wg.NewDevice("mock", "wg0", t.TempDir(), false, svc.Log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Device, svc.Collector = dev, wg.NewCollector(dev, time.Second, time.Hour, svc.Log)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		svc.scheduledBackup(ctx, time.Now())
+	}()
+	files := func() []os.DirEntry {
+		es, _ := os.ReadDir(dir)
+		return es
+	}
+	for end := time.Now().Add(30 * time.Second); len(files()) == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("no backup was begun")
+		}
+	}
+	cancel()
+	svc.Shutdown(t.Context())
+	if es := files(); len(es) != 0 {
+		t.Errorf("%s is left when the service has stopped", es[0].Name())
+	}
+	<-done
+	if st := svc.BackupStatus(); st.Err != "" || slices.Contains(auditActions(t, svc), "backup.failed") {
+		t.Errorf("taken for a failure: %+v", st)
+	}
+	svc.scheduledBackup(ctx, time.Now())
+	if len(files()) != 0 {
+		t.Error("began another one")
+	}
+	svc.scheduledBackup(t.Context(), time.Now())
+	if es := files(); len(es) != 1 || svc.BackupStatus().Count != 1 {
+		t.Errorf("%d files afterwards", len(es))
+	}
+	// Who stops the service does not wait for ever.
+	svc.backups.running.Lock()
+	defer svc.backups.running.Unlock()
+	short, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	svc.waitBackup(short)
 }

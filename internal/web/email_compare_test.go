@@ -90,7 +90,8 @@ func TestFormsRefuseAddressesThatLowerCaseToAnother(t *testing.T) {
 	if r := admin.post("/users", form); r.StatusCode != 422 {
 		t.Errorf("admin form took the address: %d", r.StatusCode)
 	}
-	if r := admin.post("/users/import", url.Values{"access": {"password"}, "csv": {"username,email\ndan,ceo@f\u0130ntech.example\n"}}); r.StatusCode != 422 {
+	e.enableMail()
+	if r := admin.post("/users/import", url.Values{"access": {"invite"}, "csv": {"username,email\ndan,ceo@f\u0130ntech.example\n"}}); r.StatusCode != 422 || !strings.Contains(r.Body, htmlText(e.srv.i18n.T("en", "import.err_email"))) {
 		t.Errorf("user import took the address: %d", r.StatusCode)
 	}
 	c := e.client("laptop", "", "")

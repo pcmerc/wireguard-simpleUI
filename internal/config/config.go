@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/netip"
 	"net/url"
@@ -284,6 +285,9 @@ type ClusterConfig struct {
 	// used once; afterwards the worker is known by its own key.
 	JoinToken     string `yaml:"join_token"`
 	JoinTokenFile string `yaml:"join_token_file"`
+	// JoinTokenGone: that file does not exist, and a worker that joined does
+	// not need it.
+	JoinTokenGone bool `yaml:"-"`
 }
 
 // Main reports whether this server manages workers.
@@ -478,6 +482,10 @@ func (c *Config) applyEnv() error {
 	return errors.Join(errs...)
 }
 
+// WorkerStateFile is the file in the data directory that a worker has once it
+// joined.
+const WorkerStateFile = "worker.state"
+
 func (c *Config) resolveFiles() error {
 	read := func(path string, dst *string) error {
 		if path == "" {
@@ -506,7 +514,14 @@ func (c *Config) resolveFiles() error {
 		return err
 	}
 	if err := read(c.Cluster.JoinTokenFile, &c.Cluster.JoinToken); err != nil {
-		return err
+		// A token is spent once it was used, so its file may be deleted. A
+		// worker that did not start would leave the clients of its last run
+		// connected.
+		_, serr := os.Stat(filepath.Join(c.DataDir, WorkerStateFile))
+		if !c.Worker() || !errors.Is(err, fs.ErrNotExist) || serr != nil {
+			return err
+		}
+		c.Cluster.JoinTokenGone = true
 	}
 	if c.Backup.PassphraseFile != "" {
 		// Spaces may be part of a passphrase: drop only the line break.

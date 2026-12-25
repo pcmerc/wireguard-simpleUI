@@ -104,7 +104,10 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 			// Removing it always works: it tells nothing about other
 			// accounts, and may be how the owner gets rid of a foreign one.
 			errs = append(errs, "profile.err_email_limit")
-		} else if inUse, err := s.svc.Store.EmailInUse(r.Context(), u.Email, u.ID); err != nil || inUse {
+		} else if inUse, err := s.svc.Store.EmailInUse(r.Context(), u.Email, u.ID); err != nil {
+			s.serverError(w, r, err)
+			return
+		} else if inUse {
 			// Only now: this tells that an account has the address.
 			s.audit(r, "profile.email_change_failed", u.Username, "another account has the address")
 			errs = append(errs, "user.err_email_in_use")
@@ -396,12 +399,18 @@ func (s *Server) confirmsOnForm(r *http.Request, u *store.User) bool {
 // confirmChange confirms the identity of the signed-in user for a sensitive
 // change made from page: on the form where they can (confirmsOnForm),
 // otherwise with a recent sign-in, or a passkey (it then sends them to
-// confirm first, with handled true). failed is "" or the text that says why
-// not, which is wrong when that is what they gave on the form.
+// confirm first, with handled true, as when it could not be checked and the
+// answer says so). failed is "" or the text that says why not, which is wrong
+// when that is what they gave on the form.
 func (s *Server) confirmChange(w http.ResponseWriter, r *http.Request, page, wrong string) (failed string, handled bool) {
 	u := getRC(r).user
 	if s.confirmsOnForm(r, u) {
-		if failed = s.reauth(r, u); failed == errReauth {
+		failed, err := s.reauth(r, u)
+		if err != nil {
+			s.serverError(w, r, err)
+			return "", true
+		}
+		if failed == errReauth {
 			failed = wrong
 		}
 		return failed, false
@@ -427,19 +436,22 @@ const (
 )
 
 // reauth confirms the identity of u with the password or the app code of
-// the request's form, or returns the text that says why not. A code is no
-// proof for an account that must use its passkey, as at sign-in
+// the request's form, or returns the text that says why not; with an error it
+// could not be checked. A code is no proof for an account that must use its passkey, as at sign-in
 // (totpAccepted): a fake page can ask for one.
-func (s *Server) reauth(r *http.Request, u *store.User) (failed string) {
+func (s *Server) reauth(r *http.Request, u *store.User) (failed string, err error) {
 	if !s.mayConfirm(getRC(r)) {
-		return errReauthLimited
+		return errReauthLimited, nil
 	}
-	if ok, err := s.proven(r, u); err != nil {
-		return errReauthLimited
-	} else if !ok {
-		return errReauth
+	switch ok, err := s.proven(r, u); {
+	case errors.Is(err, auth.ErrBusy):
+		return errReauthLimited, nil
+	case err != nil:
+		return "", err
+	case !ok:
+		return errReauth, nil
 	}
-	return ""
+	return "", nil
 }
 
 // proven reports whether the password or code of r is that of u; with an error
@@ -455,11 +467,7 @@ func (s *Server) proven(r *http.Request, u *store.User) (bool, error) {
 			return false, nil
 		}
 		if step, ok := auth.ValidateTOTP(secret, code, time.Now()); ok {
-			ok, err := s.svc.Store.AdvanceTOTPStep(ctx, u.ID, step)
-			if err != nil {
-				s.log.Error("the app code of a confirmation was not checked", "err", err)
-			}
-			return ok, err
+			return s.svc.Store.AdvanceTOTPStep(ctx, u.ID, step)
 		}
 	}
 	return false, nil

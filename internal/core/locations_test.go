@@ -101,27 +101,71 @@ func locIDs(ls []LocationInfo) []string {
 	return out
 }
 
-// A standalone server serves every client itself, whatever the location
-// assignments say, and has no workers.
-func TestStandaloneIgnoresLocations(t *testing.T) {
+// A standalone server has no workers, and serves the clients that may use it:
+// the data may be that of a distributed one, and what a client may use does
+// not depend on the mode.
+func TestStandaloneLocations(t *testing.T) {
 	ctx := context.Background()
 	var fail atomic.Bool
 	svc := syncService(t, &fail)
 	g := mkGroup(t, svc, "staff")
-	if err := svc.Store.SetLocationGroups(ctx, store.MainLocation, nil); err != nil {
+	c, d := mkClient(t, svc, "laptop", g.ID), mkClient(t, svc, "desktop", "")
+	check := func(what string, restricted bool, serves ...bool) {
+		t.Helper()
+		if err := svc.apply(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := livePeers(t, svc, c, d); !slices.Equal(got, serves) {
+			t.Errorf("%s: serves %v, want %v", what, got, serves)
+		}
+		if got, err := MainRestricted(ctx, svc.Cfg, svc.Store); got != restricted || err != nil {
+			t.Errorf("%s: restricted %t %v", what, got, err)
+		}
+		for i, c := range []*store.Client{c, d} {
+			var want []string
+			if serves[i] {
+				want = []string{store.MainLocation}
+			}
+			if locs, err := svc.ClientLocations(ctx, c); err != nil || !slices.Equal(locIDs(locs), want) {
+				t.Errorf("%s: %s has %v, want %v (%v)", what, c.Name, locIDs(locs), want, err)
+			}
+			if _, err := svc.ClientConfig(ctx, c, store.MainLocation); serves[i] && err != nil || !serves[i] && !errors.Is(err, ErrLocation) {
+				t.Errorf("%s: configuration of %s: %v", what, c.Name, err)
+			}
+		}
+	}
+	check("new", false, true, true)
+	assign := func(groups ...string) {
+		t.Helper()
+		if err := svc.Store.SetLocationGroups(ctx, store.MainLocation, groups); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assign("")
+	check("without staff", true, false, true)
+	assign(g.ID)
+	check("without those that have no group", true, true, false)
+	assign(g.ID, "")
+	check("all again", false, true, true)
+	if _, _, err := svc.saveSettings(ctx, func(s *Settings) error { s.MainLocationOff = true; return nil }, nil); err != nil {
 		t.Fatal(err)
 	}
-	c := mkClient(t, svc, "laptop", g.ID)
-	if got := livePeers(t, svc, c); !got[0] {
-		t.Fatal("a standalone server left out a client")
-	}
-	locs, err := svc.ClientLocations(ctx, c)
-	if err != nil || !slices.Equal(locIDs(locs), []string{store.MainLocation}) {
-		t.Fatalf("locations %v %v", locIDs(locs), err)
-	}
-	if _, err := svc.ClientConfig(ctx, c, store.MainLocation); err != nil {
+	check("main location off", true, false, false)
+	if _, _, err := svc.saveSettings(ctx, func(s *Settings) error { s.MainLocationOff = false; return nil }, nil); err != nil {
 		t.Fatal(err)
 	}
+	// A client that is narrowed to a worker is not served here, and neither
+	// does its key count as one of this server.
+	svc.Cfg.Cluster.Mode = config.ModeMain
+	fra := mkLocation(t, svc, "fra", g.ID)
+	if err := svc.SetClientLocations(ctx, c, []string{fra.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if yes, err := MainRestricted(ctx, svc.Cfg, svc.Store); yes || err != nil {
+		t.Errorf("a main server: %t %v", yes, err)
+	}
+	svc.Cfg.Cluster.Mode = ""
+	check("narrowed to a worker", true, false, true)
 	if _, err := svc.CreateLocation(ctx, "fra", true, LocationSettings{}, nil); err == nil {
 		t.Fatal("a standalone server created a location")
 	}
@@ -168,7 +212,7 @@ func TestLocationAssignments(t *testing.T) {
 	}
 
 	// The clients without a group get the locations of group "".
-	if err := svc.UpdateLocation(ctx, fra, "Frankfurt", true, mustSettings(t, fra), []string{g1.ID, ""}); err != nil {
+	if err := svc.UpdateLocation(ctx, fra, locVersion(t, svc, fra.ID), "Frankfurt", true, mustSettings(t, fra), []string{g1.ID, ""}); err != nil {
 		t.Fatal(err)
 	}
 	snap, _ = svc.LocationSnapshot(ctx, fra)
@@ -177,7 +221,7 @@ func TestLocationAssignments(t *testing.T) {
 	}
 
 	// Switching the main location off makes the main server control-only.
-	if err := svc.SaveMainLocation(ctx, "Zurich", false, []string{g1.ID, g2.ID, ""}, 24); err != nil {
+	if err := svc.SaveMainLocation(ctx, locVersion(t, svc, store.MainLocation), "Zurich", false, []string{g1.ID, g2.ID, ""}, 24); err != nil {
 		t.Fatal(err)
 	}
 	if got := livePeers(t, svc, a, b, c, d); slices.Contains(got, true) {
@@ -186,24 +230,24 @@ func TestLocationAssignments(t *testing.T) {
 	if _, err := svc.ClientConfig(ctx, a, store.MainLocation); !errors.Is(err, ErrLocation) {
 		t.Fatalf("config of a switched-off main server: %v", err)
 	}
-	if err := svc.SaveMainLocation(ctx, "Zurich", true, []string{g2.ID}, 24); err != nil {
+	if err := svc.SaveMainLocation(ctx, locVersion(t, svc, store.MainLocation), "Zurich", true, []string{g2.ID}, 24); err != nil {
 		t.Fatal(err)
 	}
 	if got := livePeers(t, svc, a, b, c, d); !slices.Equal(got, []bool{false, true, false, false}) {
 		t.Fatalf("main peers with only g2 assigned: %v", got)
 	}
-	if err := svc.SaveMainLocation(ctx, "frankfurt", true, nil, 24); err == nil {
+	if err := svc.SaveMainLocation(ctx, locVersion(t, svc, store.MainLocation), "frankfurt", true, nil, 24); err == nil {
 		t.Fatal("the main server took the name of another location")
 	}
-	if err := svc.SaveMainLocation(ctx, "Zurich", true, []string{"no-such-group"}, 24); err == nil {
+	if err := svc.SaveMainLocation(ctx, locVersion(t, svc, store.MainLocation), "Zurich", true, []string{"no-such-group"}, 24); err == nil {
 		t.Fatal("an unknown group was accepted")
 	}
-	if err := svc.SaveMainLocation(ctx, "Zurich", true, nil, 0); err == nil {
+	if err := svc.SaveMainLocation(ctx, locVersion(t, svc, store.MainLocation), "Zurich", true, nil, 0); err == nil {
 		t.Fatal("an offline limit of 0 hours was accepted")
 	}
 
 	// A disabled location serves nobody and offers no configs.
-	if err := svc.UpdateLocation(ctx, fra, "Frankfurt", false, mustSettings(t, fra), []string{g1.ID}); err != nil {
+	if err := svc.UpdateLocation(ctx, fra, locVersion(t, svc, fra.ID), "Frankfurt", false, mustSettings(t, fra), []string{g1.ID}); err != nil {
 		t.Fatal(err)
 	}
 	snap, _ = svc.LocationSnapshot(ctx, fra)
@@ -321,6 +365,16 @@ func TestDeleteKeepsLocations(t *testing.T) {
 	}
 }
 
+// locVersion is the version of the location id as its page would send it now.
+func locVersion(t *testing.T, svc *Service, id string) string {
+	t.Helper()
+	li, err := svc.Location(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return li.Version()
+}
+
 func mustSettings(t *testing.T, l *store.Location) LocationSettings {
 	t.Helper()
 	li, err := workerInfo(l, nil)
@@ -344,7 +398,7 @@ func TestLocationConfig(t *testing.T) {
 	}
 	ls := mustSettings(t, fra)
 	ls.DNS, ls.AllowedIPs, ls.MTU, ls.ListenPort = []string{"9.9.9.9"}, []string{"192.168.50.0/24"}, 1380, 51999
-	if err := svc.UpdateLocation(ctx, fra, "Frankfurt", true, ls, []string{g.ID}); err != nil {
+	if err := svc.UpdateLocation(ctx, fra, locVersion(t, svc, fra.ID), "Frankfurt", true, ls, []string{g.ID}); err != nil {
 		t.Fatal(err)
 	}
 	fra = join(t, svc, fra, pinOf("ab"))

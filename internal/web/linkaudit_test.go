@@ -44,7 +44,7 @@ func TestOneTimeLinkNeedsItsAuditEntry(t *testing.T) {
 	if r := admin.post("/clients/"+c.ID+"/otl", nil); r.StatusCode != http.StatusInternalServerError || strings.Contains(r.Body, "/l/") {
 		t.Fatalf("link created while the audit log fails: %d", r.StatusCode)
 	}
-	if r := admin.post("/clients/"+c.ID+"/otl", url.Values{"action": {"email"}}); !strings.Contains(r.Header.Get("Location"), "flash.err_link_not_sent") {
+	if r := admin.post("/clients/"+c.ID+"/otl", url.Values{"action": {"email"}}); r.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("link emailed while the audit log fails: %d %s", r.StatusCode, r.Header.Get("Location"))
 	}
 	time.Sleep(200 * time.Millisecond)

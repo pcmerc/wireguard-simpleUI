@@ -43,19 +43,6 @@ func (s *Server) beginError(w http.ResponseWriter, r *http.Request, status int, 
 	s.beginJSON(w, status, beginReply{Error: s.tr(r, key)})
 }
 
-// tr translates key into the request's language.
-func (s *Server) tr(r *http.Request, key string) string {
-	rc := getRC(r)
-	if rc.lang == "" {
-		pref := ""
-		if rc.user != nil {
-			pref = rc.user.Language
-		}
-		rc.lang = s.i18n.Resolve(pref, r)
-	}
-	return s.i18n.T(rc.lang, key)
-}
-
 // credentialField returns the browser's answer posted with a form.
 func credentialField(r *http.Request) []byte {
 	c := r.PostFormValue("credential")
@@ -332,6 +319,10 @@ func (s *Server) handlePasskeyConfirm(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		// Recorded only while the passkey is still the account's.
 		err = s.svc.Store.UsePasskey(ctx, use)
+		if err != nil && !errors.Is(err, store.ErrUserChanged) && !errors.Is(err, store.ErrPasskeyCounter) {
+			s.serverError(w, r, err)
+			return
+		}
 	}
 	if err != nil {
 		s.log.Info("passkey confirmation refused", "user", rc.user.Username, "reason", err.Error())

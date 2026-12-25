@@ -370,14 +370,14 @@ func TestTakeOverRoutes(t *testing.T) {
 	if snap, err := svc.LocationSnapshot(ctx, w); err != nil || len(snap.Routes) != 0 {
 		t.Errorf("a worker's routes: %v", err)
 	}
-	if err := svc.SaveMainLocation(ctx, "", false, []string{""}, 24); err != nil || routes() != "" {
+	if err := svc.SaveMainLocation(ctx, locVersion(t, svc, store.MainLocation), "", false, []string{""}, 24); err != nil || routes() != "" {
 		t.Errorf("turned off: %v, routes %s", err, routes())
 	}
 	if p, _ := svc.PlanTakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, false, nil); !slices.Equal(noteKeys(p), []string{"takeover.err_main_off"}) {
 		t.Errorf("turned off: %v", p.Problems)
 	}
-	svc.Cfg.Cluster.Mode = "" // where it does not count
-	if p, _ := svc.PlanTakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, false, nil); len(p.Problems) != 0 {
+	svc.Cfg.Cluster.Mode = "" // where it counts as well
+	if p, _ := svc.PlanTakeOver(ctx, &TakeOverFile{Data: []byte(conf)}, false, nil); !slices.Equal(noteKeys(p), []string{"takeover.err_main_off"}) || routes() != "" {
 		t.Errorf("a server by itself: %v", p.Problems)
 	}
 }
@@ -387,7 +387,7 @@ func TestTakeOverGroupLocation(t *testing.T) {
 	ctx := context.Background()
 	svc := mainService(t)
 	g := mkGroup(t, svc, "away")
-	if err := svc.SaveMainLocation(ctx, "", true, []string{""}, 24); err != nil {
+	if err := svc.SaveMainLocation(ctx, locVersion(t, svc, store.MainLocation), "", true, []string{""}, 24); err != nil {
 		t.Fatal(err)
 	}
 	conf := []byte(fmt.Sprintf("[Interface]\nAddress = 10.0.0.1/24\nPrivateKey = %s\nListenPort = 51820\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.0.0.2/32\n", genKeys(t).Private, genKeys(t).Public))

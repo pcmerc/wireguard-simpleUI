@@ -10,6 +10,7 @@ import (
 	"net"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -124,6 +125,9 @@ type LocationInfo struct {
 	Enabled  bool
 	Ready    bool   // its server key is known, so configs can be made
 	Endpoint string // as client configs carry it
+	// OfflineHours is how long workers keep going without the main server
+	// (main server only).
+	OfflineHours int
 	// Location and Settings are set for workers only.
 	Location *store.Location
 	Settings LocationSettings
@@ -134,9 +138,11 @@ type LocationInfo struct {
 func (svc *Service) mainInfo(s Settings, groups map[string][]string) LocationInfo {
 	li := LocationInfo{
 		ID: store.MainLocation, Name: s.LocationName, Main: true,
-		Enabled:  !svc.Distributed() || !s.MainLocationOff,
-		Ready:    true,
-		Endpoint: wg.FormatEndpoint(s.Endpoint, s.ListenPort),
+		// Also when distributed mode is off: see MainRestricted.
+		Enabled:      !s.MainLocationOff,
+		Ready:        true,
+		Endpoint:     wg.FormatEndpoint(s.Endpoint, s.ListenPort),
+		OfflineHours: s.WorkerOfflineHours,
 	}
 	li.Groups = groupsOf(groups, store.MainLocation)
 	return li
@@ -152,6 +158,17 @@ func workerInfo(l *store.Location, groups map[string][]string) (LocationInfo, er
 		Endpoint: wg.FormatEndpoint(ls.Endpoint, ls.ListenPort),
 		Location: l, Settings: ls, Groups: groupsOf(groups, l.ID),
 	}, nil
+}
+
+// Version identifies what the form of the location shows and saves. A form is
+// saved only while the location is still the one it was made from: it writes
+// all its fields, and would undo what someone else changed since.
+func (li *LocationInfo) Version() string {
+	l := li.Location
+	if l == nil {
+		l = &store.Location{ID: li.ID, Name: li.Name, Enabled: li.Enabled, Settings: strconv.Itoa(li.OfflineHours)}
+	}
+	return store.LocationVersion(l, li.Groups)
 }
 
 func groupsOf(groups map[string][]string, loc string) []string {
@@ -246,15 +263,47 @@ func (a *assignments) allows(c *store.Client, loc string) bool {
 	return true
 }
 
+// MainRestricted reports whether the data of the server that cfg is for came
+// from a distributed main server although cfg is not for one: not every client
+// may use this server, and only distributed mode shows and changes that. The
+// mode is a setting, and settings are not in a backup. What clients may use
+// must not depend on it, so it counts in every mode.
+func MainRestricted(ctx context.Context, cfg *config.Config, st *store.Store) (bool, error) {
+	if cfg.Main() {
+		return false, nil
+	}
+	if ls, err := st.ListLocations(ctx); err != nil || len(ls) > 0 {
+		return err == nil, err
+	}
+	raw, had, err := st.GetSetting(ctx, settingsKey)
+	if err != nil {
+		return false, err
+	}
+	if s, err := decodeSettings(cfg, raw, had); err != nil || s.MainLocationOff {
+		return err == nil, err
+	}
+	may, err := st.LocationGroups(ctx)
+	if err != nil {
+		return false, err
+	}
+	groups, err := st.ListGroups(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, g := range append(groups, &store.Group{}) {
+		if !slices.Contains(may[g.ID], store.MainLocation) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // ClientLocations returns the enabled locations a client may use, the main
-// server first. On a standalone server that is always the main server.
+// server first.
 func (svc *Service) ClientLocations(ctx context.Context, c *store.Client) ([]LocationInfo, error) {
 	all, err := svc.Locations(ctx)
 	if err != nil {
 		return nil, err
-	}
-	if !svc.Distributed() {
-		return all[:1], nil
 	}
 	a, err := svc.assignments(ctx)
 	if err != nil {
@@ -402,7 +451,7 @@ func (svc *Service) locationPSK(c *store.Client, loc string) (string, error) {
 // WithoutRoute returns the networks routed to c that the main server makes
 // no route to (see Settings.RoutedNetworks).
 func (svc *Service) WithoutRoute(s *Settings, c *store.Client) []string {
-	if !svc.Cfg.WireGuard.ManageInterface || svc.Distributed() && s.MainLocationOff {
+	if !svc.Cfg.WireGuard.ManageInterface || s.MainLocationOff {
 		return nil
 	}
 	have, err := wg.ParsePrefixes(s.RoutedNetworks)
@@ -501,7 +550,7 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 
 // serves reports whether a location serves a client at time now.
 func (svc *Service) serves(a *assignments, c *store.Client, loc string, now time.Time) bool {
-	return c.Enabled && !c.Expired(now) && !a.access.OwnerOff(c) && !a.access.Locked(c, now) && !a.access.OutOfData(c) && (!svc.Distributed() || a.allows(c, loc))
+	return c.Enabled && !c.Expired(now) && !a.access.OwnerOff(c) && !a.access.Locked(c, now) && !a.access.OutOfData(c) && a.allows(c, loc)
 }
 
 // servedKeys returns the public keys of the clients a location serves, and
@@ -520,7 +569,7 @@ func (svc *Service) servedKeys(ctx context.Context, l *store.Location) (keys, ma
 		if svc.serves(a, c, l.ID, now) {
 			keys[c.PublicKey] = true
 		}
-		if !svc.Distributed() || a.allows(c, l.ID) {
+		if a.allows(c, l.ID) {
 			may[c.PublicKey] = true
 		}
 	}
@@ -646,8 +695,9 @@ func (svc *Service) CreateLocation(ctx context.Context, name string, enabled boo
 	return l, svc.apply(ctx)
 }
 
-// UpdateLocation changes a worker location.
-func (svc *Service) UpdateLocation(ctx context.Context, l *store.Location, name string, enabled bool, ls LocationSettings, groups []string) error {
+// UpdateLocation changes a worker location. version is LocationInfo.Version
+// of the location as the form showed it.
+func (svc *Service) UpdateLocation(ctx context.Context, l *store.Location, version, name string, enabled bool, ls LocationSettings, groups []string) error {
 	name, err := svc.checkLocationName(ctx, name, l.ID)
 	if err != nil {
 		return err
@@ -663,7 +713,7 @@ func (svc *Service) UpdateLocation(ctx context.Context, l *store.Location, name 
 		return err
 	}
 	l.Name, l.Enabled, l.Settings = name, enabled, string(b)
-	if err := svc.Store.UpdateLocation(ctx, l, groups); err != nil {
+	if err := svc.Store.UpdateLocation(ctx, l, version, groups); err != nil {
 		return locationErr(err)
 	}
 	return svc.apply(ctx)
@@ -674,13 +724,16 @@ func locationErr(err error) error {
 	if errors.Is(err, store.ErrConflict) {
 		return &ValidationError{Errs: []string{"another location has this name"}}
 	}
+	if errors.Is(err, store.ErrChanged) {
+		return &ValidationError{Errs: []string{"location.err_changed"}}
+	}
 	return saveErr(err)
 }
 
 // SaveMainLocation changes the main server's location: its name, whether
 // it serves clients, the groups that may use it and how long workers keep
-// going without it.
-func (svc *Service) SaveMainLocation(ctx context.Context, name string, enabled bool, groups []string, offlineHours int) error {
+// going without it. version is as for UpdateLocation.
+func (svc *Service) SaveMainLocation(ctx context.Context, version, name string, enabled bool, groups []string, offlineHours int) error {
 	if name != "" {
 		var err error
 		if name, err = svc.checkLocationName(ctx, name, store.MainLocation); err != nil {
@@ -691,14 +744,18 @@ func (svc *Service) SaveMainLocation(ctx context.Context, name string, enabled b
 	if err != nil {
 		return err
 	}
+	may, err := svc.Store.LocationGroups(ctx)
+	if err != nil {
+		return err
+	}
 	if _, _, err := svc.saveSettings(ctx, func(s *Settings) error {
+		if li := svc.mainInfo(*s, may); li.Version() != version {
+			return store.ErrChanged
+		}
 		s.LocationName, s.MainLocationOff, s.WorkerOfflineHours = name, !enabled, offlineHours
 		return nil
-	}, &groups); err != nil {
-		if errors.Is(err, store.ErrNoGroup) {
-			return saveErr(err)
-		}
-		return err
+	}, &store.MainGroups{Was: groupsOf(may, store.MainLocation), Is: groups}); err != nil {
+		return locationErr(err)
 	}
 	return svc.apply(ctx)
 }

@@ -240,9 +240,13 @@ func (s *Server) parseImport(r *http.Request, data []byte, f *importForm, tr fun
 		return nil, errs
 	}
 
+	failed := func(err error) ([]*importRow, []string) {
+		s.log.Error("checking the accounts to import failed", "err", err)
+		return nil, []string{"error.internal"}
+	}
 	groups, err := s.svc.Store.ListGroups(ctx)
 	if err != nil {
-		return nil, []string{"error.internal"}
+		return failed(err)
 	}
 	var rows []*importRow
 	usernames, emails := map[string]int{}, map[string]int{}
@@ -278,6 +282,8 @@ func (s *Server) parseImport(r *http.Request, data []byte, f *importForm, tr fun
 			bad("import.err_username_dup", prev)
 		} else if _, err := s.svc.Store.GetUserByUsername(ctx, u.Username); err == nil {
 			bad("import.err_username_taken", u.Username)
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return failed(err)
 		}
 		usernames[u.Username] = line
 
@@ -297,7 +303,9 @@ func (s *Server) parseImport(r *http.Request, data []byte, f *importForm, tr fun
 		default:
 			if prev, dup := emails[u.Email]; dup {
 				bad("import.err_email_dup", prev)
-			} else if inUse, err := s.svc.Store.EmailInUse(ctx, u.Email, ""); err != nil || inUse {
+			} else if inUse, err := s.svc.Store.EmailInUse(ctx, u.Email, ""); err != nil {
+				return failed(err)
+			} else if inUse {
 				bad("user.err_email_in_use")
 			}
 			emails[u.Email] = line

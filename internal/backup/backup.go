@@ -484,8 +484,26 @@ func FileTime(name string) (time.Time, bool) {
 
 // WriteFile writes an encrypted backup to path, which must not exist yet.
 // The file is readable by its owner only, and there once it is complete.
-func WriteFile(path string, c *Contents, passphrase string) error {
-	return secure.WriteNew(path, func(w io.Writer) error { return Encrypt(w, c, passphrase) })
+func WriteFile(ctx context.Context, path string, c *Contents, passphrase string) error {
+	return secure.WriteNew(path, func(w io.Writer) error {
+		if err := Encrypt(untilDone{ctx, w}, c, passphrase); err != nil {
+			return err
+		}
+		return ctx.Err()
+	})
+}
+
+// untilDone is a writer that fails once its context is done.
+type untilDone struct {
+	ctx context.Context
+	w   io.Writer
+}
+
+func (u untilDone) Write(p []byte) (int, error) {
+	if err := u.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return u.w.Write(p)
 }
 
 // ReadFile decrypts the backup at path.

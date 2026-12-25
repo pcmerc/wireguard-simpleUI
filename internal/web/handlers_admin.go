@@ -40,6 +40,7 @@ type dashboard struct {
 	Endpoint                            string
 	ServerKey                           string
 	Locations                           []locationRow
+	Restricted                          bool        // see core.MainRestricted
 	Gated                               []clientRow // the user's own clients that need a sign-in
 	Alerts                              int         // problems that last
 	Update                              core.Update
@@ -109,8 +110,13 @@ func (s *Server) buildDashboard(r *http.Request) (*dashboard, error) {
 			return nil, err
 		}
 	}
-	if s.svc.Distributed() && rc.subject.Can(rbac.LocationsManage) {
-		if d.Locations, err = s.locationRows(r); err != nil {
+	if rc.subject.Can(rbac.LocationsManage) {
+		if s.svc.Distributed() {
+			d.Locations, err = s.locationRows(r)
+		} else {
+			d.Restricted, err = core.MainRestricted(r.Context(), s.cfg, s.svc.Store)
+		}
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -257,7 +263,10 @@ func (s *Server) parseUserForm(r *http.Request, u *store.User) (groups []string,
 	} else if u.ID != "" && mail.SameAddress(u.Email, prev) {
 		// An account keeps its address, also one it shares from before
 		// addresses were unique.
-	} else if inUse, err := s.svc.Store.EmailInUse(r.Context(), u.Email, u.ID); err != nil || inUse {
+	} else if inUse, err := s.svc.Store.EmailInUse(r.Context(), u.Email, u.ID); err != nil {
+		s.log.Error("looking for an account with the same email address failed", "err", err)
+		errs = append(errs, "error.internal")
+	} else if inUse {
 		errs = append(errs, "user.err_email_in_use")
 	}
 	// Only an address an administrator confirms may link SSO identities.
@@ -280,6 +289,7 @@ func (s *Server) parseUserForm(r *http.Request, u *store.User) (groups []string,
 	if err := s.svc.CheckUserBandwidth(r.Context(), u.Bandwidth); err != nil {
 		ve := validationErrs(err)
 		if ve == nil {
+			s.log.Error("checking the limits of a user failed", "err", err)
 			ve = []string{"error.internal"}
 		}
 		errs = append(errs, ve...)
@@ -399,12 +409,11 @@ var (
 // changedFields is the message key, translated with the labels of the
 // fields someone else changed.
 func (s *Server) changedFields(r *http.Request, key string, labels map[string]string, fields []string) string {
-	lang := getRC(r).lang
 	names := make([]string, 0, len(fields))
 	for _, f := range fields {
-		names = append(names, s.i18n.T(lang, labels[f]))
+		names = append(names, s.tr(r, labels[f]))
 	}
-	return s.i18n.T(lang, key, strings.Join(names, ", "))
+	return s.tr(r, key, strings.Join(names, ", "))
 }
 
 // setUserFields writes the user form's fields f, except the groups, into u.
@@ -619,7 +628,6 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		u.PasswordHash, u.MustChangePassword = h, true
-		_ = s.svc.Store.UnlockUser(ctx, u.ID)
 		s.audit(r, "user.password_reset", u.Username, "")
 		if !self {
 			s.svc.NotifySecurity(ctx, u, core.NoticePasswordResetAdmin, getRC(r).ip)
@@ -656,7 +664,10 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 			redirect(w, r, "/users/"+u.ID+"?flash=flash.err_link_changed")
 			return
 		}
-		if err != nil {
+		if err != nil && !errors.Is(err, core.ErrMailUnavailable) {
+			s.serverError(w, r, err)
+			return
+		} else if err != nil {
 			s.log.Warn("account link not sent", "user", u.Username, "err", err)
 			redirect(w, r, "/users/"+u.ID+"?flash=flash.err_invite_not_sent")
 			return
@@ -668,7 +679,10 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		s.audit(r, "user.link_sent", u.Username, kind+"; expires "+exp.UTC().Format(time.RFC3339))
 		redirect(w, r, "/users/"+u.ID+"?flash=flash.invite_sent")
 	case "unlock":
-		_ = s.svc.Store.UnlockUser(ctx, u.ID)
+		if err := s.svc.Store.UnlockUser(ctx, u.ID); err != nil {
+			s.serverError(w, r, err)
+			return
+		}
 		s.audit(r, "user.unlocked", u.Username, "")
 		redirect(w, r, "/users/"+u.ID+"?flash=flash.user_unlocked")
 	case "reset_data":
@@ -992,7 +1006,7 @@ func (s *Server) handleGroupDelete(w http.ResponseWriter, r *http.Request) {
 		if we.Access {
 			key = "group.err_widen_access"
 		}
-		msg := s.i18n.T(getRC(r).lang, key, strings.Join(we.Clients, ", "))
+		msg := s.tr(r, key, strings.Join(we.Clients, ", "))
 		f, err := s.storedGroupForm(r, g)
 		if err != nil {
 			s.serverError(w, r, err)
@@ -1292,7 +1306,7 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 	s.auditAll(r, "settings.updated", "server", d)
 	// They are saved, and tried again, whether or not they work now.
 	if err := s.svc.Sync(r.Context()); err != nil {
-		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, st, strings.Split(err.Error(), "\n"), "")
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, st, append([]string{"settings.not_applied"}, strings.Split(err.Error(), "\n")...), "")
 		return
 	}
 	if errs := s.routeErrors(r); errs != nil && !slices.Equal(before.RoutedNetworks, st.RoutedNetworks) {

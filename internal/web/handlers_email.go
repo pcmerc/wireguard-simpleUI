@@ -171,7 +171,6 @@ func (s *Server) handleAccountSet(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	_ = s.svc.Store.UnlockUser(ctx, u.ID)
 	// Whoever held the old password (or a session) was signed out, and
 	// the account's other links revoked, with the password.
 	s.svc.Audit(ctx, nil, getRC(r).ip, "password.set_via_link", u.Username, t.Purpose)

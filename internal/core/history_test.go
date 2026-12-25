@@ -20,16 +20,24 @@ type tracker struct {
 	peers map[string]wg.PeerStat
 }
 
-func newTracker(t *testing.T, svc *Service) *tracker {
-	// The middle of a day, so that a test does not cross into the next, and
-	// hours after the time that it is: the service notes that one when a
-	// client gets another owner, which was not after what a test does then.
+// noonAhead is when tests that go on in time begin: in the middle of a day, so
+// that they do not cross into the next, and hours after the time that it is. The
+// service notes that one when a client is made or gets another owner, which was
+// not after what a test does then.
+func noonAhead() time.Time {
 	now := time.Now().UTC()
-	start := now.Truncate(24 * time.Hour).Add(12 * time.Hour)
-	if start.Sub(now) < 3*time.Hour {
-		start = start.Add(24 * time.Hour)
+	noon := now.Truncate(24 * time.Hour).Add(12 * time.Hour)
+	if noon.Sub(now) < 3*time.Hour {
+		noon = noon.Add(24 * time.Hour)
 	}
-	return &tracker{t: t, svc: svc, now: start, peers: map[string]wg.PeerStat{}}
+	if noon.Month() != now.Month() { // what is counted then is not of this month
+		return now.Add(noon.Add(-12*time.Hour).Sub(now) / 2)
+	}
+	return noon
+}
+
+func newTracker(t *testing.T, svc *Service) *tracker {
+	return &tracker{t: t, svc: svc, now: noonAhead(), peers: map[string]wg.PeerStat{}}
 }
 
 // at makes c connected from endpoint, with the counters rx and tx.
@@ -750,7 +758,7 @@ func TestKeyIsNewWithoutWorkers(t *testing.T) {
 	}
 	set := func(enabled bool, groups ...string) {
 		t.Helper()
-		if err := svc.UpdateLocation(ctx, loc, loc.Name, enabled, mustSettings(t, loc), groups); err != nil {
+		if err := svc.UpdateLocation(ctx, loc, locVersion(t, svc, loc.ID), loc.Name, enabled, mustSettings(t, loc), groups); err != nil {
 			t.Fatal(err)
 		}
 	}

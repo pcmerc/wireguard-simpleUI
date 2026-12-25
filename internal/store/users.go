@@ -280,7 +280,8 @@ func (s *Store) ChangePassword(ctx context.Context, id, oldHash, newHash, keep s
 }
 
 // SetPassword sets the password hash of the account id and whether it must
-// be changed at the next sign-in, and nothing else of the account. It
+// be changed at the next sign-in, and nothing else of the account but that the
+// failed sign-ins with the old one are forgotten, and a lock with them. It
 // revokes the account's pending links in the same transaction, so a link in
 // use cannot set its password over this one (SetPasswordWithToken), and
 // ends the account's sessions but keep (a session token hash, or ""): the
@@ -298,7 +299,7 @@ func (s *Store) setPassword(ctx context.Context, tx *sql.Tx, id, hash string, mu
 	if n == 0 {
 		return ErrNotFound
 	}
-	if _, err := s.exec(ctx, tx, `UPDATE app_users SET password_hash = ?, must_change_password = ?, updated_at = ? WHERE id = ?`,
+	if _, err := s.exec(ctx, tx, `UPDATE app_users SET password_hash = ?, must_change_password = ?, failed_logins = 0, locked_until = 0, updated_at = ? WHERE id = ?`,
 		hash, mustChange, now(), id); err != nil {
 		return err
 	}

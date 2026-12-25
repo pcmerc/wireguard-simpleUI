@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Distributed mode**: which clients may use the main server no longer depends on `WGSUI_CLUSTER_MODE`. A server that runs without `main` on the data of a main server serves only the clients that may use it, and the log, the dashboard and the pages of the other clients say so. The README describes how to go [back to one server](https://github.com/pcmerc/wireguard-simpleUI#distributed-mode).
+- **Certificate files**: with `WGSUI_TLS_MODE=file`, a renewed certificate is used without a restart.
+- A worker that joined starts without the file of its spent join token.
+
+### Fixed
+- The form of a location is refused when somebody else changed the location since it was opened, instead of undoing that change.
+- While the database fails, a correct code or passkey is no longer refused as wrong, an address no longer counts as in use, and an email that was not sent is no longer blamed on the email settings: the page says that something went wrong.
+- Settings that are saved but cannot be applied: the page says first that they are saved.
+- Unlocking an account says when it failed, and a new password that an administrator sets always unlocks the account.
+- Messages that a page puts together, such as the names of clients that a change is about, are in the language of the page. The audit log is in English whatever language the administrator uses.
+- A scheduled backup that is being written when the service stops leaves no unfinished file, and does not count as failed.
+- Dutch and Chinese translations of some terms.
+
 ## [0.14.4] - 2026-12-25
 
 Security and reliability fixes; upgrading is recommended. The database does not change. Read the [upgrade notes](https://github.com/pcmerc/wireguard-simpleUI#upgrading) if you use single sign-on with groups, PostgreSQL 14 or older, a second Docker Compose file, or a network that reaches the server by two interfaces.

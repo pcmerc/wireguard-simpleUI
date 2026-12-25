@@ -91,7 +91,7 @@ func TestUncertainSaveOfRemovedPeers(t *testing.T) {
 			m := &meter{Device: svc.Device, moved: map[string]int64{}}
 			svc.Device = wg.Counted(m)
 			svc.Collector = wg.NewCollector(svc.Device, time.Second, time.Hour, svc.Log)
-			now := time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour)
+			now := noonAhead()
 			alice, _, c := handedClient(t, svc)
 			limitGroup(t, svc, "", store.Bandwidth{}, dataLimit(1<<40, store.ActionCut, 0))
 			h := &svc.history

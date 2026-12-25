@@ -112,7 +112,7 @@ func (svc *Service) unusedClients(ctx context.Context, s *Settings, now time.Tim
 		}
 		var days []map[int64]bool // of each location it may use
 		for _, l := range locs {
-			if l.Enabled && l.Ready && (!svc.Distributed() || a.allows(c, l.ID)) {
+			if l.Enabled && l.Ready && a.allows(c, l.ID) {
 				days = append(days, watched[l.ID])
 			}
 		}

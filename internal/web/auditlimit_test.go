@@ -303,8 +303,9 @@ func TestAccountFailuresRecordedDespiteFlood(t *testing.T) {
 // exists.
 func TestRateLimitedCountedNotWritten(t *testing.T) {
 	e := newEnv(t)
+	e.srv.loginUser = auth.NewRateLimiter(2) // another one only after 30 seconds
 	for _, name := range []string{"admin", "nobody"} {
-		for i := range e.svc.Cfg.Auth.LoginRateLimit + 2 {
+		for i := range 4 {
 			e.rawPost(fmt.Sprintf("203.0.113.%d:1000", i+1), "/login", url.Values{"username": {name}, "password": {"guess-Passw0rd-1"}})
 		}
 	}

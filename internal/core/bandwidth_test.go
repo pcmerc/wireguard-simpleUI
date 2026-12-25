@@ -420,7 +420,7 @@ func TestDataOfTwoServers(t *testing.T) {
 	a.history.host, b.history.host = "a", "b"
 	c := mkClient(t, a, "laptop", "")
 	limitClient(t, a, c, dataLimit(1<<30, store.ActionCut, 0)) // so that it is counted
-	now := time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour)
+	now := noonAhead()
 	record := func(svc *Service) {
 		t.Helper()
 		if err := svc.recordHistory(ctx, now, true); err != nil {

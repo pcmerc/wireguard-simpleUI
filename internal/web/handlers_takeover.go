@@ -101,7 +101,7 @@ func (s *Server) takeOverPage(w http.ResponseWriter, r *http.Request, status int
 			return
 		}
 		access := s.access(r)
-		f.Groups = []groupChoice{{Name: s.i18n.T(getRC(r).lang, "client.no_group"), Restricted: restricts(access, "")}}
+		f.Groups = []groupChoice{{Name: s.tr(r, "client.no_group"), Restricted: restricts(access, "")}}
 		for _, g := range groups {
 			f.Groups = append(f.Groups, groupChoice{g.ID, g.Name, restricts(access, g.ID)})
 		}

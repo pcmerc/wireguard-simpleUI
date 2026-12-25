@@ -3,6 +3,7 @@ package backup
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -398,7 +399,7 @@ func TestPassphraseRules(t *testing.T) {
 func TestWriteFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, FileName(time.Now()))
-	if err := WriteFile(path, sample(), pass); err != nil {
+	if err := WriteFile(context.Background(), path, sample(), pass); err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Stat(path)
@@ -412,7 +413,7 @@ func TestWriteFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An existing file is never overwritten, nor removed on failure.
-	if err := WriteFile(path, sample(), pass); err == nil {
+	if err := WriteFile(context.Background(), path, sample(), pass); err == nil {
 		t.Fatal("overwrote a file")
 	}
 	if _, err := ReadFile(path, pass); err != nil {
@@ -420,7 +421,7 @@ func TestWriteFile(t *testing.T) {
 	}
 	// A failed write leaves nothing behind.
 	bad := filepath.Join(dir, "bad"+Ext)
-	if err := WriteFile(bad, sample(), "short"); err == nil {
+	if err := WriteFile(context.Background(), bad, sample(), "short"); err == nil {
 		t.Fatal("short passphrase accepted")
 	}
 	if _, err := os.Stat(bad); !errors.Is(err, os.ErrNotExist) {

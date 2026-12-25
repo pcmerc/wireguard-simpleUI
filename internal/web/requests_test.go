@@ -265,3 +265,33 @@ func TestUnconfirmedIsRecorded(t *testing.T) {
 		t.Errorf("a refused change of the password: %q", d)
 	}
 }
+
+// What a request composes for its page is in the language of the page.
+func TestLanguageOfRequestTexts(t *testing.T) {
+	e := newEnv(t)
+	a := e.login("admin")
+	if r := a.get("/lang?l=de&next=%2F"); r.StatusCode != http.StatusSeeOther {
+		t.Fatal(r.StatusCode)
+	}
+	if r := a.post("/alerts/channels", channelValues("ops", "slack", hookURL)); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("%d", r.StatusCode)
+	}
+	limit := e.user("limit", rbac.RoleUser)
+	storetest.Exec(t, e.svc.Store, "UPDATE app_users SET client_quota = 1 WHERE username = 'limit'")
+	e.client("one", "", limit.ID)
+	b := e.login("limit")
+	b.get("/lang?l=de&next=%2F")
+	for what, c := range map[string]struct {
+		r    result
+		want string
+	}{
+		"a form":           {a.post("/backup", url.Values{"passphrase": {"x"}, "passphrase_confirm": {"x"}, "password": {testPassword}}), "Die Passphrase muss "},
+		"a list of a form": {a.get("/resources/new"), "Clients ohne Gruppe"},
+		"what failed":      {a.post("/alerts/channels/"+e.channels()[0].ID+"/test", nil), "Die Testnachricht wurde nicht zugestellt: "},
+		"a limit":          {b.post("/clients", url.Values{"name": {"two"}, "enabled": {"on"}}), "Sie haben Ihr Limit von 1 Clients erreicht."},
+	} {
+		if !strings.Contains(c.r.Body, `lang="de"`) || !strings.Contains(c.r.Body, c.want) {
+			t.Errorf("%s: %d, without %q", what, c.r.StatusCode, c.want)
+		}
+	}
+}

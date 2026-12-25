@@ -103,9 +103,11 @@ type BackupStatus struct {
 }
 
 type backupState struct {
-	mu    sync.Mutex
-	err   error
-	errAt time.Time
+	// running is held while a scheduled backup is written.
+	running sync.Mutex
+	mu      sync.Mutex
+	err     error
+	errAt   time.Time
 	// looked is set once this service looked whether a backup is due: only
 	// before that can one it began have been interrupted.
 	looked bool
@@ -181,10 +183,20 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 		// the service would never get further than this.
 		now, err = at, errBackupInterrupted
 	} else {
+		svc.backups.running.Lock()
+		defer svc.backups.running.Unlock()
+		if ctx.Err() != nil { // nobody waits for it any more
+			return
+		}
 		if err := backup.RemoveUnfinished(b.Dir, now); err != nil && !errors.Is(err, os.ErrNotExist) {
 			svc.Log.Warn("removing unfinished backups failed", "dir", b.Dir, "err", err)
 		}
-		name, size, note, err = svc.writeBackup(ctx, now)
+		if name, size, note, err = svc.writeBackup(ctx, now); err != nil && ctx.Err() != nil {
+			// The service stops: that is no failure, and the next start makes
+			// this backup.
+			svc.Log.Info("the scheduled backup was not finished, as the service stops", "dir", b.Dir)
+			return
+		}
 	}
 	svc.backups.mu.Lock()
 	wasFailing := svc.backups.err != nil
@@ -224,6 +236,21 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 	}
 }
 
+// waitBackup waits until no scheduled backup is written any more, or ctx is
+// done. The context of the backup has ended: it removes what it wrote.
+func (svc *Service) waitBackup(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		svc.backups.running.Lock()
+		defer svc.backups.running.Unlock()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
 func (svc *Service) writeBackup(ctx context.Context, now time.Time) (name string, size int64, note string, err error) {
 	dir := svc.Cfg.Backup.Dir
 	// A directory this server did not create may be shared on purpose, so
@@ -247,7 +274,7 @@ func (svc *Service) writeBackup(ctx context.Context, now time.Time) (name string
 	// directory) is not reused: another one is tried.
 	for range 5 {
 		name = backup.FileName(now)
-		err = backup.WriteFile(filepath.Join(dir, name), c, svc.Cfg.Backup.Passphrase)
+		err = backup.WriteFile(ctx, filepath.Join(dir, name), c, svc.Cfg.Backup.Passphrase)
 		if !errors.Is(err, fs.ErrExist) {
 			break
 		}

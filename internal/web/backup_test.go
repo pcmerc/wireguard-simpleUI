@@ -171,7 +171,7 @@ func TestBackupScheduledStatus(t *testing.T) {
 	e.svc.Cfg.Backup.Passphrase = backupPass
 	e.svc.Cfg.Backup.Dir = t.TempDir()
 	r := admin.get("/backup")
-	if !strings.Contains(r.Body, e.svc.Cfg.Backup.Dir) || !strings.Contains(r.Body, "24h") {
+	if !strings.Contains(r.Body, e.svc.Cfg.Backup.Dir) || !strings.Contains(r.Body, "24h") || strings.Contains(r.Body, "24h0m") {
 		t.Fatalf("status not shown:\n%s", r.Body)
 	}
 	if strings.Contains(r.Body, backupPass) {

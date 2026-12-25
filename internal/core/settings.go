@@ -402,7 +402,7 @@ func (svc *Service) UpdateSettings(ctx context.Context, change func(*Settings) e
 
 // saveSettings is UpdateSettings. With mainGroups it also stores the groups
 // that may use the main server's location, in one transaction.
-func (svc *Service) saveSettings(ctx context.Context, change func(*Settings) error, mainGroups *[]string) (before, after Settings, err error) {
+func (svc *Service) saveSettings(ctx context.Context, change func(*Settings) error, mainGroups *store.MainGroups) (before, after Settings, err error) {
 	svc.syncMu.Lock()
 	defer svc.syncMu.Unlock()
 	for range 5 {
@@ -414,7 +414,7 @@ func (svc *Service) saveSettings(ctx context.Context, change func(*Settings) err
 	return before, after, err
 }
 
-func (svc *Service) updateSettings(ctx context.Context, change func(*Settings) error, mainGroups *[]string) (before, after Settings, err error) {
+func (svc *Service) updateSettings(ctx context.Context, change func(*Settings) error, mainGroups *store.MainGroups) (before, after Settings, err error) {
 	raw, had, err := svc.Store.GetSetting(ctx, settingsKey)
 	if err != nil {
 		return before, before, err

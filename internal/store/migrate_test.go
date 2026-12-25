@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -341,5 +343,51 @@ func TestCurrentSchemaNeedsNoLock(t *testing.T) {
 	// It is held.
 	if _, err := s.lockMigrations(short); !errors.Is(err, context.DeadlineExceeded) {
 		t.Error(err)
+	}
+}
+
+// A server that loses its connection while it waits for the lock does not go
+// on without it.
+func TestLockLostWhileWaiting(t *testing.T) {
+	ctx := t.Context()
+	s := openRaw(t)
+	if s.d == dialectSQLite {
+		t.Skip("has no such lock")
+	}
+	unlock, err := s.lockMigrations(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	raw, err := sql.Open(map[dialect]string{dialectMySQL: "mysql", dialectPostgres: "pgx"}[s.d], os.Getenv("WGSUI_TEST_DB_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	raw.SetMaxOpenConns(1)
+	which, end := `SELECT CONNECTION_ID()`, `KILL %d`
+	if s.d == dialectPostgres {
+		which, end = `SELECT pg_backend_pid()`, `SELECT pg_terminate_backend(%d)`
+	}
+	var id int64
+	if err := raw.QueryRowContext(ctx, which).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan error, 1)
+	go func() {
+		_, err := (&Store{db: raw, d: s.d}).lockMigrations(ctx)
+		got <- err
+	}()
+	time.Sleep(300 * time.Millisecond) // it waits by now
+	if _, err := s.db.ExecContext(ctx, fmt.Sprintf(end, id)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-got:
+		if err == nil {
+			t.Error("it went on without the lock")
+		}
+	case <-time.After(30 * time.Second):
+		t.Error("it still waits")
 	}
 }

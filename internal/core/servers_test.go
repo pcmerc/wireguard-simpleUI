@@ -1,9 +1,10 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"math/rand/v2"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -157,8 +158,27 @@ func TestServerKeyPair(t *testing.T) {
 		}
 	}
 
-	// A new pair that is stored while a server starts stays as it is.
-	for range 60 {
+	// A new pair that is stored while servers start stays as it is.
+	var log bytes.Buffer // the handler writes one line at a time
+	starting := &Service{Cfg: a.Cfg, Store: a.Store, Box: a.Box, Log: slog.New(slog.NewTextHandler(&log, nil))}
+	done := make(chan struct{})
+	var starts sync.WaitGroup
+	for range 4 {
+		starts.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					if err := starting.Init(ctx); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+			}
+		})
+	}
+	for range 40 {
 		kp, err := wg.GenerateKeyPair()
 		if err != nil {
 			t.Fatal(err)
@@ -167,31 +187,26 @@ func TestServerKeyPair(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var both sync.WaitGroup
-		both.Go(func() {
-			if err := a.Init(ctx); err != nil {
-				t.Error(err)
-			}
-		})
-		both.Go(func() {
-			time.Sleep(rand.N(time.Millisecond))
-			set, _, err := a.Store.GetSetting(ctx, settingsKey)
-			if err != nil {
-				t.Error(err)
-			}
-			was, _, err := a.Store.GetSetting(ctx, settingServerPrivate)
-			if err != nil {
-				t.Error(err)
-			}
-			if err := a.Store.TakeOverServer(ctx, &store.TakeOver{Name: settingsKey, Old: set, Had: true, Settings: set, KeyName: settingServerPrivate, KeyWas: was,
-				Keys: map[string]string{settingServerPrivate: sealed, settingServerPublic: kp.Public}}); err != nil {
-				t.Error(err)
-			}
-		})
-		both.Wait()
+		set, _, err := a.Store.GetSetting(ctx, settingsKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		was, _, err := a.Store.GetSetting(ctx, settingServerPrivate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Store.TakeOverServer(ctx, &store.TakeOver{Name: settingsKey, Old: set, Had: true, Settings: set, KeyName: settingServerPrivate, KeyWas: was,
+			Keys: map[string]string{settingServerPrivate: sealed, settingServerPublic: kp.Public}}); err != nil {
+			t.Fatal(err)
+		}
 		if now := pair("stored meanwhile"); now != kp.Public {
 			t.Errorf("%s, stored was %s", now, kp.Public)
 		}
+	}
+	close(done)
+	starts.Wait()
+	if got := log.String(); got != "" {
+		t.Errorf("corrected: %s", got)
 	}
 
 	// Without the private key, no other is made: the clients have its public one.

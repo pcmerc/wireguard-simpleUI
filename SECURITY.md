@@ -996,6 +996,9 @@ off rather than ended as if it were complete.
   change is announced in the database. If that fails, they are applied
   within 5 minutes, and those that cut off a client (its account, its data,
   its sign-in) still within 10 seconds.
+- Give each server a host name of its own: which of them counted what a client
+  moved is told by it. With the same name on two of them, data counts twice
+  when one was down for a minute, and a data limit is used up too early.
 - Whoever can write to the database can make themselves an administrator:
   protect its password like an administrator's.
 

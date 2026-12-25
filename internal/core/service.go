@@ -439,11 +439,6 @@ func (svc *Service) retrySync(ctx context.Context) {
 	}
 }
 
-// LogLost logs why the configuration is applied again (see Applier.Lost).
-func LogLost(log *slog.Logger) {
-	log.Warn("the WireGuard interface is not the one that this server made last: something else on this host removed it, set it down or changed it, or another server no longer has it; applying the configuration again")
-}
-
 // LogRestored logs what RestoreRules did.
 func LogRestored(log *slog.Logger, err error) {
 	if errors.Is(err, firewall.ErrIPv6) {
@@ -472,7 +467,6 @@ func (svc *Service) restoreRules(ctx context.Context) {
 	lost := svc.applier.Lost(ctx)
 	svc.applyMu.Unlock()
 	if lost {
-		LogLost(svc.Log)
 		// First without the database, which may not answer: until then
 		// clients could be connected that no rule restricts.
 		_ = svc.applyLast(ctx)

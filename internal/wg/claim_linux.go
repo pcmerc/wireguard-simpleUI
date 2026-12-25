@@ -73,6 +73,18 @@ func claim(name string) (other string, err error) {
 	return "", nil
 }
 
+// servedBy returns the process of this program that serves the interface name,
+// "" if none does that is known, or this one.
+func servedBy(name string) string {
+	claims.Lock()
+	defer claims.Unlock()
+	if claims.held[name] != nil {
+		return ""
+	}
+	by, _ := claimant(name)
+	return by
+}
+
 // claimant returns which other process has claimed name, "" for none. It is an
 // error when that process has other rights than this one: any user of the host
 // could make the socket, and must not keep this server from doing its work.

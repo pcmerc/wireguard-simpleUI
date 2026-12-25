@@ -412,15 +412,22 @@ type Applier struct {
 	// foreign: the interface belongs to another server, or belonged to one
 	// a moment ago, and stays as it is. It was seen at foreignSeen, when
 	// this server had the public key foreignKey. told is whether the last
-	// Apply said so. sameKey: it has this server's key, and another process
-	// says that it serves it. That can be a copy of this server, or none at
-	// all, so clients that must go are removed also from there.
+	// Apply said so. sameKey: it has this server's key, but another
+	// installation runs on the host. served: that says that it serves this
+	// interface. It can be a copy of this server, or none at all, so clients
+	// that must go are removed also from there. beside: it serves another
+	// interface, and this one is nobody's.
 	foreign     atomic.Bool
 	sameKey     bool
+	served      bool
+	beside      bool
 	foreignSeen time.Time
 	foreignKey  string
 	told        bool
-	routeErr    atomic.Pointer[error]
+	// due is whether Lost found that the interface has to be made again, and
+	// no Apply has done it since.
+	due      bool
+	routeErr atomic.Pointer[error]
 	// applied holds the firewall rules known to be in force: the last spec
 	// applied successfully, less what a failed apply may have changed.
 	applied *firewall.Spec
@@ -438,7 +445,11 @@ type Applier struct {
 //
 //   - An interface of the same name that belongs to another WireGuard server
 //     on the host is left alone, and nothing is done but the next. So is one
-//     that cannot be read before this program has used it.
+//     that cannot be read before this program has used it. When another
+//     installation of this program runs on the host, nothing is done but
+//     removing clients: its firewall rules have the same names.
+//   - One that was set down has no clients before it comes up again: the
+//     rules may be gone, or be those of before.
 //   - An interface that has the same private key under another name, which
 //     it had in an earlier run, is removed: the new rules are not for it.
 //   - Clients that leave, or whose addresses change, are removed before
@@ -471,14 +482,30 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 		if oerr := others(); oerr != nil && !errors.Is(err, oerr) {
 			err = fmt.Errorf("%w; remove the interface of an earlier run: %v", err, oerr)
 		}
-		if perr := a.prune(ctx, safePeers(p.Device.Peers, p.PeerIDs, &spec, a.applied)); perr != nil {
+		keep := safePeers(p.Device.Peers, p.PeerIDs, &spec, a.applied)
+		if a.served {
+			// The process that serves the interface has the rules of its
+			// clients, which are not known here.
+			keep = p.Device.Peers
+		}
+		if perr := a.prune(ctx, keep); perr != nil {
 			return fmt.Errorf("%w; removing clients that must go failed: %v", err, perr)
 		}
 		return err
 	}
 	at, err := a.inspect(ctx, public)
-	a.told = a.foreign.Load()
+	if a.told = a.foreign.Load(); a.told {
+		a.due = false // see Lost
+	}
 	if err != nil {
+		if a.beside {
+			// No rules of this server are in force, or will be: those of the
+			// other one have the same names. It would also take clients that
+			// are left here for those of an installation that runs.
+			if cerr := a.clearPeers(ctx); cerr != nil {
+				return fmt.Errorf("%w; disconnecting the clients failed: %v", err, cerr)
+			}
+		}
 		return failed(err)
 	}
 	if err := others(); err != nil {
@@ -486,6 +513,11 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 	}
 	if upKey := fmt.Sprint(p.Networks, p.MTU); upKey != a.lastUp || at != wg.Present {
 		a.lastUp = ""
+		if at == wg.SetDown {
+			if err := a.clearPeers(ctx); err != nil {
+				return failed(fmt.Errorf("the interface was set down; removing its clients before it comes up again: %w", err))
+			}
+		}
 		if err := a.Device.Up(ctx, p.Networks, p.MTU); err != nil {
 			return failed(fmt.Errorf("bring up interface: %w", err))
 		}
@@ -548,6 +580,7 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 	if fwErr != nil {
 		return fmt.Errorf("apply firewall (clients whose rules are not active were disconnected): %w", fwErr)
 	}
+	a.due = false
 	return nil
 }
 
@@ -558,10 +591,11 @@ const foreignWait = 5 * time.Minute
 // inspect says whose the interface is, for a server with the key public, and
 // sets a.foreign (a.mu held).
 func (a *Applier) inspect(ctx context.Context, public string) (wg.Presence, error) {
-	a.public, a.sameKey = public, false
+	a.public, a.sameKey, a.served, a.beside = public, false, false, false
 	at, err := a.Device.Check(ctx, public)
 	if other := (*wg.ForeignError)(nil); errors.As(err, &other) {
 		a.sameKey = public != "" && other.PublicKey == public
+		a.served, a.beside = other.Process != "" && !other.Elsewhere, other.Elsewhere
 	}
 	switch {
 	case err != nil && at == wg.Vacant: // another server's, or not readable and not made by this one
@@ -610,10 +644,23 @@ func (a *Applier) RouteErr() error {
 
 // Lost reports whether the interface is no longer the one that Apply brought
 // up, as after "wg-quick down", or whether another server no longer has it.
-// Apply makes it again, or says that another server has it.
+// Apply makes it again, or says that another server has it. Until it has done
+// that without an error, it stays lost: what is there may have clients that
+// no rule restricts. That it was lost is logged once.
 func (a *Applier) Lost(ctx context.Context) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.due {
+		return true
+	}
+	if a.due = a.lost(ctx); a.due && a.Log != nil {
+		a.Log.Warn("the WireGuard interface is not the one that this server made last: something else on this host removed it, set it down or changed it, or another server no longer has it; applying the configuration again")
+	}
+	return a.due
+}
+
+// lost is Lost for an interface that was not lost before (a.mu held).
+func (a *Applier) lost(ctx context.Context) bool {
 	if a.lastUp == "" && !a.told {
 		return false
 	}
@@ -701,9 +748,10 @@ func withoutIPv6(s, applied *firewall.Spec) (*firewall.Spec, map[string]bool) {
 
 // RestoreRules applies the firewall rules again if something else on the
 // host removed them, and reports whether it did. They are the ones applied
-// last, so it needs no new plan. If that fails and they restrict clients,
-// every client is disconnected, or those that need rules for IPv6 when only
-// these fail; the next Apply adds those it can serve.
+// last, so it needs no new plan. If that fails, or an interface of another
+// installation is there, and they restrict clients, every client is
+// disconnected, or those that need rules for IPv6 when only these fail; the
+// next Apply adds those it can serve.
 func (a *Applier) RestoreRules(ctx context.Context) (gone bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -714,7 +762,9 @@ func (a *Applier) RestoreRules(ctx context.Context) (gone bool, err error) {
 	if !gone4 && !gone6 || !a.ours(ctx) {
 		return false, nil
 	}
-	if err = a.Firewall.Restore(ctx); err == nil {
+	if other, _ := a.otherMade(ctx); other != nil {
+		err = other // its rules may be the ones that are there now
+	} else if err = a.Firewall.Restore(ctx); err == nil {
 		return true, nil
 	}
 	last := a.applied
@@ -752,18 +802,31 @@ func (a *Applier) removeOthers(ctx context.Context, public string) error {
 		if len(names) > 0 && a.Log != nil {
 			a.Log.Warn("removed the interface that an earlier run used", "interface", names, "now", a.Device.Name())
 		}
-		if err != nil {
+		if served := (*wg.ForeignError)(nil); err != nil && !(a.beside && errors.As(err, &served)) {
 			return err
 		}
 	}
-	names, err := a.Device.Marked(ctx)
+	if a.beside {
+		return nil // whose others there are is known
+	}
+	other, err := a.otherMade(ctx)
 	if err != nil {
 		return fmt.Errorf("looking for other interfaces of this program: %w", err)
 	}
-	if len(names) > 0 {
-		return fmt.Errorf("another installation of wireguard-simpleUI made the interface %s on this host, and its clients are still connected; if it is left over, remove it (ip link del %[1]s): two installations cannot share a host, unless each has a network of its own, as in a container", names[0])
+	return other
+}
+
+// otherMade returns the error other if the host has another interface with
+// clients that an installation of this program made with another key.
+func (a *Applier) otherMade(ctx context.Context) (other, err error) {
+	names, err := a.Device.Marked(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	if len(names) > 0 {
+		return fmt.Errorf("another installation of wireguard-simpleUI made the interface %s on this host, and its clients are still connected; if it is left over, remove it (ip link del %[1]s): two installations cannot share a host, unless each has a network of its own, as in a container", names[0]), nil
+	}
+	return nil, nil
 }
 
 // active reports whether applied restricts the client c of want as want does.
@@ -865,13 +928,16 @@ func (a *Applier) clearPeers(ctx context.Context) error {
 // stay; the next Apply adds the peers it should serve. An interface that
 // belongs to another WireGuard server on the host, and not to the one with
 // publicKey (empty: it has no key yet), is left alone, as by Apply, and the
-// error says so.
+// error says so. So is one that another process of this program serves, also
+// with the same key: that decides who is connected.
 func (a *Applier) DropPeers(ctx context.Context, publicKey string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	_, err := a.inspect(ctx, publicKey)
 	if !a.foreign.Load() {
 		err = a.clearPeers(ctx)
+	} else if !a.served {
+		err = errors.Join(err, a.clearPeers(ctx))
 	}
 	return errors.Join(err, a.removeOthers(ctx, publicKey))
 }

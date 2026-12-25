@@ -49,9 +49,9 @@ type Device interface {
 	Kind() string
 	// Check says whose the interface is. The error is a *ForeignError when
 	// it belongs to another WireGuard server: one with clients, a key other
-	// than publicKey, and no mark of Up, or another installation of this
-	// program that runs. One that is not managed here is otherwise always the
-	// right one.
+	// than publicKey, and no mark of Up, or when another installation of this
+	// program runs, whatever its interface. One that is not managed here is
+	// otherwise always the right one.
 	Check(ctx context.Context, publicKey string) (Presence, error)
 	// Up ensures the interface exists with the given addresses and MTU, and
 	// marks it as one of this program.
@@ -80,7 +80,8 @@ type Device interface {
 	// RemoveOthers removes the other interfaces that have the private key
 	// of this public key, and returns their names: one that an earlier run
 	// left up, under the name it had then. If interfaces are not managed
-	// here, only their peers are removed.
+	// here, only their peers are removed. One that another process of this
+	// program serves stays, and is an error.
 	RemoveOthers(ctx context.Context, publicKey string) ([]string, error)
 	// Marked returns the names of the other interfaces that have the mark
 	// of Up, and clients: of an earlier installation of this program on the
@@ -122,12 +123,11 @@ type cliDevice struct {
 	manage    bool
 	log       *slog.Logger
 	mu        sync.Mutex
-	absent    bool   // there was no interface when Check looked last
-	usable    bool   // the tool can read the interface that is there
-	unmarked  string // the number of the interface, if marking it failed
-	claimed   bool   // no other process of this program serves the interface
-	other     string // the one that did
-	otherSeen time.Time
+	absent    bool    // there was no interface when Check looked last
+	usable    bool    // the tool can read the interface that is there
+	unmarked  string  // the number of the interface, if marking it failed
+	served    claimed // the interface
+	host      claimed // the firewall rules of the host
 }
 
 func (d *cliDevice) Name() string { return d.name }
@@ -155,7 +155,8 @@ type Presence int
 const (
 	Absent  Presence = iota // there is none
 	Vacant                  // one without clients that is not known to be of this server
-	Stale                   // one of this server's that Up did not bring up, or that was set down since
+	Stale                   // one of this server's that Up did not bring up
+	SetDown                 // one of this server's that is not up, but has the clients it had
 	Present                 // the one that Up brought up
 )
 
@@ -164,15 +165,18 @@ const (
 type ForeignError struct {
 	Interface, PublicKey string
 	Peers                int
-	// Process is set when the server is another installation of this program,
-	// and says which. PublicKey is only set then if it can be read.
+	// Process is set when the server is another installation of this program
+	// that runs, and says which. PublicKey is only set then if it can be read.
 	Process string
+	// Elsewhere: that installation serves another interface of the host, and
+	// none serves this one.
+	Elsewhere bool
 }
 
 func (e *ForeignError) Error() string {
 	if e.Process != "" {
-		return fmt.Sprintf("the interface %s belongs to another installation of wireguard-simpleui on this host (%s) and was left alone; choose another name for the interface of this server (WGSUI_WG_INTERFACE) or stop the other one, then restart this one",
-			e.Interface, e.Process)
+		return fmt.Sprintf("another installation of wireguard-simpleui serves clients on this host (%s), so this one serves none: the firewall rules of one would replace those of the other; stop one of them and restart the other, or give each a network of its own, as in a container",
+			e.Process)
 	}
 	return fmt.Sprintf("the interface %s belongs to another WireGuard server on this host (public key %s, peers: %d) and was left alone; choose another name for the interface of this server (WGSUI_WG_INTERFACE) or, if it is no longer used, remove it (ip link del %s)",
 		e.Interface, e.PublicKey, e.Peers, e.Interface)
@@ -184,38 +188,64 @@ func noDevice(err error) bool {
 	return err != nil && (strings.Contains(err.Error(), "does not exist") || strings.Contains(err.Error(), "Cannot find device"))
 }
 
-// otherWait is for how long an interface that another installation served is
+// otherWait is for how long a name that another installation had claimed is
 // left to it once that is gone: it may only be restarting.
 const otherWait = 5 * time.Minute
 
-// claim makes sure that no other installation of this program on the host
-// serves the interface, also one with another key (d.mu held). Two would take
-// it from each other all the time, and the rules of one say nothing of the
-// clients of the other.
-func (d *cliDevice) claim() *ForeignError {
-	if d.claimed {
-		return nil
+// hostClaim is what the installation claims that sets the firewall rules of
+// the host. No interface can have this name.
+const hostClaim = "/host"
+
+// claimed is a name that this process has claimed, or tries to.
+type claimed struct {
+	held   bool   // no other process of this program has it
+	other  string // the one that did
+	seen   time.Time
+	warned string // why it is not known, as logged last
+}
+
+// get claims name, unless that is done. It returns the other process that
+// has it, "" for none. Who has it may not be known, as when a process of
+// another user took the name: that must not keep this server from its work,
+// but the name is not held then, and claimed again the next time.
+func (c *claimed) get(name string, log *slog.Logger) (other string) {
+	if c.held {
+		return ""
 	}
-	var by string
 	var err error
-	if d.other != "" && time.Since(d.otherSeen) < otherWait {
+	if c.other != "" && time.Since(c.seen) < otherWait {
 		// Only looked at, so that the other one can have it again.
-		if by, err = claimant(d.name); by != "" {
-			d.otherSeen = time.Now()
+		if other, err = claimant(name); other != "" {
+			c.seen = time.Now()
 		} else {
-			by = d.other
+			other = c.other
 		}
-	} else if by, err = claim(d.name); by != "" {
-		d.otherSeen = time.Now()
+	} else if other, err = claim(name); other != "" {
+		c.seen = time.Now()
 	}
-	if by != "" {
-		d.other = by
+	if other != "" {
+		c.other = other
+		return other
+	}
+	if c.held = err == nil; !c.held && c.warned != err.Error() {
+		c.warned = err.Error()
+		log.Warn("whether another installation of this program serves this host is not known", "name", strings.TrimPrefix(name, "/"), "err", err)
+	}
+	return ""
+}
+
+// claim makes sure that no other installation of this program on the host
+// serves the interface, also one with another key, nor another interface
+// (d.mu held). Two would take the interface from each other all the time, and
+// the firewall rules have the same names: those of one replace the other's,
+// and say nothing of its clients.
+func (d *cliDevice) claim() *ForeignError {
+	if by := d.served.get(d.name, d.log); by != "" {
 		return &ForeignError{Interface: d.name, Process: by}
 	}
-	if err != nil {
-		d.log.Warn("whether another installation of this program serves the interface is not known", "interface", d.name, "err", err)
+	if by := d.host.get(hostClaim, d.log); by != "" {
+		return &ForeignError{Interface: d.name, Process: by, Elsewhere: true}
 	}
-	d.claimed = true
 	return nil
 }
 
@@ -244,9 +274,9 @@ func (d *cliDevice) Check(ctx context.Context, publicKey string) (Presence, erro
 		flags, _, _ = strings.Cut(flags, ">")
 		up = slices.Contains(strings.Split(flags, ","), "UP")
 	}
-	present := Present
+	present, stale := Present, Stale
 	if !up {
-		present = Stale
+		present, stale = SetDown, SetDown
 	}
 	for line := range strings.Lines(string(out)) {
 		line = strings.TrimSpace(line)
@@ -282,7 +312,7 @@ func (d *cliDevice) Check(ctx context.Context, publicKey string) (Presence, erro
 		// With another key it was made by an earlier installation, or the key
 		// is new, or something else changed it.
 		if ValidKey(k) && k != publicKey {
-			return Stale, nil
+			return stale, nil
 		}
 		return present, nil
 	}
@@ -291,7 +321,7 @@ func (d *cliDevice) Check(ctx context.Context, publicKey string) (Presence, erro
 	case k == publicKey && noMark:
 		return present, nil
 	case k == publicKey:
-		return Stale, nil
+		return stale, nil
 	case ValidKey(k):
 		peers, err := run(ctx, d.tool, "show", d.name, "peers")
 		if err != nil {
@@ -735,6 +765,10 @@ func (d *cliDevice) RemoveOthers(ctx context.Context, publicKey string) ([]strin
 			name, key, _ := strings.Cut(strings.TrimSpace(line), "\t")
 			if name == d.name || key != publicKey {
 				continue
+			}
+			if by := servedBy(name); by != "" {
+				// A copy of this server, or this one is the copy.
+				return removed, &ForeignError{Interface: name, PublicKey: key, Process: by, Elsewhere: true}
 			}
 			old := &cliDevice{name: name, tool: tool, manage: d.manage}
 			if err := old.Down(ctx); err != nil || !d.manage {

@@ -21,11 +21,18 @@ func TestMain(m *testing.M) {
 
 // An interface that another installation of this program serves is left to it,
 // whatever its key, and for a while after that is gone: it may be restarting.
+// So is the host when that serves another interface: the firewall rules of both
+// have the same names.
 func TestOtherInstallation(t *testing.T) {
 	ctx := context.Background()
-	for _, manage := range []bool{true, false} {
+	for i := range 4 {
+		manage, elsewhere := i%2 == 0, i > 1
+		name := "wg7"
+		if elsewhere {
+			name = hostClaim
+		}
 		calls := fakeTools(t, nil, false)
-		other, err := net.Listen("unix", claimPrefix+"wg7")
+		other, err := net.Listen("unix", claimPrefix+name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -47,7 +54,7 @@ func TestOtherInstallation(t *testing.T) {
 			t.Helper()
 			at, err := d.Check(ctx, "")
 			var foreign *ForeignError
-			if at != Vacant || !errors.As(err, &foreign) || foreign.Process != fmt.Sprintf("process %d", os.Getpid()) || !strings.Contains(err.Error(), "another installation") {
+			if at != Vacant || !errors.As(err, &foreign) || foreign.Process != fmt.Sprintf("process %d", os.Getpid()) || foreign.Elsewhere != elsewhere || !strings.Contains(err.Error(), "another installation") {
 				t.Fatalf("%s: %d %v", when, at, err)
 			}
 			if got, _ := os.ReadFile(calls); strings.Trim(strings.ReplaceAll(string(got), "show wg7 public-key", ""), "\n") != "" {
@@ -58,23 +65,99 @@ func TestOtherInstallation(t *testing.T) {
 		left("again")
 		_ = other.Close()
 		left("it is gone")
-		if other, err = net.Listen("unix", claimPrefix+"wg7"); err != nil {
+		if other, err = net.Listen("unix", claimPrefix+name); err != nil {
 			t.Fatalf("it cannot come back: %v", err)
 		}
 		_ = other.Close()
-		d.otherSeen = time.Now().Add(-otherWait)
+		d.served.seen, d.host.seen = time.Now().Add(-otherWait), time.Now().Add(-otherWait)
 		if _, err := d.Check(ctx, ""); err != nil {
 			t.Fatalf("long gone: %v", err)
 		}
-		if l, err := net.Listen("unix", claimPrefix+"wg7"); err == nil {
-			_ = l.Close()
-			t.Fatal("the name is still free")
+		for _, name := range []string{"wg7", hostClaim} {
+			if l, err := net.Listen("unix", claimPrefix+name); err == nil {
+				_ = l.Close()
+				t.Fatalf("%s is still free", name)
+			}
+			if by, err := claim(name); by != "" || err != nil {
+				t.Fatalf("claimed twice by one process: %q %v", by, err)
+			}
+			unclaim(name)
 		}
-		if by, err := claim("wg7"); by != "" || err != nil {
-			t.Fatalf("claimed twice by one process: %q %v", by, err)
+	}
+}
+
+func unclaim(name string) {
+	_ = claims.held[name].Close()
+	delete(claims.held, name)
+}
+
+// A name that somebody else on the host took does not stop the server, and is
+// claimed once it is free.
+func TestClaimLater(t *testing.T) {
+	ctx := context.Background()
+	fakeTools(t, nil, false)
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Bind(fd, &syscall.SockaddrUnix{Name: claimPrefix + hostClaim}); err != nil {
+		t.Fatal(err)
+	}
+	var log strings.Builder
+	dev, err := newDevice("wireguard", "wg9", t.TempDir(), true, slog.New(slog.NewTextHandler(&log, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := dev.(*cliDevice)
+	for range 3 {
+		if _, err := d.Check(ctx, ""); err != nil || !d.served.held || d.host.held {
+			t.Fatalf("%v %v %v", err, d.served.held, d.host.held)
 		}
-		_ = claims.held["wg7"].Close()
-		delete(claims.held, "wg7")
+	}
+	if n := strings.Count(log.String(), "is not known"); n != 1 {
+		t.Errorf("logged %d times", n)
+	}
+	_ = syscall.Close(fd)
+	if _, err := d.Check(ctx, ""); err != nil || !d.host.held {
+		t.Fatalf("once it is free: %v %v", err, d.host.held)
+	}
+	unclaim("wg9")
+	unclaim(hostClaim)
+}
+
+// The interface that another process serves with the same key is not removed:
+// that is this server, or a copy of it.
+func TestRemoveOthersServed(t *testing.T) {
+	ctx := context.Background()
+	own := testPublicKey(t)
+	calls := fakeInterfaces(t, own, testPublicKey(t), testPublicKey(t))
+	other, err := net.Listen("unix", claimPrefix+"wg0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			c, err := other.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	dev, err := newDevice("wireguard", "wg1", t.TempDir(), true, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foreign *ForeignError
+	if names, err := dev.RemoveOthers(ctx, own); !errors.As(err, &foreign) || !foreign.Elsewhere || foreign.Interface != "wg0" || len(names) != 0 {
+		t.Errorf("%v %v", names, err)
+	}
+	if got, _ := os.ReadFile(calls); strings.Contains(string(got), "del") || strings.Contains(string(got), "remove") {
+		t.Errorf("it was changed: %s", got)
+	}
+	_ = other.Close()
+	if names, err := dev.RemoveOthers(ctx, own); err != nil || len(names) != 1 {
+		t.Errorf("once that is gone: %v %v", names, err)
 	}
 }
 
@@ -105,6 +188,5 @@ func TestClaimUnanswered(t *testing.T) {
 	if other, err := claim("wg8"); other != "" || err != nil || claims.held["wg8"] == nil {
 		t.Fatalf("it is gone after a moment: %q %v", other, err)
 	}
-	_ = claims.held["wg8"].Close()
-	delete(claims.held, "wg8")
+	unclaim("wg8")
 }

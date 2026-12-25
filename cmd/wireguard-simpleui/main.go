@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -610,21 +611,16 @@ func certificateFiles(cert, key string, log *slog.Logger) (func(*tls.ClientHello
 	if err != nil {
 		return nil, err
 	}
-	var mu sync.Mutex
-	last, looked := &pair, time.Now()
-	failed := "" // why they could not be used when they were read last
-	return func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		if d := time.Since(looked); d >= 0 && d < certificateEvery {
-			return last, nil
-		}
-		looked = time.Now()
+	var last atomic.Pointer[tls.Certificate]
+	last.Store(&pair)
+	var mu sync.Mutex                // held while the files are read
+	looked, failed := time.Now(), "" // and why they could not be used then
+	again := func() {
 		is := look()
 		// What kept them from being used, such as who may read them, need not
 		// change the files.
 		if failed == "" && same(is[0], was[0]) && same(is[1], was[1]) {
-			return last, nil
+			return
 		}
 		was = is
 		if pair, err := tls.LoadX509KeyPair(cert, key); err != nil {
@@ -633,16 +629,41 @@ func certificateFiles(cert, key string, log *slog.Logger) (func(*tls.ClientHello
 				log.Error("the TLS certificate files changed, but cannot be used; the last certificate stays in use", "err", err)
 			}
 		} else {
-			last, failed = &pair, ""
+			last.Store(&pair)
+			failed = ""
 			log.Info("the TLS certificate was read again, as its files changed")
 		}
-		return last, nil
+	}
+	return func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if !mu.TryLock() {
+			return last.Load(), nil
+		}
+		if d := time.Since(looked); d >= 0 && d < certificateEvery {
+			mu.Unlock()
+			return last.Load(), nil
+		}
+		looked = time.Now()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer mu.Unlock()
+			again()
+		}()
+		// They may be on a network share whose server is gone.
+		select {
+		case <-done:
+		case <-time.After(certificateWait):
+		}
+		return last.Load(), nil
 	}, nil
 }
 
 // certificateEvery is how often the files of the certificate are looked at,
 // when there are connections.
 var certificateEvery = time.Second
+
+// certificateWait is how long a connection waits for that.
+const certificateWait = 2 * time.Second
 
 func newRedirectServer(addr string, h http.Handler) *http.Server {
 	if addr == "" {

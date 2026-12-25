@@ -51,13 +51,17 @@ func (p *Page) init(s *Server, r *http.Request) {
 		// Flash keys arrive via the query string; only known flash.* keys
 		// are honoured, so links cannot inject arbitrary text.
 		if f := r.URL.Query().Get("flash"); strings.HasPrefix(f, "flash.") && s.i18n.T(i18n.Fallback, f) != f {
-			p.Flash = f
-			p.FlashKind = "success"
-			if strings.HasPrefix(f, "flash.err_") {
-				p.FlashKind = "error"
-			}
+			p.Flash, p.FlashKind = f, flashKind(f)
 		}
 	}
+}
+
+// flashKind returns how the message with the key is shown.
+func flashKind(key string) string {
+	if strings.HasPrefix(key, "flash.err_") || strings.HasPrefix(key, "error.") {
+		return "error"
+	}
+	return "success"
 }
 
 // lang returns the language of the pages that answer r.

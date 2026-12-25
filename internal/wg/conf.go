@@ -52,6 +52,17 @@ func (a Amnezia) Validate() error {
 	return nil
 }
 
+// Plain returns a with the headers that are those of WireGuard as not set,
+// which is the same: versions before 0.14.5 refuse them.
+func (a Amnezia) Plain() Amnezia {
+	for i, h := range []*uint32{&a.H1, &a.H2, &a.H3, &a.H4} {
+		if *h == uint32(i+1) {
+			*h = 0
+		}
+	}
+	return a
+}
+
 // write writes all parameters, those not set as in plain WireGuard: a device
 // keeps what is left out, and refuses headers that are the same.
 func (a Amnezia) write(b *strings.Builder) {

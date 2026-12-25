@@ -372,6 +372,9 @@ func TestTwoFactorWritesWithPasskeys(t *testing.T) {
 	if err := s.DisableTOTP(ctx, v.ID, FactorRule{}, ""); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.DisableTOTP(ctx, v.ID, FactorRule{}, ""); !errors.Is(err, ErrUserChanged) {
+		t.Errorf("turned off twice: %v", err)
+	}
 	if err := s.ReplaceRecoveryCodes(ctx, v.ID, "", codes("e"), ""); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("codes without a second factor: %v", err)
 	}

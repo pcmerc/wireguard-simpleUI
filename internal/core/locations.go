@@ -491,7 +491,7 @@ func (svc *Service) buildSnapshot(ctx context.Context, s Settings, li LocationIn
 		NAT:             s.NAT,
 		ClientIsolation: s.ClientIsolation,
 		OpenListenPort:  s.OpenListenPort,
-		Amnezia:         s.Amnezia,
+		Amnezia:         s.Amnezia.Plain(),
 		OfflineLimit:    int64(s.WorkerOfflineHours) * 3600,
 		Peers:           []SnapshotPeer{},
 	}

@@ -271,3 +271,56 @@ auth:
 		t.Error("did not stop")
 	}
 }
+
+// While the files cannot be read to the end, as on a network share whose
+// server is gone, the last certificate stays in use for everybody.
+func TestCertificateFilesHang(t *testing.T) {
+	defer func(d time.Duration) { certificateEvery = d }(certificateEvery)
+	certificateEvery = 0
+	dir := t.TempDir()
+	cert, key := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	writePair(t, cert, key, 1)
+	get, err := certificateFiles(cert, key, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Nobody writes to it, so that opening it does not come to an end.
+	if err := errors.Join(os.Remove(cert), syscall.Mkfifo(cert, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan int64, 5)
+	for range cap(served) {
+		go func() {
+			c, _ := get(nil)
+			served <- c.Leaf.SerialNumber.Int64()
+		}()
+	}
+	for range cap(served) {
+		select {
+		case n := <-served:
+			if n != 1 {
+				t.Errorf("certificate %d", n)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("a connection waits")
+		}
+	}
+	// It answers again.
+	w, err := os.OpenFile(cert, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	if err := os.Remove(cert); err != nil {
+		t.Fatal(err)
+	}
+	writePair(t, cert, key, 2)
+	for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		if c, _ := get(nil); c.Leaf.SerialNumber.Int64() == 2 {
+			break
+		}
+		if time.Since(start) > 20*time.Second {
+			t.Fatal("the new certificate is not used")
+		}
+	}
+}

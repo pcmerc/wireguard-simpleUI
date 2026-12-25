@@ -238,7 +238,7 @@ func (s *Server) userFormPage(w http.ResponseWriter, r *http.Request, status int
 		}
 	}
 	if flash != "" {
-		p.Flash, p.FlashKind = flash, "success"
+		p.Flash, p.FlashKind = flash, flashKind(flash)
 	}
 	s.render(w, r, status, "user_form", p)
 }
@@ -387,7 +387,9 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 			flash = "flash.err_link_changed"
 		} else if err != nil {
 			s.log.Warn("invitation not sent", "user", u.Username, "err", err)
-			flash = "flash.err_invite_not_sent"
+			if flash = "error.internal"; errors.Is(err, core.ErrMailUnavailable) {
+				flash = "flash.err_invite_not_sent"
+			}
 		} else {
 			s.audit(r, "user.invited", u.Username, "link expires "+exp.UTC().Format(time.RFC3339))
 			flash = "flash.invite_sent"

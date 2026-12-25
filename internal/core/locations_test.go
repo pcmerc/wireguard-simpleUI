@@ -615,6 +615,9 @@ func TestPlanFromSnapshot(t *testing.T) {
 	if p, err := PlanFromSnapshot(s, "amneziawg", now, log); err != nil || p.Device.Amnezia == nil || p.Device.Amnezia.Jc != 4 {
 		t.Fatalf("amnezia: %v %v", p, err)
 	}
+	if a := (wg.Amnezia{Jc: 4, H1: 1, H2: 7, H4: 4}).Plain(); a != (wg.Amnezia{Jc: 4, H2: 7}) {
+		t.Errorf("what older workers do not know: %+v", a)
+	}
 	if h1, h2 := base().Hash(), base().Hash(); h1 != h2 || h1 == s.Hash() {
 		t.Fatal("hash")
 	}

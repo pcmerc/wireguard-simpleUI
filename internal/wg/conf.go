@@ -1,6 +1,7 @@
 package wg
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -39,7 +40,7 @@ func (a Amnezia) Validate() error {
 	}
 	hs := []uint32{a.H1, a.H2, a.H3, a.H4}
 	for i := range hs {
-		if hs[i] != 0 && hs[i] < 5 {
+		if hs[i] != 0 && hs[i] < 5 && hs[i] != uint32(i+1) { // 1-4 are WireGuard's own
 			return fmt.Errorf("H1-H4 must be >= 5")
 		}
 		for j := i + 1; j < len(hs); j++ {
@@ -51,12 +52,11 @@ func (a Amnezia) Validate() error {
 	return nil
 }
 
+// write writes all parameters, those not set as in plain WireGuard: a device
+// keeps what is left out, and refuses headers that are the same.
 func (a Amnezia) write(b *strings.Builder) {
-	if !a.Enabled() {
-		return
-	}
 	fmt.Fprintf(b, "Jc = %d\nJmin = %d\nJmax = %d\nS1 = %d\nS2 = %d\n", a.Jc, a.Jmin, a.Jmax, a.S1, a.S2)
-	fmt.Fprintf(b, "H1 = %d\nH2 = %d\nH3 = %d\nH4 = %d\n", a.H1, a.H2, a.H3, a.H4)
+	fmt.Fprintf(b, "H1 = %d\nH2 = %d\nH3 = %d\nH4 = %d\n", cmp.Or(a.H1, 1), cmp.Or(a.H2, 2), cmp.Or(a.H3, 3), cmp.Or(a.H4, 4))
 }
 
 // ServerPeer is a peer as seen by the server.
@@ -65,6 +65,9 @@ type ServerPeer struct {
 	PresharedKey string
 	AllowedIPs   []netip.Prefix
 }
+
+// noPresharedKey is how a configuration says that a peer has none.
+var noPresharedKey = strings.Repeat("A", 43) + "="
 
 // DeviceConfig is the `wg setconf`/`wg syncconf` configuration of the
 // server interface (no wg-quick extensions such as Address or DNS).
@@ -97,9 +100,8 @@ func (d DeviceConfig) Render() ([]byte, error) {
 		}
 		b.WriteString("\n[Peer]\n")
 		fmt.Fprintf(&b, "PublicKey = %s\n", p.PublicKey)
-		if p.PresharedKey != "" {
-			fmt.Fprintf(&b, "PresharedKey = %s\n", p.PresharedKey)
-		}
+		// Without the line, syncconf keeps a key that the peer has.
+		fmt.Fprintf(&b, "PresharedKey = %s\n", cmp.Or(p.PresharedKey, noPresharedKey))
 		if len(p.AllowedIPs) > 0 {
 			fmt.Fprintf(&b, "AllowedIPs = %s\n", strings.Join(MaskedStrings(p.AllowedIPs), ", "))
 		}
@@ -148,7 +150,7 @@ func (c ClientConfig) Render() (string, error) {
 	if c.MTU > 0 {
 		fmt.Fprintf(&b, "MTU = %d\n", c.MTU)
 	}
-	if c.Amnezia != nil {
+	if c.Amnezia != nil && c.Amnezia.Enabled() { // or plain WireGuard
 		c.Amnezia.write(&b)
 	}
 	b.WriteString("\n[Peer]\n")

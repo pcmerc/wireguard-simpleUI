@@ -99,6 +99,9 @@ func run(configPath string) error {
 	log := newLogger(cfg.LogLevel)
 	web.Version = version
 	log.Info("starting wireguard-simpleUI", "version", version, "mode", cfg.Cluster.Mode, "implementation", cfg.WireGuard.Implementation)
+	for _, w := range cfg.Warnings {
+		log.Warn("check the configuration", "problem", w)
+	}
 
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return fmt.Errorf("create data dir: %w", err)

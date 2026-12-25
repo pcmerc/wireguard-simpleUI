@@ -50,6 +50,8 @@ type Config struct {
 	Alerts        AlertsConfig    `yaml:"alerts"`
 	Cluster       ClusterConfig   `yaml:"cluster"`
 	Bootstrap     BootstrapConfig `yaml:"bootstrap"`
+	// Warnings are what the configuration says that has no effect.
+	Warnings []string `yaml:"-"`
 
 	trustedPrefixes []netip.Prefix
 	trustedZoned    []netip.Addr
@@ -354,6 +356,11 @@ func Load(path string) (*Config, error) {
 		dec.KnownFields(true)
 		if err := dec.Decode(c); err != nil && !errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("config: parse %s: %w", path, err)
+		} else if err == nil {
+			var more any
+			if err := dec.Decode(&more); err != nil && !errors.Is(err, io.EOF) || more != nil {
+				c.warn("%s: what is after the second --- is ignored", path)
+			}
 		}
 	}
 	if err := c.applyEnv(); err != nil {
@@ -368,15 +375,28 @@ func Load(path string) (*Config, error) {
 	return c, nil
 }
 
+func (c *Config) warn(format string, args ...any) {
+	c.Warnings = append(c.Warnings, fmt.Sprintf(format, args...))
+}
+
+// otherEnv are variables that are not for the configuration: those read
+// elsewhere, and those of the Docker Compose files, which come with env_file.
+var otherEnv = []string{"WGSUI_CONFIG", "WGSUI_IMAGE", "WGSUI_BUILD_TARGET", "WGSUI_WG_PORT", "WGSUI_UI_BIND", "WGSUI_UI_PORT", "WGSUI_CLUSTER_PORT"}
+
 func (c *Config) applyEnv() error {
+	known := map[string]bool{}
+	lookup := func(name string) (string, bool) {
+		known[name] = true
+		return os.LookupEnv(name)
+	}
 	str := func(name string, dst *string) {
-		if v, ok := os.LookupEnv(name); ok {
+		if v, ok := lookup(name); ok {
 			*dst = v
 		}
 	}
 	var errs []error
 	boolean := func(name string, dst *bool) {
-		if v, ok := os.LookupEnv(name); ok {
+		if v, ok := lookup(name); ok {
 			b, err := strconv.ParseBool(v)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("config: %s: %w", name, err))
@@ -386,7 +406,7 @@ func (c *Config) applyEnv() error {
 		}
 	}
 	dur := func(name string, dst *time.Duration) {
-		if v, ok := os.LookupEnv(name); ok {
+		if v, ok := lookup(name); ok {
 			d, err := time.ParseDuration(v)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("config: %s: %w", name, err))
@@ -396,7 +416,7 @@ func (c *Config) applyEnv() error {
 		}
 	}
 	integer := func(name string, dst *int) {
-		if v, ok := os.LookupEnv(name); ok {
+		if v, ok := lookup(name); ok {
 			n, err := strconv.Atoi(v)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("config: %s: %w", name, err))
@@ -406,7 +426,7 @@ func (c *Config) applyEnv() error {
 		}
 	}
 	list := func(name string, dst *[]string) {
-		if v, ok := os.LookupEnv(name); ok {
+		if v, ok := lookup(name); ok {
 			*dst = splitList(v)
 		}
 	}
@@ -479,7 +499,32 @@ func (c *Config) applyEnv() error {
 		str("WGSUI_OAUTH_"+key+"_CLIENT_SECRET", &p.ClientSecret)
 		str("WGSUI_OAUTH_"+key+"_CLIENT_SECRET_FILE", &p.ClientSecretFile)
 	}
+	if u := unknownEnv(os.Environ(), known); len(u) > 0 {
+		c.warn("environment variables that are no settings are ignored: %s", strings.Join(u, ", "))
+	}
 	return errors.Join(errs...)
+}
+
+// unknownEnv returns the names in env that look like settings and are not in
+// known, such as misspelt ones.
+func unknownEnv(env []string, known map[string]bool) []string {
+	var names, services []string
+	for _, v := range env {
+		name, _, _ := strings.Cut(v, "=")
+		if s, ok := strings.CutSuffix(name, "_SERVICE_HOST"); ok {
+			services = append(services, s) // Kubernetes tells the addresses of its services
+		}
+		if strings.HasPrefix(name, "WGSUI_") && !known[name] && !slices.Contains(otherEnv, name) && !strings.HasPrefix(name, "WGSUI_TEST_") {
+			names = append(names, name)
+		}
+	}
+	names = slices.DeleteFunc(names, func(name string) bool {
+		return slices.ContainsFunc(services, func(s string) bool {
+			return strings.HasPrefix(name, s+"_SERVICE_") || name == s+"_PORT" || strings.HasPrefix(name, s+"_PORT_")
+		})
+	})
+	slices.Sort(names)
+	return names
 }
 
 // WorkerStateFile is the file in the data directory that a worker has once it
@@ -636,12 +681,20 @@ func (c *Config) Validate() error {
 	if !ValidInterfaceName(c.WireGuard.Interface) {
 		add("wireguard.interface %q is not a valid interface name", c.WireGuard.Interface)
 	}
+	switch l := strings.ToLower(c.LogLevel); l {
+	case "debug", "info", "warn", "error", "":
+	case "warning":
+		c.LogLevel = "warn"
+	default:
+		c.warn("log_level must be debug, info, warn or error: info is used")
+	}
 	switch c.WireGuard.Implementation {
 	case "wireguard", "amneziawg", "mock":
 	default:
 		add("wireguard.implementation must be wireguard, amneziawg or mock")
 	}
 	if c.WireGuard.StatsInterval < time.Second {
+		c.warn("wireguard.stats_interval is less than 1s: 10s is used")
 		c.WireGuard.StatsInterval = 10 * time.Second
 	}
 	switch c.Firewall.Backend {
@@ -653,9 +706,11 @@ func (c *Config) Validate() error {
 		add("firewall.wan_interface is not a valid interface name")
 	}
 	if c.Auth.LoginRateLimit <= 0 {
+		c.warn("auth.login_rate_limit must be at least 1: 10 is used")
 		c.Auth.LoginRateLimit = 10
 	}
 	if c.Auth.LockoutThreshold <= 0 {
+		c.warn("auth.lockout_threshold must be at least 1: 5 is used")
 		c.Auth.LockoutThreshold = 5
 	}
 	seen := map[string]bool{}

@@ -1775,8 +1775,8 @@ administration, where keys are made, email, AmneziaWG) live in the database and 
 | `WGSUI_WG_MANAGE_INTERFACE` | `true` | Create and address the interface |
 | `WGSUI_WG_STATS_INTERVAL` | `10s` | How often the statistics of the clients are read, 1 second or more |
 | `WGSUI_WG_ENABLE_IP_FORWARDING` | `true` | Enable forwarding sysctls at start |
-| `WGSUI_FIREWALL_BACKEND` | `auto` | Initial backend: `auto`, `nftables`, `iptables`, `none` |
-| `WGSUI_WAN_INTERFACE` | – | Restrict masquerading to this interface |
+| `WGSUI_FIREWALL_BACKEND` | `auto` | Backend: `auto`, `nftables`, `iptables`, `none` (initial value; later on the **Settings** page) |
+| `WGSUI_WAN_INTERFACE` | – | Restrict masquerading to this interface (initial value; later on the **Settings** page) |
 | `WGSUI_LOCAL_LOGIN` | `true` | Allow username/password login |
 | `WGSUI_AUDIT_FORWARD` | – | Copy every audit log entry to `stdout` or a syslog server, `tls://`, `tcp://` or `udp://host[:port]` (see [Audit log](#audit-log)) |
 | `WGSUI_AUDIT_FORWARD_CA_FILE` | – | PEM CA bundle for a `tls://` server with a private certificate |

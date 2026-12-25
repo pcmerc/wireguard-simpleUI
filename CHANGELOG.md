@@ -23,6 +23,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Without sign-in by password (`WGSUI_LOCAL_LOGIN=false`), nobody is invited to set a password any more.
 - Emails to and from an address with an international domain, such as `bücher.example`, are sent with its ASCII spelling, which every mail server knows.
 - Turning two-factor authentication off when it is off already does nothing, instead of recording it again.
+- **Preshared keys**: removing the preshared key of a client removes it from the running interface too. With wireguard-tools 1.0.20210914, as in Ubuntu, the server went on to ask for it, and the client could not connect with its new configuration.
+- An MTU set back to automatic is used at once, not only when the interface is made again.
+- **AmneziaWG** (experimental): turning the obfuscation off takes effect at once, and H1 to H4 that are not set are written as 1 to 4, the values of WireGuard, as AmneziaWG refuses a configuration in which they are all 0.
+- The log names settings that have no effect: misspelt environment variables that begin with `WGSUI_`, values that are out of range, and a second YAML document in the configuration file. The log level `warning` means `warn`.
+- The README says that `WGSUI_WAN_INTERFACE` and `WGSUI_FIREWALL_BACKEND` count only at the first start.
 - Dutch and Chinese translations of some terms.
 
 ## [0.14.4] - 2026-12-25

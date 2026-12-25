@@ -483,3 +483,61 @@ func TestJoinTokenFileGone(t *testing.T) {
 		t.Error("a worker does without its secret key")
 	}
 }
+
+// What has no effect is told: in the file, a value, and a variable.
+func TestWarnings(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "c.yaml")
+	load := func(text string) *Config {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	for _, text := range []string{"", "listen: 127.0.0.1:5000\n", "---\nlisten: 127.0.0.1:5000\n---\n", "log_level: WARN\n", "log_level: warning\n"} {
+		if c := load(text); len(c.Warnings) != 0 {
+			t.Errorf("%q: %q", text, c.Warnings)
+		}
+	}
+	if c := load("log_level: warning\n"); c.LogLevel != "warn" {
+		t.Error(c.LogLevel)
+	}
+	for text, want := range map[string]string{
+		"listen: 127.0.0.1:5000\n---\nadmin_networks: [10.0.0.0/8]\n": "after the second ---",
+		"log_level: loud\n":                   "log_level",
+		"wireguard: {stats_interval: 10ms}\n": "stats_interval",
+		"auth: {login_rate_limit: 0}\n":       "login_rate_limit",
+		"auth: {lockout_threshold: -1}\n":     "lockout_threshold",
+	} {
+		if c := load(text); len(c.Warnings) != 1 || !strings.Contains(c.Warnings[0], want) {
+			t.Errorf("%q: %q", text, c.Warnings)
+		}
+	}
+	t.Setenv("WGSUI_ADMIN_NETWORK", "10.0.0.0/8")
+	t.Setenv("WGSUI_IMAGE", "x")
+	t.Setenv("WGSUI_SERVICE_HOST", "10.96.0.1")
+	t.Setenv("WGSUI_PORT_5000_TCP", "tcp://10.96.0.1:5000")
+	if c := load(""); len(c.Warnings) != 1 || !strings.HasSuffix(c.Warnings[0], "ignored: WGSUI_ADMIN_NETWORK") {
+		t.Errorf("%q", c.Warnings)
+	}
+}
+
+// Every variable that the example for Docker Compose names is known.
+func TestExampleVariables(t *testing.T) {
+	text, err := os.ReadFile("../../.env.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range regexp.MustCompile(`(?m)^#? ?(WGSUI_[A-Z_]+)=`).FindAllStringSubmatch(string(text), -1) {
+		t.Setenv(name[1], "")
+	}
+	c := Default()
+	_ = c.applyEnv() // some may not be empty
+	if len(c.Warnings) != 0 {
+		t.Errorf("%q", c.Warnings)
+	}
+}

@@ -39,6 +39,7 @@ var Version = "dev"
 // Server is the HTTP application.
 type Server struct {
 	svc       *core.Service
+	mux       *http.ServeMux // the routes, once Handler was called
 	cfg       *config.Config
 	log       *slog.Logger
 	i18n      *i18n.Bundle
@@ -261,6 +262,7 @@ func (s *Server) loadTemplates() error {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s.routes(mux)
+	s.mux = mux
 	cop := http.NewCrossOriginProtection()
 	var h http.Handler = mux
 	h = s.csrfMiddleware(h)

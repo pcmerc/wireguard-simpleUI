@@ -739,3 +739,24 @@ func TestListLinkedFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// On a share that shows every file as one that others can read, no backup is
+// removed, and that is said.
+func TestReadableByOthers(t *testing.T) {
+	dir, now := t.TempDir(), time.Now()
+	var names []string
+	for i := range 3 {
+		names = append(names, writeAt(t, dir, now.Add(time.Duration(i-3)*time.Hour)))
+		if err := os.Chmod(filepath.Join(dir, names[i]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	slices.Sort(names)
+	ignored, err := Ignored(dir)
+	if slices.Sort(ignored); err != nil || !slices.Equal(ignored, names) {
+		t.Errorf("ignored: %v %v, want %v", ignored, err, names)
+	}
+	if removed, err := Prune(dir, 1, now); err != nil || len(removed) != 0 {
+		t.Errorf("removed: %v %v", removed, err)
+	}
+}

@@ -202,7 +202,7 @@ func (s *Server) buildClientList(r *http.Request) (*clientList, error) {
 		values: url.Values{},
 	}
 	if len(l.Q) > 100 {
-		l.Q = l.Q[:100]
+		l.Q = strings.ToValidUTF8(l.Q[:100], "")
 	}
 	if !slices.Contains([]string{"enabled", "disabled", "connected", "offline", "locked", "owner_off", "data_used", "expired", "expiring"}, l.Status) {
 		l.Status = ""
@@ -962,23 +962,8 @@ func (s *Server) handleClientCreate(w http.ResponseWriter, r *http.Request) {
 		s.clientFormPage(w, r, http.StatusUnprocessableEntity, f, nil, errs)
 		return
 	}
-	details := fmt.Sprintf("id=%s managed_key=%t psk=%t", c.ID, c.Managed(), c.HasPSK()) + locationsDetail(in)
-	if c.KeyPending {
-		details += "; the device makes its own key"
-	}
-	if c.SignInExempt {
-		details += "; works without a sign-in"
-	}
-	if c.KeepWithoutOwner {
-		details += "; works without its owner's account"
-	}
-	if c.KeepUnused {
-		details += "; is not disabled for not being used"
-	}
-	if c.Bandwidth.Set {
-		details += "; its own bandwidth: " + c.Bandwidth.String()
-	}
-	s.audit(r, "client.created", c.Name, details)
+	gm, um, _ := s.nameMaps(r)
+	s.auditAll(r, "client.created", c.Name, createdDetails(c, "", gm, um, locationsDetail(in)))
 	redirect(w, r, "/clients/"+c.ID+"?flash=flash.client_created")
 }
 
@@ -1020,6 +1005,9 @@ func (s *Server) handleClientUpdate(w http.ResponseWriter, r *http.Request) {
 		var ve *core.ValidationError
 		if errors.As(err, &ve) {
 			errs = append(errs, ve.Errs...)
+		} else if errors.Is(err, store.ErrNotFound) { // deleted meanwhile
+			s.notFound(w, r)
+			return
 		} else if err != nil {
 			s.serverError(w, r, err)
 			return
@@ -1031,7 +1019,8 @@ func (s *Server) handleClientUpdate(w http.ResponseWriter, r *http.Request) {
 		s.clientFormPage(w, r, http.StatusUnprocessableEntity, &clientForm{ID: c.ID, In: in, Version: in.Version}, c, errs)
 		return
 	}
-	d := clientDiff(before, core.InputFromClient(c), in)
+	gm, um, _ := s.nameMaps(r)
+	d := clientDiff(named(before, gm, um), named(core.InputFromClient(c), gm, um), in)
 	flash := "flash.client_updated"
 	if in.Enabled && !c.Enabled {
 		// See store.UpdatePlacedClient.
@@ -1040,6 +1029,52 @@ func (s *Server) handleClientUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditAll(r, "client.updated", c.Name, d)
 	redirect(w, r, "/clients/"+c.ID+"?flash="+flash)
+}
+
+// named returns in with the names of its group and owner instead of their IDs,
+// for the audit log.
+func named(in core.ClientInput, groups, users map[string]string) core.ClientInput {
+	name := func(byID map[string]string, id string) string {
+		if n, ok := byID[id]; ok {
+			return n
+		} else if id == "" {
+			return ""
+		}
+		return "ID " + id
+	}
+	in.GroupID, in.OwnerID = name(groups, in.GroupID), name(users, in.OwnerID)
+	return in
+}
+
+// createdDetails says what the new client c is like; how is by which way it
+// was made, if not by the form, and more follows on that.
+func createdDetails(c *store.Client, how string, groups, users map[string]string, more string) *auditDetails {
+	in := named(core.InputFromClient(c), groups, users)
+	d := &auditDetails{}
+	if how != "" {
+		how = " " + how
+	}
+	d.text(fmt.Sprintf("id=%s managed_key=%t psk=%t%s owner=%s group=%s", c.ID, c.Managed(), c.HasPSK(), how, auditText(in.OwnerID), auditText(in.GroupID)) + more)
+	if c.KeyPending {
+		d.text("the device makes its own key")
+	}
+	if c.SignInExempt {
+		d.text("works without a sign-in")
+	}
+	if c.KeepWithoutOwner {
+		d.text("works without its owner's account")
+	}
+	if c.KeepUnused {
+		d.text("is not disabled for not being used")
+	}
+	if c.Bandwidth.Set {
+		d.text("its own bandwidth: " + c.Bandwidth.String())
+	}
+	usual := in // but for what is said above, or not for the log
+	usual.Email, usual.Addresses, usual.AllowedIPs, usual.RoutedIPs, usual.DNS, usual.FilterRules = "", nil, nil, nil, nil, nil
+	usual.Enabled, usual.MTU, usual.Keepalive, usual.FilterEnabled, usual.ExpiresAt = true, 0, -1, false, 0
+	d.values(usual, in)
+	return d
 }
 
 // locationsDetail records the locations a form set, for the audit log.

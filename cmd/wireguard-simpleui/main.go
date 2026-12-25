@@ -3,11 +3,16 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
@@ -54,6 +59,11 @@ func main() {
 	if *showVersion {
 		fmt.Println("wireguard-simpleui", version)
 		return
+	}
+	// Not a server, when another command was meant.
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "error: unknown command %q; the commands are backup, restore and healthcheck, before any option\n", flag.Arg(0))
+		os.Exit(2)
 	}
 	if err := run(*configPath); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -259,7 +269,9 @@ func run(configPath string) error {
 			Cache:      autocert.DirCache(cfg.TLS.ACMECache),
 			Email:      cfg.TLS.ACMEEmail,
 		}
-		httpSrv.TLSConfig.GetCertificate = m.GetCertificate
+		if httpSrv.TLSConfig.GetCertificate, err = withLocalCertificate(m.GetCertificate); err != nil {
+			return fmt.Errorf("certificate for the health check: %w", err)
+		}
 		httpSrv.TLSConfig.NextProtos = append([]string{"h2", "http/1.1"}, httpSrv.TLSConfig.NextProtos...)
 		httpSrv.TLSConfig.NextProtos = append(httpSrv.TLSConfig.NextProtos, "acme-tls/1")
 		redirectSrv = newRedirectServer(cfg.TLS.HTTPRedirectListen, m.HTTPHandler(redirectHTTPS(cfg.BaseURL)))
@@ -484,6 +496,30 @@ func healthAddr(cfg *config.Config) string {
 	return net.JoinHostPort("127.0.0.1", port)
 }
 
+// withLocalCertificate answers a connection from this host that names no
+// server, as the health check makes, with a certificate made for it, which
+// nobody trusts: autocert has none for it.
+func withLocalCertificate(next func(*tls.ClientHelloInfo) (*tls.Certificate, error)) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	of := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Unix(0, 0), NotAfter: time.Now().AddDate(100, 0, 0)}
+	der, err := x509.CreateCertificate(rand.Reader, of, of, key.Public(), key)
+	if err != nil {
+		return nil, err
+	}
+	local := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	return func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		from, _ := h.Conn.RemoteAddr().(*net.TCPAddr)
+		to, _ := h.Conn.LocalAddr().(*net.TCPAddr)
+		if h.ServerName == "" && from != nil && to != nil && (from.IP.IsLoopback() || from.IP.Equal(to.IP)) {
+			return local, nil
+		}
+		return next(h)
+	}, nil
+}
+
 func workerHealth(w *cluster.Worker) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -548,29 +584,42 @@ func healthcheck() int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	_, port, err := net.SplitHostPort(cfg.Listen)
-	if err != nil {
-		port = "5000"
-	}
-	scheme := "http"
-	client := &http.Client{Timeout: 5 * time.Second}
-	// A worker's health endpoint is plain HTTP on the loopback interface.
-	if cfg.TLS.Mode != "none" && !cfg.Worker() {
-		scheme = "https"
-		// Loopback probe of our own listener; the certificate is issued for
-		// the public name, so verification is skipped for 127.0.0.1 only.
-		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec
-	}
-	resp, err := client.Get(scheme + "://127.0.0.1:" + port + "/healthz")
-	if err != nil {
+	if err := probe(cfg); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	return 0
+}
+
+func probe(cfg *config.Config) error {
+	addr := healthAddr(cfg)
+	// Anywhere but on every address, only that one answers.
+	if host, _, err := net.SplitHostPort(cfg.Listen); err == nil && host != "" && !cfg.Worker() {
+		if ip, err := netip.ParseAddr(host); err != nil || !ip.IsUnspecified() {
+			addr = cfg.Listen
+		}
+	}
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, "tcp", addr)
+	}}
+	scheme := "http"
+	// A worker's health endpoint is plain HTTP on the loopback interface.
+	if cfg.TLS.Mode != "none" && !cfg.Worker() {
+		scheme = "https"
+		// A probe of our own listener; the certificate is issued for the
+		// public name, or made for this connection.
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
+	}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: transport}
+	resp, err := client.Get(scheme + "://127.0.0.1/healthz")
+	if err != nil {
+		return err
+	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 1
+		return fmt.Errorf("the server at %s answers %s", addr, resp.Status)
 	}
-	return 0
+	return nil
 }
 
 // restrictDataPermissions removes group and other access from the data

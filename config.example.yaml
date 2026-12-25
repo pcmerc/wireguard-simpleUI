@@ -1,9 +1,11 @@
 # wireguard-simpleUI example configuration.
 #
 # Copy to config.yaml and start with `wireguard-simpleui -config config.yaml`
-# (or WGSUI_CONFIG=/path/config.yaml). Every value can also be set with a
-# WGSUI_* environment variable, which takes precedence. Unknown keys are
-# rejected so typos do not go unnoticed.
+# (or WGSUI_CONFIG=/path/config.yaml). Most values can also be set with a
+# WGSUI_* environment variable (README, "Configuration"), which takes
+# precedence; a secret read from a file (a *_file key here) goes before the
+# variable without _FILE. Unknown keys are rejected so typos do not go
+# unnoticed.
 #
 # Settings that administrators change at runtime (WireGuard addresses, port,
 # DNS, firewall backend, 2FA policy, quotas, ...) live in the database and are

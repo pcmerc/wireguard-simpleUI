@@ -1048,7 +1048,9 @@ func (svc *Service) NoteGiven(id string, snap *Snapshot) {
 }
 
 // joinFormer leaves maxFormer of the former clients of a key: two of the same
-// owner, one after the other, become one, or else the oldest goes.
+// owner, one after the other, become one, or else the two oldest. None goes
+// away: what it moved would count for nobody, and accounts that pass a key to
+// each other quickly enough could go on beyond their limits.
 func joinFormer(former []formerKey) []formerKey {
 	for len(former) > maxFormer {
 		i := 1
@@ -1056,12 +1058,10 @@ func joinFormer(former []formerKey) []formerKey {
 			i++
 		}
 		if i == len(former) {
-			i = 0
-		} else {
-			former[i].since, former[i].left = former[i-1].since, former[i-1].left+former[i].left
-			i--
+			i = 1
 		}
-		former = slices.Delete(former, i, i+1)
+		former[i].since, former[i].left = former[i-1].since, former[i-1].left+former[i].left
+		former = slices.Delete(former, i-1, i)
 	}
 	return former
 }

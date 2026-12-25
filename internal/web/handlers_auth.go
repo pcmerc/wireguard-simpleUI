@@ -116,6 +116,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.loginPage(w, r, http.StatusUnauthorized, username, "login.err_invalid")
 	}
 	u, err := s.svc.Store.GetUserByUsername(ctx, username)
+	// PostgreSQL gives another error for a name that nobody can have.
+	if err != nil && !errors.Is(err, store.ErrNotFound) && plainText(username) {
+		release()
+		s.serverError(w, r, err)
+		return
+	}
 	if err != nil {
 		if auth.VerifyDummy(wait, password) != nil {
 			busy()
@@ -769,6 +775,9 @@ func (s *Server) uniqueUsername(r *http.Request, id *auth.Identity) (string, err
 		cand := base
 		if i > 0 {
 			cand = fmt.Sprintf("%s%d", base, i+1)
+		}
+		if cand == "system" {
+			continue // the audit log calls the server this
 		}
 		if _, err := s.svc.Store.GetUserByUsername(r.Context(), cand); errors.Is(err, store.ErrNotFound) {
 			return cand, nil

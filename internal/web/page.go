@@ -118,7 +118,24 @@ func (p *Page) LangLink(l string) string {
 		link := strings.SplitN(path.Clean(p.r.URL.Path), "/", 4)
 		return "/" + link[1] + "/" + url.PathEscape(link[2]) + "?lang=" + url.QueryEscape(l)
 	}
-	return "/lang?l=" + url.QueryEscape(l) + "&next=" + url.QueryEscape(p.r.URL.Path)
+	return "/lang?l=" + url.QueryEscape(l) + "&next=" + url.QueryEscape(p.s.pageOf(p.r))
+}
+
+// pageOf returns the path of the page that r belongs to: its own, or, for a
+// change with an address of its own, the nearest one above that can be opened.
+func (s *Server) pageOf(r *http.Request) string {
+	at := r.URL.Path
+	_, route := s.mux.Handler(r)
+	method, route, ok := strings.Cut(route, " ")
+	if !changes(r) || !ok || method == http.MethodGet {
+		return at
+	}
+	for ; at != "/"; at, route = path.Dir(at), path.Dir(route) {
+		if _, page := s.mux.Handler(&http.Request{Method: http.MethodGet, Host: r.Host, URL: &url.URL{Path: at}}); page == http.MethodGet+" "+route {
+			break
+		}
+	}
+	return at
 }
 
 // ActiveIs reports whether the navigation section matches.

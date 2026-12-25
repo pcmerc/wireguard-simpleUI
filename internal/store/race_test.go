@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	. "github.com/pcmerc/wireguard-simpleui/internal/store"
 )
@@ -399,5 +400,36 @@ func TestRaceCreateWithinQuota(t *testing.T) {
 	}
 	if err := s.CreateClientWithin(ctx, &Client{Name: "z", PublicKey: "z0", OwnerID: u.ID}, 0); !errors.Is(err, ErrQuota) {
 		t.Fatalf("limit 0: %v, want ErrQuota", err)
+	}
+}
+
+// An account that is in use can be disabled: its sessions are written all the
+// time.
+func TestDisableWhileInUse(t *testing.T) {
+	ctx := t.Context()
+	s := open(t)
+	newUser(t, s, &User{Username: "root", Role: "admin", PasswordHash: "pw"})
+	for i := range 15 {
+		u := &User{Username: fmt.Sprint("u", i), Role: "user", PasswordHash: "pw"}
+		newUser(t, s, u)
+		at := time.Now().Unix()
+		id := func(k int) string { return fmt.Sprintf("%064d", i*100+k) }
+		for k := range 20 {
+			if err := s.CreateSession(ctx, &Session{IDHash: id(k), UserID: u.ID, CreatedAt: at, LastSeen: at, ExpiresAt: at + 3600}, SessionFor{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		shown := FormFields(u, nil)
+		want := shown
+		want.Disabled = true
+		errs := together(func() error {
+			for k := range 20 {
+				_ = s.TouchSession(ctx, id(k), at+1)
+			}
+			return nil
+		}, func() error { _, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want); return err })
+		if errs[1] != nil {
+			t.Fatal(errs[1])
+		}
 	}
 }

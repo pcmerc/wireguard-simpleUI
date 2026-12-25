@@ -213,7 +213,7 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 		svc.Log.Warn("ignoring backups dated in the future; check the clock, or move them away", "dir", b.Dir, "files", strings.Join(future, ", "))
 	}
 	if ignored, _ := backup.Ignored(b.Dir); len(ignored) > 0 {
-		svc.Log.Warn("ignoring files named like backups that do not look like the backup their name says (last written before that time, or empty or another kind of file); they are not counted or removed, check who made them", "dir", b.Dir, "files", strings.Join(ignored, ", "))
+		svc.Log.Warn("ignoring files named like backups that others can read or write, or that do not look like the backup their name says (last written before that time, or empty or another kind of file); they are not counted or removed, so they fill up the directory: check who made them, or the permissions that a share gives them", "dir", b.Dir, "files", strings.Join(ignored, ", "))
 	}
 	removed, err := backup.Prune(b.Dir, b.Keep, now)
 	if err != nil {

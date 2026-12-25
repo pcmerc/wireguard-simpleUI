@@ -70,6 +70,7 @@ func TestOpenTogether(t *testing.T) {
 // One that waits ends when it is told to.
 func TestOpenWaits(t *testing.T) {
 	driver, dsn, db := serverDB(t)
+	dropAll(t, db) // with nothing to upgrade, nobody waits
 	c, err := db.Conn(t.Context())
 	if err != nil {
 		t.Fatal(err)

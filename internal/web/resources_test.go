@@ -211,7 +211,7 @@ func TestGroupFormAccess(t *testing.T) {
 	if r := a.post("/groups", url.Values{"name": {"staff"}, "restricted": {"on"}, "resources": {nas}}); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("create: %d", r.StatusCode)
 	}
-	if got := lastAudit(t, e, "group.created"); got.Details != "members=0; clients restricted; resources=[NAS]" {
+	if got := lastAudit(t, e, "group.created"); got.Details != "members=[]; clients restricted; resources=[NAS]" {
 		t.Errorf("audit %q", got.Details)
 	}
 	g, err := e.svc.Store.GetGroupByName(context.Background(), "staff")
@@ -288,7 +288,7 @@ func TestGroupFormAccess(t *testing.T) {
 	if r := a.post(p+"/delete", nil); r.StatusCode != http.StatusSeeOther {
 		t.Errorf("delete: %d", r.StatusCode)
 	}
-	if got := lastAudit(t, e, "group.deleted"); got.Details != "clients unrestricted; resources=[Git]" {
+	if got := lastAudit(t, e, "group.deleted"); got.Details != "members=[]; clients unrestricted; resources=[Git]" {
 		t.Errorf("audit %q", got.Details)
 	}
 }

@@ -83,12 +83,25 @@ const maxListDiff = 1000
 // type, under its name there, with both values. The credentials of the mail
 // server are only named: with some providers the username is as secret as the
 // password. So are notes, which are not for the log.
-func (d *auditDetails) fields(before, after any) {
+func (d *auditDetails) fields(before, after any) { d.differing(before, after, true) }
+
+// values adds each field of v that differs from that of usual, as fields does,
+// but without the usual value.
+func (d *auditDetails) values(usual, v any) { d.differing(usual, v, false) }
+
+func (d *auditDetails) differing(before, after any, both bool) {
+	add := func(name, x, y string) {
+		if both {
+			d.text(fmt.Sprintf("%s: %s -> %s", name, x, y))
+		} else {
+			d.text(name + "=" + y)
+		}
+	}
 	var walk func(name string, a, b reflect.Value)
 	walk = func(name string, a, b reflect.Value) {
 		if x, ok := a.Interface().(fmt.Stringer); ok && a.Kind() == reflect.Struct {
 			if x, y := x.String(), b.Interface().(fmt.Stringer).String(); x != y {
-				d.text(fmt.Sprintf("%s: %s -> %s", name, x, y))
+				add(name, x, y)
 			}
 			return
 		}
@@ -113,13 +126,17 @@ func (d *auditDetails) fields(before, after any) {
 		switch {
 		case x == y: // both empty lists
 		case name == "smtp.password" || name == "smtp.username" || name == "Notes":
-			d.text(name + " changed")
+			if both {
+				d.text(name + " changed")
+			}
+		case a.Kind() == reflect.Slice && !both:
+			d.list(name, auditItems(b))
 		case a.Kind() == reflect.Slice && len(x)+len(y) > maxListDiff:
 			if !d.change(name, auditItems(a), auditItems(b)) {
 				d.text(name + ": in another order")
 			}
 		default:
-			d.text(fmt.Sprintf("%s: %s -> %s", name, x, y))
+			add(name, x, y)
 		}
 	}
 	walk("", reflect.ValueOf(before), reflect.ValueOf(after))

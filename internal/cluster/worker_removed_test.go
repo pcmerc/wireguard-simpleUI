@@ -95,7 +95,7 @@ func TestStatusReport(t *testing.T) {
 	req := &statusRequest{Run: "r", Seq: 9, Time: 1100, Version: "1.2.3", Peers: []peerStat{{PublicKey: statusKey, Rx: 1}}, Removed: []removedStat{{p, 5}}}
 	rep := req.report(now)
 	want := core.RemovedPeer{N: 5, PeerStat: wg.PeerStat{PublicKey: statusKey, RxBytes: 3, TxBytes: 7, Endpoint: "192.0.2.1:7",
-		LatestHandshake: now.Add(-100 * time.Second), Added: now.Add(-200 * time.Second)}}
+		LatestHandshake: now.Add(-100 * time.Second), Added: now.Add(-200 * time.Second), AddedThere: 900}}
 	if rep.Run != "r" || rep.Seq != 9 || rep.Version != "1.2.3" || len(rep.Peers) != 1 || rep.Peers[0].RxBytes != 1 || !rep.Peers[0].Added.IsZero() || len(rep.Removed) != 1 || !reflect.DeepEqual(rep.Removed[0], want) {
 		t.Errorf("%+v", rep)
 	}

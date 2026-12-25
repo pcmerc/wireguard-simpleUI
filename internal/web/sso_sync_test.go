@@ -269,3 +269,16 @@ func TestSSOGroupWithHiddenCharacters(t *testing.T) {
 	storetest.Exec(t, e.svc.Store, "UPDATE app_groups SET name = 'مبيعات'") // saved since
 	in("saved since")
 }
+
+// The audit log calls the server "system", so no account gets that name.
+func TestSSOUserCalledSystem(t *testing.T) {
+	e := newEnv(t)
+	p := newOIDCProvider(t, e, config.ProviderConfig{})
+	p.claims = map[string]any{"preferred_username": "system"}
+	if !p.signIn() {
+		t.Fatal("not signed in")
+	}
+	if _, err := e.svc.Store.GetUserByUsername(t.Context(), "system2"); err != nil {
+		t.Error(err)
+	}
+}

@@ -573,7 +573,7 @@ func (req *statusRequest) report(now time.Time) core.Report {
 		return time.Unix(max(min(t, now.Unix()), 1), 0)
 	}
 	stat := func(p peerStat) wg.PeerStat {
-		st := wg.PeerStat{PublicKey: p.PublicKey, RxBytes: p.Rx, TxBytes: p.Tx, LatestHandshake: at(p.Handshake), Added: at(p.Added)}
+		st := wg.PeerStat{PublicKey: p.PublicKey, RxBytes: p.Rx, TxBytes: p.Tx, LatestHandshake: at(p.Handshake), Added: at(p.Added), AddedThere: max(p.Added, 0)}
 		// A client's address as the worker sees it: no zone, which only
 		// a link-local address on the worker's own network would have.
 		if ap, err := netip.ParseAddrPort(p.Endpoint); err == nil && ap.Addr().Zone() == "" && ap.Port() != 0 {

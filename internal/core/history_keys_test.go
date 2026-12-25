@@ -3,6 +3,8 @@ package core
 import (
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -430,9 +432,15 @@ func TestCountsWorkerOfTwoServers(t *testing.T) {
 // were later reports, and goes on as another run. What it had moved then is not
 // counted once more.
 func TestCountsWorkerSetBack(t *testing.T) {
+	t.Run("", func(t *testing.T) { countsSetBack(t, 0) })
+	// Until something sets its clock.
+	t.Run("clock behind", func(t *testing.T) { countsSetBack(t, 5*time.Minute) })
+}
+
+func countsSetBack(t *testing.T, behind time.Duration) {
 	synctest.Test(t, func(t *testing.T) {
 		w := newContactWorld(t)
-		w.stat.RxBytes, w.stat.Added = 0, time.Now()
+		w.stat.RxBytes, w.stat.Added, w.stat.AddedThere = 0, time.Now(), time.Now().Unix()
 		run, seq := "r2", int64(0)
 		say := func(n int) (late int) {
 			for range n {
@@ -453,6 +461,7 @@ func TestCountsWorkerSetBack(t *testing.T) {
 		say(30)
 		w.moved("before", 51, 0, 0)
 		w.stat, seq = then, thenSeq
+		w.stat.Added = w.stat.Added.Add(behind) // as statusRequest.report has it
 		if late := say(10); late != 1 {
 			t.Errorf("%d reports were late", late)
 		}
@@ -476,5 +485,89 @@ func TestLatestOfOpenConnections(t *testing.T) {
 		if n := len(w.svc.history.latest); n != 0 {
 			t.Errorf("%d are left", n)
 		}
+	})
+}
+
+// Two accounts pass a key to each other more often between two readings than
+// there are former clients of a key.
+func TestCountsKeyOfTwo(t *testing.T) {
+	for _, n := range []int{1, maxFormer - 1, maxFormer + 1, 2*maxFormer + 1} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				svc := mainService(t)
+				m := &meter{Device: svc.Device, moved: map[string]int64{}}
+				svc.Device = wg.Counted(m)
+				svc.Collector = wg.NewCollector(svc.Device, 10*time.Second, time.Hour, svc.Log)
+				alice, bob, c := handedClient(t, svc)
+				limitGroup(t, svc, "", store.Bandwidth{}, dataLimit(1<<50, store.ActionCut, 0))
+				look := func() {
+					svc.Collector.Poll(ctx)
+					if err := svc.recordHistory(ctx, time.Now(), true); err != nil {
+						t.Fatal(err)
+					}
+				}
+				to := []*store.User{bob, alice}
+				pass := func() {
+					_, err := svc.DeleteClients(ctx, []*store.Client{c}, nil)
+					if err == nil {
+						c, err = svc.CreateClient(ctx, ClientInput{Name: "laptop", Enabled: true, Keepalive: -1, OwnerID: to[0].ID, PublicKey: c.PublicKey}, "")
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					slices.Reverse(to)
+					time.Sleep(50 * time.Millisecond)
+				}
+				look()
+				time.Sleep(10 * time.Second)
+				look()
+				before := movedBy(t, svc, store.UserSubject(alice.ID)) + movedBy(t, svc, store.UserSubject(bob.ID))
+				for range 4 {
+					pass()
+					time.Sleep(8 * time.Second)
+					m.add(c.PublicKey, giB)
+					for range n {
+						pass()
+					}
+					look()
+				}
+				look()
+				if got := movedBy(t, svc, store.UserSubject(alice.ID)) + movedBy(t, svc, store.UserSubject(bob.ID)) - before; got != 4*giB {
+					t.Errorf("%.2f of 4 GiB count", float64(got)/float64(giB))
+				}
+			})
+		})
+	}
+}
+
+// A client that is made again with its key after its record was saved, before
+// its worker removed the peer: the record is not another server's.
+func TestCountsMadeAgainThenNoContact(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newContactWorld(t)
+		total := w.stat.RxBytes / giB
+		use := func(gib int64, save bool) {
+			time.Sleep(10 * time.Second)
+			w.moves(gib)
+			total += gib
+			w.report()
+			w.count(save)
+		}
+		use(10, true)
+		use(10, false)
+		key := w.key
+		w.off("deleted")
+		w.count(true)
+		c, err := w.svc.CreateClient(w.Context(), ClientInput{Name: "again", Enabled: true, Keepalive: -1, OwnerID: w.alice.ID, PublicKey: key}, "")
+		w.must(err)
+		w.id = c.ID
+		use(20, false)
+		for range 12 { // no contact
+			time.Sleep(10 * time.Second)
+			w.count(false)
+		}
+		w.pass(2 * time.Minute)
+		w.moved("made again", total, 0, 0)
 	})
 }

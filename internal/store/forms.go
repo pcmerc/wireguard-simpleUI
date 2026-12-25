@@ -444,7 +444,7 @@ func (s *Store) UpdateGroupForm(ctx context.Context, id string, shown, want Grou
 				}
 			}
 		}
-		saved = GroupSaved{Group: &g}
+		saved = GroupSaved{Group: &g, NameWas: cur.Name, MembersWere: curMembers}
 		if saved.Members, err = s.memberIDs(ctx, tx, id); err != nil {
 			return err
 		}
@@ -462,10 +462,12 @@ func (s *Store) UpdateGroupForm(ctx context.Context, id string, shown, want Grou
 	return &saved, nil
 }
 
-// GroupSaved is a group and its members after a save, and its access
-// before and after it.
+// GroupSaved is a group and its members after a save, its name and members
+// before it, and its access before and after it.
 type GroupSaved struct {
 	*Group
 	Members       []string
+	NameWas       string
+	MembersWere   []string
 	Before, After GroupAccess
 }

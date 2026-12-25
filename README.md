@@ -168,6 +168,13 @@ docker compose pull
 docker compose up -d --no-build
 ```
 
+With PostgreSQL, MySQL or a worker, `COMPOSE_FILE` in `.env` must name the
+files that you started with first, for example
+`COMPOSE_FILE=docker-compose.yml:docker-compose.postgres.yml`: these commands
+do not know of files that were given with `-f`, and would start a new and
+empty server instead. `docker compose config | grep DB_` shows whether the
+database is there.
+
 Run `docker compose pull` with a floating tag such as `latest` too: without it,
 Docker keeps running the copy it already has. The version in the page footer
 shows which release is running. If it is older than expected, check which image
@@ -215,8 +222,8 @@ Coming from 0.14.2 or earlier, read the notes below too.
   packet that looks like one, is accepted only on the interface by which this
   host reaches the sender, and nothing is accepted from outside the VPN with an
   address of the VPN. Networks whose traffic arrives on one interface and
-  leaves by another, such as a second internet connection, need a rule or a
-  setting of the host: see the notes about the [firewall](#firewall). The kernel needs the modules `nft_fib_inet`
+  leaves by another, such as a second internet connection, and hosts that also
+  bridge virtual machines, may need a rule or a setting of the host: see the notes about the [firewall](#firewall). The kernel needs the modules `nft_fib_inet`
   (nftables), or `ipt_rpfilter` and `ip6t_rpfilter` (iptables), which most distributions load on
   demand; the log says when they are missing.
 - **PostgreSQL**: version 14 and older are no longer supported by the
@@ -693,16 +700,21 @@ Releases*).
 ### Other deployments
 
 PostgreSQL or MySQL instead of SQLite: download the matching override file,
-set `POSTGRES_PASSWORD` or `MYSQL_PASSWORD` in `.env`, and start both files.
+set `POSTGRES_PASSWORD` or `MYSQL_PASSWORD` in `.env`, and name both files
+there in `COMPOSE_FILE`. Every `docker compose` command then uses both, also
+those for [upgrading](#upgrading) and [restoring](#backup-and-restore).
+Without the second file, a new and empty server on SQLite would start.
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/pcmerc/wireguard-simpleUI/main/docker-compose.postgres.yml
-docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --no-build
+echo COMPOSE_FILE=docker-compose.yml:docker-compose.postgres.yml >> .env
+docker compose up -d --no-build
 ```
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/pcmerc/wireguard-simpleUI/main/docker-compose.mysql.yml
-docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d --no-build
+echo COMPOSE_FILE=docker-compose.yml:docker-compose.mysql.yml >> .env
+docker compose up -d --no-build
 ```
 
 AmneziaWG (experimental): use the `-amneziawg` image and switch the
@@ -1285,10 +1297,21 @@ that belongs to another account. If a leaver could see configurations of
 others, such as an operator, give those clients new key pairs.
 
 With [single sign-on](#single-sign-on), someone who is removed from the
-provider can no longer sign in, but the server is not told about it, so
-their VPN clients go on until the account is disabled here. A group that
-needs a [regular sign-in](#regular-sign-in) closes that gap: its clients stop
-when their owner cannot sign in any more.
+provider can no longer sign in through it, but the server is not told about it.
+**Disable their account here as well.** Until then:
+
+- Their VPN clients go on. In a group that needs a
+  [regular sign-in](#regular-sign-in) they stop when their owner cannot sign
+  in any more.
+- A password or a passkey that they gave their account here still signs them
+  in, with the role and groups they had, and unlocks their clients. With
+  `WGSUI_LOCAL_LOGIN=false` nobody signs in with those, only through the
+  provider; a session that is open ends after 12 hours at most
+  (`WGSUI_SESSION_ABSOLUTE_TIMEOUT`).
+
+Someone whose account you delete while the provider still lets them in gets a new
+one at their next sign-in, when `auto_create` is on. Disable the account
+instead.
 
 ### Unused clients
 
@@ -1422,7 +1445,8 @@ elsewhere is marked in the audit log.
   address through the tunnel, NAT can replace the client's address with one
   of the server or the Docker network. Then look at it without the VPN. If
   both show the same address, the limit tells nobody apart: let VPN clients
-  open the UI at its address inside the tunnel, or without NAT.
+  open the UI at its address inside the tunnel (with [HTTPS](#tls) there,
+  too), or without NAT.
 - **To get back in** when nobody can use an allowed network, set
   `WGSUI_ADMIN_NETWORKS`, or `admin_networks` in the YAML file, and restart.
   It replaces the networks of the settings page, which then shows it but
@@ -1706,6 +1730,7 @@ administration, where keys are made, email, AmneziaWG) live in the database and 
 | `WGSUI_TLS_MODE` | `none` | `none`, `file`, `acme` |
 | `WGSUI_TLS_CERT_FILE`, `WGSUI_TLS_KEY_FILE` | – | Certificate files for `file` mode |
 | `WGSUI_ACME_DOMAINS`, `WGSUI_ACME_EMAIL` | – | Let's Encrypt (comma-separated domains) |
+| `WGSUI_ACME_CACHE_DIR` | `<data dir>/acme` | Where the certificates of Let's Encrypt and their keys are kept |
 | `WGSUI_HTTP_REDIRECT_LISTEN` | – | e.g. `:80` for HTTP→HTTPS redirects and ACME HTTP-01 |
 | `WGSUI_DB_DRIVER` | `sqlite` | `sqlite`, `mysql`, `postgres` |
 | `WGSUI_DB_DSN` / `_FILE` | – | DSN for MySQL/PostgreSQL. Over a network, have the database's certificate checked: `sslmode=verify-full` (PostgreSQL) or `tls=true` (MySQL); `sslmode=require` accepts any server. MySQL and MariaDB sessions use a strict `sql_mode`: leave `sql_mode` out of the DSN, or include `STRICT_ALL_TABLES` or `STRICT_TRANS_TABLES` |
@@ -1714,6 +1739,7 @@ administration, where keys are made, email, AmneziaWG) live in the database and 
 | `WGSUI_WG_INTERFACE` | `wg0` | Interface name. After a change, the interface with the old name is removed at the next start. One that belongs to another WireGuard server is left alone. Another name does not let two installations share a host: each needs a network of its own |
 | `WGSUI_WG_IMPLEMENTATION` | `wireguard` | `wireguard`, `amneziawg`, `mock` |
 | `WGSUI_WG_MANAGE_INTERFACE` | `true` | Create and address the interface |
+| `WGSUI_WG_STATS_INTERVAL` | `10s` | How often the statistics of the clients are read, 1 second or more |
 | `WGSUI_WG_ENABLE_IP_FORWARDING` | `true` | Enable forwarding sysctls at start |
 | `WGSUI_FIREWALL_BACKEND` | `auto` | Initial backend: `auto`, `nftables`, `iptables`, `none` |
 | `WGSUI_WAN_INTERFACE` | – | Restrict masquerading to this interface |
@@ -1723,6 +1749,7 @@ administration, where keys are made, email, AmneziaWG) live in the database and 
 | `WGSUI_ALERTS_ALLOW_PRIVATE_WEBHOOKS` | `false` | Let [alerts](#alerts) go to webhooks in private networks and at addresses of this server |
 | `WGSUI_METRICS_ENABLED` | `false` | Enable `/metrics` and `/api/v1/metrics` |
 | `WGSUI_METRICS_TOKEN` / `_FILE` | – | Bearer token (≥ 16 characters), for example from `openssl rand -hex 24`. The server does not start with the sample of earlier versions |
+| `WGSUI_METRICS_ALLOW_UNAUTHENTICATED` | `false` | Metrics without a token, for a network that nobody else reaches |
 | `WGSUI_ADMIN_USERNAME` | `admin` | First administrator (first start only) |
 | `WGSUI_ADMIN_PASSWORD` / `_FILE` | random | First administrator's password |
 | `WGSUI_ENDPOINT` | – | Public `host[:port]` for client configs (first start) |
@@ -1775,7 +1802,7 @@ These backups are on the same disk as the server, so copy them somewhere else
 too (rsync, restic, object storage). Only files named like scheduled backups
 that belong to the service's user, that nobody else may read or write and
 that were last written after the time in their name (as the service writes them) are counted and
-removed. A file with another hard link must also begin like a backup, and a file with several names
+removed. They must also begin like a backup, and a file with several names
 counts once, by its newest name, and is removed under all of them. Other files, and files dated in the future (after a clock error), are left alone and
 named in a warning. The **Backup** page shows the latest one
 and any error, which is also logged and written to the audit log. With the
@@ -1975,12 +2002,13 @@ joining.
 
 **4. Start the worker** on the other server with the token. With Docker, copy
 [`docker-compose.worker.yml`](docker-compose.worker.yml) there with a `.env`
-that sets `WGSUI_IMAGE`, and save the token in `secrets/join_token`:
+that sets `WGSUI_IMAGE` and `COMPOSE_FILE=docker-compose.worker.yml`, which
+the other `docker compose` commands then use too, and save the token in `secrets/join_token`:
 
 ```bash
 mkdir -p secrets
 sudo install -m 0600 /dev/stdin secrets/join_token   # paste the token, press Enter, then Ctrl-D
-docker compose -f docker-compose.worker.yml up -d
+docker compose up -d
 ```
 
 The file must belong to root, whom the container runs as: it has no right to
@@ -2118,7 +2146,8 @@ doesn't start, and `docker compose logs` says why.
   created, [restricted](#access-by-group) and without resources: its clients
   reach nothing until an administrator allows it. Change the mapping too when
   you rename a group.
-  `sync_on_login` re-applies the mappings on every sign-in. Without
+  `sync_on_login` re-applies the mappings on every sign-in through the
+  provider, not on one with a password or passkey of the account here. Without
   `role_mappings` it leaves the role as it is, and without `group_mappings`
   the groups. When the provider does not tell the groups (its userinfo
   endpoint does not answer, or there are too many for the token, for example),
@@ -2251,6 +2280,8 @@ stay intact:
 - **The interface too**: when something else on the host removes the VPN
   interface, such as `wg-quick down`, or changes its clients, such as
   `wg set wg0 peer … remove`, that is put right within about 10 seconds.
+  Addresses and routes of the interface that something else removes come back
+  only when the service is restarted.
 - **Put back when removed**: when something else on the host removes the
   rules or replaces them by others, such as a firewall that is loaded again
   (`nft flush ruleset`, `iptables -F`, `iptables-restore`), they are applied
@@ -2320,8 +2351,9 @@ refused.
   to that network by the interface it comes from. Marks that choose another
   routing table are taken into account when they are set in the `PREROUTING`
   chain of the `mangle` table, so mark the connections of a second internet
-  connection there; a rule for the address (`ip rule from`) alone is not enough
-  for ports that are forwarded to a restricted client with nftables. With
+  connection there; a rule for the interface (`ip rule iif`) is not enough, and
+  one for the address (`ip rule from`) not for ports that are forwarded to a
+  restricted client with nftables. With
   iptables, forwarded ports (DNAT) are not covered. Hosts behind the same
   interface cannot be told apart. The check needs the
   kernel modules `nft_fib_inet`, or `ipt_rpfilter` and `ip6t_rpfilter`: in a container, load them on the
@@ -2329,7 +2361,11 @@ refused.
   `rp_filter` to 1 then.
 - What comes from outside the VPN with an address of a client is dropped when
   that client, or any with client isolation, is restricted: nobody gets around
-  the rules by sending beside the tunnel.
+  the rules by sending beside the tunnel. On a host that also bridges virtual
+  machines, with `net.bridge.bridge-nf-call-iptables=1` (Docker sets it) and
+  without NAT for the VPN, that includes packets that only pass a bridge, for
+  example behind a virtual router: set it to 0 there, or use NAT.
+- Don't put the VPN interface into a VRF: the rules would not find its packets.
 - An SCTP association can be opened only by a restricted client, not towards
   it.
 - An ICMP error, such as *port unreachable*, passes whatever the rules are
@@ -2396,6 +2432,11 @@ unauthenticated health check (it reports only `ok`/`unhealthy`).
 
 Whichever you use, set `WGSUI_BASE_URL` to the `https://` address users open
 the UI with: passkeys, secure cookies and links depend on it.
+
+Without HTTPS the UI works only at `http://localhost` and `http://127.0.0.1`,
+for example through an SSH tunnel. At any other `http://` address, also one
+inside the VPN, the server refuses to sign anyone in, as browsers do not tell
+it there which page a form was sent from.
 
 The built-in TLS server requires TLS 1.2+ and prefers the hybrid post-quantum
 X25519MLKEM768 key exchange.

@@ -5,10 +5,11 @@
 #
 #   mkdir -p secrets
 #   sudo install -m 0600 /dev/stdin secrets/join_token   # paste the location's join token, press Enter, then Ctrl-D
-#   docker compose -f docker-compose.worker.yml up -d
+#   docker compose up -d
 #
-# Set WGSUI_IMAGE (in .env next to this file) to the main server's image and
-# version. Keep the location's listen port at 51820, the container side of
+# In .env next to this file, set COMPOSE_FILE=docker-compose.worker.yml, so
+# that every docker compose command uses it, and WGSUI_IMAGE to the main
+# server's image and version. Keep the location's listen port at 51820, the container side of
 # the port mapping; if WGSUI_WG_PORT publishes another port, add that port to
 # the location's endpoint on the main server.
 name: wireguard-simpleui-worker
@@ -19,6 +20,7 @@ services:
     container_name: wireguard-simpleui-worker
     restart: unless-stopped
     init: true
+    stop_grace_period: 30s   # requests that are open may end first
     environment:
       WGSUI_CLUSTER_MODE: worker
       WGSUI_CLUSTER_JOIN_TOKEN_FILE: /run/secrets/wgsui_join_token

@@ -634,7 +634,15 @@ func list(dir string) (*listing, error) {
 			continue
 		}
 		fi, err := e.Info()
-		if err != nil || !own(fi) {
+		if err != nil {
+			continue
+		}
+		if !own(fi) {
+			// One of this user that others may read or write, as all are on a
+			// share that shows every file with the same permissions.
+			if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) == os.Geteuid() {
+				l.ignored = append(l.ignored, e.Name())
+			}
 			continue
 		}
 		// A backup is last written after the time in its name; no one else

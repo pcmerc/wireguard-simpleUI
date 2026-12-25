@@ -173,6 +173,7 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 	}
 	// Guesses of the password count as those of a confirmation do.
 	if u.PasswordHash != "" && !s.mayConfirm(rc) {
+		s.auditUnconfirmed(r, "password.change_failed", u.Username, "too many attempts", errReauthLimited)
 		fail(errReauthLimited)
 		return
 	}
@@ -516,6 +517,7 @@ func (s *Server) handle2FARecovery(w http.ResponseWriter, r *http.Request) {
 	if failed, handled := s.confirmChange(w, r, "/profile/2fa", errReauth); handled {
 		return
 	} else if failed != "" {
+		s.auditUnconfirmed(r, "2fa.recovery_failed", rc.user.Username, "re-authentication failed", failed)
 		redirect(w, r, "/profile/2fa?flash="+failed)
 		return
 	}

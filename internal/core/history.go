@@ -63,15 +63,24 @@ type keyAt struct{ location, public string }
 type counted struct {
 	client *store.Client
 	rx, tx int64
-	added  time.Time // when the peer was, zero: not known
-	run    string    // of the worker's program that it is from
+	added  int64  // when the peer was (see addition), 0: not known
+	run    string // of the worker's program that it is from
 	// before is the last reading from another run: with a worker's state on
 	// two hosts both report, each what its own interface counts.
 	before *counted
 }
 
+// addition returns what tells the peer of the reading st from another one with
+// its key that was added at another time: 0 when that is not known.
+func addition(st wg.PeerStat) int64 {
+	if st.AddedThere != 0 || st.Added.IsZero() {
+		return st.AddedThere
+	}
+	return st.Added.UnixNano()
+}
+
 func (h *historian) setLast(k keyAt, c *store.Client, st wg.PeerStat) {
-	next := counted{client: c, rx: max(st.RxBytes, 0), tx: max(st.TxBytes, 0), added: st.Added, run: st.Run}
+	next := counted{client: c, rx: max(st.RxBytes, 0), tx: max(st.TxBytes, 0), added: addition(st), run: st.Run}
 	if l, ok := h.last[k]; ok && l.run == st.Run {
 		next.before = l.before
 	} else if ok {
@@ -87,7 +96,7 @@ func (h *historian) setLast(k keyAt, c *store.Client, st wg.PeerStat) {
 // when the worker's whole machine was set back, as to a snapshot of it: what it
 // had moved then was counted.
 func (l counted) upTo(st wg.PeerStat) (rx, tx int64, ok bool) {
-	same := func() bool { return !st.Added.IsZero() && st.Added.Equal(l.added) }
+	same := func() bool { return !st.Added.IsZero() && addition(st) == l.added }
 	switch {
 	case l.rx < 0:
 		return 0, 0, false
@@ -370,6 +379,10 @@ func (svc *Service) countAgain(ctx context.Context, h *historian, read map[strin
 	if err != nil {
 		return err
 	}
+	there := make(map[string]bool, len(h.clients))
+	for _, c := range h.clients {
+		there[c.ID] = true
+	}
 	theirs := map[place]bool{} // what another server counted since
 	for _, a := range activity {
 		at := place{a.ClientID, a.LocationID}
@@ -377,6 +390,9 @@ func (svc *Service) countAgain(ctx context.Context, h *historian, read map[strin
 			continue
 		}
 		ours := h.counters[at]
+		if ours != nil && !there[a.ClientID] {
+			continue // a deleted client's, for which only this server still counts
+		}
 		theirs[at] = ours == nil || ours.RxBytes != a.RxBytes || ours.TxBytes != a.TxBytes
 		h.count(a)
 	}

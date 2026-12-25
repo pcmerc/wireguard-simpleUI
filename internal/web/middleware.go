@@ -96,13 +96,13 @@ func detached(r *http.Request) bool {
 
 // plainURL reports whether the path and the query of u are text that every
 // database takes: PostgreSQL refuses invalid UTF-8 and the character 0.
-func plainURL(u *url.URL) bool {
-	plain := func(s string) bool { return utf8.ValidString(s) && !strings.Contains(s, "\x00") }
-	if !plain(u.Path) {
-		return false
-	}
-	for name, values := range u.Query() {
-		if !plain(name) || !plain(strings.Join(values, "")) {
+func plainURL(u *url.URL) bool { return plainText(u.Path) && plainValues(u.Query()) }
+
+func plainText(s string) bool { return utf8.ValidString(s) && !strings.Contains(s, "\x00") }
+
+func plainValues(form url.Values) bool {
+	for name, values := range form {
+		if !plainText(name) || slices.ContainsFunc(values, func(v string) bool { return !plainText(v) }) {
 			return false
 		}
 	}
@@ -732,14 +732,19 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 			s.errorPage(w, r, status, "error.bad_request")
 			return
 		}
-		token := r.Header.Get("X-CSRF-Token")
+		token, sent := r.Header.Get("X-CSRF-Token"), r.PostFormValue("csrf_token")
 		if token == "" {
-			token = r.PostFormValue("csrf_token")
+			token = sent
 		}
 		c, err := r.Cookie(s.cookieName("wgsui_csrf"))
 		if err != nil || token == "" || !secure.Equal(token, c.Value) || !secure.Equal(token, rc.csrf) {
 			s.log.Warn("CSRF validation failed", "path", logPath(r), "ip", rc.ip)
 			s.errorPage(w, r, http.StatusForbidden, "error.csrf")
+			return
+		}
+		// A sign-in with such a name is an attempt, and recorded as one.
+		if rc.user != nil && !plainValues(r.PostForm) {
+			s.errorPage(w, r, http.StatusBadRequest, "error.bad_request")
 			return
 		}
 		next.ServeHTTP(w, r)

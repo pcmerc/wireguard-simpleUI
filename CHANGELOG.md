@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.14.4] - 2026-12-25
 
-Security and reliability fixes; upgrading is recommended. The database does not change. Read the [upgrade notes](README.md#upgrading) if you use single sign-on with groups, PostgreSQL 14 or older, or a network that reaches the server by two interfaces.
+Security and reliability fixes; upgrading is recommended. The database does not change. Read the [upgrade notes](https://github.com/pcmerc/wireguard-simpleUI#upgrading) if you use single sign-on with groups, PostgreSQL 14 or older, a second Docker Compose file, or a network that reaches the server by two interfaces.
 
 ### Changed
 - **Single sign-on**: a role is applied at each sign-in only when the provider has `role_mappings`, so the role that an administrator chose stays otherwise. A group that a mapping names and that does not exist is created restricted, without access, until an administrator allows it, and the audit log records when a sign-in changes someone's groups.
@@ -17,14 +17,16 @@ Security and reliability fixes; upgrading is recommended. The database does not 
 - **Restore**: a server counts as stopped only when its process of the same start of the host and the same container is gone; the service removes older records of its host after some minutes. `-key-out` can be run again with the same file after a restore whose end is not known.
 - **Names** of accounts, clients and groups are saved without invisible characters and such that change the direction of the text.
 - Updated the PostgreSQL driver: PostgreSQL 14 and older are no longer supported, and `sslmode=verify-ca` without `sslrootcert` checks the name in the certificate too. The example configuration shows how to verify the certificate of the database.
-- `docker-compose.yml` and `docker-compose.worker.yml` have a place for the socket of the userspace implementation, for hosts whose kernel has no WireGuard.
+- `docker-compose.yml` and `docker-compose.worker.yml` have a place for the socket of the userspace implementation, for hosts whose kernel has no WireGuard, and give the service 30 seconds to stop.
+- With PostgreSQL, MySQL or a worker, the README names the Docker Compose files in `COMPOSE_FILE`, so that every command uses them. Set it before you upgrade.
+- An unknown command, such as a mistyped `restore`, is refused instead of starting the server.
 
 ### Security
 - **Limits of data**: what a key moved counts for the client that had it, also when the client is deleted and made again, keys are exchanged between clients, a report of a worker arrives late or twice, or its host is set back to a snapshot. Update the workers as well.
 - **Single sign-on**: when the provider does not tell the groups of an account, for a moment or because there are too many, the sign-in is refused if its role or groups depend on them, instead of changing them.
-- **Firewall**: the backend in use stays when none can be found for a moment, instead of being taken for `none`. Clients that something else on the host removes from the interface or adds to it are put right within about 10 seconds, and the clients of an interface that was given another name are disconnected.
+- **Firewall**: the backend in use stays when none can be found for a moment, instead of being taken for `none`. Clients that something else on the host removes from the interface or adds to it are put right within about 10 seconds, and the clients of an interface that was given another name are disconnected. An interface that something else sets down while the server starts comes up again without clients until its rules are applied.
 - **Keys**: files with the server's private key that a killed process left are removed, and the commands that the server runs no longer get its settings in their environment.
-- **Audit log**: confirmations that are refused because there were too many are recorded within limits, and forwarded entries have invisible and control characters escaped.
+- **Audit log**: entries about groups name the members who joined or left and the name that the group had, and entries about new accounts and clients say their groups, owner and settings, such as networks behind a client. Wrong confirmations before new recovery codes are recorded, and so are, within limits, confirmations that are refused because there were too many. Forwarded entries have invisible and control characters escaped.
 - The page behind a one-time or invitation link no longer puts the link into the address of another page when the language is changed.
 - The time that a sign-in with a password that is too long takes no longer depends on whether the account exists.
 
@@ -37,7 +39,15 @@ Security and reliability fixes; upgrading is recommended. The database does not 
 - After the host's clock was ahead for a moment, codes of the authenticator app work again, and old entries are deleted only while the clock runs evenly.
 - With a `?`, `#` or `%` in the name of the data directory, SQLite put the database outside of it. It is inside now, and the server says which file to move.
 - The form of a client no longer changes its group or owner to none when that one is no longer a choice.
-- Addresses with characters that PostgreSQL cannot store are answered with an error about the request.
+- Addresses and forms with characters that PostgreSQL cannot store are answered with an error about the request.
+- The README says what someone who was removed from the single sign-on provider can still do until their account is disabled here.
+- **Health check**: it works with certificates from Let's Encrypt and when the server listens on one address only.
+- **MariaDB** 11.6 and later: changes of an account that is in use no longer fail with "Record has changed since last read".
+- The log names backups that are never removed because others can read them, as on a share that gives every file the same permissions.
+- Lists of clients that are searched for a long text in another script than the Latin one have working links again, and so have the language links on pages that answer a form.
+- Pages about groups and accounts, invitation links and the sign-in say that something failed when the database cannot be read, not that something does not exist or is wrong.
+- The README says that the web UI needs HTTPS except on `localhost`, and how Docker Compose reads passwords in `.env`.
+- The forwarding of the audit log no longer counts as failed when the log server closes a connection that worked.
 
 ## [0.14.3] - 2026-12-25
 

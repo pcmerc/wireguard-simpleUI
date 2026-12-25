@@ -476,8 +476,11 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 	defer a.mu.Unlock()
 	spec := *p.Spec
 	spec.Interface = a.Device.Name()
-	a.planned.peers, a.planned.ids, a.planned.spec = p.Device.Peers, p.PeerIDs, &spec
 	public, err := wg.PublicKey(privateKey)
+	if err == nil {
+		p = p.without(public)
+	}
+	a.planned.peers, a.planned.ids, a.planned.spec = p.Device.Peers, p.PeerIDs, &spec
 	if err != nil {
 		return err
 	}
@@ -596,6 +599,20 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 		a.synced = peersKey(have)
 	}
 	return nil
+}
+
+// without returns p without a peer that has the key public of the interface
+// itself, as a client can have that of a worker: WireGuard leaves it out, and
+// the interface would never have the peers that it was given.
+func (p *Plan) without(public string) *Plan {
+	i := slices.IndexFunc(p.Device.Peers, func(peer wg.ServerPeer) bool { return peer.PublicKey == public })
+	if i < 0 {
+		return p
+	}
+	q := *p
+	q.Device.Peers = slices.Delete(slices.Clone(p.Device.Peers), i, i+1)
+	q.PeerIDs = slices.Delete(slices.Clone(p.PeerIDs), i, i+1)
+	return &q
 }
 
 // peersKey identifies a set of peers and their addresses.

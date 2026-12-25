@@ -370,11 +370,12 @@ func retry(ctx context.Context, run func() error) error {
 
 // isTransient detects a transaction aborted by the database to resolve a
 // deadlock (MySQL 1213, PostgreSQL 40P01) or a serialization failure
-// (PostgreSQL 40001), which may succeed when run again.
+// (PostgreSQL 40001; MariaDB 1020, with innodb_snapshot_isolation, which is on
+// by default since 11.6), which may succeed when run again.
 func isTransient(err error) bool {
 	var my *mysql.MySQLError
 	if errors.As(err, &my) {
-		return my.Number == 1213
+		return my.Number == 1213 || my.Number == 1020
 	}
 	var pg *pgconn.PgError
 	if errors.As(err, &pg) {

@@ -35,6 +35,9 @@ type PeerStat struct {
 	// Added is when this program added the peer, so its counters began at 0
 	// then; zero: it was there before, or that is not known.
 	Added time.Time
+	// AddedThere is Added by the clock of a worker, which this server's can
+	// differ from: the same in every reading of the peer, 0 when not known.
+	AddedThere int64
 	// Run tells apart the runs of a worker's program that report the peer.
 	Run string
 }
@@ -137,6 +140,7 @@ type cliDevice struct {
 	mu        sync.Mutex
 	absent    bool    // there was no interface when Check looked last
 	usable    bool    // the tool can read the interface that is there
+	up        bool    // it was up when Check looked last
 	unmarked  string  // the number of the interface, if marking it failed
 	served    claimed // the interface
 	host      claimed // the firewall rules of the host
@@ -323,7 +327,7 @@ func (d *cliDevice) Check(ctx context.Context, publicKey string) (Presence, erro
 	if !d.manage {
 		return Present, nil
 	}
-	d.absent = false
+	d.absent, d.up = false, false
 	out, err := run(ctx, "ip", "-d", "link", "show", "dev", d.name)
 	if noDevice(err) {
 		d.absent, d.usable = true, false
@@ -341,13 +345,10 @@ func (d *cliDevice) Check(ctx context.Context, publicKey string) (Presence, erro
 	} else if err != nil {
 		return Absent, fmt.Errorf("wg: looking for the interface %s: %w", d.name, err)
 	}
-	up, marked, sameType := false, false, false
-	if _, flags, ok := strings.Cut(string(out), "<"); ok {
-		flags, _, _ = strings.Cut(flags, ">")
-		up = slices.Contains(strings.Split(flags, ","), "UP")
-	}
+	marked, sameType := false, false
+	d.up = isUp(out)
 	present, stale := Present, Stale
-	if !up {
+	if !d.up {
 		present, stale = SetDown, SetDown
 	}
 	for line := range strings.Lines(string(out)) {
@@ -406,6 +407,13 @@ func (d *cliDevice) Check(ctx context.Context, publicKey string) (Presence, erro
 	return Vacant, nil
 }
 
+// isUp reports whether an interface is up, from what ip says about it.
+func isUp(link []byte) bool {
+	_, flags, _ := strings.Cut(string(link), "<")
+	flags, _, _ = strings.Cut(flags, ">")
+	return slices.Contains(strings.Split(flags, ","), "UP")
+}
+
 func (d *cliDevice) Up(ctx context.Context, addrs []netip.Prefix, mtu int) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -455,6 +463,18 @@ func (d *cliDevice) Up(ctx context.Context, addrs []netip.Prefix, mtu int) error
 		// One that is there later is this one if it has the same number.
 		if out, err := run(ctx, "ip", "link", "show", "dev", d.name); err == nil {
 			d.unmarked, _, _ = strings.Cut(string(out), ":")
+		}
+	}
+	if d.up && !absent {
+		// Setting it up does nothing, unless something else set it down
+		// since Check. It then has clients that nothing may restrict any
+		// more, as after a SetDown, and must not come up with them.
+		out, err := run(ctx, "ip", "link", "show", "dev", d.name)
+		if err != nil || isUp(out) {
+			return err
+		}
+		if _, err := d.clearPeers(ctx); err != nil {
+			return fmt.Errorf("wg: the interface %s was set down; removing its clients before it comes up again: %w", d.name, err)
 		}
 	}
 	_, err = run(ctx, "ip", "link", "set", "dev", d.name, "up")

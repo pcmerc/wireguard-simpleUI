@@ -509,7 +509,7 @@ private keys, so the web UI is treated as a high-value target.
   they make to the service's files, neither delay backups nor make pruning
   remove real ones, and a link made elsewhere does not hide a backup; files
   dated in the future are ignored. A backup gets its name when it is
-  complete, and what a killed process left of one is removed after a day. They
+  complete, and what a killed process left of one is removed after an hour. They
   sit on the server's disk, so they protect against mistakes rather than the
   loss of the server: copy them elsewhere.
 

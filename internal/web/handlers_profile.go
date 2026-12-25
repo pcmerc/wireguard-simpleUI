@@ -203,17 +203,18 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 	}
 	// Only the password, and only over the one just checked: an
 	// administrator's reset made meanwhile is not undone. Every other
-	// session of this user ends with it.
-	if err := s.svc.Store.ChangePassword(ctx, u.ID, rc.user.PasswordHash, h, rc.session.IDHash); errors.Is(err, store.ErrUserChanged) {
+	// session of this user ends with it, and this one gets another token.
+	hash, use := s.newToken(w, r)
+	if err := s.svc.Store.ChangePassword(ctx, u.ID, rc.user.PasswordHash, h, rc.session.IDHash, hash); errors.Is(err, store.ErrUserChanged) {
 		fail("user.err_changed")
 		return
 	} else if err != nil {
 		s.serverError(w, r, err)
 		return
 	}
+	use()
 	u.PasswordHash, u.MustChangePassword = h, false
 	s.audit(r, "password.changed", u.Username, "")
-	s.renewSession(w, r)
 	s.svc.NotifySecurity(ctx, &u, core.NoticePasswordChanged, rc.ip)
 	redirect(w, r, "/profile?flash=flash.password_changed")
 }

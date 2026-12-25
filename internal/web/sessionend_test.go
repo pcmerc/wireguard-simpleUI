@@ -177,7 +177,7 @@ func TestOwnResetEndsOtherSessions(t *testing.T) {
 			t.Errorf("%s: the session used: %d %s", action, r.StatusCode, r.Header.Get("Location"))
 		}
 		// The next round signs in with the password again.
-		if err := e.svc.Store.SetPassword(context.Background(), admin.ID, e.users["admin"].PasswordHash, false, ""); err != nil {
+		if err := e.svc.Store.SetPassword(context.Background(), admin.ID, e.users["admin"].PasswordHash, false, "", ""); err != nil {
 			t.Fatal(err)
 		}
 	}

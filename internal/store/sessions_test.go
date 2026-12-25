@@ -77,7 +77,7 @@ func TestCreateSessionRacesReset(t *testing.T) {
 				// account's sessions in their own transaction.
 				var err error
 				if i%2 == 0 {
-					err = s.SetPassword(ctx, u.ID, fmt.Sprintf("pw%d", i+1), true, "")
+					err = s.SetPassword(ctx, u.ID, fmt.Sprintf("pw%d", i+1), true, "", "")
 				} else {
 					cur, gerr := s.GetUser(ctx, u.ID)
 					if gerr != nil {
@@ -105,7 +105,7 @@ func TestCreateSessionRacesReset(t *testing.T) {
 			if _, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.SetPassword(ctx, u.ID, fmt.Sprintf("pw%d", i+1), false, ""); err != nil {
+			if err := s.SetPassword(ctx, u.ID, fmt.Sprintf("pw%d", i+1), false, "", ""); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -172,12 +172,12 @@ func TestAccountChangesEndSessions(t *testing.T) {
 	for i, c := range []struct {
 		what string
 		ends bool // the account's other sessions
-		keep bool // the session kept
+		keep bool // the session kept, after a new password with another token
 		do   func(u *User, keep string) error
 	}{
-		{"password change", true, true, func(u *User, keep string) error { return s.ChangePassword(ctx, u.ID, "pw", "new", keep) }},
-		{"password reset", true, false, func(u *User, _ string) error { return s.SetPassword(ctx, u.ID, "new", true, "") }},
-		{"own password reset", true, true, func(u *User, keep string) error { return s.SetPassword(ctx, u.ID, "new", true, keep) }},
+		{"password change", true, true, func(u *User, keep string) error { return s.ChangePassword(ctx, u.ID, "pw", "new", keep, "new-"+u.ID) }},
+		{"password reset", true, false, func(u *User, _ string) error { return s.SetPassword(ctx, u.ID, "new", true, "", "") }},
+		{"own password reset", true, true, func(u *User, keep string) error { return s.SetPassword(ctx, u.ID, "new", true, keep, "new-"+u.ID) }},
 		{"password set through a link", true, false, func(u *User, _ string) error {
 			if err := s.CreateAccountToken(ctx, &AccountToken{TokenHash: "tok-" + u.ID, UserID: u.ID, Purpose: TokenReset, ExpiresAt: 1 << 40},
 				LinkFor{Email: u.Email}); err != nil {
@@ -239,6 +239,18 @@ func TestAccountChangesEndSessions(t *testing.T) {
 		}
 		if sessionLeft(s, other) == c.ends {
 			t.Errorf("%s: another session left %t", c.what, !c.ends)
+		}
+		if renews := strings.HasPrefix(c.what, "password change") || strings.HasPrefix(c.what, "own password"); renews {
+			if sessionLeft(s, keep) {
+				t.Errorf("%s: the token before still works", c.what)
+			}
+			was, is := newSession(keep, u.ID), &Session{}
+			if keep = "new-" + u.ID; sessionLeft(s, keep) {
+				is, _ = s.GetSession(ctx, keep)
+			}
+			if was.IDHash = keep; *is != *was {
+				t.Errorf("%s: %+v became %+v", c.what, was, is)
+			}
 		}
 		if sessionLeft(s, keep) != c.keep {
 			t.Errorf("%s: the kept session left %t", c.what, !c.keep)
@@ -371,4 +383,47 @@ func TestSessionList(t *testing.T) {
 	if err := s.EndSession(ctx, ann.ID, "old"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("ended twice: %v", err)
 	}
+}
+
+// An administrator's reset leaves no session, also when the user sets a new
+// password at the same moment and gets another token for theirs; and neither
+// fails because others sign in or out then, or old sessions are deleted.
+func TestNewTokenRacesReset(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	u := newUser(t, s, &User{Username: "bob", Role: "user", PasswordHash: "pw"})
+	ann := newUser(t, s, &User{Username: "ann", Role: "user", PasswordHash: "pw"})
+	changed := 0
+	for i := range rounds() {
+		if err := s.SetPassword(ctx, u.ID, "pw", false, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		id := func(what string) string { return fmt.Sprintf("%s%d", what, i) }
+		if err := s.CreateSession(ctx, newSession(id("own"), u.ID), SessionFor{PasswordHash: "pw"}); err != nil {
+			t.Fatal(err)
+		}
+		errs := at(
+			func() error {
+				err := s.ChangePassword(ctx, u.ID, "pw", "new", id("own"), id("renewed"))
+				if errors.Is(err, ErrUserChanged) {
+					return nil
+				}
+				changed++
+				return err
+			},
+			func() error { return s.SetPassword(ctx, u.ID, "reset", true, "", "") },
+			func() error { return s.PurgeSessions(ctx, time.Now().Unix(), 0) },
+			func() error {
+				return s.CreateSession(ctx, newSession(id("ann"), ann.ID), SessionFor{PasswordHash: "pw"})
+			},
+		)
+		// The sign-in and the purge can be told to try again.
+		if errs[0] != nil || errs[1] != nil {
+			t.Fatalf("round %d: %v", i, errs)
+		}
+		if sessionLeft(s, id("own")) || sessionLeft(s, id("renewed")) || reloadUser(t, s, u.ID).PasswordHash != "reset" {
+			t.Fatalf("round %d: a session outlived the reset", i)
+		}
+	}
+	t.Logf("%d changes before the reset", changed)
 }

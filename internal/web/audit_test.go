@@ -22,6 +22,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 func (e *env) addAudit(at time.Time, actor, action, target, details string) {
@@ -192,7 +193,14 @@ func TestAuditExportBrokenOff(t *testing.T) {
 	for i := range 4 * auditExportPage {
 		e.addAudit(at.Add(time.Duration(i)*time.Second), "zoe", "client.updated", "t", strings.Repeat("x", 3900))
 	}
-	for _, proto := range []string{"HTTP/1.0", "HTTP/1.1"} {
+	signOut := func() {
+		if err := e.svc.Store.DeleteUserSessions(context.Background(), e.users["admin"].ID, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	breakDatabase := func() { storetest.Exec(t, e.svc.Store, "ALTER TABLE group_members RENAME TO away") }
+	for i, end := range []func(){signOut, signOut, breakDatabase} {
+		proto := []string{"HTTP/1.0", "HTTP/1.1", "HTTP/1.1"}[i]
 		admin := e.login("admin")
 		body := url.Values{"format": {"csv"}, "csrf_token": {admin.csrf()}}.Encode()
 		u, _ := url.Parse(e.ts.URL)
@@ -215,11 +223,9 @@ func TestAuditExportBrokenOff(t *testing.T) {
 		if res.StatusCode != http.StatusOK {
 			t.Fatalf("%s: %d", proto, res.StatusCode)
 		}
-		if err := e.svc.Store.DeleteUserSessions(context.Background(), e.users["admin"].ID, ""); err != nil {
-			t.Fatal(err)
-		}
+		end()
 		if n, err := io.Copy(io.Discard, res.Body); err == nil {
-			t.Errorf("%s: %d bytes that end as if they were all", proto, n)
+			t.Errorf("%d, %s: %d bytes that end as if they were all", i, proto, n)
 		}
 		conn.Close()
 	}

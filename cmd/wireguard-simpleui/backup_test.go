@@ -946,8 +946,12 @@ func TestWorkerKeyMissing(t *testing.T) {
 			t.Errorf("a key was made: %v", err)
 		}
 	}
-	// The same for a file that is configured, and is missing or no file.
-	for _, file := range []string{filepath.Join(dir, "elsewhere"), t.TempDir()} {
+	// The same for a file that is configured, and is missing, no file or empty.
+	empty := filepath.Join(dir, "empty")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{filepath.Join(dir, "elsewhere"), t.TempDir(), empty} {
 		t.Setenv("WGSUI_SECRET_KEY_FILE", file)
 		var err error
 		s := log(func() { err = run("") })

@@ -282,3 +282,15 @@ func TestClientImportSyncsOnce(t *testing.T) {
 		t.Errorf("%d peers on the interface, want 20", len(peers))
 	}
 }
+
+// A name that no database takes is one that nobody has, on every database.
+func TestClientImportImpossibleOwner(t *testing.T) {
+	e := newEnv(t)
+	a := e.login("admin")
+	for _, owner := range []string{"nobody", "a\xffb", "a\x00b"} {
+		r := a.postMultipart("/clients/import", nil, "clients.csv", []byte("name,owner\nphone,"+owner+"\n"))
+		if r.StatusCode == http.StatusInternalServerError || !strings.Contains(r.Body, "unknown user") {
+			t.Errorf("%q: %d, and the page does not say that nobody has this name", owner, r.StatusCode)
+		}
+	}
+}

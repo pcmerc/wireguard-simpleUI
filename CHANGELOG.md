@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
-- After a new password, the session in which it was set has a new cookie: a copy of the one before is worthless, like the other sessions.
+- After a new password, the session in which it was set has a new cookie: a copy of the one before is worthless, like the other sessions. Forms that are open in other tabs have to be opened again, and an import or a bulk action that runs in another tab stops.
 - The restore says that accounts, passwords, second factors, client keys and access are again as in the backup, and the README what to do then.
 
 ### Fixed
@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The log says when old entries, such as those of the audit log, cannot be deleted.
 - A server that has data but no secret key says that the key is missing, and no longer makes a new one, which cannot be the right one, before it stops. So does a worker that joined.
 - **Workers**: a worker whose secret key, or its file (`WGSUI_SECRET_KEY_FILE`), is missing or damaged disconnects its clients before it stops, as with a state that it cannot read.
+- The commands `backup` and `restore` name an empty `WGSUI_SECRET_KEY_FILE` as the reason, not the key in the data directory.
 - The file with the first administrator's password (`WGSUI_ADMIN_PASSWORD_FILE`) can be deleted once there is an account.
 - While the database fails, no page says any more that the group, the owner or a location of a client does not exist, or that the address of the main server is not set. The audit log no longer says that a request to reset a password was for an account that does not exist.
 

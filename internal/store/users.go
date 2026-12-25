@@ -263,7 +263,7 @@ func (s *Store) UpdateProfile(ctx context.Context, id string, p ProfileChange) e
 // password, it revokes the account's pending links and ends its sessions
 // but keep (the token hash of the session making the change, which must
 // still exist: see ownSession) in the same transaction.
-func (s *Store) ChangePassword(ctx context.Context, id, oldHash, newHash, keep string) error {
+func (s *Store) ChangePassword(ctx context.Context, id, oldHash, newHash, keep, renewed string) error {
 	return s.lockedTx(ctx, func(tx *sql.Tx) error {
 		var cur string
 		if err := s.queryRow(ctx, tx, `SELECT password_hash FROM app_users WHERE id = ?`+s.forUpdate(), id).Scan(&cur); err != nil {
@@ -275,7 +275,7 @@ func (s *Store) ChangePassword(ctx context.Context, id, oldHash, newHash, keep s
 		if err := s.ownSession(ctx, tx, id, keep); err != nil {
 			return err
 		}
-		return s.setPassword(ctx, tx, id, newHash, false, keep)
+		return s.setPassword(ctx, tx, id, newHash, false, keep, renewed)
 	})
 }
 
@@ -285,13 +285,14 @@ func (s *Store) ChangePassword(ctx context.Context, id, oldHash, newHash, keep s
 // revokes the account's pending links in the same transaction, so a link in
 // use cannot set its password over this one (SetPasswordWithToken), and
 // ends the account's sessions but keep (a session token hash, or ""): the
-// session of an administrator resetting their own password. It returns
-// ErrNotFound for a deleted account.
-func (s *Store) SetPassword(ctx context.Context, id, hash string, mustChange bool, keep string) error {
-	return s.lockedTx(ctx, func(tx *sql.Tx) error { return s.setPassword(ctx, tx, id, hash, mustChange, keep) })
+// session of an administrator resetting their own password. That one goes on
+// with another token, whose hash is renewed: a copy of the one before is
+// worthless. It returns ErrNotFound for a deleted account.
+func (s *Store) SetPassword(ctx context.Context, id, hash string, mustChange bool, keep, renewed string) error {
+	return s.lockedTx(ctx, func(tx *sql.Tx) error { return s.setPassword(ctx, tx, id, hash, mustChange, keep, renewed) })
 }
 
-func (s *Store) setPassword(ctx context.Context, tx *sql.Tx, id, hash string, mustChange bool, keep string) error {
+func (s *Store) setPassword(ctx context.Context, tx *sql.Tx, id, hash string, mustChange bool, keep, renewed string) error {
 	var n int
 	if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM app_users WHERE id = ?`, id).Scan(&n); err != nil {
 		return err
@@ -306,7 +307,11 @@ func (s *Store) setPassword(ctx context.Context, tx *sql.Tx, id, hash string, mu
 	if _, err := s.exec(ctx, tx, `DELETE FROM account_tokens WHERE user_id = ?`, id); err != nil {
 		return err
 	}
-	return s.endSessions(ctx, tx, id, keep)
+	if err := s.endSessions(ctx, tx, id, keep); err != nil || keep == "" {
+		return err
+	}
+	_, err := s.exec(ctx, tx, `UPDATE sessions SET id_hash = ? WHERE id_hash = ? AND user_id = ?`, renewed, keep, id)
+	return err
 }
 
 // SetPasswordWithToken sets the password of the account a link was sent to,
@@ -339,7 +344,7 @@ func (s *Store) SetPasswordWithToken(ctx context.Context, tokenHash, userID, has
 		if n, err := res.RowsAffected(); err != nil || n != 1 {
 			return err
 		}
-		if err := s.setPassword(ctx, tx, userID, hash, false, ""); err != nil {
+		if err := s.setPassword(ctx, tx, userID, hash, false, "", ""); err != nil {
 			return err
 		}
 		set = true

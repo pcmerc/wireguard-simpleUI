@@ -974,8 +974,8 @@ To try passkeys locally, start the dev server with
   once its whole body has arrived, so a request held back while its sender
   was disabled, demoted or signed out is refused. An import or a bulk action
   checks again before each user or client and stops, keeping what it did,
-  once its sender is signed out, disabled or given another role or groups. A
-  request body over 1 MiB, or 64 KiB without a session, is refused with
+  once its sender is signed out, disabled or given another role or groups, or
+  sets a new password. A request body over 1 MiB, or 64 KiB without a session, is refused with
   status 413. A sign-out that cannot
   end the session shows an error instead of seeming to succeed.
 - **Wrong passwords and codes**: the second step of a sign-in can be tried 10
@@ -986,9 +986,10 @@ To try passkeys locally, start the dev server with
   after wrong passwords (**Unlock** on its user page) needs a recent sign-in.
   Attempts at sign-in and those of someone who is signed in count apart, so
   a stranger cannot use up yours, and neither can whoever has one of your
-  sessions: you still change the password, which ends theirs, also when it is
-  a copy of the cookie of your own. Passwords for one name are checked one
-  after the other.
+  sessions: you still change the password in another one, which ends theirs. If
+  they have a copy of the cookie of your own session, you share its attempts:
+  sign in again and change the password there. Passwords for one name are
+  checked one after the other.
 - **Limits**: users, viewers and operators can make up to 300 changes an hour
   and see or download client configurations up to 300 times an hour. Changes
   to the own account, such as a new password or ending sessions, count apart:

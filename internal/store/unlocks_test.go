@@ -166,7 +166,7 @@ func TestUnlockEnds(t *testing.T) {
 		change func(u *User, c *Client) error
 		locked bool
 	}{
-		{"password", func(u *User, _ *Client) error { return s.SetPassword(ctx, u.ID, "new", false, "keep") }, true},
+		{"password", func(u *User, _ *Client) error { return s.SetPassword(ctx, u.ID, "new", false, "keep", "renewed") }, true},
 		{"signed out everywhere else", func(u *User, _ *Client) error { return s.DeleteUserSessions(ctx, u.ID, "keep") }, true},
 		{"2FA reset", func(u *User, _ *Client) error { return s.Reset2FA(ctx, u.ID, "") }, true},
 		{"disabled", func(u *User, _ *Client) error {
@@ -241,7 +241,7 @@ func TestRaceUnlockWhileSessionsEnd(t *testing.T) {
 			}
 			end = func() error { return s.UnlinkSSOIdentities(ctx, u.ID, "") }
 		case 1:
-			end = func() error { return s.SetPassword(ctx, u.ID, "new", false, "") }
+			end = func() error { return s.SetPassword(ctx, u.ID, "new", false, "", "") }
 		case 2:
 			end = func() error {
 				shown := FormFields(u, nil)

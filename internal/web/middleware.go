@@ -204,11 +204,9 @@ func (s *Server) loadSession(w http.ResponseWriter, r *http.Request, rc *reqCtx)
 	hash := secure.HashToken(token)
 	sess, err := s.svc.Store.GetSession(ctx, hash)
 	if errors.Is(err, store.ErrNotFound) {
-		// An open page can have asked just before the session got another
-		// token, whose cookie must stay (renewSession).
-		if !polls(r) {
-			s.clearSessionCookie(w)
-		}
+		// The cookie is worthless, and stays: the session can just have
+		// got another token (newToken), whose cookie the browser has by
+		// the time this answer arrives.
 		return nil
 	} else if err != nil {
 		return err
@@ -530,27 +528,21 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.U
 	return nil
 }
 
-// renewSession gives the session of r, which stays when its user sets a new
-// password, another token: whoever has a copy of its cookie is signed out
-// like the other sessions. If that fails, the session ends.
-func (s *Server) renewSession(w http.ResponseWriter, r *http.Request) {
-	rc := getRC(r)
+// newToken returns another token for the session of r, which goes on when its
+// user sets a new password, and its hash, for the change of the password. Once
+// that is saved, use makes it the token of the session: whoever has a copy of
+// its cookie is signed out like the other sessions.
+func (s *Server) newToken(w http.ResponseWriter, r *http.Request) (hash string, use func()) {
 	token := secure.RandomToken(32)
-	renewed := *rc.session
-	renewed.IDHash = secure.HashToken(token)
-	if err := s.svc.Store.RenewSession(r.Context(), rc.session.IDHash, renewed.IDHash); err != nil {
-		if !errors.Is(err, store.ErrNotFound) {
-			s.log.Error("giving a session a new token failed; it ends", "user", rc.user.Username, "err", err)
-		}
-		if err := s.svc.Store.DeleteSession(r.Context(), rc.session.IDHash); err != nil {
-			s.log.Error("ending a session failed", "user", rc.user.Username, "err", err)
-		}
-		s.clearSessionCookie(w)
-		return
+	hash = secure.HashToken(token)
+	return hash, func() {
+		rc := getRC(r)
+		renewed := *rc.session
+		renewed.IDHash = hash
+		s.stepUp.move(rc.session.IDHash, hash)
+		s.setSessionCookie(w, token)
+		rc.session, rc.rawToken = &renewed, token
 	}
-	s.stepUp.move(rc.session.IDHash, renewed.IDHash)
-	s.setSessionCookie(w, token)
-	rc.session, rc.rawToken = &renewed, token
 }
 
 func (s *Server) setSessionCookie(w http.ResponseWriter, token string) {

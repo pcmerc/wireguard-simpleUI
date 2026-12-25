@@ -258,7 +258,7 @@ func TestNewPasswordRenewsSession(t *testing.T) {
 			return b.post("/users/"+e.users["admin"].ID+"/action", url.Values{"action": {"reset_password"}})
 		},
 	} {
-		if err := e.svc.Store.SetPassword(t.Context(), e.users["admin"].ID, e.users["admin"].PasswordHash, false, ""); err != nil {
+		if err := e.svc.Store.SetPassword(t.Context(), e.users["admin"].ID, e.users["admin"].PasswordHash, false, "", ""); err != nil {
 			t.Fatal(err)
 		}
 		b, other := e.login("admin"), e.login("admin")
@@ -280,31 +280,39 @@ func TestNewPasswordRenewsSession(t *testing.T) {
 		if !e.srv.stepUp.get(was.IDHash).IsZero() || e.srv.stepUp.get(is.IDHash).IsZero() {
 			t.Errorf("%s: the confirmation of the identity did not go along", name)
 		}
-		// An open page that asks with the cookie before does not take away
-		// the new one; another request with it does.
-		for path, clears := range map[string]bool{"/dashboard/live": false, "/clients/x/stats.json": false, "/dashboard": true} {
-			if r := thief.get(path); strings.Contains(strings.Join(r.Header.Values("Set-Cookie"), " "), "wgsui_session=;") != clears {
+		// An open page that asked with the cookie before does not take away
+		// the new one.
+		for _, path := range []string{"/dashboard/live", "/clients/x/stats.json", "/dashboard", "/login"} {
+			if r := thief.get(path); strings.Contains(strings.Join(r.Header.Values("Set-Cookie"), " "), "wgsui_session=") {
 				t.Errorf("%s: %s: %d %q", name, path, r.StatusCode, r.Header.Values("Set-Cookie"))
 			}
 		}
 	}
 }
 
-// A session that cannot get a new token ends.
+// There is no new password without a new token for the session.
 func TestNewPasswordWhileSessionCannotBeRenewed(t *testing.T) {
 	e := newEnv(t)
 	e.sqliteOnly()
 	b := e.login("admin")
 	const next = "Another-Passw0rd-1"
+	id := getRC(b.senderRequest()).session.IDHash
 	storetest.Exec(t, e.svc.Store, "CREATE TRIGGER fixed BEFORE UPDATE OF id_hash ON sessions BEGIN SELECT RAISE(ABORT, 'refused'); END")
-	r := b.post("/profile/password", url.Values{"current_password": {testPassword}, "new_password": {next}, "confirm_password": {next}})
-	if r.StatusCode != http.StatusSeeOther || !strings.HasPrefix(b.get("/profile").Header.Get("Location"), "/login") {
-		t.Errorf("the session goes on: %d", r.StatusCode)
+	for path, form := range map[string]url.Values{
+		"/profile/password":                         {"current_password": {testPassword}, "new_password": {next}, "confirm_password": {next}},
+		"/users/" + e.users["admin"].ID + "/action": {"action": {"reset_password"}},
+	} {
+		if r := b.post(path, form); r.StatusCode != http.StatusInternalServerError || r.Header.Get("Set-Cookie") != "" {
+			t.Errorf("%s: %d %q", path, r.StatusCode, r.Header.Get("Set-Cookie"))
+		}
 	}
-	if n, err := e.svc.Store.ListSessions(t.Context(), e.users["admin"].ID, time.Now().Unix(), 0); err != nil || len(n) != 0 {
-		t.Errorf("%d sessions left (%v)", len(n), err)
+	if u := e.fresh("admin"); u.PasswordHash != e.users["admin"].PasswordHash || u.MustChangePassword {
+		t.Error("the password is another one")
 	}
-	if e.auditCount("password.changed", "admin") != 1 {
-		t.Error("the change is not recorded")
+	if n := e.auditCount("password.changed", "admin") + e.auditCount("user.password_reset", "admin"); n != 0 {
+		t.Errorf("%d changes recorded", n)
+	}
+	if got := getRC(b.senderRequest()).session.IDHash; got != id || b.get("/profile").StatusCode != http.StatusOK {
+		t.Error("the session does not go on")
 	}
 }

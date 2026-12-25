@@ -491,6 +491,13 @@ func TestJoinTokenFileGone(t *testing.T) {
 	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), file+"3") {
 		t.Errorf("a main server without its secret key: %v", err)
 	}
+	// An empty file is not the same as none.
+	if err := os.WriteFile(file+"3", []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), file+"3 is empty") {
+		t.Errorf("an empty secret key: %v", err)
+	}
 }
 
 // The file of the first administrator's password is spent once there is an

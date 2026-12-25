@@ -622,19 +622,22 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		// It also revokes the pending links, in the same transaction, so
 		// a link in use cannot set its password over this one, and ends
 		// the account's sessions: whoever held the old password is signed
-		// out, also when administrators reset their own.
-		if err := s.svc.Store.SetPassword(ctx, u.ID, h, true, keep); errors.Is(err, store.ErrNotFound) {
+		// out, also when administrators reset their own. Their session gets
+		// another token then.
+		hash, use := s.newToken(w, r)
+		if err := s.svc.Store.SetPassword(ctx, u.ID, h, true, keep, hash); errors.Is(err, store.ErrNotFound) {
 			s.notFound(w, r)
 			return
 		} else if err != nil {
 			s.serverError(w, r, err)
 			return
 		}
+		if self {
+			use()
+		}
 		u.PasswordHash, u.MustChangePassword = h, true
 		s.audit(r, "user.password_reset", u.Username, "")
-		if self {
-			s.renewSession(w, r)
-		} else {
+		if !self {
 			s.svc.NotifySecurity(ctx, u, core.NoticePasswordResetAdmin, getRC(r).ip)
 		}
 		// Reloaded, so the form shows (and saves over) the account as it is.

@@ -378,15 +378,26 @@ func TestSenderWhileTheDatabaseFails(t *testing.T) {
 	if d := lastAudit(t, e, "client.bulk_disable"); d == nil || d.Target != "1 clients" || !strings.Contains(d.Details, "(failed)") {
 		t.Errorf("bulk action: %+v", d)
 	}
-	// The same for the export, and for the networks of administrators.
+	// What else the check reads, up to the networks of administrators.
 	req := e.login("admin").senderRequest()
-	storetest.Exec(t, e.svc.Store, "UPDATE app_settings SET val = '{' WHERE name = 'settings'")
-	chk := e.srv.senderCheck(req)
-	for range 2 {
-		if chk.ok() || chk.stopped || chk.err == nil {
-			t.Errorf("settings that cannot be read: %+v", chk)
+	fails := func(what string) {
+		t.Helper()
+		chk := e.srv.senderCheck(req)
+		for range 2 {
+			if chk.ok() || chk.stopped || chk.err == nil {
+				t.Errorf("%s that cannot be read: %+v", what, chk)
+			}
 		}
 	}
+	e.unreadable("app_users", e.users["admin"].ID, "username", func() { fails("the account") })
+	storetest.Exec(t, e.svc.Store, "ALTER TABLE group_members RENAME TO away")
+	fails("groups")
+	storetest.Exec(t, e.svc.Store, "ALTER TABLE away RENAME TO group_members")
+	if chk := e.srv.senderCheck(req); !chk.ok() {
+		t.Errorf("nothing is broken: %+v", chk)
+	}
+	storetest.Exec(t, e.svc.Store, "UPDATE app_settings SET val = '{' WHERE name = 'settings'")
+	fails("settings")
 }
 
 // An account that cannot be read is not recorded as one that does not exist.

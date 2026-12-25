@@ -549,7 +549,11 @@ func (c *Config) resolveFiles() error {
 		*dst = strings.TrimSpace(string(b))
 		return nil
 	}
-	if err := read(c.SecretKeyFile, &c.SecretKey); err != nil && c.Worker() {
+	err := read(c.SecretKeyFile, &c.SecretKey)
+	if err == nil && c.SecretKeyFile != "" && c.SecretKey == "" {
+		err = fmt.Errorf("config: %s is empty", c.SecretKeyFile)
+	}
+	if err != nil && c.Worker() {
 		c.SecretKeyErr = err
 	} else if err != nil {
 		return err

@@ -270,9 +270,9 @@ func TestAddressAndPasswordChangesRevokeLinks(t *testing.T) {
 			return s.UpdateProfile(ctx, u.ID, ProfileChange{SetEmail: true, OldEmail: cur.Email, Email: "bob3@example.test"})
 		}, true},
 		{"password change", func() error {
-			return s.ChangePassword(ctx, u.ID, reloadUser(t, s, u.ID).PasswordHash, "changed", "")
+			return s.ChangePassword(ctx, u.ID, reloadUser(t, s, u.ID).PasswordHash, "changed", "", "")
 		}, true},
-		{"password reset", func() error { return s.SetPassword(ctx, u.ID, "reset", true, "") }, true},
+		{"password reset", func() error { return s.SetPassword(ctx, u.ID, "reset", true, "", "") }, true},
 		{"enabled unchanged (form)", func() error {
 			shown := FormFields(reloadUser(t, s, u.ID), nil)
 			want := shown
@@ -318,7 +318,7 @@ func TestSetPasswordWithToken(t *testing.T) {
 	other := newUser(t, s, &User{Username: "eve", Role: "operator", PasswordHash: "eve"})
 
 	newToken(t, s, u.ID, "h1")
-	if err := s.SetPassword(ctx, u.ID, "admin-reset", true, ""); err != nil {
+	if err := s.SetPassword(ctx, u.ID, "admin-reset", true, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if set, err := s.SetPasswordWithToken(ctx, "h1", u.ID, "from-link", time.Now().Unix()); err != nil || set {
@@ -376,7 +376,7 @@ func TestSetPasswordWithToken(t *testing.T) {
 		hash := fmt.Sprintf("r%d", i)
 		newToken(t, s, u.ID, hash)
 		errs := at(
-			func() error { return s.SetPassword(ctx, u.ID, "admin-reset", true, "") },
+			func() error { return s.SetPassword(ctx, u.ID, "admin-reset", true, "", "") },
 			func() error {
 				_, err := s.SetPasswordWithToken(ctx, hash, u.ID, "from-link", time.Now().Unix())
 				return err

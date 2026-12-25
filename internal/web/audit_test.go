@@ -198,7 +198,18 @@ func TestAuditExportBrokenOff(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	breakDatabase := func() { storetest.Exec(t, e.svc.Store, "ALTER TABLE group_members RENAME TO away") }
+	broken := false
+	repair := func() {
+		if broken {
+			broken = false
+			storetest.Exec(t, e.svc.Store, "ALTER TABLE away RENAME TO group_members")
+		}
+	}
+	defer repair() // other tests can use the same database
+	breakDatabase := func() {
+		storetest.Exec(t, e.svc.Store, "ALTER TABLE group_members RENAME TO away")
+		broken = true
+	}
 	for i, end := range []func(){signOut, signOut, breakDatabase} {
 		proto := []string{"HTTP/1.0", "HTTP/1.1", "HTTP/1.1"}[i]
 		admin := e.login("admin")

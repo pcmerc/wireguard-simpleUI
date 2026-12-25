@@ -74,25 +74,26 @@ func (s *Store) CountActiveAdmins(ctx context.Context) (int, error) {
 	return n, err
 }
 
-// CreateUser inserts u, assigning an ID when empty. It returns ErrConflict
+// CreateUser inserts u, assigning an ID when empty, as a member of the groups
+// groupIDs. It returns ErrConflict
 // for a username that exists, and ErrEmailInUse for another account's email
 // address.
-func (s *Store) CreateUser(ctx context.Context, u *User) error {
-	return s.createUser(ctx, u, nil)
+func (s *Store) CreateUser(ctx context.Context, u *User, groupIDs ...string) error {
+	return s.createUser(ctx, u, nil, groupIDs)
 }
 
 // CreateSSOUser creates u, as CreateUser does, and links the identity i to
 // it in the same transaction, so no other sign-in can link to the new
 // account first.
 func (s *Store) CreateSSOUser(ctx context.Context, u *User, i *SSOIdentity) error {
-	return s.createUser(ctx, u, i)
+	return s.createUser(ctx, u, i, nil)
 }
 
 // createUser inserts u, and links the identity link to it if one is given.
 // An email address must not be another account's (ErrEmailInUse): the
 // check and the insert run alone (lockedTx), so two concurrent creations
 // cannot both take one address.
-func (s *Store) createUser(ctx context.Context, u *User, link *SSOIdentity) error {
+func (s *Store) createUser(ctx context.Context, u *User, link *SSOIdentity, groupIDs []string) error {
 	if u.ID == "" {
 		u.ID = secure.RandomID()
 	}
@@ -107,6 +108,9 @@ func (s *Store) createUser(ctx context.Context, u *User, link *SSOIdentity) erro
 			u.TOTPSecret, u.TOTPEnabled, u.TOTPLastStep, u.Language, u.ClientQuota, u.FailedLogins, u.LockedUntil,
 			u.LastLoginAt, u.CreatedAt, u.UpdatedAt, u.EmailVerified, u.Bandwidth.encode()); err != nil {
 			return wrapErr(err)
+		}
+		if err := s.setUserGroups(ctx, tx, u.ID, groupIDs); err != nil {
+			return err
 		}
 		if link == nil {
 			return nil

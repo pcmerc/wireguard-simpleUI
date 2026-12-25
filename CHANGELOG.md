@@ -46,6 +46,7 @@ Security and reliability fixes; upgrading is recommended. The database does not 
 - Addresses and forms with characters that PostgreSQL cannot store are answered with an error about the request.
 - The README says what someone who was removed from the single sign-on provider can still do until their account is disabled here.
 - **Health check**: it works with certificates from Let's Encrypt and when the server listens on one address only.
+- A new account and its groups are saved together, also in an import: when several are created at the same moment on MySQL or MariaDB, none is left without its groups.
 - **MariaDB** 11.6 and later: changes of an account that is in use no longer fail with "Record has changed since last read".
 - The log names backups that are never removed because others can read them or they belong to another user, as on a share that gives every file the same permissions or owner.
 - Lists of clients that are searched for a long text in another script than the Latin one have working links again, and so have the language links on pages that answer a form.

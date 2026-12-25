@@ -2316,7 +2316,9 @@ server itself (web UI, SSH and other services on the host). DNS to a server
 tunnel address that the client uses as its resolver is not dropped; other
 services on the server need a rule (for example `10.8.0.1 tcp 443`). What
 these rules allow must still be allowed by the host's own firewall, such as
-its `INPUT` chain. A client
+its `INPUT` chain. With iptables that is only so for the server itself:
+packets from clients to other hosts are let through before the rules of the
+host's `FORWARD` chain (such as `ufw route deny`), so restrict them here. A client
 that is not restricted stays so when its address is inside a network routed to
 one that is. Rules are
 validated and rendered from typed values, so user input never reaches the
@@ -2355,8 +2357,9 @@ refused.
   chain of the `mangle` table, so mark the connections of a second internet
   connection there; a rule for the interface (`ip rule iif`) is not enough, and
   one for the address (`ip rule from`) not for ports that are forwarded to a
-  restricted client with nftables. With
-  iptables, forwarded ports (DNAT) are not covered. Hosts behind the same
+  restricted client with nftables. With iptables, don't end the rules that mark
+  new connections with `ACCEPT`: what is accepted there is not checked. With
+  iptables, forwarded ports (DNAT) are not covered either. Hosts behind the same
   interface cannot be told apart. The check needs the
   kernel modules `nft_fib_inet`, or `ipt_rpfilter` and `ip6t_rpfilter`: in a container, load them on the
   host. Without them the server logs a warning and applies all other rules; set

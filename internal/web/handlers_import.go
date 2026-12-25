@@ -152,16 +152,12 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		u := &row.User
-		if err := s.svc.Store.CreateUser(ctx, u); err != nil {
+		if err := s.svc.Store.CreateUser(ctx, u, row.GroupIDs...); err != nil {
 			u.ID = "" // CreateUser assigns the ID before inserting
 			if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrEmailInUse) {
 				row.Notes = append(row.Notes, tr("import.note_conflict"))
 				continue
 			}
-			s.serverError(w, r, err)
-			return
-		}
-		if err := s.svc.Store.SetUserGroups(ctx, u.ID, row.GroupIDs); err != nil {
 			s.serverError(w, r, err)
 			return
 		}

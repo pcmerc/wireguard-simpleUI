@@ -344,15 +344,12 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 			}
 			u.PasswordHash = h
 		}
-		err := s.svc.Store.CreateUser(ctx, u)
+		err := s.svc.Store.CreateUser(ctx, u, groups...)
 		if errors.Is(err, store.ErrConflict) {
 			errs = append(errs, "username already exists")
 		} else if errors.Is(err, store.ErrEmailInUse) {
 			errs = append(errs, "user.err_email_in_use")
 		} else if err != nil {
-			s.serverError(w, r, err)
-			return
-		} else if err := s.svc.Store.SetUserGroups(ctx, u.ID, groups); err != nil {
 			s.serverError(w, r, err)
 			return
 		}

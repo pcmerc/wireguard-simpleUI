@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,7 +29,8 @@ type oidcProvider struct {
 	claims   map[string]any // more claims of the ID token
 	userinfo map[string]any // nil: the request fails
 	nonce    string
-	endless  int // how much of a userinfo without an end was sent
+	endless  atomic.Bool  // the userinfo has no end
+	sent     atomic.Int64 // how much of it was
 }
 
 func newOIDCProvider(t *testing.T, e *env, cfg config.ProviderConfig) *oidcProvider {
@@ -54,13 +56,14 @@ func newOIDCProvider(t *testing.T, e *env, cfg config.ProviderConfig) *oidcProvi
 	keys.SetIssuer(ts.URL)
 	mux.Handle("GET /keys", keys)
 	mux.HandleFunc("GET /userinfo", func(w http.ResponseWriter, _ *http.Request) {
-		if p.endless > 0 {
+		if p.endless.Load() {
 			w.Header().Set("Content-Type", "application/json")
-			for block := []byte(strings.Repeat(" ", 1<<20)); p.endless < 100<<20; p.endless += len(block) {
+			for block := []byte(strings.Repeat(" ", 1<<20)); p.sent.Load() < 100<<20; p.sent.Add(1 << 20) {
 				if _, err := w.Write(block); err != nil {
-					return
+					break
 				}
 			}
+			return
 		}
 		if p.userinfo == nil {
 			http.Error(w, "try again", http.StatusServiceUnavailable)
@@ -204,12 +207,13 @@ func TestSSOAllowedByGroupsUnknown(t *testing.T) {
 		}
 	}
 	refused("no answer", "did not tell the groups of jo@corp.example")
-	p.endless = 1
+	p.endless.Store(true)
 	refused("an answer without an end", "did not tell the groups of jo@corp.example")
-	if p.endless > 32<<20 {
-		t.Errorf("%d MiB of it were read", p.endless>>20)
+	if n := p.sent.Load(); n > 32<<20 {
+		t.Errorf("%d MiB of it were read", n>>20)
 	}
-	p.endless, p.userinfo = 0, map[string]any{"sub": "s1", "groups": []string{"others"}}
+	p.endless.Store(false)
+	p.userinfo = map[string]any{"sub": "s1", "groups": []string{"others"}}
 	refused("no such group", "not on allowlist")
 	p.userinfo = map[string]any{"sub": "s1", "groups": []string{"guests"}}
 	if !p.signIn() {

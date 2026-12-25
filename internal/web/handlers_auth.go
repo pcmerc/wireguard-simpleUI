@@ -636,6 +636,8 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 			err = s.svc.Store.CreateSSOUser(ctx, u, &store.SSOIdentity{Provider: p.Cfg.ID, Subject: id.Subject, Email: id.Email})
 			if errors.Is(err, store.ErrEmailInUse) {
 				return nil, ssoRefused("an account with this email address was created meanwhile")
+			} else if errors.Is(err, store.ErrConflict) {
+				return nil, ssoRefused("an account with the name " + username + " was created meanwhile; try again")
 			} else if err != nil {
 				return nil, err
 			}

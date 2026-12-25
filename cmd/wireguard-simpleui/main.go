@@ -618,18 +618,18 @@ func probe(cfg *config.Config) error {
 			addr = cfg.Listen
 		}
 	}
-	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return new(net.Dialer).DialContext(ctx, "tcp", addr)
-	}}
 	scheme := "http"
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{}}
 	// A worker's health endpoint is plain HTTP on the loopback interface.
 	if cfg.TLS.Mode != "none" && !cfg.Worker() {
 		scheme = "https"
 		// A probe of our own listener; the certificate is issued for the
 		// public name, or made for this connection.
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
+		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec
 	}
-	client := &http.Client{Timeout: 5 * time.Second, Transport: transport}
+	client.Transport.(*http.Transport).DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, "tcp", addr)
+	}
 	resp, err := client.Get(scheme + "://127.0.0.1/healthz")
 	if err != nil {
 		return err

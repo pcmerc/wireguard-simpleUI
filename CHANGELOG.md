@@ -11,7 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 Security and reliability fixes; upgrading is recommended. The database does not change. **A second installation on the same host serves no clients any more**, whatever its interface is called: see the upgrade notes in the README.
 
 ### Changed
-- **Second installation**: only one installation of wireguard-simpleUI serves clients on a host, unless each has a network of its own, because their firewall rules have the same names. The other one says so on its dashboard and leaves everything alone.
+- **Second installation**: only one installation of wireguard-simpleUI serves clients on a host, unless each has a network of its own, because their firewall rules have the same names: the one that serves clients first. The other one says so on its dashboard and leaves the first one's interface alone. An installation without a configuration, or with something else in its way, does not keep others from serving.
 - **Recent sign-in**: giving an account another role or a group, enabling it, adding members to a group and ending sessions ask administrators to confirm their identity, and signing out one's other sessions asks everyone. The audit log says less often that a confirmation was asked for.
 - **Clients without an owner**: a client that was cut off because its owner's account is disabled is disabled when it is left without an owner.
 - **2FA**: setting up the app starts with a button, no longer by opening a page.
@@ -24,9 +24,9 @@ Security and reliability fixes; upgrading is recommended. The database does not 
 ### Security
 - **Clients of others**: the form of a client shows the owner that the client has also to operators who may not choose that owner, and saving it no longer takes the client from its owner. A form whose choices cannot be read is not shown.
 - **Sign-in**: when very many sign-ins arrive at once, those from different networks take turns, accounts that are signed in go first, and the rest is told to try again. Sign-ins from one IPv6 network are limited together.
-- **Lost interface**: a VPN interface that something else on the host set down or replaced has no clients until its firewall rules are in force again, and the server tries again until that is done.
-- **Limits of data**: what a client moved last before it was switched off, given to somebody else or removed by a worker counts once and for the right owner, also when the database or the worker could not be reached at that moment. A clock that is wrong for a few minutes no longer resets the counts.
-- **Email**: messages to the address that a client of a disabled account has are limited to ten a day. The one that data is used up is sent later when too many emails are waiting, instead of never, if the service is not restarted meanwhile.
+- **Lost interface**: a VPN interface that something else on the host set down has no clients until its firewall rules are in force again. The server tries to repair one that was set down, removed or replaced until that is done, also while the database cannot be reached.
+- **Limits of data**: what a client moved last before it was switched off, given to somebody else or removed by a worker counts once, also when the database or the worker could not be reached at that moment. It counts for the owner whose device moved it, and for the client alone when that cannot be told, as after hours without contact in which the client got another owner. A clock that is wrong for a few minutes no longer resets the counts.
+- **Email**: messages to the addresses that clients of disabled accounts have are limited to ten a day for each account and address, and to 30 for one address. The one that data is used up is sent later when too many emails are waiting, instead of never, if the service is not restarted meanwhile.
 - **Server key**: servers that start for the first time at the same moment, with the same database and secret key, use the same keys and in distributed mode the same certificate. A stored public key that does not belong to the private one is corrected.
 
 ## [0.14.2] - 2026-12-24

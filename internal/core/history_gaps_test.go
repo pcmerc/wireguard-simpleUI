@@ -22,11 +22,11 @@ func TestWhoMovedItAtHandover(t *testing.T) {
 		alice, bob int64         // of what the first reading after it says
 	}{
 		"at once":                      {gap: 10 * time.Second, handshake: true, alice: fresh},
-		"not used after a gap":         {gap: 4 * time.Hour, alice: fresh},
+		"not used after a gap":         {gap: 4 * time.Hour}, // it can have been given to others in it
 		"used after a gap":             {gap: 4 * time.Hour, handshake: true},
 		"used after a start":           {gap: 4 * time.Hour, handshake: true, restart: true},
-		"not used after a start":       {gap: 4 * time.Hour, restart: true, alice: fresh},
-		"used after a start of a blip": {gap: 20 * time.Second, handshake: true, restart: true, alice: fresh},
+		"not used after a start":       {gap: 4 * time.Hour, restart: true},
+		"used after a start of a blip": {gap: 5 * time.Second, handshake: true, restart: true, alice: fresh},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()

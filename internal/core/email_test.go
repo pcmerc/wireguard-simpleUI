@@ -394,6 +394,42 @@ func TestFewEmailsToChosenAddress(t *testing.T) {
 	}
 }
 
+// Nor can one user use up the emails to an address about another's clients, and
+// what was not sent is not counted.
+func TestFewEmailsPerAccount(t *testing.T) {
+	var l noticeLimits
+	to := func(account int) recipient {
+		return recipient{to: "team@example.test", few: fmt.Sprint(account, " to team@example.test"), shared: true}
+	}
+	sent := func(account, tries int) (n int) {
+		for range tries {
+			if _, ok := l.allowClient(to(account)); ok {
+				n++
+			}
+		}
+		return n
+	}
+	for range 100 {
+		if giveBack, ok := l.allowClient(to(1)); !ok {
+			t.Fatal("what was not sent was counted")
+		} else {
+			giveBack()
+		}
+	}
+	for account, want := range map[int]int{1: 10, 2: 10} {
+		if got := sent(account, 40); got != want {
+			t.Errorf("account %d: %d emails, want %d", account, got, want)
+		}
+	}
+	all := 0
+	for account := range 10 {
+		all += sent(account+3, 40)
+	}
+	if all != unconfirmedAddressPerDay-20 {
+		t.Errorf("%d more emails to one address, want %d", all, unconfirmedAddressPerDay-20)
+	}
+}
+
 // The email that data is used up is sent later when the queue is full at that
 // moment, and only the email: the audit log says it once.
 func TestDataWarningSentLater(t *testing.T) {

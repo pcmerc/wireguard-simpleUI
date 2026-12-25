@@ -73,8 +73,16 @@ type historian struct {
 	// removed are the last statistics of peers that are gone, by location,
 	// until they are counted.
 	removed map[string][]wg.PeerStat
+	// gone are clients that were given to someone else and then deleted, as
+	// they were last, by ID: a worker may still tell what they moved.
+	gone map[string]goneClient
 	// stale says that a client has another owner, or key, than in clients.
 	stale atomic.Bool
+}
+
+type goneClient struct {
+	*store.Client
+	since time.Time
 }
 
 type historyState struct {
@@ -188,6 +196,7 @@ func (svc *Service) recordHistory(ctx context.Context, now time.Time, save bool)
 		h.cleared = true
 		return nil
 	}
+	var began time.Time
 	if h.unsure {
 		// Before anything else is counted, also of peers that are gone:
 		// their statistics are there only once.
@@ -196,12 +205,17 @@ func (svc *Service) recordHistory(ctx context.Context, now time.Time, save bool)
 			return err
 		}
 		if h.unsure = false; last == h.mark {
-			h.loaded = false // it was saved after all: go on from there
+			// It was saved after all: go on from there, with the peers that
+			// came since too.
+			h.loaded, began = false, h.began
 		}
 	}
 	if !h.loaded {
 		if err := svc.loadHistory(ctx, h, now); err != nil {
 			return err
+		}
+		if !began.IsZero() {
+			h.began = began
 		}
 	}
 	if h.days != s.HistoryDays {
@@ -304,9 +318,42 @@ func (svc *Service) countAgain(ctx context.Context, h *historian, read map[strin
 	return nil
 }
 
-// handoverSlack is for how many seconds what a client moves can still count for
-// the owner it had.
-const handoverSlack = 60
+const (
+	// handoverSlack is how long the time between two readings can be in which
+	// a client got another owner, for what it moved to count for the last one.
+	handoverSlack = time.Minute
+	// sessionEnds is for how long a device can move something after its last
+	// handshake, with some more for clocks that differ.
+	sessionEnds = 5 * time.Minute
+)
+
+// ownerOf returns the owner that counts for what the reading st of the client c
+// says more than the one of the location before, of which last is what is known
+// of c: "" when that cannot be told. given is when c was given to its owner (0:
+// what st tells is only ever of that one), read when the reading was taken.
+func (h *historian) ownerOf(c *store.Client, loc string, last *store.Activity, given int64, st wg.PeerStat, read time.Time) string {
+	was := c.OwnerID
+	if last != nil && last.LastSeen > 0 {
+		was = last.OwnerID
+	}
+	before := h.readBefore(loc)
+	switch {
+	case given == 0:
+	case before.IsZero() || given >= before.Unix() || read.Before(before): // or the clock was set back
+		// The first reading since. It is mostly from before, but nobody knows
+		// how much of it is whose when the last one was long ago, as after the
+		// worker had no contact for a while.
+		if read.Sub(before) > handoverSlack {
+			return ""
+		}
+		return was
+	case st.LatestHandshake.Unix() <= given && read.Sub(time.Unix(given, 0)) <= sessionEnds:
+		// Until the device made a new handshake, as one in use does every few
+		// minutes, this can be of what its last owner's did.
+		return was
+	}
+	return c.OwnerID
+}
 
 // readBefore returns when the counters of a location were read before now:
 // zero, if that is not known.
@@ -374,12 +421,16 @@ func (svc *Service) observe(ctx context.Context, h *historian, now time.Time) er
 		h.started, h.startDay = map[place]int{}, day
 	}
 	// The removed peers first: what is there now began after them.
-	h.countRemoved(svc.servedTo, now)
+	h.countRemoved(svc.servedTo, read, now)
 	for loc, peers := range stats {
+		at, ok := read[loc]
+		if !ok || at.Equal(h.read[loc]) {
+			continue // nothing new: a worker had no contact since
+		}
 		moved := h.movedOn(loc, now)
 		for pub, st := range peers {
 			if c := h.clients[pub]; c != nil {
-				h.observe(c, loc, st, now, moved)
+				h.observe(c, loc, st, reading{at, now, moved, c.HandedAt})
 			}
 		}
 	}
@@ -393,16 +444,21 @@ func (svc *Service) observe(ctx context.Context, h *historian, now time.Time) er
 }
 
 // countRemoved counts what removed peers moved after their statistics were read
-// before: servedTo returns the client that had the key at a location.
-func (h *historian) countRemoved(servedTo func(loc, public string) *store.Client, now time.Time) {
-	there := map[string]bool{}
+// before: servedTo returns the client that had the key at a location, read is
+// when each location was read.
+func (h *historian) countRemoved(servedTo func(loc, public string) *store.Client, read map[string]time.Time, now time.Time) {
+	there := map[string]*store.Client{}
 	if len(h.removed) > 0 {
 		for _, c := range h.clients {
-			there[c.ID] = true
+			there[c.ID] = c
 		}
 	}
 	for loc, list := range h.removed {
 		day := h.movedOn(loc, now)
+		when, ok := read[loc]
+		if !ok {
+			when = now
+		}
 		for _, st := range list {
 			c := servedTo(loc, st.PublicKey)
 			if c == nil {
@@ -410,16 +466,24 @@ func (h *historian) countRemoved(servedTo func(loc, public string) *store.Client
 					continue // it was removed long ago, or by another run
 				}
 			}
-			at := place{c.ID, loc}
-			if !there[c.ID] {
+			// With the owner it has now, not when the location was given it.
+			at, is := place{c.ID, loc}, there[c.ID]
+			if is == nil {
+				if g, ok := h.gone[c.ID]; ok {
+					c = g.Client
+				}
 				// Of a client that was deleted only its owner's count is left.
 				rx, tx := h.movedSince(h.counters[at], st)
-				h.use(usageKey{place{"", loc}, c.OwnerID, day}, rx, tx)
+				h.use(usageKey{place{"", loc}, h.ownerOf(c, loc, h.counters[at], c.OwnedFrom, st, when), day}, rx, tx)
 				delete(h.counters, at)
 				delete(h.changed, at)
 				continue
 			}
-			h.observe(c, loc, st, now, day)
+			given := is.HandedAt
+			if is.PublicKey != st.PublicKey {
+				given = is.OwnedFrom // HandedAt is of the key it has now
+			}
+			h.observe(is, loc, st, reading{when, now, day, given})
 			if a := h.counters[at]; a.RxBytes != 0 || a.TxBytes != 0 {
 				a.RxBytes, a.TxBytes, h.changed[at] = 0, 0, true
 			}
@@ -462,9 +526,21 @@ func (svc *Service) loadClients(ctx context.Context, h *historian) error {
 	if err != nil {
 		return err
 	}
+	last := h.clients
 	h.clients = make(map[string]*store.Client, len(clients))
+	there := make(map[string]bool, len(clients))
 	for _, c := range clients {
-		h.clients[c.PublicKey] = c
+		h.clients[c.PublicKey], there[c.ID] = c, true
+	}
+	now := time.Now()
+	maps.DeleteFunc(h.gone, func(_ string, c goneClient) bool { return now.Sub(c.since) > servedLong })
+	for _, c := range last {
+		if !there[c.ID] && c.OwnedFrom > 0 {
+			if h.gone == nil {
+				h.gone = map[string]goneClient{}
+			}
+			h.gone[c.ID] = goneClient{c, now}
+		}
 	}
 	return nil
 }
@@ -478,13 +554,20 @@ func moved(last, cur int64) int64 {
 	return min(max(cur-last, 0), maxMoved)
 }
 
-// observe takes in the reading st of the client c at location loc: what it
-// moved since the one before counts for day.
-func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, now time.Time, day int64) {
-	at := place{c.ID, loc}
+// reading is what is known of when a client's statistics are from.
+type reading struct {
+	taken, now time.Time
+	day        int64 // for which what was moved since the one before counts
+	given      int64 // see ownerOf
+}
+
+// observe takes in the reading st of the client c at location loc.
+func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, r reading) {
+	at, now := place{c.ID, loc}, r.now
 	st.RxBytes, st.TxBytes = max(st.RxBytes, 0), max(st.TxBytes, 0)
 	last := h.counters[at]
 	rx, tx := h.movedSince(last, st)
+	owner := h.ownerOf(c, loc, last, r.given, st, r.taken) // of what this reading tells
 	if last == nil {
 		last = &store.Activity{ClientID: c.ID, LocationID: loc}
 		if loc == store.MainLocation {
@@ -499,28 +582,15 @@ func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, now tim
 		}
 		h.changed[at] = true
 	}
-	owner := c.OwnerID // of what this reading tells
-	if last.LastSeen == 0 || last.OwnerID == owner {
-		delete(h.handed, at)
-	} else {
-		first := h.handed[at] == 0
-		if first {
+	switch {
+	case owner != c.OwnerID || last.LastSeen > 0 && last.OwnerID != c.OwnerID:
+		if h.handed[at] == 0 {
 			h.handed[at] = now.Unix()
 		}
-		switch {
-		case st.LatestHandshake.Unix() <= c.HandedAt, first && (now.Unix()-c.HandedAt <= handoverSlack || now.Sub(h.readBefore(loc)) <= handoverSlack*time.Second):
-			// Mostly from before: the first reading, and those after it
-			// until the device made a new handshake, as one in use does
-			// every few minutes. Until then they can be of what its last
-			// owner's did.
-			owner = last.OwnerID
-		case first:
-			// Nobody knows how much of it is whose, as after the worker
-			// had no contact for a while.
-			owner = ""
-		}
+	case last.LastSeen > 0:
+		delete(h.handed, at)
 	}
-	h.use(usageKey{at, owner, day}, rx, tx)
+	h.use(usageKey{at, owner, r.day}, rx, tx)
 	// It was there at its last handshake, or now if it moved something. A
 	// worker's clock may be ahead.
 	seen := min(st.LatestHandshake.Unix(), now.Unix())

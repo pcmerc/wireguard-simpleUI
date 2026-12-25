@@ -223,10 +223,10 @@ func TestDataOfRemovedPeersAtWorker(t *testing.T) {
 		must(svc.recordHistory(ctx, now, true))
 	}
 
-	// Long after it was served a key counts for nobody.
+	// Long after the worker was heard without it a key counts for nobody.
 	for k, s := range svc.served[loc.ID] {
 		if k == first {
-			s.until, s.told = time.Now().Add(-servedAfter), false
+			s.heard, s.told = time.Now().Add(-servedAfter), false
 			svc.served[loc.ID][k] = s
 		}
 	}
@@ -267,7 +267,7 @@ func TestDataOfRemovedPeersAtWorker(t *testing.T) {
 			must(svc.Store.UpdateUser(ctx, u))
 		},
 	} {
-		run, is := name, movedBy(t, svc, store.UserSubject(alice.ID))
+		run := name
 		sendAs := func(live int64, removed ...RemovedPeer) {
 			t.Helper()
 			var peers []wg.PeerStat
@@ -286,7 +286,7 @@ func TestDataOfRemovedPeersAtWorker(t *testing.T) {
 		}
 		given()
 		sendAs(1)
-		is = movedBy(t, svc, store.UserSubject(alice.ID))
+		is := movedBy(t, svc, store.UserSubject(alice.ID))
 		off(true)
 		sendAs(1 << 20)
 		counted(name+": as if it were connected", is)

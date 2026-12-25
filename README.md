@@ -202,11 +202,12 @@ use it again. Coming from 0.14.0 or earlier, read the notes for 0.14.1 below
 too.
 
 - **Two installations of wireguard-simpleUI on one host**: only the one that
-  starts first serves clients now, also when their interfaces have different
+  serves clients first does so now, also when their interfaces have different
   names. The other one says so on its dashboard. Their firewall rules have the
   same names, so each replaced those of the other. Give each a network of its
-  own, as in a container, or put all clients into one of them. Workers count
-  as installations too.
+  own, as in a container, or put all clients into one of them, and upgrade or
+  stop all installations on the host: an older one goes on replacing the rules.
+  Workers count as installations too.
 - If you run several servers with one database, update all of them: only then
   does each apply the changes of the others within seconds.
 - In distributed mode, main server and workers can be upgraded in any order.
@@ -1317,7 +1318,8 @@ who is cut off or slowed down.
   cannot start it from zero. The new owner sees the limit, but not how much
   was used, until the next period. The limit of a user counts what clients
   move while they are that user's, and what one moved just before it was given
-  away counts for the owner it had: an operator who takes a client from its
+  away counts for the owner it had, or for nobody when a worker had no contact
+  at that time: an operator who takes a client from its
   owner takes it out of that limit, and one who gives them a client puts what
   it moves from then on into it. The audit log names the clients that moved
   the most when a user's data is used up, and the user's page and their

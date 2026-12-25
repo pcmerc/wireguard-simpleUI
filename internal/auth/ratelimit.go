@@ -70,6 +70,15 @@ func (r *RateLimiter) Allow(key string) bool {
 	return true
 }
 
+// GiveBack undoes an Allow of key whose event did not happen.
+func (r *RateLimiter) GiveBack(key string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if b := r.buckets[key]; b != nil {
+		b.tokens = min(b.tokens+1, r.burst)
+	}
+}
+
 // LockoutDuration returns how long an account is locked after the given
 // number of consecutive failures (exponential backoff, at most store.MaxLockout).
 func LockoutDuration(failures, threshold int64) time.Duration {

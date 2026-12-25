@@ -257,7 +257,7 @@ func (svc *Service) ServerPublicKey(ctx context.Context) (string, error) {
 func (svc *Service) Sync(ctx context.Context) error {
 	// Without it the other servers see the change when they apply everything
 	// again.
-	nctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	nctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	if err := svc.Store.NoteChange(nctx); err != nil {
 		svc.Log.Warn("other servers with this database apply the change later: it could not be announced", "err", err)
 	}

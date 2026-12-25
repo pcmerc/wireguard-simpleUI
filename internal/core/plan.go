@@ -413,19 +413,20 @@ type Applier struct {
 	// a moment ago, and stays as it is. It was seen at foreignSeen, when
 	// this server had the public key foreignKey. told is whether the last
 	// Apply said so. sameKey: it has this server's key, but another
-	// installation runs on the host. served: that says that it serves this
-	// interface. It can be a copy of this server, or none at all, so clients
-	// that must go are removed also from there. beside: it serves another
-	// interface, and this one is nobody's.
+	// installation runs on the host. served: that serves this interface, and
+	// decides who is connected. beside: it serves another interface, and this
+	// one is nobody's. gone: it ran until a moment ago, and nobody watches the
+	// rules of its clients now.
 	foreign     atomic.Bool
 	sameKey     bool
 	served      bool
 	beside      bool
+	gone        bool
 	foreignSeen time.Time
 	foreignKey  string
 	told        bool
-	// due is whether Lost found that the interface has to be made again, and
-	// no Apply has done it since.
+	// due is whether Lost or Apply found that the interface has to be made
+	// again, and no Apply has done it since.
 	due      bool
 	routeErr atomic.Pointer[error]
 	// applied holds the firewall rules known to be in force: the last spec
@@ -446,8 +447,9 @@ type Applier struct {
 //   - An interface of the same name that belongs to another WireGuard server
 //     on the host is left alone, and nothing is done but the next. So is one
 //     that cannot be read before this program has used it. When another
-//     installation of this program runs on the host, nothing is done but
-//     removing clients: its firewall rules have the same names.
+//     installation of this program serves clients on the host, nothing is
+//     done but removing those of an interface that it does not serve: its
+//     firewall rules have the same names.
 //   - One that was set down has no clients before it comes up again: the
 //     rules may be gone, or be those of before.
 //   - An interface that has the same private key under another name, which
@@ -482,18 +484,15 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 		if oerr := others(); oerr != nil && !errors.Is(err, oerr) {
 			err = fmt.Errorf("%w; remove the interface of an earlier run: %v", err, oerr)
 		}
-		keep := safePeers(p.Device.Peers, p.PeerIDs, &spec, a.applied)
-		if a.served {
-			// The process that serves the interface has the rules of its
-			// clients, which are not known here.
-			keep = p.Device.Peers
-		}
-		if perr := a.prune(ctx, keep); perr != nil {
+		if perr := a.prune(ctx, safePeers(p.Device.Peers, p.PeerIDs, &spec, a.applied)); perr != nil {
 			return fmt.Errorf("%w; removing clients that must go failed: %v", err, perr)
 		}
 		return err
 	}
 	at, err := a.inspect(ctx, public)
+	if err == nil && others() == nil && a.Device.Claim() != nil {
+		at, err = a.inspect(ctx, public) // one that started at the same moment
+	}
 	if a.told = a.foreign.Load(); a.told {
 		a.due = false // see Lost
 	}
@@ -512,6 +511,9 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 		return failed(fmt.Errorf("remove the interface of an earlier run: %w", err))
 	}
 	if upKey := fmt.Sprint(p.Networks, p.MTU); upKey != a.lastUp || at != wg.Present {
+		// It is made again also when the database cannot be read for another
+		// Apply: see Lost.
+		a.due = a.due || a.lastUp != ""
 		a.lastUp = ""
 		if at == wg.SetDown {
 			if err := a.clearPeers(ctx); err != nil {
@@ -591,11 +593,11 @@ const foreignWait = 5 * time.Minute
 // inspect says whose the interface is, for a server with the key public, and
 // sets a.foreign (a.mu held).
 func (a *Applier) inspect(ctx context.Context, public string) (wg.Presence, error) {
-	a.public, a.sameKey, a.served, a.beside = public, false, false, false
+	a.public, a.sameKey, a.served, a.beside, a.gone = public, false, false, false, false
 	at, err := a.Device.Check(ctx, public)
 	if other := (*wg.ForeignError)(nil); errors.As(err, &other) {
 		a.sameKey = public != "" && other.PublicKey == public
-		a.served, a.beside = other.Process != "" && !other.Elsewhere, other.Elsewhere
+		a.served, a.beside, a.gone = other.Process != "" && !other.Elsewhere && !other.Gone, other.Elsewhere, other.Gone
 	}
 	switch {
 	case err != nil && at == wg.Vacant: // another server's, or not readable and not made by this one
@@ -603,6 +605,9 @@ func (a *Applier) inspect(ctx context.Context, public string) (wg.Presence, erro
 		a.foreign.Store(true)
 		a.routeErr.Store(nil)
 		a.foreignSeen, a.foreignKey = time.Now(), public
+		if a.served || a.beside || a.gone {
+			a.foreignSeen = time.Time{} // Check waits for that one
+		}
 	case err != nil:
 		if !a.own && at == wg.Absent {
 			a.foreign.Store(true) // it may be
@@ -797,6 +802,9 @@ func (a *Applier) RestoreRules(ctx context.Context) (gone bool, err error) {
 // clients is an error: an earlier installation left it, or there is a second
 // one, whose rules this one would replace, as they have the same names.
 func (a *Applier) removeOthers(ctx context.Context, public string) error {
+	if a.beside && a.gone {
+		return nil // one of them can be of that installation
+	}
 	if public != "" {
 		names, err := a.Device.RemoveOthers(ctx, public)
 		if len(names) > 0 && a.Log != nil {
@@ -867,11 +875,17 @@ func (a *Applier) KeepPeers(ctx context.Context, keep []wg.ServerPeer) error {
 	return err
 }
 
+// may reports whether clients of the interface can be removed: not those of
+// another server, nor of an installation that serves it, also with this
+// server's key (a.mu held). One of the two can be a copy that knows less than
+// the other: clients that are newer, or have other rules.
+func (a *Applier) may() bool { return !a.foreign.Load() || a.sameKey && !a.served }
+
 // prune removes the peers of the interface that keep does not have with
 // the same addresses, without adding or changing any (a.mu held). If the
 // peers cannot be listed or removed one by one, all of them are removed.
 func (a *Applier) prune(ctx context.Context, keep []wg.ServerPeer) error {
-	if a.foreign.Load() && !a.sameKey {
+	if !a.may() {
 		return nil
 	}
 	current, err := a.Device.Peers(ctx)
@@ -909,7 +923,7 @@ func prefixesKey(ps []netip.Prefix) string {
 
 // clearPeers removes every peer and checks that none is left (a.mu held).
 func (a *Applier) clearPeers(ctx context.Context) error {
-	if a.foreign.Load() && !a.sameKey {
+	if !a.may() {
 		return nil
 	}
 	if err := a.Device.ClearPeers(ctx); err != nil {
@@ -935,9 +949,7 @@ func (a *Applier) DropPeers(ctx context.Context, publicKey string) error {
 	defer a.mu.Unlock()
 	_, err := a.inspect(ctx, publicKey)
 	if !a.foreign.Load() {
-		err = a.clearPeers(ctx)
-	} else if !a.served {
-		err = errors.Join(err, a.clearPeers(ctx))
+		err = nil // the clients can go, whatever is wrong with the interface
 	}
-	return errors.Join(err, a.removeOthers(ctx, publicKey))
+	return errors.Join(err, a.clearPeers(ctx), a.removeOthers(ctx, publicKey))
 }

@@ -314,7 +314,8 @@ private keys, so the web UI is treated as a high-value target.
   removed is counted, for its owner also when the client was deleted. When a
   client changes hands, what it moved since the last count is its last owner's
   if it was connected before that, and counts for the client alone when that
-  cannot be told (the servers were off for longer than a minute). Who gives
+  cannot be told: when it was not counted for longer than a minute, as while the
+  server was off or a worker had no contact. Who gives
   a client to a user adds what it moves to that user's limit, so the audit log
   and the user's page name the clients that moved the most. The limits share out a connection; they
   are no protection against floods. The counts lag by about a minute and come
@@ -322,8 +323,10 @@ private keys, so the web UI is treated as a high-value target.
   data of the clients it serves, but not make a count too large for the
   database, which would keep the limits from being applied. A clock that jumps
   by more than 10 minutes is waited out for 5 before anything is counted, so
-  that the counts survive a wrong date. While the date is wrong, a limit that
-  is used up may not hold. The counts are in
+  that the counts survive a wrong date. While the date is wrong, and up to a
+  minute after, a limit that
+  is used up may not hold. A date that is wrong when the server starts is taken
+  as right. The counts are in
   backups. When speed limits cannot be applied, the
   clients stay connected without them and the server reports it, unlike the
   rules that restrict clients, which fail closed.
@@ -497,10 +500,12 @@ private keys, so the web UI is treated as a high-value target.
   one location's preshared key reveals neither the client's nor another
   location's. A worker generates its own WireGuard key, which never leaves
   it. The statistics a worker reports count only for the clients its
-  location serves, and once for one that it served until 15 minutes before,
-  which is the last reading of what it removed (once more when it got the
-  client again in between). For 15 minutes after a location first gets its
-  configuration from a main server that was restarted, that can be any
+  location serves, and for one that it served before in one more report (two,
+  when it got the client again in between): that
+  is the last reading of what it removed. It has to come within 15 minutes
+  after the worker reports for the first time since the client is not served
+  any more, and within 30 days in any case. For 15 minutes after a worker first
+  reports to a main server that was restarted, that can be any
   client that may use the location.
   A worker reaches only one main server: with two behind one address, what
   its clients moved can count almost twice.
@@ -752,14 +757,19 @@ private keys, so the web UI is treated as a high-value target.
 - Only one process of this program serves clients on a host (more
   exactly, in a network namespace), whatever its interface is called: the
   firewall rules of two have the same names, so those of one would replace
-  the other's and leave its clients without theirs. The first one holds
+  the other's and leave its clients without theirs. The first one that is
+  about to serve clients takes
   sockets with abstract names, which end with it; another one makes no
-  interface and no rules, serves no clients and says so. It waits for 5 minutes after the first one is
-  gone, which may only be restarting. A process of another user that takes the
+  interface and no rules, serves no clients and says so. It changes nothing on
+  the interface of the first one, also when that has the same key: one of the
+  two can be a copy, made from a backup, that does not know every client. It
+  waits for 5 minutes after the first one is
+  gone, which may only be restarting. Nobody restores the firewall rules in
+  that time, so if the interface has this server's own key, it removes the
+  clients that these restrict, and those that may
+  no longer connect. A process of another user that takes the
   names, other than root, does not keep the server from working, and they are
-  tried again later. If the
-  interface has this server's own key, it still removes the clients that may
-  no longer connect.
+  tried again later. Versions before 0.14.3 do not know the socket of the host.
 - An interface that something else on the host set down has no clients before
   it comes up again, since the rules may be gone as well. What the server
   finds lost or changed it repairs every 10 seconds until that worked.

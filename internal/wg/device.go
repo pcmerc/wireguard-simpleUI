@@ -53,6 +53,12 @@ type Device interface {
 	// program runs, whatever its interface. One that is not managed here is
 	// otherwise always the right one.
 	Check(ctx context.Context, publicKey string) (Presence, error)
+	// Claim says to other installations of this program on the host that this
+	// one serves clients there, and is a *ForeignError when one of them does
+	// already. It comes before Up and any firewall rule, once nothing else
+	// speaks against serving: one that serves nobody must not keep the others
+	// from it.
+	Claim() error
 	// Up ensures the interface exists with the given addresses and MTU, and
 	// marks it as one of this program.
 	Up(ctx context.Context, addrs []netip.Prefix, mtu int) error
@@ -81,7 +87,7 @@ type Device interface {
 	// of this public key, and returns their names: one that an earlier run
 	// left up, under the name it had then. If interfaces are not managed
 	// here, only their peers are removed. One that another process of this
-	// program serves stays, and is an error.
+	// program serves stays, and is an error if it has clients.
 	RemoveOthers(ctx context.Context, publicKey string) ([]string, error)
 	// Marked returns the names of the other interfaces that have the mark
 	// of Up, and clients: of an earlier installation of this program on the
@@ -128,6 +134,7 @@ type cliDevice struct {
 	unmarked  string  // the number of the interface, if marking it failed
 	served    claimed // the interface
 	host      claimed // the firewall rules of the host
+	serve     bool    // whether the two are claimed, or only looked at
 }
 
 func (d *cliDevice) Name() string { return d.name }
@@ -171,6 +178,8 @@ type ForeignError struct {
 	// Elsewhere: that installation serves another interface of the host, and
 	// none serves this one.
 	Elsewhere bool
+	// Gone: it ran until a moment ago, and may only be restarting.
+	Gone bool
 }
 
 func (e *ForeignError) Error() string {
@@ -196,55 +205,95 @@ const otherWait = 5 * time.Minute
 // the host. No interface can have this name.
 const hostClaim = "/host"
 
-// claimed is a name that this process has claimed, or tries to.
+// claimed is a name that this process has claimed, or looks at.
 type claimed struct {
-	held   bool   // no other process of this program has it
-	other  string // the one that did
-	seen   time.Time
-	warned string // why it is not known, as logged last
+	held    bool   // no other process of this program has it
+	other   string // the one that did
+	seen    time.Time
+	unknown bool   // whether another has it could not be told
+	warned  string // why, as logged last
 }
 
-// get claims name, unless that is done. It returns the other process that
-// has it, "" for none. Who has it may not be known, as when a process of
+// get claims name if take is set, unless that is done, and otherwise looks who
+// has it. It returns the other process that does, "" for none, or that did
+// until a moment ago (gone). Who has it may not be known, as when a process of
 // another user took the name: that must not keep this server from its work,
 // but the name is not held then, and claimed again the next time.
-func (c *claimed) get(name string, log *slog.Logger) (other string) {
+func (c *claimed) get(name string, take bool, log *slog.Logger) (other string, gone bool) {
 	if c.held {
-		return ""
+		return "", false
 	}
 	var err error
-	if c.other != "" && time.Since(c.seen) < otherWait {
-		// Only looked at, so that the other one can have it again.
-		if other, err = claimant(name); other != "" {
-			c.seen = time.Now()
-		} else {
-			other = c.other
-		}
-	} else if other, err = claim(name); other != "" {
-		c.seen = time.Now()
+	wait := c.other != "" && time.Since(c.seen) < otherWait
+	if wait || !take {
+		other, err = claimant(name) // so that the other one can have it again
+	} else {
+		other, err = claim(name)
 	}
 	if other != "" {
-		c.other = other
-		return other
+		c.other, c.seen, c.unknown = other, time.Now(), false
+		return other, false
 	}
-	if c.held = err == nil; !c.held && c.warned != err.Error() {
+	if c.unknown = err != nil; c.unknown && c.warned != err.Error() {
 		c.warned = err.Error()
 		log.Warn("whether another installation of this program serves this host is not known", "name", strings.TrimPrefix(name, "/"), "err", err)
 	}
-	return ""
+	if wait {
+		return c.other, true
+	}
+	c.held = take && err == nil
+	return "", false
 }
 
-// claim makes sure that no other installation of this program on the host
+// giveBack lets others claim name again.
+func (c *claimed) giveBack(name string) {
+	if c.held {
+		unclaim(name)
+		c.held = false
+	}
+}
+
+// others makes sure that no other installation of this program on the host
 // serves the interface, also one with another key, nor another interface
 // (d.mu held). Two would take the interface from each other all the time, and
 // the firewall rules have the same names: those of one replace the other's,
 // and say nothing of its clients.
-func (d *cliDevice) claim() *ForeignError {
-	if by := d.served.get(d.name, d.log); by != "" {
-		return &ForeignError{Interface: d.name, Process: by}
+func (d *cliDevice) others() *ForeignError {
+	if d.serve {
+		by, gone := d.served.get(d.name, true, d.log)
+		elsewhere := by == ""
+		if elsewhere {
+			by, gone = d.host.get(hostClaim, true, d.log)
+		}
+		if by == "" {
+			return nil
+		}
+		d.serve = false
+		d.served.giveBack(d.name)
+		d.host.giveBack(hostClaim)
+		return &ForeignError{Interface: d.name, Process: by, Elsewhere: elsewhere, Gone: gone}
 	}
-	if by := d.host.get(hostClaim, d.log); by != "" {
-		return &ForeignError{Interface: d.name, Process: by, Elsewhere: true}
+	// In the other order than they are claimed: who has the host has the
+	// interface that it serves by then.
+	host, hostGone := d.host.get(hostClaim, false, d.log)
+	by, gone := d.served.get(d.name, false, d.log)
+	if by != "" && (!gone || host == "" || hostGone) {
+		return &ForeignError{Interface: d.name, Process: by, Gone: gone}
+	}
+	if host != "" {
+		// Somebody else can have the interface's name: then it can be the one
+		// that this installation serves.
+		return &ForeignError{Interface: d.name, Process: host, Elsewhere: !d.served.unknown, Gone: hostGone}
+	}
+	return nil
+}
+
+func (d *cliDevice) Claim() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.serve = true
+	if err := d.others(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -252,7 +301,7 @@ func (d *cliDevice) claim() *ForeignError {
 func (d *cliDevice) Check(ctx context.Context, publicKey string) (Presence, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if err := d.claim(); err != nil {
+	if err := d.others(); err != nil {
 		if out, rerr := run(ctx, d.tool, "show", d.name, "public-key"); rerr == nil {
 			err.PublicKey = strings.TrimSpace(string(out))
 		}
@@ -767,6 +816,9 @@ func (d *cliDevice) RemoveOthers(ctx context.Context, publicKey string) ([]strin
 				continue
 			}
 			if by := servedBy(name); by != "" {
+				if out, err := run(ctx, tool, "show", name, "peers"); err == nil && len(bytes.TrimSpace(out)) == 0 {
+					continue // that one serves nobody, as this one may
+				}
 				// A copy of this server, or this one is the copy.
 				return removed, &ForeignError{Interface: name, PublicKey: key, Process: by, Elsewhere: true}
 			}
@@ -810,6 +862,7 @@ func (m *mockDevice) Kind() string { return "mock" }
 func (m *mockDevice) Check(context.Context, string) (Presence, error) {
 	return Present, nil
 }
+func (m *mockDevice) Claim() error                                  { return nil }
 func (m *mockDevice) Up(context.Context, []netip.Prefix, int) error { return nil }
 func (m *mockDevice) Route(context.Context, []netip.Prefix) error   { return nil }
 func (m *mockDevice) Down(ctx context.Context) error                { return m.ClearPeers(ctx) }

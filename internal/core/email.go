@@ -381,11 +381,14 @@ const (
 	// unconfirmedClientsPerDay is how many emails about their clients: they
 	// must not use up those about the security of the account.
 	unconfirmedClientsPerDay = 10
+	// unconfirmedAddressPerDay is how many go to an address that the owners
+	// of disabled accounts wrote down for their clients, for all of them.
+	unconfirmedAddressPerDay = 30
 )
 
 type noticeLimits struct {
-	once                                    sync.Once
-	confirmed, unconfirmed, locked, clients *auth.RateLimiter
+	once                                             sync.Once
+	confirmed, unconfirmed, locked, clients, address *auth.RateLimiter
 }
 
 func (l *noticeLimits) init() {
@@ -394,14 +397,30 @@ func (l *noticeLimits) init() {
 		l.unconfirmed = auth.NewRateLimiterPer(unconfirmedNoticesPerDay, 24*time.Hour)
 		l.locked = auth.NewRateLimiterPer(unconfirmedLockedPerDay, 24*time.Hour)
 		l.clients = auth.NewRateLimiterPer(unconfirmedClientsPerDay, 24*time.Hour)
+		l.address = auth.NewRateLimiterPer(unconfirmedAddressPerDay, 24*time.Hour)
 	})
 }
 
 // allowClient reports whether r can be sent another email about their clients
-// or what these moved.
-func (l *noticeLimits) allowClient(r recipient) bool {
+// or what these moved. giveBack is for when it was not sent.
+func (l *noticeLimits) allowClient(r recipient) (giveBack func(), ok bool) {
 	l.init()
-	return r.few == "" || l.clients.Allow(r.few)
+	if r.few == "" {
+		return func() {}, true
+	}
+	if !l.clients.Allow(r.few) {
+		return nil, false
+	}
+	if r.shared && !l.address.Allow(r.to) {
+		l.clients.GiveBack(r.few)
+		return nil, false
+	}
+	return func() {
+		l.clients.GiveBack(r.few)
+		if r.shared {
+			l.address.GiveBack(r.to)
+		}
+	}, true
 }
 
 func (l *noticeLimits) allow(u *store.User, event string) bool {
@@ -482,6 +501,9 @@ type recipient struct {
 	// few is by whom, or what, emails are counted of which there are few a
 	// day: to an address that nobody confirmed. "": they are not.
 	few string
+	// shared says that others may have written down the same address: their
+	// emails to it are counted together too.
+	shared bool
 }
 
 // ownerRecipient returns how to write to u about what is called about.
@@ -515,7 +537,7 @@ func (svc *Service) clientRecipient(ctx context.Context, c *store.Client) (recip
 	case owner.Disabled:
 		// The client is kept without them. They cannot change the address
 		// any more, but may have before, for many clients.
-		own.about, own.few = address, "to "+c.Email
+		own.about, own.few, own.shared = address, owner.ID+" to "+c.Email, true
 		return own, nil
 	case owner.Email == "":
 		groups, err := svc.Store.UserGroupIDs(ctx, owner.ID)
@@ -534,10 +556,15 @@ func (svc *Service) clientRecipient(ctx context.Context, c *store.Client) (recip
 
 // enqueueAbout sends m, which is about the clients of r, or what they moved.
 func (svc *Service) enqueueAbout(ctx context.Context, r recipient, m mail.Message) error {
-	if !svc.notices.allowClient(r) {
+	giveBack, ok := svc.notices.allowClient(r)
+	if !ok {
 		return errors.New("too many emails to an address that nobody confirmed")
 	}
-	return svc.enqueue(ctx, m)
+	err := svc.enqueue(ctx, m)
+	if err != nil {
+		giveBack()
+	}
+	return err
 }
 
 // enqueueOnce is enqueueAbout for an email that is sent once: (kind, ref) says

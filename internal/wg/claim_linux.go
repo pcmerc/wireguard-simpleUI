@@ -73,6 +73,16 @@ func claim(name string) (other string, err error) {
 	return "", nil
 }
 
+// unclaim gives a name that this process claimed back.
+func unclaim(name string) {
+	claims.Lock()
+	defer claims.Unlock()
+	if l := claims.held[name]; l != nil {
+		_ = l.Close()
+		delete(claims.held, name)
+	}
+}
+
 // servedBy returns the process of this program that serves the interface name,
 // "" if none does that is known, or this one.
 func servedBy(name string) string {

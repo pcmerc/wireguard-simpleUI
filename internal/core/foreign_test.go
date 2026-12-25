@@ -38,6 +38,9 @@ type hostDev struct {
 	empty  bool  // another server's interface has no clients
 	held   bool  // another installation serves it
 	beside bool  // another installation serves another interface of the host
+	ended  bool  // either ran until a moment ago
+	taken  bool  // another installation claims the host just before this one
+	claims int   // how often this one did
 	down   bool  // it is this server's, and somebody set it down
 	served error // of RemoveOthers: another process serves the other interface
 	upWith []int // how many clients it had when it was brought up
@@ -50,11 +53,11 @@ type hostDev struct {
 func (d *hostDev) Check(_ context.Context, key string) (wg.Presence, error) {
 	switch {
 	case d.beside:
-		return wg.Vacant, &wg.ForeignError{Interface: "wg0", Process: "process 2", PublicKey: d.key, Elsewhere: true}
+		return wg.Vacant, &wg.ForeignError{Interface: "wg0", Process: "process 2", PublicKey: d.key, Elsewhere: true, Gone: d.ended}
 	case d.down:
 		return wg.SetDown, nil
 	case d.held:
-		return wg.Vacant, &wg.ForeignError{Interface: "wg0", Process: "process 1", PublicKey: d.key}
+		return wg.Vacant, &wg.ForeignError{Interface: "wg0", Process: "process 1", PublicKey: d.key, Gone: d.ended}
 	case d.broken != nil:
 		if d.key == "" {
 			return wg.Present, d.broken
@@ -72,6 +75,15 @@ func (d *hostDev) Check(_ context.Context, key string) (wg.Presence, error) {
 		return wg.Vacant, nil
 	}
 	return wg.Vacant, &wg.ForeignError{Interface: "wg0", PublicKey: d.key, Peers: 1}
+}
+
+func (d *hostDev) Claim() error {
+	d.claims++
+	if d.taken {
+		d.beside = true
+		return &wg.ForeignError{Interface: "wg0", Process: "process 2", Elsewhere: true}
+	}
+	return nil
 }
 
 func (d *hostDev) Up(context.Context, []netip.Prefix, int) error {
@@ -314,12 +326,24 @@ func TestOtherInstallation(t *testing.T) {
 		if err := f(); err == nil || !strings.Contains(err.Error(), "ip link del wg7") {
 			t.Errorf("%s: %v", name, err)
 		}
-		if v4, _ := fw.rules(); v4 != "" || dev.ups != 0 {
-			t.Errorf("%s: changed, up %d times", name, dev.ups)
+		// Nor does it keep the other one from claiming the host.
+		if v4, _ := fw.rules(); v4 != "" || dev.ups != 0 || dev.claims != 0 {
+			t.Errorf("%s: changed, up %d times, claimed %d times", name, dev.ups, dev.claims)
 		}
 	}
 	dev.marked = nil
-	if err := a.Apply(ctx, plan, server.Private); err != nil || dev.ups != 1 {
+	// One that starts at the same moment can be first.
+	dev.taken = true
+	var foreign *wg.ForeignError
+	if err := a.Apply(ctx, plan, server.Private); !errors.As(err, &foreign) || dev.ups != 0 || dev.claims != 1 || !a.Foreign() {
+		t.Errorf("another one was first: %v, up %d times", err, dev.ups)
+	}
+	if v4, _ := fw.rules(); v4 != "" {
+		t.Error("another one was first: rules were set")
+	}
+	// Whoever is gone is waited for once: the name of the interface is free.
+	dev.taken, dev.beside = false, false
+	if err := a.Apply(ctx, plan, server.Private); err != nil || dev.ups != 1 || dev.claims != 2 {
 		t.Fatal(err)
 	}
 	// It may come later. The clients that must go do so.
@@ -509,14 +533,17 @@ func TestReplacedWithoutDatabase(t *testing.T) {
 	}
 }
 
-// Another process says that it serves the interface. When that has the key of
-// this server the clients that must go do so, and nothing else is changed.
+// Another process serves the interface: its clients stay as they are, also if
+// it has this server's key, as when one of the two was made from a backup and
+// knows less. Once it is gone nobody watches the rules, and of a server with the
+// same key only the clients stay that need none.
 func TestOtherInstallationSameKey(t *testing.T) {
 	ctx := context.Background()
-	for _, same := range []bool{true, false} {
+	for _, tt := range [][2]bool{{true, false}, {false, false}, {true, true}, {false, true}} {
+		same, ended := tt[0], tt[1]
 		a, dev, fw := hostApplier(t)
 		server, stays, gone := genKeys(t), genKeys(t), genKeys(t)
-		dev.key, dev.held = genKeys(t).Public, true
+		dev.key, dev.held, dev.ended = genKeys(t).Public, true, ended
 		if same {
 			dev.key = server.Public
 		}
@@ -526,8 +553,7 @@ func TestOtherInstallationSameKey(t *testing.T) {
 		if err := dev.Sync(ctx, wg.DeviceConfig{PrivateKey: server.Private, Peers: []wg.ServerPeer{peer(stays, "10.7.0.2/32"), peer(gone, "10.7.0.3/32")}}); err != nil {
 			t.Fatal(err)
 		}
-		// The rules of its clients are not this process's to know.
-		plan := &Plan{Spec: &firewall.Spec{Interface: "wg0", ListenPort: 51820, ClientIsolation: true}, Backend: firewall.BackendIPTables, PeerIDs: []string{"a", "b"},
+		plan := &Plan{Spec: &firewall.Spec{Interface: "wg0", ListenPort: 51820}, Backend: firewall.BackendIPTables, PeerIDs: []string{"a", "b"},
 			Device: wg.DeviceConfig{Peers: []wg.ServerPeer{peer(stays, "10.7.0.2/32"), peer(genKeys(t), "10.7.0.4/32")}}}
 		var foreign *wg.ForeignError
 		err := a.Apply(ctx, plan, server.Private)
@@ -542,16 +568,68 @@ func TestOtherInstallationSameKey(t *testing.T) {
 		for _, p := range ps {
 			left[p.PublicKey] = true
 		}
-		if !left[stays.Public] || left[gone.Public] == same || len(left) > 2 {
-			t.Errorf("same key %v: %v", same, left)
+		if !left[stays.Public] || left[gone.Public] == (same && ended) || len(left) > 2 {
+			t.Errorf("same key %v, gone %v: %v", same, ended, left)
 		}
-		// Stopping because of an error leaves the other one's clients.
+		if err := a.KeepPeers(ctx, plan.Device.Peers[:1]); err != nil {
+			t.Error(err)
+		}
+		if ps, _ := dev.Peers(ctx); len(ps) != len(left) {
+			t.Errorf("same key %v, gone %v: kept %d clients of %d", same, ended, len(ps), len(left))
+		}
+		// So does stopping because of an error, unless nobody serves them.
+		want := len(left)
+		if same && ended {
+			want = 0
+		}
 		if err := a.DropPeers(ctx, server.Public); err == nil {
 			t.Error("no error")
 		}
-		if ps, _ := dev.Peers(ctx); len(ps) != len(left) {
-			t.Errorf("same key %v: %d clients left of %d", same, len(ps), len(left))
+		if ps, _ := dev.Peers(ctx); len(ps) != want {
+			t.Errorf("same key %v, gone %v: %d clients left of %d", same, ended, len(ps), len(left))
 		}
+	}
+}
+
+// With the same key, a client that has rules goes when the process is gone that
+// had them: they may be gone too, and are not known here.
+func TestOtherInstallationGone(t *testing.T) {
+	ctx := context.Background()
+	a, dev, _ := hostApplier(t)
+	server, client := genKeys(t), genKeys(t)
+	peers := []wg.ServerPeer{{PublicKey: client.Public, AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.7.0.2/32")}}}
+	plan := &Plan{Spec: &firewall.Spec{Interface: "wg0", ListenPort: 51820, ClientIsolation: true}, Backend: firewall.BackendIPTables, PeerIDs: []string{"a"}, Device: wg.DeviceConfig{Peers: peers}}
+	if err := dev.Sync(ctx, wg.DeviceConfig{PrivateKey: server.Private, Peers: peers}); err != nil {
+		t.Fatal(err)
+	}
+	dev.key, dev.held = server.Public, true
+	for _, ended := range []bool{false, true} {
+		dev.ended = ended
+		if err := a.Apply(ctx, plan, server.Private); err == nil {
+			t.Error("no error")
+		}
+		if ps, _ := dev.Peers(ctx); (len(ps) == 0) != ended {
+			t.Errorf("gone %v: %d clients", ended, len(ps))
+		}
+	}
+	// It is waited for once, by the device: the interface can be gone too.
+	dev.held, dev.gone = false, true
+	if err := a.Apply(ctx, plan, server.Private); err != nil || dev.ups != 1 {
+		t.Errorf("%v, up %d times", err, dev.ups)
+	}
+
+	// An interface that has the same key can be of the other installation, and
+	// is not removed while that may only be restarting.
+	dev.beside, dev.others = true, nil
+	for range 2 {
+		if err := a.Apply(ctx, plan, server.Private); err == nil {
+			t.Error("no error")
+		}
+		_ = a.DropPeers(ctx, server.Public)
+		if (len(dev.others) == 0) != dev.ended {
+			t.Errorf("gone %v: other interfaces: %v", dev.ended, dev.others)
+		}
+		dev.ended = false
 	}
 }
 
@@ -708,6 +786,31 @@ func TestLostUntilApplied(t *testing.T) {
 	}
 	if n := strings.Count(log.String(), "not the one that this server made last"); n != 1 {
 		t.Errorf("logged %d times", n)
+	}
+}
+
+// An Apply that cannot make the interface again, before anything looked, leaves
+// that to be done, also without another plan.
+func TestLostWhileApplying(t *testing.T) {
+	ctx := context.Background()
+	a, dev, _ := hostApplier(t)
+	server := genKeys(t)
+	plan := &Plan{Spec: &firewall.Spec{Interface: "wg0", ListenPort: 51820}, Backend: firewall.BackendIPTables}
+	dev.upErr = errors.New("not now")
+	if a.Apply(ctx, plan, server.Private) == nil || a.Lost(ctx) {
+		t.Error("lost before it was there")
+	}
+	dev.upErr = nil
+	if err := a.Apply(ctx, plan, server.Private); err != nil || a.Lost(ctx) {
+		t.Fatal("lost, though it was just made", err)
+	}
+	dev.gone, dev.upErr = true, errors.New("not now")
+	if a.Apply(ctx, plan, server.Private) == nil || !a.Lost(ctx) || !a.Lost(ctx) {
+		t.Error("not lost, though it was not made again")
+	}
+	dev.upErr = nil
+	if err := a.Apply(ctx, plan, server.Private); err != nil || a.Lost(ctx) {
+		t.Error("lost, though it was made again", err)
 	}
 }
 

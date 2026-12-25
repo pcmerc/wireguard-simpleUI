@@ -57,12 +57,6 @@ func (b *browser) postDuringChange(path string, form url.Values, change func()) 
 	return b.duringChange(req, change)
 }
 
-// getDuringChange is postDuringChange for a GET of path.
-func (b *browser) getDuringChange(path string, change func()) *httptest.ResponseRecorder {
-	b.e.t.Helper()
-	return b.duringChange(httptest.NewRequest(http.MethodGet, b.e.ts.URL+path, nil), change)
-}
-
 func (b *browser) duringChange(req *http.Request, change func()) *httptest.ResponseRecorder {
 	b.e.t.Helper()
 	u, _ := url.Parse(b.e.ts.URL)

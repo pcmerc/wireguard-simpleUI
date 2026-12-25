@@ -156,12 +156,8 @@ func TestMigrateInterrupted(t *testing.T) {
 	s := openRaw(t)
 	all := migrations
 	defer func() { migrations = all }()
-	migrations = all[:1]
-	if err := s.migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	for v := 2; v <= len(all); v++ {
-		for k := range all[v-1] {
+	for v := 1; v <= len(all); v++ {
+		for k := range len(all[v-1]) + 1 {
 			// Killed after k statements.
 			migrations = append(slices.Clone(all[:v-1]), append(slices.Clone(all[v-1][:k]), "killed"))
 			if err := s.migrate(ctx); err == nil || !strings.Contains(err.Error(), "\nkilled") {
@@ -169,19 +165,27 @@ func TestMigrateInterrupted(t *testing.T) {
 			}
 		}
 		migrations = all[:v]
-		if v == 13 {
-			if _, err := s.db.ExecContext(ctx, `INSERT INTO client_usage (client_id, owner_id, location_id, day, rx_bytes, tx_bytes) VALUES ('c', '', 'main', 7, 1, 1)`); err != nil {
-				t.Fatal(err)
-			}
-		}
 		if err := s.migrate(ctx); err != nil {
 			t.Fatalf("migration %d: %v", v, err)
+		}
+		// Data that a later one copies.
+		var data string
+		switch v {
+		case 1:
+			data = `INSERT INTO app_groups (id, name, description, client_quota, created_at) VALUES ('g', 'staff', '', -1, 1), ('h', 'others', '', -1, 1)`
+		case 12:
+			data = `INSERT INTO client_usage (client_id, owner_id, location_id, day, rx_bytes, tx_bytes) VALUES ('c', '', 'main', 7, 1, 1), ('d', '', 'main', 7, 1, 1), ('c', '', 'main', 8, 1, 1)`
+		default:
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, data); err != nil {
+			t.Fatal(err)
 		}
 	}
 	for q, want := range map[string]int{
 		`SELECT COUNT(*) FROM schema_migrations`: len(all),
-		`SELECT COUNT(*) FROM group_locations`:   1,
-		`SELECT COUNT(*) FROM watched_days`:      1,
+		`SELECT COUNT(*) FROM group_locations`:   3,
+		`SELECT COUNT(*) FROM watched_days`:      2,
 		`SELECT COUNT(*) FROM bandwidth_usage`:   0,
 	} {
 		var n int
@@ -199,6 +203,26 @@ func TestMigrateInterrupted(t *testing.T) {
 		}
 		if err := s.migrate(ctx); err == nil {
 			t.Error("a database with other tables is used")
+		}
+	}
+}
+
+// What is left of a first start that was interrupted is gone on with only when
+// there is nothing else.
+func TestFirstStartAfterSomethingElse(t *testing.T) {
+	ctx := context.Background()
+	for name, there := range map[string][]string{
+		"with rows":    {`CREATE TABLE app_groups (id VARCHAR(64) NOT NULL PRIMARY KEY)`, `INSERT INTO app_groups (id) VALUES ('x')`},
+		"other tables": {`CREATE TABLE app_groups (id VARCHAR(64) NOT NULL PRIMARY KEY)`, `CREATE TABLE passkeys (id VARCHAR(64) NOT NULL PRIMARY KEY)`},
+	} {
+		s := openRaw(t)
+		for _, q := range there {
+			if _, err := s.db.ExecContext(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.migrate(ctx); err == nil {
+			t.Errorf("%s: the database is used", name)
 		}
 	}
 }

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 )
@@ -13,7 +14,7 @@ const changeSetting = "change"
 // NoteChange lets the other servers that use the database see that there is
 // something to apply. It is called once that is stored, see LastChange.
 func (s *Store) NoteChange(ctx context.Context) error {
-	return s.SetSetting(ctx, changeSetting, secure.RandomID())
+	return s.lockedTx(ctx, func(tx *sql.Tx) error { return s.setSetting(ctx, tx, changeSetting, secure.RandomID()) })
 }
 
 // LastChange returns what the last NoteChange stored. What is read after it

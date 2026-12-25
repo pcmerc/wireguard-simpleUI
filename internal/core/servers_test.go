@@ -3,11 +3,13 @@ package core
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
@@ -99,5 +101,57 @@ func TestChangesOfAnotherServer(t *testing.T) {
 				t.Errorf("%q, was %q: %v", now, change, err)
 			}
 		})
+	}
+}
+
+// Servers that start for the first time at the same moment go on with one key
+// pair, and one that does not belong together is repaired.
+func TestServerKeyPair(t *testing.T) {
+	ctx := context.Background()
+	a := mainService(t)
+	pair := func(when string) string {
+		t.Helper()
+		priv, err := a.serverPrivateKey(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub, err := a.ServerPublicKey(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want, err := wg.PublicKey(priv); err != nil || pub != want {
+			t.Errorf("%s: public key %q, of the private one %q (%v)", when, pub, want, err)
+		}
+		return pub
+	}
+	was := pair("at first")
+	for range 4 {
+		storetest.Exec(t, a.Store, `DELETE FROM app_settings`)
+		var each sync.WaitGroup
+		for range 4 {
+			each.Go(func() {
+				if err := (&Service{Cfg: a.Cfg, Store: a.Store, Box: a.Box, Log: a.Log}).Init(ctx); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		each.Wait()
+		if now := pair("started together"); now == was {
+			t.Error("the same key")
+		}
+	}
+	other, err := wg.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wrong := range []string{"UPDATE app_settings SET val = '" + other.Public + "'", "DELETE FROM app_settings"} {
+		was := pair("before")
+		storetest.Exec(t, a.Store, wrong+` WHERE name = 'server_public_key'`)
+		if err := a.Init(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if now := pair("repaired"); now != was {
+			t.Errorf("%s, was %s", now, was)
+		}
 	}
 }

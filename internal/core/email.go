@@ -397,11 +397,11 @@ func (l *noticeLimits) init() {
 	})
 }
 
-// allowClient reports whether u can be sent another email about their
-// clients or what these moved.
-func (l *noticeLimits) allowClient(u *store.User) bool {
+// allowClient reports whether r can be sent another email about their clients
+// or what these moved.
+func (l *noticeLimits) allowClient(r recipient) bool {
 	l.init()
-	return u.EmailVerified || l.clients.Allow(u.ID)
+	return r.few == "" || l.clients.Allow(r.few)
 }
 
 func (l *noticeLimits) allow(u *store.User, event string) bool {
@@ -478,13 +478,19 @@ func MaskEmail(addr string) string {
 type recipient struct {
 	to         string // "": nobody
 	name, lang string
-	about      string      // what to call whom it is about
-	owner      *store.User // whose address it is
+	about      string // what to call whom it is about
+	// few is by whom, or what, emails are counted of which there are few a
+	// day: to an address that nobody confirmed. "": they are not.
+	few string
 }
 
 // ownerRecipient returns how to write to u about what is called about.
 func (svc *Service) ownerRecipient(u *store.User, about string) recipient {
-	return recipient{to: u.Email, name: greetingName(u), lang: svc.LangFor(u, ""), about: about, owner: u}
+	r := recipient{to: u.Email, name: greetingName(u), lang: svc.LangFor(u, ""), about: about}
+	if !u.EmailVerified {
+		r.few = u.ID
+	}
+	return r
 }
 
 // clientRecipient returns whom to write about the client c: its owner or,
@@ -508,8 +514,8 @@ func (svc *Service) clientRecipient(ctx context.Context, c *store.Client) (recip
 	switch {
 	case owner.Disabled:
 		// The client is kept without them. They cannot change the address
-		// any more, but may have before.
-		own.about = address
+		// any more, but may have before, for many clients.
+		own.about, own.few = address, "to "+c.Email
 		return own, nil
 	case owner.Email == "":
 		groups, err := svc.Store.UserGroupIDs(ctx, owner.ID)
@@ -528,7 +534,7 @@ func (svc *Service) clientRecipient(ctx context.Context, c *store.Client) (recip
 
 // enqueueAbout sends m, which is about the clients of r, or what they moved.
 func (svc *Service) enqueueAbout(ctx context.Context, r recipient, m mail.Message) error {
-	if r.owner != nil && !svc.notices.allowClient(r.owner) {
+	if !svc.notices.allowClient(r) {
 		return errors.New("too many emails to an address that nobody confirmed")
 	}
 	return svc.enqueue(ctx, m)

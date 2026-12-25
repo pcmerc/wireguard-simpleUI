@@ -307,7 +307,7 @@ func TestClientMailsToOthers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		svc.mailBandwidth(ctx, r, "client", 100, use, false)
+		_ = svc.mailBandwidth(ctx, r, "client", 100, use, false)
 	}
 	all(last)
 	for _, m := range waitMessages(t, rec, 2) {
@@ -324,7 +324,9 @@ func TestClientMailsToOthers(t *testing.T) {
 	waitMessages(t, rec, unconfirmedClientsPerDay+1)
 	// Who is given a client is not told how much it moved before.
 	for _, before := range []bool{false, true} {
-		svc.mailBandwidth(ctx, recipient{to: "new@example.test", lang: "en", about: "x"}, "client", 100, use, before)
+		if err := svc.mailBandwidth(ctx, recipient{to: "new@example.test", lang: "en", about: "x"}, "client", 100, use, before); err != nil {
+			t.Error(err)
+		}
 	}
 	msgs := waitMessages(t, rec, unconfirmedClientsPerDay+3)
 	said := msgs[len(msgs)-2].Body + msgs[len(msgs)-1].Body
@@ -353,5 +355,98 @@ func TestWarningsSentLater(t *testing.T) {
 	svc.Mailer = working
 	warn()
 	warn() // once
+	waitMessages(t, rec, 2)
+}
+
+// A user can write down one address for many clients, and have them go on
+// without the account: the emails about them are as few as to any other address
+// that nobody confirmed.
+func TestFewEmailsToChosenAddress(t *testing.T) {
+	svc, rec := mailService(t)
+	ctx := context.Background()
+	u := &store.User{Username: "eve", Role: rbac.RoleUser, Email: "eve@example.test", EmailVerified: true}
+	if err := svc.Store.CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	client := func(owner, email string) {
+		t.Helper()
+		n++
+		if err := svc.Store.CreateClient(ctx, &store.Client{Name: "laptop", OwnerID: owner, Email: email, Enabled: true, KeepWithoutOwner: true, PublicKey: fmt.Sprint("k", n),
+			Addresses: []string{fmt.Sprintf("10.8.0.%d/32", n+1)}, ExpiresAt: time.Now().Add(24 * time.Hour).Unix()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range unconfirmedClientsPerDay + 5 {
+		client(u.ID, "stranger@elsewhere.example")
+		client("", "devices@example.test") // of an administrator
+	}
+	client(u.ID, "team@example.test")
+	storetest.Exec(t, svc.Store, `UPDATE app_users SET disabled = TRUE WHERE username = 'eve'`)
+	svc.expiryWarnings(ctx)
+	svc.expiryWarnings(ctx)
+	got := map[string]int{}
+	for _, m := range waitMessages(t, rec, 2*unconfirmedClientsPerDay+6) {
+		got[m.To]++
+	}
+	if got["stranger@elsewhere.example"] != unconfirmedClientsPerDay || got["team@example.test"] != 1 {
+		t.Error(got)
+	}
+}
+
+// The email that data is used up is sent later when the queue is full at that
+// moment, and only the email: the audit log says it once.
+func TestDataWarningSentLater(t *testing.T) {
+	ctx := context.Background()
+	svc, rec := mailService(t)
+	u := &store.User{Username: "eve", Role: rbac.RoleUser, Email: "eve@example.test", EmailVerified: true}
+	if err := svc.Store.CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	c := &store.Client{Name: "laptop", OwnerID: u.ID, Enabled: true, PublicKey: "pk", Addresses: []string{"10.8.0.2/32"}}
+	if err := svc.Store.CreateClient(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	limitClient(t, svc, c, dataLimit(1000, store.ActionCut, 0))
+	limitGroup(t, svc, "", store.Bandwidth{}, dataLimit(1000, store.ActionCut, 0))
+	look := func() {
+		t.Helper()
+		clients, a, err := svc.clientAssignments(ctx, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.noteBandwidth(ctx, clients, a.access); err != nil {
+			t.Fatal(err)
+		}
+	}
+	working := svc.Mailer
+	svc.Mailer = mail.NewMailer(svc.MailConfig, rec, svc.Log) // sends nothing
+	for svc.Mailer.Enqueue(ctx, mail.Message{To: "x@example.test"}) {
+	}
+	if err := svc.Store.SaveHistory(ctx, &store.HistoryBatch{Mark: 1, Usage: []store.Usage{
+		{ClientID: c.ID, OwnerID: u.ID, LocationID: store.MainLocation, Day: time.Now().Unix() / 86400, RxBytes: 5000}}}); err != nil {
+		t.Fatal(err)
+	}
+	look()
+	look()
+	waitMessages(t, rec, 0)
+	svc.Mailer = working
+	look()
+	look()
+	msgs := waitMessages(t, rec, 2)
+	if len(svc.untold) != 0 || msgs[0].To != u.Email || msgs[0].Subject == msgs[1].Subject {
+		t.Errorf("%v; %q, %q", svc.untold, msgs[0].Subject, msgs[1].Subject)
+	}
+	for _, action := range []string{"client.data_used", "user.data_used"} {
+		if _, n, err := svc.Store.ListAudit(ctx, store.AuditFilter{Query: action}, 10, 0); err != nil || n != 1 {
+			t.Errorf("%s: %d entries, %v", action, n, err)
+		}
+	}
+	// A count that begins anew takes back what was not told.
+	svc.untold = map[string]int64{store.ClientSubject(c.ID): 100}
+	if _, err := svc.Store.ResetBandwidth(ctx, store.ClientSubject(c.ID)); err != nil {
+		t.Fatal(err)
+	}
+	look()
 	waitMessages(t, rec, 2)
 }

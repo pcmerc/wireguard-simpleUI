@@ -76,6 +76,9 @@ type Service struct {
 	unlockCheck chan struct{}
 
 	history historian
+	// untold is about whose data an email could not be sent, and at which
+	// level (of noteBandwidth).
+	untold map[string]int64
 
 	setups        signal // devices were set up; see applySetups
 	alerts        alertState
@@ -105,18 +108,34 @@ func (svc *Service) Init(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := svc.Store.SetSetting(ctx, settingServerPrivate, sealed); err != nil {
+		// Another server may start for the first time at the same moment.
+		first, err := svc.Store.AddSettings(ctx, map[string]string{settingServerPrivate: sealed, settingServerPublic: kp.Public})
+		if err != nil {
 			return err
 		}
-		if err := svc.Store.SetSetting(ctx, settingServerPublic, kp.Public); err != nil {
-			return err
+		if first {
+			svc.Log.Info("generated WireGuard server key pair", "public_key", kp.Public)
 		}
-		svc.Log.Info("generated WireGuard server key pair", "public_key", kp.Public)
 	}
 	// Verify the master key can decrypt the server key; refuse to run with
 	// the wrong key rather than silently generating new secrets.
-	if _, err := svc.serverPrivateKey(ctx); err != nil {
+	priv, err := svc.serverPrivateKey(ctx)
+	if err != nil {
 		return fmt.Errorf("core: cannot decrypt server key; is the secret key correct? %w", err)
+	}
+	// The interface has the private key, the clients are told the public one:
+	// when they do not belong together, nobody can connect.
+	pub, err := wg.PublicKey(priv)
+	if err != nil {
+		return fmt.Errorf("core: the server's private key: %w", err)
+	}
+	if stored, err := svc.ServerPublicKey(ctx); err != nil {
+		return err
+	} else if stored != pub {
+		svc.Log.Error("the stored public key of the server was not that of its private key; corrected: clients that got their configuration before need it again", "was", stored, "public_key", pub)
+		if err := svc.Store.SetSetting(ctx, settingServerPublic, pub); err != nil {
+			return err
+		}
 	}
 	if _, ok, err := svc.Store.GetSetting(ctx, settingsKey); err != nil {
 		return err
@@ -129,7 +148,11 @@ func (svc *Service) Init(ctx context.Context) error {
 		if err := s.Validate(); err != nil {
 			return err
 		}
-		if err := svc.SaveSettingsRaw(ctx, s); err != nil {
+		b, err := encodeSettings(s)
+		if err != nil {
+			return err
+		}
+		if _, err := svc.Store.AddSettings(ctx, map[string]string{settingsKey: b}); err != nil {
 			return err
 		}
 	}

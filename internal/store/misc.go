@@ -582,6 +582,28 @@ func (s *Store) SetSetting(ctx context.Context, name, val string) error {
 	return s.tx(ctx, func(tx *sql.Tx) error { return s.setSetting(ctx, tx, name, val) })
 }
 
+// AddSettings creates settings that belong together, all of them or, when one
+// is there already, none: then another server did, and first is false.
+func (s *Store) AddSettings(ctx context.Context, vals map[string]string) (first bool, err error) {
+	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
+		first = false
+		for name := range vals {
+			var n int
+			if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM app_settings WHERE name = ?`, name).Scan(&n); err != nil || n > 0 {
+				return err
+			}
+		}
+		for name, val := range vals {
+			if err := s.setSetting(ctx, tx, name, val); err != nil {
+				return err
+			}
+		}
+		first = true
+		return nil
+	})
+	return first && err == nil, err
+}
+
 // ReplaceSetting sets a setting to val if it still is what the caller read:
 // old, or not there (had is false). Otherwise it returns ErrChanged. With
 // mainGroups it also replaces the groups that may use the main server's

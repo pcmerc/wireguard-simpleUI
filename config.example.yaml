@@ -18,7 +18,7 @@ base_url: "https://vpn.example.com"
 data_dir: /data
 log_level: info            # debug, info, warn, error
 
-# Reverse proxies whose X-Forwarded-For / X-Real-IP headers are trusted.
+# Reverse proxies whose X-Forwarded-For header is trusted.
 trusted_proxies: ["127.0.0.1/32", "::1/128"]
 
 # Networks from which administrators can use their role. Replaces the ones of

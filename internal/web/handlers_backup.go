@@ -23,10 +23,22 @@ type backupData struct {
 	MaxLen   int
 }
 
+// shortDuration writes d without the parts that are zero at its end.
+func shortDuration(d time.Duration) string {
+	s := d.String()
+	if t, ok := strings.CutSuffix(s, "m0s"); ok {
+		s = t + "m"
+		if t, ok := strings.CutSuffix(s, "h0m"); ok {
+			s = t + "h"
+		}
+	}
+	return s
+}
+
 func (s *Server) backupPage(w http.ResponseWriter, r *http.Request, status int, errs []string) {
 	st := s.svc.BackupStatus()
 	d := backupData{Status: st, MinLen: backup.MinPassphrase, MaxLen: backup.MaxPassphrase}
-	d.Interval = strings.TrimSuffix(strings.TrimSuffix(st.Interval.String(), "0s"), "0m")
+	d.Interval = shortDuration(st.Interval)
 	if st.Count > 0 {
 		d.LastSize = core.FormatBytes(st.LastSize)
 	}

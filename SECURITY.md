@@ -24,14 +24,16 @@ private keys, so the web UI is treated as a high-value target.
   getting a turn: limit requests to `/login` at the reverse proxy if you
   expect one.
 - Policy: at least 12 characters from three character classes, or a passphrase
-  of 20+ characters; common passwords and passwords containing the username are
-  rejected.
+  of 20+ characters; at least 6 different ones. Common passwords and passwords
+  containing the username (of 3 characters or more) are rejected.
 - Second-factor attempts at sign-in are limited per account (10 per hour), so
   guesses cannot be spread over addresses. Attempts of sessions that are signed
   in, to confirm an identity or change the password, count apart: 10 per hour
   for each session and 30 for all of an account. So neither someone who knows
   only the password nor someone who has one of the sessions can use up what
-  the owner needs to change the password.
+  the owner needs to change the password. These and all other numbers per hour
+  or day refill steadily, so up to twice as many can fit into the first one,
+  and they start again with the service.
   Per-address limits treat an IPv6 /64 as one client. Sign-ins from an IPv6
   /48 are limited together too, to ten times as many as from one address: where
   a provider gives its customers less than a /48 each, one of them can use up
@@ -677,9 +679,9 @@ private keys, so the web UI is treated as a high-value target.
   send emails to any address: administrators, and operators for the clients of
   their groups. To an address that nobody confirmed, or that belongs to a
   disabled account's client, the client is called by its VPN address, not by
-  its name, which users choose. At most 10 a day go to an address that nobody
-  confirmed, and to the address of a disabled account's clients. When
-  an account with the role user or viewer is deleted, the addresses of its
+  its name, which users choose. At most 10 a day go to an account's address that
+  nobody confirmed, and to the address of a disabled account's clients. When an
+  account with the role user or viewer is deleted, the addresses of its
   clients are removed, and so is the address of one that is taken from such
   an owner.
 - SMTP uses STARTTLS by default and never falls back to plaintext; implicit
@@ -696,8 +698,8 @@ private keys, so the web UI is treated as a high-value target.
   of 10 a day to an address nobody confirmed. An email to such an address has
   neither the display name nor the new address, which users choose: the server
   cannot be used to write to strangers. That an account was locked, which
-  anyone can cause, does not count for these limits: it is told once an hour,
-  and three times a day to an address nobody confirmed.
+  anyone can cause, does not count for these limits: it is told once per hour of
+  the clock, and three times a day to an address nobody confirmed.
 - Links in emails, and one-time links shown in the UI, are built only from the
   configured `base_url`, never from the request's `Host` header (no reset-link
   poisoning). Without `base_url`, the UI shows the link's path and the browser
@@ -966,9 +968,10 @@ off rather than ended as if it were complete.
 - The service's log names a request to a one-time, invitation or reset link
   without its token, since a link that failed may still work.
 - Names of accounts, clients, groups and the like cannot have control
-  characters. Invisible ones and such that change the direction of the text,
-  which would make one look like another, are taken out when a name is saved,
-  except those that join or separate letters, which some languages need.
+  characters. Format characters, which are invisible or change the direction of
+  the text, are taken out when a name is saved, except those that join or
+  separate letters. A few others that languages and emoji use can still make a
+  name look like another.
   Where text comes from elsewhere, forwarded audit log entries have all these
   characters escaped.
 

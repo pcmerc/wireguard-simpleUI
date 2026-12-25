@@ -233,9 +233,9 @@ Coming from 0.14.2 or earlier, read the notes below too.
   that a version before 0.14.4 left when it was killed, no longer counts as
   stopped by itself. Let the service run for some minutes and stop it, or pass
   `-force`.
-- **Names** with invisible characters, or such that change the direction of
-  the text, stay as they are until they are saved again, and lose these
-  characters then.
+- **Names** with format characters, which are invisible or change the
+  direction of the text, stay as they are until they are saved again, and lose
+  these characters then.
 - **Data limits**: update the workers too. The main server can tell a late
   report from a new one, and a client that was made again from its
   predecessor, only when the worker says it. Main server and workers can be
@@ -1452,8 +1452,8 @@ elsewhere is marked in the audit log.
   It replaces the networks of the settings page, which then shows it but
   cannot change it: `0.0.0.0/0,::/0` allows every network. Setting the
   networks there from the start has the advantage that no administrator can
-  change them in the UI. As with every setting, the variable counts more than
-  the file, also when it is set but empty: remove it to use the file's.
+  change them in the UI. The variable counts more than the file, also when it
+  is set but empty: remove it to use the file's.
 - It limits people, not programs: the metrics have their token, and workers
   their own port.
 
@@ -2185,7 +2185,8 @@ wireguard-simpleUI can send email over SMTP for:
   download link to the client's email address. The configuration and its
   private key are never attached to the email. Users with the *user* role can
   send links only to their own confirmed address. At most 50 link emails per
-  user and 500 in total are sent per day.
+  user and 500 in total are sent per day; those of an import count for the
+  total only.
 - **Security notices**: password changed or reset, 2FA enabled, disabled or
   reset, a passkey added or removed, email address changed (sent to the
   previous address), and account lockouts. An account gets at most 30 an
@@ -2203,7 +2204,7 @@ used when it has no owner, or one whose account is disabled, and for an owner
 without an address only if they are an administrator, or an operator of the
 client's group. So give accounts with the role user or viewer an address.
 When such an account is deleted, its clients lose the addresses it gave them.
-To an address that nobody confirmed, at most 10 a day go out,
+To an account's address that nobody confirmed, at most 10 a day go out,
 and they call the client by its VPN address instead of its name. A warning
 before a client expires or is disabled that could not be sent, because of that
 limit or too many emails at once, is tried again every hour.
@@ -2407,7 +2408,8 @@ sent with every request.
 | `wgsui_clients` | interface, state | Clients by state |
 | `wgsui_scrape_success` | – | 1 if collection succeeded |
 
-`GET /api/v1/metrics` returns the same data as JSON. `GET /healthz` is an
+`GET /api/v1/metrics` returns the same data as JSON, and the public address
+from which each client is connected. `GET /healthz` is an
 unauthenticated health check (it reports only `ok`/`unhealthy`).
 
 ## TLS

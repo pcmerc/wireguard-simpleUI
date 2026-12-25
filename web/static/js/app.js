@@ -100,6 +100,12 @@
       var d = /^(\d{4})-(\d\d)-(\d\d)$/.exec(day ? day.value : "");
       i.value = d ? String(new Date(+d[1], d[2] - 1, +d[3] + (end ? 1 : 0)).getTimezoneOffset()) : "0";
     });
+    // The same for the date and time of the field that is named.
+    e.target.querySelectorAll("[data-tz-offset]").forEach(function (i) {
+      var at = e.target.elements[i.getAttribute("data-tz-offset")];
+      var d = new Date(at ? at.value : "");
+      if (!isNaN(d)) i.value = String(d.getTimezoneOffset());
+    });
   }, true);
 
   document.addEventListener("submit", function (e) {
@@ -200,6 +206,9 @@
     });
     root.querySelectorAll("[data-tz-offset]").forEach(function (i) {
       i.value = String(new Date().getTimezoneOffset());
+    });
+    root.querySelectorAll("[data-tz-name]").forEach(function (i) {
+      i.value = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
     });
     root.querySelectorAll("[data-autohide]").forEach(function (a) {
       setTimeout(function () { a.classList.add("fade"); a.hidden = true; }, 6000);

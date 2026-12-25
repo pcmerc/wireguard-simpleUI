@@ -33,6 +33,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
 	"github.com/pcmerc/wireguard-simpleui/internal/i18n"
 	"github.com/pcmerc/wireguard-simpleui/internal/mail"
+	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/web"
@@ -148,6 +149,7 @@ func run(configPath string) error {
 		return runWorker(ctx, cfg, log, box)
 	}
 	warnTrustedProxies(log, cfg, hasInterface)
+	checkRoles(log, cfg)
 	if cfg.Backup.PassphraseFile != "" && cfg.Backup.Passphrase == "" {
 		log.Warn("the file with the backup passphrase is empty: no scheduled backups are made", "setting", "WGSUI_BACKUP_PASSPHRASE_FILE")
 	}
@@ -449,6 +451,23 @@ func warnTrustedProxies(log *slog.Logger, cfg *config.Config, hasInterface func(
 	for _, a := range cfg.TrustedProxyZoned() {
 		if !hasInterface(a.Zone()) {
 			log.Warn("trusted proxy on an interface this host does not have: it is never trusted; name the interface as the host does, such as fe80::1%eth0", "proxy", a, "interface", a.Zone())
+		}
+	}
+}
+
+// checkRoles warns of roles for single sign-on that do not exist. Instead of
+// such a default role it is user, which new accounts got before too.
+func checkRoles(log *slog.Logger, cfg *config.Config) {
+	for i := range cfg.Auth.Providers {
+		p := &cfg.Auth.Providers[i]
+		if !rbac.ValidRole(p.DefaultRole) {
+			log.Warn("the default_role of a single sign-on provider is none of admin, operator, user and viewer; user is used", "provider", p.ID, "role", p.DefaultRole)
+			p.DefaultRole = rbac.RoleUser
+		}
+		for _, m := range p.RoleMappings {
+			if !rbac.ValidRole(m.Value) {
+				log.Warn("a role mapping of a single sign-on provider names none of the roles admin, operator, user and viewer: it lets people sign in, but gives them no role", "provider", p.ID, "claim", m.Claim, "role", m.Value)
+			}
 		}
 	}
 }

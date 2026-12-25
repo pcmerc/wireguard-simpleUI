@@ -40,3 +40,19 @@ func TestHasInterface(t *testing.T) {
 		t.Skip("no interface named lo on this host")
 	}
 }
+
+func TestCheckRoles(t *testing.T) {
+	var out strings.Builder
+	cfg := &config.Config{}
+	cfg.Auth.Providers = []config.ProviderConfig{
+		{ID: "good", DefaultRole: "viewer", RoleMappings: []config.ClaimMapping{{Claim: "a", Value: "admin"}}},
+		{ID: "typo", DefaultRole: "User", RoleMappings: []config.ClaimMapping{{Claim: "b", Value: "operators"}}},
+	}
+	checkRoles(slog.New(slog.NewTextHandler(&out, nil)), cfg)
+	if a, b := cfg.Auth.Providers[0].DefaultRole, cfg.Auth.Providers[1].DefaultRole; a != "viewer" || b != "user" {
+		t.Errorf("default roles: %q %q", a, b)
+	}
+	if s := out.String(); strings.Count(s, "WARN") != 2 || strings.Contains(s, "provider=good") || !strings.Contains(s, "role=User") || !strings.Contains(s, "role=operators") {
+		t.Error(s)
+	}
+}

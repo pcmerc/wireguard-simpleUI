@@ -778,7 +778,7 @@ func splitLines(v string) []string {
 }
 
 // parseExpiry reads the datetime-local value plus the browser's timezone
-// offset (minutes, as reported by Date#getTimezoneOffset).
+// offset at that date.
 func parseExpiry(r *http.Request) (int64, error) {
 	v := strings.TrimSpace(r.PostFormValue("expires_at"))
 	if v == "" {
@@ -788,11 +788,7 @@ func parseExpiry(r *http.Request) (int64, error) {
 	if err != nil {
 		return 0, errors.New("expiry date is invalid")
 	}
-	off, _ := strconv.Atoi(r.PostFormValue("tz_offset"))
-	if off < -840 || off > 840 {
-		off = 0
-	}
-	return t.Add(time.Duration(off) * time.Minute).Unix(), nil
+	return t.Add(time.Duration(browserOffset(r)) * time.Minute).Unix(), nil
 }
 
 // applyForm overlays permitted form fields onto in.

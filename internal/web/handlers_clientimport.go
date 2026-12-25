@@ -80,11 +80,7 @@ func (s *Server) handleClientsImportPost(w http.ResponseWriter, r *http.Request)
 
 	var rows []*clientImportRow
 	if len(errs) == 0 {
-		off, _ := strconv.Atoi(r.PostFormValue("tz_offset"))
-		if off < -840 || off > 840 {
-			off = 0
-		}
-		rows, errs = s.parseClientImport(r, data, f.Link, time.Duration(off)*time.Minute, tr)
+		rows, errs = s.parseClientImport(r, data, f.Link, browserZone(r), tr)
 	}
 	if len(errs) > 0 {
 		s.clientImportPage(w, r, http.StatusUnprocessableEntity, f, errs)
@@ -161,10 +157,31 @@ func (s *Server) handleClientsImportPost(w http.ResponseWriter, r *http.Request)
 	s.clientImportPage(w, r, http.StatusOK, f, nil)
 }
 
+// browserZone returns the time zone of the browser, for dates that it did not
+// convert: by its name, or as it is now when this host does not know that one.
+func browserZone(r *http.Request) *time.Location {
+	if name := r.PostFormValue("tz_name"); name != "" && name != "Local" && len(name) <= 64 {
+		if loc, err := time.LoadLocation(name); err == nil {
+			return loc
+		}
+	}
+	return time.FixedZone("", -60*browserOffset(r))
+}
+
+// browserOffset returns the minutes from the browser's time to UTC, as
+// JavaScript's getTimezoneOffset gives them.
+func browserOffset(r *http.Request) int {
+	off, _ := strconv.Atoi(r.PostFormValue("tz_offset"))
+	if off < -840 || off > 840 {
+		return 0
+	}
+	return off
+}
+
 // parseClientImport reads and validates every row. It returns translated
 // errors, one per problem, and creates nothing. tz is the offset of the
 // administrator's browser from UTC, as in Date#getTimezoneOffset.
-func (s *Server) parseClientImport(r *http.Request, data []byte, link bool, tz time.Duration, tr func(string, ...any) string) ([]*clientImportRow, []string) {
+func (s *Server) parseClientImport(r *http.Request, data []byte, link bool, tz *time.Location, tr func(string, ...any) string) ([]*clientImportRow, []string) {
 	ctx := r.Context()
 	cr, get, errs := openImport(data, clientImportColumns, "name", "clientimport.err_no_name", "clientimport.err_empty", tr)
 	if len(errs) > 0 {
@@ -265,13 +282,12 @@ func (s *Server) parseClientImport(r *http.Request, data []byte, link bool, tz t
 		}
 
 		if v := get(rec, "expires"); v != "" {
-			t, err := time.Parse("2006-01-02 15:04", v)
-			if err != nil {
-				t, err = time.Parse("2006-01-02", v)
-			}
 			// The date is in the administrator's time zone, as on the
 			// client form.
-			t = t.Add(tz)
+			t, err := time.ParseInLocation("2006-01-02 15:04", v, tz)
+			if err != nil {
+				t, err = time.ParseInLocation("2006-01-02", v, tz)
+			}
 			if err != nil {
 				bad("clientimport.err_expires", v)
 			} else if !t.After(now) {

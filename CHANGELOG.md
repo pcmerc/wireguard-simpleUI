@@ -15,7 +15,7 @@ Security and reliability fixes; upgrading is recommended. The database does not 
 - **Groups**: giving a group another name needs a recent sign-in, because single sign-on finds groups by their names.
 - **Restricted clients** take new connections only on the interface by which the host reaches the sender (nftables `fib`, iptables `rpfilter`), and nothing from outside the VPN with an address of the VPN. When the kernel cannot check the interface, the other rules are applied and the log says so.
 - **Restore**: a server counts as stopped only when its process of the same start of the host and the same container is gone; the service removes older records of its host after some minutes. `-key-out` can be run again with the same file after a restore whose end is not known.
-- **Names** of accounts, clients and groups are saved without invisible characters and such that change the direction of the text.
+- **Names** of accounts, clients and groups are saved without format characters, which are invisible or change the direction of the text.
 - Updated the PostgreSQL driver: PostgreSQL 14 and older are no longer supported, and `sslmode=verify-ca` without `sslrootcert` checks the name in the certificate too. The example configuration shows how to verify the certificate of the database.
 - `docker-compose.yml` and `docker-compose.worker.yml` have a place for the socket of the userspace implementation, for hosts whose kernel has no WireGuard, and give the service 30 seconds to stop.
 - With PostgreSQL, MySQL or a worker, the README names the Docker Compose files in `COMPOSE_FILE`, so that every command uses them. Set it before you upgrade.
@@ -38,6 +38,9 @@ Security and reliability fixes; upgrading is recommended. The database does not 
 - A session no longer ends because the database cannot be read for a moment, and signing out then says that it failed.
 - After the host's clock was ahead for a moment, codes of the authenticator app work again, and old entries are deleted only while the clock runs evenly.
 - With a `?`, `#` or `%` in the name of the data directory, SQLite put the database outside of it. It is inside now, and the server says which file to move.
+- **Expiry of clients**: a date after the next change to or from daylight saving time is no longer saved an hour later or earlier, each time the form was saved again. The import of clients reads such dates right too.
+- The service warns at the start of roles for single sign-on that do not exist, and uses `user` for such a `default_role`, so someone who leaves the group of administrators loses that role.
+- The Backup page shows intervals such as 90 minutes right.
 - The form of a client no longer changes its group or owner to none when that one is no longer a choice.
 - Addresses and forms with characters that PostgreSQL cannot store are answered with an error about the request.
 - The README says what someone who was removed from the single sign-on provider can still do until their account is disabled here.

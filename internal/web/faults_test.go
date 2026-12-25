@@ -381,8 +381,11 @@ func TestSenderWhileTheDatabaseFails(t *testing.T) {
 	// The same for the export, and for the networks of administrators.
 	req := e.login("admin").senderRequest()
 	storetest.Exec(t, e.svc.Store, "UPDATE app_settings SET val = '{' WHERE name = 'settings'")
-	if chk := e.srv.senderCheck(req); chk.ok() || chk.ok() || chk.stopped || chk.err == nil {
-		t.Errorf("settings that cannot be read: %+v", chk)
+	chk := e.srv.senderCheck(req)
+	for range 2 {
+		if chk.ok() || chk.stopped || chk.err == nil {
+			t.Errorf("settings that cannot be read: %+v", chk)
+		}
 	}
 }
 

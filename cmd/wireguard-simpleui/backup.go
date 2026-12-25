@@ -534,6 +534,9 @@ func runRestore(o restoreOptions) error {
 	if configured && !sameKey {
 		fmt.Fprintf(stderr, "Before that, configure the secret key in %s (WGSUI_SECRET_KEY_FILE or secret_key_file).\n", o.keyOut)
 	}
+	if msg, err := locationsIgnored(ctx, cfg, st); err == nil && msg != "" {
+		fmt.Fprintln(stderr, "warning:", msg)
+	}
 	return nil
 }
 

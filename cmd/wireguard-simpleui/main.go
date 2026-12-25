@@ -230,6 +230,11 @@ func run(configPath string) error {
 		}
 		svc.ClusterCert = clusterID.Cert
 	}
+	if msg, err := locationsIgnored(ctx, cfg, st); err != nil {
+		return err
+	} else if msg != "" {
+		log.Warn(msg)
+	}
 	if err := svc.Sync(ctx); err != nil {
 		log.Warn("initial synchronisation failed; the UI is still available to fix the configuration", "err", err)
 	}
@@ -453,6 +458,20 @@ func warnTrustedProxies(log *slog.Logger, cfg *config.Config, hasInterface func(
 			log.Warn("trusted proxy on an interface this host does not have: it is never trusted; name the interface as the host does, such as fe80::1%eth0", "proxy", a, "interface", a.Zone())
 		}
 	}
+}
+
+// locationsIgnored says that the database is one of a distributed main server
+// and cfg not that of one: without WGSUI_CLUSTER_MODE=main, which is not in a
+// backup, clients are served here whatever locations they may use.
+func locationsIgnored(ctx context.Context, cfg *config.Config, st *store.Store) (string, error) {
+	if cfg.Main() {
+		return "", nil
+	}
+	ls, err := st.ListLocations(ctx)
+	if err != nil || len(ls) == 0 {
+		return "", err
+	}
+	return fmt.Sprintf("the data has %d location(s) with a worker, but distributed mode is off: this server serves every client, also those that may use only other locations; set WGSUI_CLUSTER_MODE=main", len(ls)), nil
 }
 
 // checkRoles warns of roles for single sign-on that do not exist. Instead of

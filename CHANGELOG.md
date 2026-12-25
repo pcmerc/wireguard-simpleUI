@@ -42,6 +42,8 @@ Security and reliability fixes; upgrading is recommended. The database does not 
 - **Expiry of clients**: a date after the next change to or from daylight saving time is no longer saved an hour later or earlier, each time the form was saved again. The import of clients reads such dates right too.
 - The service warns at the start of roles for single sign-on that do not exist, and uses `user` for such a `default_role`, so someone who leaves the group of administrators loses that role.
 - The Backup page shows intervals such as 90 minutes right.
+- **Distributed mode**: the restore and the start of the service warn when the data has locations and `WGSUI_CLUSTER_MODE=main` is not set, since every client is then served by this server.
+- The README says which settings are not in a backup, that renewed certificate files are used after a restart, and what the order of the host's own iptables rules means for clients.
 - The form of a client no longer changes its group or owner to none when that one is no longer a choice.
 - Addresses and forms with characters that PostgreSQL cannot store are answered with an error about the request.
 - The README says what someone who was removed from the single sign-on provider can still do until their account is disabled here.

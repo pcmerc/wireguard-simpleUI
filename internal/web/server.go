@@ -171,6 +171,8 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 	reg.MustRegister(&metrics.Collector{Src: s.metricsSrc})
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	s.metricsHandler = promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
+	s.mux = http.NewServeMux()
+	s.routes(s.mux)
 	return s, nil
 }
 
@@ -260,11 +262,8 @@ func (s *Server) loadTemplates() error {
 
 // Handler returns the root HTTP handler.
 func (s *Server) Handler() http.Handler {
-	mux := http.NewServeMux()
-	s.routes(mux)
-	s.mux = mux
 	cop := http.NewCrossOriginProtection()
-	var h http.Handler = mux
+	var h http.Handler = s.mux
 	h = s.csrfMiddleware(h)
 	h = cop.Handler(h)
 	h = s.securityHeaders(h)

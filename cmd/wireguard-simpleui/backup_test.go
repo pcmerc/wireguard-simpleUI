@@ -714,8 +714,12 @@ func TestRestoreWorkers(t *testing.T) {
 	if ls["fra"].TLSPin != joined.TLSPin || ls["ams"].JoinHash != "" || ls["ams"].JoinExpires != 0 {
 		t.Fatalf("restored: %+v %+v", ls["fra"], ls["ams"])
 	}
-	if !strings.Contains(out.String(), "1 worker(s) joined") {
+	if !strings.Contains(out.String(), "1 worker(s) joined") || !strings.Contains(out.String(), "2 location(s) with a worker, but distributed mode is off") {
 		t.Fatalf("output: %s", out)
+	}
+	t.Setenv("WGSUI_CLUSTER_MODE", "main")
+	if out, _ := restore(false); strings.Contains(out.String(), "distributed mode is off") {
+		t.Fatalf("output of a main server: %s", out)
 	}
 	out, ls = restore(true)
 	if ls["fra"].TLSPin != "" || ls["fra"].Joined() {

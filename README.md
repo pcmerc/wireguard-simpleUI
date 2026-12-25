@@ -838,7 +838,8 @@ configuration are shared), so systemd's and D-Bus's control sockets are out
 of reach; kernel settings and modules are off limits; and system calls are
 filtered. `systemd-analyze security wireguard-simpleui` rates it about 2.1
 ("OK"). Files the service only reads, such as TLS certificates in
-`/etc/letsencrypt`, work as they are; to keep data elsewhere, override the
+`/etc/letsencrypt`, work as they are (a renewed certificate is
+[used after a restart](#tls)); to keep data elsewhere, override the
 unit with `systemctl edit` rather than editing it.
 
 To build from source instead, run `make build` (Go 1.27.5 or later) and use
@@ -1779,7 +1780,11 @@ in it, so that a restore does not start the counts anew; the history of
 connections is not. A value too long for the other database, such as a single sign-on
 address over 254 characters that SQLite kept before 0.7.9, makes the
 restore fail and leaves that database as it was. Sessions, one-time links, invitation links and join
-tokens are left out. The file is encrypted with AES-256-GCM under a key derived from a
+tokens are left out, and so are the settings outside the database (`.env`,
+`/etc/wireguard-simpleui/env` or `config.yaml`): keep a copy of them, and take
+over `WGSUI_CLUSTER_MODE=main` above all. Without it, a server restored from
+one with [locations](#distributed-mode) serves every client itself, also those
+that may use only other locations; it warns of that at the start. The file is encrypted with AES-256-GCM under a key derived from a
 passphrase with Argon2id. It holds every secret of the server (client keys,
 password hashes, 2FA secrets, passkeys), so choose a long passphrase and keep it as
 safe as the file, but not next to it: without the passphrase a backup cannot
@@ -2025,7 +2030,9 @@ WGSUI_CLUSTER_JOIN_TOKEN_FILE=/etc/wireguard-simpleui/join_token
 ```
 
 The worker joins, and the location shows it as online within seconds. From
-then on it is known by its own key, and the token is spent. In Docker, keep
+then on it is known by its own key, and the token is spent. Before you delete
+the token's file, take `WGSUI_CLUSTER_JOIN_TOKEN_FILE` out, or the worker does
+not start again. In Docker, keep
 the location's listen port at 51820, the container side of the port mapping;
 if `WGSUI_WG_PORT` publishes another port, add it to the location's endpoint.
 
@@ -2433,6 +2440,8 @@ unauthenticated health check (it reports only `ok`/`unhealthy`).
   }
   ```
 - **Certificate files**: `WGSUI_TLS_MODE=file` with `WGSUI_TLS_CERT_FILE` and `WGSUI_TLS_KEY_FILE`.
+  They are read at the start only, so restart the service when they are renewed, with
+  certbot by `--deploy-hook "systemctl restart wireguard-simpleui"`.
 - **Let's Encrypt**: `WGSUI_TLS_MODE=acme`, `WGSUI_ACME_DOMAINS=vpn.example.com`,
   `WGSUI_LISTEN=:443` and `WGSUI_HTTP_REDIRECT_LISTEN=:80`.
 

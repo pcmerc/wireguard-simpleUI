@@ -82,7 +82,8 @@ type Server struct {
 	secrets     *auth.RateLimiter // configurations shown to a user who is no administrator, per hour
 	addresses   *auth.RateLimiter // changes of one's own email address, per day
 
-	stepUp stepUps          // recent identity confirmations per session
+	stepUp stepUps // recent identity confirmations per session
+	asked  askedFor
 	now    func() time.Time // clock (replaced in tests)
 
 	metricsSrc     *metrics.Source
@@ -388,6 +389,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("GET /profile/password", s.authed(s.handlePasswordPage))
 	mux.Handle("POST /profile/password", s.authed(s.handlePasswordChange))
 	mux.Handle("GET /profile/2fa", s.authed(s.handle2FAPage))
+	mux.Handle("POST /profile/2fa/setup", s.authed(s.handle2FASetup))
 	mux.Handle("POST /profile/2fa/enable", s.authed(s.handle2FAEnable))
 	mux.Handle("POST /profile/2fa/disable", s.authed(s.handle2FADisable))
 	mux.Handle("POST /profile/2fa/recovery", s.authed(s.handle2FARecovery))

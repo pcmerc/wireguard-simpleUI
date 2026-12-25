@@ -422,6 +422,7 @@
   "flash.client_locked": "Bloqueado. El dispositivo se está desconectando.",
   "flash.client_unlocked": "Desbloqueado. El dispositivo ya puede conectarse.",
   "flash.client_updated": "Cliente guardado.",
+  "flash.client_updated_off": "Cliente guardado y deshabilitado: estaba desconectado junto con la cuenta del propietario que tenía. Habilítelo si debe funcionar sin propietario.",
   "flash.data_reset": "A partir de ahora los datos se cuentan de nuevo.",
   "flash.err_2fa_changed": "La autenticación de dos factores se modificó mientras la configuraba. Vuelva a empezar.",
   "flash.err_2fa_required": "La autenticación de dos factores es obligatoria para su rol.",

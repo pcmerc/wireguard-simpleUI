@@ -92,9 +92,13 @@ func sessionLabel(ss *store.Session) string {
 }
 
 // handleSessionEnd ends one of the user's own sessions, or all but the one
-// of this request.
+// of this request. That needs a recent sign-in: whoever has a session that is
+// not theirs could otherwise end each one that its user starts.
 func (s *Server) handleSessionEnd(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
+	if !s.requireRecentAuth(w, r, "/profile") {
+		return
+	}
 	if r.PostFormValue("all") != "" {
 		if err := s.svc.Store.DeleteUserSessions(r.Context(), rc.user.ID, rc.session.IDHash); err != nil {
 			s.serverError(w, r, err)

@@ -134,8 +134,8 @@ func pendingSession(t *testing.T, e *env) string {
 // and returns two recovery codes for it.
 func enrol(t *testing.T, e *env, b *browser, id string) []string {
 	t.Helper()
-	if r := b.get("/profile/2fa"); r.StatusCode != http.StatusOK {
-		t.Fatalf("2FA page: %d", r.StatusCode)
+	if r := b.post("/profile/2fa/setup", nil); r.StatusCode != http.StatusOK {
+		t.Fatalf("set-up: %d", r.StatusCode)
 	}
 	if r := b.post("/profile/2fa/enable", url.Values{"code": {e.pendingCode(id)}}); r.StatusCode != http.StatusOK {
 		t.Fatalf("enable: %d", r.StatusCode)

@@ -422,6 +422,7 @@
   "flash.client_locked": "Gesperrt. Das Gerät wird getrennt.",
   "flash.client_unlocked": "Freigeschaltet. Das Gerät kann sich jetzt verbinden.",
   "flash.client_updated": "Client gespeichert.",
+  "flash.client_updated_off": "Client gespeichert und deaktiviert: Er war mit dem Konto seines bisherigen Besitzers gesperrt. Aktivieren Sie ihn, wenn er ohne Besitzer funktionieren soll.",
   "flash.data_reset": "Die Datenmenge wird ab jetzt neu gezählt.",
   "flash.err_2fa_changed": "Die Zwei-Faktor-Authentifizierung wurde geändert, während Sie sie eingerichtet haben. Beginnen Sie erneut.",
   "flash.err_2fa_required": "Zwei-Faktor-Authentifizierung ist für Ihre Rolle verpflichtend.",

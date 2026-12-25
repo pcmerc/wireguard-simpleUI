@@ -422,6 +422,7 @@
   "flash.client_locked": "Verrouillé. L'appareil est en cours de déconnexion.",
   "flash.client_unlocked": "Déverrouillé. L'appareil peut maintenant se connecter.",
   "flash.client_updated": "Client enregistré.",
+  "flash.client_updated_off": "Client enregistré et désactivé : il était coupé avec le compte de son ancien propriétaire. Activez-le s'il doit fonctionner sans propriétaire.",
   "flash.data_reset": "Les données sont désormais comptées à nouveau.",
   "flash.err_2fa_changed": "L'authentification à deux facteurs a été modifiée pendant que vous la configuriez. Recommencez.",
   "flash.err_2fa_required": "L'authentification à deux facteurs est obligatoire pour votre rôle.",

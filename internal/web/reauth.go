@@ -1,6 +1,8 @@
 package web
 
 import (
+	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"sync"
@@ -40,6 +42,50 @@ func (st *stepUps) get(session string) time.Time {
 	return st.at[session]
 }
 
+// maxAsked is how many entries say, in reauthWindow, that a session was asked
+// to confirm its user's identity.
+const maxAsked = 10
+
+// askedFor records for what a session was asked to confirm its user's
+// identity: anyone with a session can bring that about all the time, also
+// without a change, and each time would be an entry in the audit log.
+type askedFor struct {
+	mu sync.Mutex
+	by map[string]*asked // session ID hash -> asked
+}
+
+type asked struct {
+	since time.Time
+	paths map[string]bool
+	left  int // out of the audit log
+}
+
+// count counts that session was asked at time t for path, and reports whether
+// to record it: once for each path in reauthWindow, and at most maxAsked in
+// all. left is how many were not recorded before that, and since when.
+func (a *askedFor) count(session, path string, t time.Time) (record bool, left int, since time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.by == nil {
+		a.by = map[string]*asked{}
+	}
+	e := a.by[session]
+	if e == nil || t.Sub(e.since) > reauthWindow {
+		if e != nil {
+			left, since = e.left, e.since
+		}
+		maps.DeleteFunc(a.by, func(_ string, e *asked) bool { return t.Sub(e.since) > reauthWindow })
+		e = &asked{since: t, paths: map[string]bool{}}
+		a.by[session] = e
+	}
+	if e.paths[path] || len(e.paths) >= maxAsked {
+		e.left++
+		return false, 0, since
+	}
+	e.paths[path] = true
+	return true, left, since
+}
+
 // recentAuth reports whether the signed-in user proved their identity within
 // reauthWindow. A new session alone does not count: an SSO sign-in may have
 // been completed silently by the provider's existing browser session. Only
@@ -77,7 +123,17 @@ func (s *Server) requireRecentAuth(w http.ResponseWriter, r *http.Request, page 
 	if s.recentAuth(r) {
 		return true
 	}
-	s.audit(r, "reauth.required", r.URL.Path, "")
+	if rc := getRC(r); rc.session != nil {
+		record, left, since := s.asked.count(rc.session.IDHash, r.URL.Path, s.now())
+		switch {
+		case !record:
+			s.log.Info("audit (not recorded: over the limits)", "action", "reauth.required", "target", r.URL.Path, "ip", rc.ip)
+		case left > 0:
+			s.audit(r, "reauth.required", r.URL.Path, fmt.Sprintf("%d more in this session were not recorded since %s", left, since.UTC().Format(time.RFC3339)))
+		default:
+			s.audit(r, "reauth.required", r.URL.Path, "")
+		}
+	}
 	redirect(w, r, "/reauth?next="+url.QueryEscape(safeNext(page)))
 	return false
 }

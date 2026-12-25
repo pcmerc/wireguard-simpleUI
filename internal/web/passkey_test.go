@@ -307,8 +307,11 @@ func TestPasskeyRequired(t *testing.T) {
 	if r := b.get("/clients"); r.StatusCode != http.StatusSeeOther || r.Header.Get("Location") != "/profile/2fa" {
 		t.Fatalf("gate: %d %s", r.StatusCode, r.Header.Get("Location"))
 	}
-	if r := b.get("/profile/2fa"); !strings.Contains(r.Body, e.srv.i18n.T("en", "passkey.required")) || strings.Contains(r.Body, "/profile/2fa?setup=app") {
+	if r := b.get("/profile/2fa"); !strings.Contains(r.Body, e.srv.i18n.T("en", "passkey.required")) || strings.Contains(r.Body, "/profile/2fa/setup") {
 		t.Fatal("no passkey required notice")
+	}
+	if r := b.post("/profile/2fa/setup", nil); r.StatusCode != http.StatusSeeOther || r.Header.Get("Location") != "/profile/2fa" {
+		t.Fatalf("an app instead of the passkey: %d %s", r.StatusCode, r.Header.Get("Location"))
 	}
 	a := webauthntest.New(pkOrigin)
 	if r := b.addPasskey(a, "Key"); r.StatusCode != http.StatusSeeOther {
@@ -556,7 +559,7 @@ func TestPasskeysOff(t *testing.T) {
 		t.Fatalf("begin: %d", status)
 	}
 	d := e.login("dave")
-	if r := d.get("/profile/2fa"); !strings.Contains(r.Body, "qr-box") || strings.Contains(r.Body, "data-passkey") {
+	if r := d.get("/profile/2fa"); !strings.Contains(r.Body, `action="/profile/2fa/setup"`) || strings.Contains(r.Body, "data-passkey") {
 		t.Fatal("2FA page")
 	}
 	if _, status := d.begin("/profile/passkeys/begin"); status != http.StatusNotFound {

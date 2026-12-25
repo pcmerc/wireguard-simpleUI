@@ -579,7 +579,7 @@ func (s *Store) DeleteUser(ctx context.Context, id string) (disabled []string, e
 		}
 		// Nobody is left who may answer for an address that a self-service
 		// user chose: emails about the client would go there.
-		if cur.Role == "user" || cur.Role == "viewer" {
+		if selfService(cur.Role) {
 			if _, err := s.exec(ctx, tx, `UPDATE clients SET email = '' WHERE owner_id = ?`, id); err != nil {
 				return err
 			}

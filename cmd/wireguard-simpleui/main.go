@@ -106,6 +106,12 @@ func run(configPath string) error {
 	if cfg.SecretKeyFile != "" {
 		keyPath = cfg.SecretKeyFile
 	}
+	if _, err := os.Lstat(keyPath); cfg.SecretKey == "" && errors.Is(err, os.ErrNotExist) {
+		// Not a first start: a new key would be the wrong one.
+		if hint := afterRestore(keyPath); hint != "" {
+			return fmt.Errorf("secret key: there is no %s: %s", keyPath, hint)
+		}
+	}
 	master, err := secure.LoadOrCreateMasterKey(keyPath, cfg.SecretKey)
 	if err != nil {
 		return fmt.Errorf("secret key: %w", err)
@@ -177,6 +183,9 @@ func run(configPath string) error {
 	}
 	defer stopRecord()
 	if err := svc.Init(ctx); err != nil {
+		if hint := afterRestore(keyPath); hint != "" && cfg.SecretKey == "" && errors.Is(err, core.ErrWrongKey) {
+			return fmt.Errorf("%w: %s", err, hint)
+		}
 		return err
 	}
 	var clusterID *cluster.Identity

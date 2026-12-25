@@ -416,6 +416,13 @@ func TestImportRejects(t *testing.T) {
 			d.Tables["clients"] = append(d.Tables["clients"], nil)
 			return d
 		}, nil},
+		{"null row of an earlier version", func(d *Dump) *Dump {
+			d.SchemaVersion = 12
+			d.Tables["clients"] = append(d.Tables["clients"], nil)
+			return d
+		}, nil},
+		{"no table of clients", func(d *Dump) *Dump { delete(d.Tables, "clients"); return d }, nil},
+		{"null for a table", func(d *Dump) *Dump { d.Tables["resources"] = nil; return d }, nil},
 		// The duplicate fails only at INSERT time, after every table was
 		// cleared: the transaction must roll all of it back.
 		{"duplicate key", func(d *Dump) *Dump {

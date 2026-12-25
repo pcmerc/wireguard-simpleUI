@@ -94,6 +94,10 @@ const (
 	settingServerPublic  = "server_public_key"
 )
 
+// ErrWrongKey is returned by Init when the secret key does not decrypt what is
+// in the database.
+var ErrWrongKey = errors.New("core: cannot decrypt server key; is the secret key correct?")
+
 // Init prepares first-run state: server keys, settings and the bootstrap
 // administrator.
 func (svc *Service) Init(ctx context.Context) error {
@@ -121,7 +125,7 @@ func (svc *Service) Init(ctx context.Context) error {
 	// the wrong key rather than silently generating new secrets.
 	priv, err := svc.serverPrivateKey(ctx)
 	if err != nil {
-		return fmt.Errorf("core: cannot decrypt server key; is the secret key correct? %w", err)
+		return fmt.Errorf("%w (%v)", ErrWrongKey, err)
 	}
 	// The interface has the private key, the clients are told the public one:
 	// when they do not belong together, nobody can connect.

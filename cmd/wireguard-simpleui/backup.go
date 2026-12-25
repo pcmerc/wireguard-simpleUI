@@ -273,6 +273,9 @@ func runRestore(o restoreOptions) error {
 	if err := core.CheckBackupKey(&c.Dump, c.MasterKey); err != nil {
 		return errors.New("the secret key in the backup does not decrypt its data")
 	}
+	if err := c.Dump.Check(); err != nil {
+		return fmt.Errorf("%w; nothing was changed", err)
+	}
 	cur, keyPath, keyErr := currentKey(cfg)
 	configured := cfg.SecretKey != ""
 	if configured && keyErr != nil {
@@ -441,38 +444,36 @@ func runRestore(o restoreOptions) error {
 			return upgraded(err)
 		}
 	}
+	// Without the data of the backup, its key is of no use.
+	var keyFiles []string
+	defer func() {
+		for _, f := range keyFiles {
+			os.Remove(f)
+		}
+	}()
 	if o.keyOut != "" {
 		if err := writeKey(o.keyOut, c.MasterKey); err != nil {
 			return upgraded(fmt.Errorf("-key-out: %w", err))
 		}
+		keyFiles = append(keyFiles, o.keyOut)
 	}
 	var newKey string
 	if !configured && !sameKey {
-		newKey = keyPath + ".restoring"
+		newKey = keyPath + restoringExt
 		if err := os.Remove(newKey); err != nil && !errors.Is(err, os.ErrNotExist) {
-			if o.keyOut != "" {
-				os.Remove(o.keyOut)
-			}
 			return upgraded(fmt.Errorf("secret key: %w; no data was changed", err))
 		}
 		if err := writeKey(newKey, c.MasterKey); err != nil {
-			if o.keyOut != "" {
-				os.Remove(o.keyOut)
-			}
 			return upgraded(fmt.Errorf("secret key: %w", err))
 		}
+		keyFiles = append(keyFiles, newKey)
 	}
 	// A service that started meanwhile has recorded that it runs before
 	// reading the database; the import refuses then.
 	if err := st.Import(ctx, &c.Dump, func(all []*store.Instance) error { return refuseRunning(all, o.force, false) }); err != nil {
-		if newKey != "" {
-			os.Remove(newKey)
-		}
-		if o.keyOut != "" {
-			os.Remove(o.keyOut)
-		}
 		return upgraded(fmt.Errorf("%w; no data was changed", err))
 	}
+	keyFiles = nil
 	if o.keyOut != "" {
 		fmt.Fprintf(stderr, "The backup's secret key was written to %s.\n", o.keyOut)
 	}
@@ -591,6 +592,18 @@ func saveSafetyCopy(cfg *config.Config, c *backup.Contents, pass, passName, stam
 		fmt.Fprintf(stderr, "Note: in that copy, %s.\n", note)
 	}
 	return nil
+}
+
+// restoringExt ends the name of the backup's key until it is installed.
+const restoringExt = ".restoring"
+
+// afterRestore says how to go on when the key at keyPath is missing or does
+// not decrypt the data, and a restore was interrupted; or "".
+func afterRestore(keyPath string) string {
+	if _, err := os.Lstat(keyPath + restoringExt); err != nil {
+		return ""
+	}
+	return fmt.Sprintf("a restore was interrupted before it was done, and left the key of its backup as %s: move that file to %s (keep the key that is there under another name, if there is one), or restore again with -no-safety-copy", keyPath+restoringExt, keyPath)
 }
 
 // installKey moves the new key file into place, keeping the old one.

@@ -12,7 +12,7 @@
 
 # ---- build the application ----
 # Runs on the build host and cross-compiles, so multi-arch builds stay fast.
-FROM --platform=$BUILDPLATFORM golang:1.27-alpine@sha256:cf2fc05a29c7c40e7e14c6528ed5ca016d2b82daa1104c8004d9679589c7ed4d AS build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download && go mod verify
@@ -31,7 +31,7 @@ FROM scratch AS binary
 COPY --from=build /out/wireguard-simpleui /wireguard-simpleui
 
 # ---- runtime base ----
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runtime
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS runtime
 RUN apk add --no-cache \
       ca-certificates tzdata \
       iproute2 wireguard-tools-wg wireguard-go \
@@ -49,7 +49,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 ENTRYPOINT ["/usr/local/bin/wireguard-simpleui"]
 
 # ---- AmneziaWG userspace implementation and tools (experimental) ----
-FROM golang:1.27-alpine@sha256:cf2fc05a29c7c40e7e14c6528ed5ca016d2b82daa1104c8004d9679589c7ed4d AS awg-build
+FROM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS awg-build
 RUN apk add --no-cache git make gcc musl-dev linux-headers bash
 # Release tags can be moved, so each clone is checked against the commit the
 # tag pointed to when it was pinned.

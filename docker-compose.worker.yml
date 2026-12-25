@@ -23,7 +23,7 @@ services:
       WGSUI_CLUSTER_MODE: worker
       WGSUI_CLUSTER_JOIN_TOKEN_FILE: /run/secrets/wgsui_join_token
       # Only to reach the main server at another address than the token's:
-      WGSUI_CLUSTER_MAIN: ${WGSUI_CLUSTER_MAIN:-}
+      WGSUI_CLUSTER_MAIN:
       WGSUI_WG_IMPLEMENTATION: ${WGSUI_WG_IMPLEMENTATION:-wireguard}
       WGSUI_LOG_LEVEL: ${WGSUI_LOG_LEVEL:-info}
     secrets:

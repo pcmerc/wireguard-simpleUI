@@ -176,6 +176,20 @@ func TestMovedWithoutContact(t *testing.T) {
 		"not given to anyone": {func(w *contactWorld) {
 			w.moves(50)
 		}, 50, 0, 0},
+		"another key and back": {func(w *contactWorld) {
+			key := w.client().PublicKey
+			w.off("another key")
+			w.moves(50)
+			w.must(w.svc.RotateKeys(w.Context(), w.client(), key))
+		}, 50, 0, 0},
+		"deleted, and another client gets its key": {func(w *contactWorld) {
+			w.moves(50)
+			w.pass(time.Hour)
+			w.off("deleted")
+			c, err := w.svc.CreateClient(w.Context(), ClientInput{Name: "new", Enabled: true, Keepalive: -1, OwnerID: w.bob.ID, PublicKey: w.key}, "")
+			w.must(err)
+			w.id = c.ID
+		}, 0, 0, 0},
 		"given away, then used": {func(w *contactWorld) {
 			w.give(w.bob)
 			w.pass(4 * time.Hour)
@@ -248,6 +262,41 @@ func TestMovedWithoutContact(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A client that is made with the key that another one had does not begin with
+// what that one moved.
+func TestMovedByLastClientOfKey(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newContactWorld(t)
+		w.stat.Added = time.Now()
+		w.pass(20 * time.Second)
+		w.off("deleted")
+		c, err := w.svc.CreateClient(t.Context(), ClientInput{Name: "new", Enabled: true, Keepalive: -1, OwnerID: w.bob.ID, PublicKey: w.key}, "")
+		w.must(err)
+		w.id = c.ID
+		w.pass(time.Minute)
+		w.moves(5)
+		w.pass(time.Minute)
+		w.moved("made anew", 1, 5, 0)
+	})
+}
+
+// A client that is deleted when it is not known whether the last save worked
+// is not counted again.
+func TestDeletedAfterLostAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newContactWorld(t)
+		w.stat.Added = time.Now()
+		w.moves(50)
+		w.pass(time.Minute)
+		w.count(true)
+		w.svc.history.unsure = true // it was saved, but the answer was lost
+		w.off("deleted")
+		w.moves(2)
+		w.pass(time.Minute)
+		w.moved("deleted", 53, 0, 0)
+	})
 }
 
 // What a client moved last counts for the owner it has, also when its worker

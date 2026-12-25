@@ -196,7 +196,7 @@ func (svc *Service) recordHistory(ctx context.Context, now time.Time, save bool)
 		h.cleared = true
 		return nil
 	}
-	var began time.Time
+	var saved historyState
 	if h.unsure {
 		// Before anything else is counted, also of peers that are gone:
 		// their statistics are there only once.
@@ -204,18 +204,24 @@ func (svc *Service) recordHistory(ctx context.Context, now time.Time, save bool)
 		if err != nil {
 			return err
 		}
-		if h.unsure = false; last == h.mark {
-			// It was saved after all: go on from there, with the peers that
-			// came since too.
-			h.loaded, began = false, h.began
+		if last == h.mark {
+			// It was saved after all: go on from there.
+			saved, h.loaded = h.historyState, false
+		} else {
+			h.unsure = false
 		}
 	}
 	if !h.loaded {
 		if err := svc.loadHistory(ctx, h, now); err != nil {
 			return err
 		}
-		if !began.IsZero() {
-			h.began = began
+		if saved.unsure {
+			h.began = saved.began // with the peers that came since too
+			for at, a := range saved.counters {
+				if h.counters[at] == nil {
+					h.counters[at] = a // of a client that was deleted since
+				}
+			}
 		}
 	}
 	if h.days != s.HistoryDays {
@@ -473,7 +479,7 @@ func (h *historian) countRemoved(servedTo func(loc, public string) *store.Client
 					c = g.Client
 				}
 				// Of a client that was deleted only its owner's count is left.
-				rx, tx := h.movedSince(h.counters[at], st)
+				rx, tx := h.movedSince(c, h.counters[at], st)
 				h.use(usageKey{place{"", loc}, h.ownerOf(c, loc, h.counters[at], c.OwnedFrom, st, when), day}, rx, tx)
 				delete(h.counters, at)
 				delete(h.changed, at)
@@ -492,13 +498,16 @@ func (h *historian) countRemoved(servedTo func(loc, public string) *store.Client
 	h.removed = nil
 }
 
-// movedSince returns what the reading st says more than the one before, last.
-func (h *historian) movedSince(last *store.Activity, st wg.PeerStat) (rx, tx int64) {
+// movedSince returns what the reading st of the client c says more than the one
+// before, last.
+func (h *historian) movedSince(c *store.Client, last *store.Activity, st wg.PeerStat) (rx, tx int64) {
 	switch {
 	case last == nil || last.RxBytes < 0:
 		// Nothing is known of what it moved until now: count from here,
-		// unless it was added since.
-		if !st.Added.After(h.began) {
+		// unless it was added since, for this client: its key can have been
+		// another one's.
+		another := st.PublicKey == c.PublicKey && c.HandedAt > c.OwnedFrom && st.Added.Unix() < c.HandedAt
+		if another || !st.Added.After(h.began) {
 			return 0, 0
 		}
 		fallthrough
@@ -566,7 +575,7 @@ func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, r readi
 	at, now := place{c.ID, loc}, r.now
 	st.RxBytes, st.TxBytes = max(st.RxBytes, 0), max(st.TxBytes, 0)
 	last := h.counters[at]
-	rx, tx := h.movedSince(last, st)
+	rx, tx := h.movedSince(c, last, st)
 	owner := h.ownerOf(c, loc, last, r.given, st, r.taken) // of what this reading tells
 	if last == nil {
 		last = &store.Activity{ClientID: c.ID, LocationID: loc}

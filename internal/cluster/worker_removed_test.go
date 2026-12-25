@@ -53,6 +53,23 @@ func TestRemovedPeersReported(t *testing.T) {
 	})
 }
 
+// A worker that is told that there were later reports of its run, as when its
+// host was set back, goes on as another one.
+func TestLaterReports(t *testing.T) {
+	f := newFakeMain(t)
+	w := newWorker(t, t.TempDir(), newBox(t), f.token(t))
+	start(t, w)
+	eventually(t, "reported", func() bool { return f.reported.Load() != nil })
+	run := f.reported.Load().Run
+	f.late.Store(&run)
+	eventually(t, "another run", func() bool { return f.reported.Load().Run != run })
+	if r := f.reported.Load(); r.Seq < 1 || r.Seq > 5 {
+		t.Errorf("began with report %d", r.Seq)
+	}
+	next := f.reported.Load().Run
+	eventually(t, "goes on", func() bool { r := f.reported.Load(); return r.Run == next && r.Seq > 2 })
+}
+
 // The main server reads no more removed peers than it takes, and leaves out
 // those that say nothing.
 func TestReadRemoved(t *testing.T) {

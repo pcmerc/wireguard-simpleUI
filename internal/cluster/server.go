@@ -609,6 +609,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, l *store.L
 		writeJSON(w, http.StatusUnauthorized, errNotPart)
 		return
 	}
+	if errors.Is(err, core.ErrReportLate) {
+		writeJSON(w, http.StatusConflict, errorResponse{"there was a later report"})
+		return
+	}
 	if err != nil {
 		s.Log.Error("recording a worker's report failed", "location", l.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, errorResponse{"internal error"})

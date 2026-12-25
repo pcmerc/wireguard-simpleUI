@@ -507,7 +507,10 @@ func (c *conn) write(ctx context.Context, m *message) error {
 			if c.lost(); len(c.again) > 0 {
 				return err
 			}
-			// It was idle, as when the server restarted: nothing is lost.
+			// It was idle, as when the server restarted: nothing is lost, and
+			// it stood for long enough, also if nobody looked in time.
+			c.wait = minBackoff
+			f.result(nil)
 		default:
 		}
 	}

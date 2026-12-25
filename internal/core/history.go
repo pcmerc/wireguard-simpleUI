@@ -63,14 +63,15 @@ type keyAt struct{ location, public string }
 type counted struct {
 	client *store.Client
 	rx, tx int64
-	run    string // of the worker's program that it is from
+	added  time.Time // when the peer was, zero: not known
+	run    string    // of the worker's program that it is from
 	// before is the last reading from another run: with a worker's state on
 	// two hosts both report, each what its own interface counts.
 	before *counted
 }
 
 func (h *historian) setLast(k keyAt, c *store.Client, st wg.PeerStat) {
-	next := counted{client: c, rx: max(st.RxBytes, 0), tx: max(st.TxBytes, 0), run: st.Run}
+	next := counted{client: c, rx: max(st.RxBytes, 0), tx: max(st.TxBytes, 0), added: st.Added, run: st.Run}
 	if l, ok := h.last[k]; ok && l.run == st.Run {
 		next.before = l.before
 	} else if ok {
@@ -82,16 +83,22 @@ func (h *historian) setLast(k keyAt, c *store.Client, st wg.PeerStat) {
 
 // upTo returns what is known of the peer of the reading st before it, and
 // whether anything is. Another run that added the peer itself began at 0; one
-// that found it there goes on.
+// that found it there goes on. The counters of the same peer are lower only
+// when the worker's whole machine was set back, as to a snapshot of it: what it
+// had moved then was counted.
 func (l counted) upTo(st wg.PeerStat) (rx, tx int64, ok bool) {
+	same := func() bool { return !st.Added.IsZero() && st.Added.Equal(l.added) }
 	switch {
 	case l.rx < 0:
 		return 0, 0, false
 	case l.run == st.Run:
 	case l.before != nil && l.before.run == st.Run:
 		l = *l.before
-	case !st.Added.IsZero():
+	case !st.Added.IsZero() && !same():
 		return 0, 0, true
+	}
+	if same() {
+		return min(l.rx, st.RxBytes), min(l.tx, st.TxBytes), true
 	}
 	return l.rx, l.tx, true
 }
@@ -363,15 +370,23 @@ func (svc *Service) countAgain(ctx context.Context, h *historian, read map[strin
 	if err != nil {
 		return err
 	}
+	theirs := map[place]bool{} // what another server counted since
 	for _, a := range activity {
-		if back[a.LocationID] && !h.changed[place{a.ClientID, a.LocationID}] {
-			h.count(a)
+		at := place{a.ClientID, a.LocationID}
+		if !back[a.LocationID] || h.changed[at] {
+			continue
 		}
+		ours := h.counters[at]
+		theirs[at] = ours == nil || ours.RxBytes != a.RxBytes || ours.TxBytes != a.TxBytes
+		h.count(a)
 	}
 	for k, l := range h.last {
-		at := place{l.client.ID, k.location}
-		if a := h.counters[at]; back[k.location] && !h.changed[at] && (a == nil || a.RxBytes != l.rx || a.TxBytes != l.tx) {
-			h.last[k] = counted{client: l.client, rx: -1} // another server counted since
+		c := h.clients[k.public] // which can be a client that was made there
+		if c == nil || !theirs[place{c.ID, k.location}] {
+			c = l.client
+		}
+		if theirs[place{c.ID, k.location}] {
+			h.last[k] = counted{client: c, rx: -1}
 		}
 	}
 	return nil
@@ -502,10 +517,17 @@ func (svc *Service) observe(ctx context.Context, h *historian, now time.Time) er
 	})
 	svc.statsMu.Unlock()
 	maps.Copy(h.read, read)
+	open, ended := map[place]bool{}, false
 	for k, c := range h.open {
 		if c.saved && !c.changed && now.Sub(time.Unix(c.LastSeen, 0)) > historyGap {
 			delete(h.open, k)
+			ended = true
+		} else {
+			open[k.place] = true
 		}
+	}
+	if ended {
+		maps.DeleteFunc(h.latest, func(at place, _ int64) bool { return !open[at] })
 	}
 	return nil
 }

@@ -58,6 +58,8 @@ type fakeMain struct {
 	reported atomic.Pointer[statusRequest]
 	// seq holds the highest Seq of the reports of each run: they rise.
 	seq sync.Map
+	// late answers that there were later reports of this run.
+	late atomic.Pointer[string]
 }
 
 // heldConfig is a configuration request held on the way: taken is closed
@@ -123,6 +125,10 @@ func newFakeMain(t *testing.T) *fakeMain {
 				t.Errorf("run %q: report %d after %v", req.Run, req.Seq, last)
 			}
 			f.reported.Store(req)
+			if run := f.late.Load(); run != nil && *run == req.Run {
+				writeJSON(w, http.StatusConflict, errorResponse{"there was a later report"})
+				return
+			}
 		}
 		switch f.phase.Load() {
 		case phaseRefuse:
@@ -350,6 +356,25 @@ func TestWorkerClockDiffers(t *testing.T) {
 		st := m.svc.LocationPeerStats(l.ID)[a.PublicKey]
 		if d := st.LatestHandshake.Unix() - (now - 60); d < 0 || d > 5 {
 			t.Errorf("%d s ahead: a handshake is off by %d s", ahead, d)
+		}
+	}
+}
+
+// A report that comes after a later one of its run is told apart.
+func TestStatusLate(t *testing.T) {
+	m := newMain(t)
+	client := joinedClient(t, m, m.token(t, m.location(t, "fra")))
+	for _, x := range []struct {
+		run       string
+		seq, code int
+	}{{"a", 5, 204}, {"a", 6, 204}, {"a", 5, 409}, {"a", 6, 409}, {"b", 1, 204}, {"a", 7, 204}, {"b", 1, 409}, {"b", 2, 204}} {
+		resp, err := client.Post("https://"+m.addr+pathStatus, "application/json", strings.NewReader(fmt.Sprintf(`{"version":"0.14.4","implementation":"mock","run":%q,"seq":%d}`, x.run, x.seq)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != x.code {
+			t.Errorf("report %d of %s: %s, want %d", x.seq, x.run, resp.Status, x.code)
 		}
 	}
 }

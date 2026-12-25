@@ -1143,6 +1143,11 @@ func (w *Worker) report(ctx context.Context) {
 		w.contact(ctx, false, stamp{})
 	case http.StatusUnauthorized:
 		w.revoke(ctx)
+	case http.StatusConflict:
+		if w.run == sr.Run {
+			w.run, w.reports = secure.RandomID(), 0
+			w.Log.Warn("the main server had later reports of this worker already, as when its host is set back to a snapshot; going on as if it was started again")
+		}
 	default:
 		w.failed(errors.New(a.errorText()))
 	}

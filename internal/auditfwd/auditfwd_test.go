@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -370,6 +371,7 @@ func TestQueueFull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer c.Close()
 	var got []string
 	for _, m := range frames(t, c, 5) {
 		e := parse(t, m)
@@ -383,6 +385,37 @@ func TestQueueFull(t *testing.T) {
 	}
 	waitErr(t, f, false)
 	closeNow(t, f)
+}
+
+// A server that ends the connection once it is known to work, and before that
+// was noted, does not look like one that fails.
+func TestEndedOnceConfirmed(t *testing.T) {
+	t.Parallel()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	f, err := prepare(target(t, "tcp://"+l.Addr().String()), "", discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.confirm, f.settle = 50*time.Millisecond, time.Millisecond
+	f.result(errors.New("away"))
+	c := &conn{f: f}
+	if err := c.write(t.Context(), &message{[]byte("{}"), 1}); err != nil {
+		t.Fatal(err)
+	}
+	server, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * f.confirm)
+	server.Close()
+	<-c.ended()
+	if err := c.write(t.Context(), nil); err != nil || f.Status().Err != "" {
+		t.Errorf("%v, %+v", err, f.Status())
+	}
 }
 
 // Close ends in time also when the log server cannot be reached.

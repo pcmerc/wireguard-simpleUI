@@ -915,8 +915,9 @@ type RemovedPeer struct {
 const MaxReportRemoved = 1 << 12
 
 // maxLastReadings is how often one report can say what a client moved last that
-// the location does not serve any more: a peer can be added and removed again
-// before the worker reports it.
+// the location does not serve any more, besides once for each time that it was
+// given the client again: a peer can be added and removed again before the
+// worker reports it.
 const maxLastReadings = 4
 
 // removals is what was taken in of a worker's Report.Removed.
@@ -959,8 +960,14 @@ type servedKey struct {
 	heard  time.Time // when the worker reported first since then
 	told   bool      // the worker said since then what it moved last
 	before bool      // or, once, what it moved before it was added again
+	again  int       // how often it was given the key again after a time without it
 	former []formerKey
 }
+
+// readings returns how many of a peer's last readings can count for s once it
+// is not given the key any more: the location removed the peer no more often
+// than it was given the key, and sometimes when it was made anew.
+func (s servedKey) readings() int { return maxLastReadings + s.again }
 
 // formerKey is a client that had a key before another one got it: a peer that
 // was added when it had it is its, though its statistics come later.
@@ -1011,7 +1018,8 @@ func (svc *Service) NoteGiven(id string, snap *Snapshot) {
 		next[c.PublicKey] = servedKey{client: c, since: now}
 	}
 	for k, s := range svc.served[id] {
-		if s.until.IsZero() {
+		away := !s.until.IsZero()
+		if !away {
 			s.until = now
 			if id == store.MainLocation { // read all the time, without a report
 				s.heard = now
@@ -1024,17 +1032,38 @@ func (svc *Service) NoteGiven(id string, snap *Snapshot) {
 		case ok:
 			former := s.former
 			if s.client == nil || s.client.ID == n.client.ID {
-				n.since, n.has = s.since, s.has
+				n.since, n.has, n.again = s.since, s.has, s.again
+				if away {
+					n.again++
+				}
 			} else {
 				s.former = nil
-				former = append(slices.Clone(former), formerKey{s, maxLastReadings})
+				former = append(slices.Clone(former), formerKey{s, s.readings()})
 			}
-			n.former = slices.DeleteFunc(slices.Clone(former), func(f formerKey) bool { return f.over(now) })
-			n.former = n.former[max(len(n.former)-maxFormer, 0):]
+			n.former = joinFormer(slices.DeleteFunc(slices.Clone(former), func(f formerKey) bool { return f.over(now) }))
 			next[k] = n
 		}
 	}
 	svc.served[id] = next
+}
+
+// joinFormer leaves maxFormer of the former clients of a key: two of the same
+// owner, one after the other, become one, or else the oldest goes.
+func joinFormer(former []formerKey) []formerKey {
+	for len(former) > maxFormer {
+		i := 1
+		for i < len(former) && former[i-1].client.OwnerID != former[i].client.OwnerID {
+			i++
+		}
+		if i == len(former) {
+			i = 0
+		} else {
+			former[i].since, former[i].left = former[i-1].since, former[i-1].left+former[i].left
+			i--
+		}
+		former = slices.Delete(former, i, i+1)
+	}
+	return former
 }
 
 // servedTo returns the client that had the key public at the location id when
@@ -1132,6 +1161,10 @@ const remoteStale = 10 * time.Minute
 // longer its location's: it was replaced, or the location was deleted.
 var ErrWorkerReplaced = errors.New("core: the location has another worker")
 
+// ErrReportLate is returned for a report that is older than one that was taken
+// in.
+var ErrReportLate = errors.New("core: there was a later report")
+
 // maxReportedError is how much of a worker's error is kept, in characters.
 const maxReportedError = 500
 
@@ -1157,7 +1190,8 @@ func reportedError(s string) string {
 
 // LocationReport records a report of the worker of l, whose key pin is
 // l.TLSPin, and its clients' statistics. It returns ErrWorkerReplaced, and
-// records nothing, if that worker is no longer the location's.
+// records nothing, if that worker is no longer the location's, and
+// ErrReportLate if it had a later one of the same run.
 func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Report) error {
 	now := time.Now()
 	if !versionRe.MatchString(r.Version) {
@@ -1219,7 +1253,7 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 		// It was on its way for long: its counters are lower than those of a
 		// later one, and would seem to have begun anew.
 		svc.statsMu.Unlock()
-		return nil
+		return ErrReportLate
 	}
 	if seen.back > was.back && seen.back%360 == 3 {
 		svc.Log.Warn("two workers report as the same one: was its state directory copied to another host? Each worker needs its own; remove one of the two", "location", l.ID, "name", l.Name)
@@ -1268,7 +1302,7 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 			}
 		}
 		if keys[k] {
-			s = servedKey{client: s.client, since: s.since, has: s.has, former: s.former}
+			s = servedKey{client: s.client, since: s.since, has: s.has, again: s.again, former: s.former}
 		} else {
 			if s.until.IsZero() {
 				s.until = now
@@ -1297,7 +1331,7 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 			}
 			counts := ok && !s.told && !s.over(now)
 			if counts {
-				left = maxLastReadings
+				left = s.readings()
 			}
 			if counts && keys != nil {
 				if listed[p.PublicKey] && !s.before {
@@ -1315,8 +1349,8 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 		last[p.PublicKey] = left - 1
 	}
 	svc.removals[l.ID] = seen
+	c.IngestAll(r.Peers, removed, now) // before a later report
 	svc.statsMu.Unlock()
-	c.IngestAll(r.Peers, removed, now)
 	// The database records contact at most once a minute, and only while
 	// the worker is still the location's.
 	if prev == nil || now.Sub(time.Unix(cur.LastSeen, 0)) >= time.Minute || prev.Version != r.Version || cur.AppVersion != r.Version {

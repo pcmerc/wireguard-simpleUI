@@ -20,7 +20,7 @@ Security and reliability fixes; upgrading is recommended. The database does not 
 - `docker-compose.yml` and `docker-compose.worker.yml` have a place for the socket of the userspace implementation, for hosts whose kernel has no WireGuard.
 
 ### Security
-- **Limits of data**: what a key moved counts for the client that had it, also when the client is deleted and made again, keys are exchanged between clients, or a report of a worker arrives late or twice. Update the workers as well.
+- **Limits of data**: what a key moved counts for the client that had it, also when the client is deleted and made again, keys are exchanged between clients, a report of a worker arrives late or twice, or its host is set back to a snapshot. Update the workers as well.
 - **Single sign-on**: when the provider does not tell the groups of an account, for a moment or because there are too many, the sign-in is refused if its role or groups depend on them, instead of changing them.
 - **Firewall**: the backend in use stays when none can be found for a moment, instead of being taken for `none`. Clients that something else on the host removes from the interface or adds to it are put right within about 10 seconds, and the clients of an interface that was given another name are disconnected.
 - **Keys**: files with the server's private key that a killed process left are removed, and the commands that the server runs no longer get its settings in their environment.

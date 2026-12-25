@@ -424,8 +424,8 @@ func TestAdminNetworksValid(t *testing.T) {
 	}
 }
 
-// A variable without a value replaces what config.yaml says: the compose files
-// do not pass any that .env does not set.
+// An empty variable replaces what config.yaml says with nothing: the compose
+// files do not pass any that .env does not set.
 func TestComposePassesNoEmptyVariables(t *testing.T) {
 	files, err := filepath.Glob("../../docker-compose*.yml")
 	if err != nil || len(files) < 2 {

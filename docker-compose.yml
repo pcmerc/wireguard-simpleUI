@@ -25,10 +25,11 @@ services:
       - path: .env
         required: false
     environment:
-      # Without a value here: what .env does not set stays as in config.yaml.
+      # These two have no value here: what .env does not set stays as in
+      # config.yaml. Set the others in .env, not in config.yaml.
       WGSUI_BASE_URL:
-      WGSUI_ENDPOINT: ${WGSUI_ENDPOINT:?set WGSUI_ENDPOINT to the public host name or IP of this server}
       WGSUI_TRUSTED_PROXIES:
+      WGSUI_ENDPOINT: ${WGSUI_ENDPOINT:?set WGSUI_ENDPOINT to the public host name or IP of this server}
       WGSUI_FIREWALL_BACKEND: ${WGSUI_FIREWALL_BACKEND:-auto}
       WGSUI_WG_IMPLEMENTATION: ${WGSUI_WG_IMPLEMENTATION:-wireguard}
     # On first start an admin account is created; without

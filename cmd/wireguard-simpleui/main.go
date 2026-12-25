@@ -108,7 +108,9 @@ func run(configPath string) error {
 	}
 	if _, err := os.Lstat(keyPath); cfg.SecretKey == "" && errors.Is(err, os.ErrNotExist) {
 		// Not a first start: a new key would be the wrong one.
-		if hint := afterRestore(keyPath); hint != "" {
+		if hint, err := afterRestore(context.Background(), cfg, keyPath); err != nil {
+			return fmt.Errorf("secret key: there is no %s: %w", keyPath, err)
+		} else if hint != "" {
 			return fmt.Errorf("secret key: there is no %s: %s", keyPath, hint)
 		}
 	}
@@ -182,11 +184,21 @@ func run(configPath string) error {
 		return err
 	}
 	defer stopRecord()
-	if err := svc.Init(ctx); err != nil {
-		if hint := afterRestore(keyPath); hint != "" && cfg.SecretKey == "" && errors.Is(err, core.ErrWrongKey) {
+	if err := svc.Init(ctx); errors.Is(err, core.ErrWrongKey) && cfg.SecretKey != "" {
+		return fmt.Errorf("%w. After a restore with -key-out, the key to configure is in the file named there", err)
+	} else if errors.Is(err, core.ErrWrongKey) {
+		if hint, rerr := afterRestore(ctx, cfg, keyPath); rerr != nil {
+			return fmt.Errorf("%w: %w", err, rerr)
+		} else if hint != "" {
 			return fmt.Errorf("%w: %s", err, hint)
 		}
 		return err
+	} else if err != nil {
+		return err
+	}
+	left := filepath.Join(cfg.DataDir, "secret.key") + restoringExt
+	if _, err := os.Lstat(left); err == nil {
+		log.Warn("a restore was interrupted before it replaced any data; restore again if you still want to, and remove the key that it left", "file", left)
 	}
 	var clusterID *cluster.Identity
 	if cfg.Main() {

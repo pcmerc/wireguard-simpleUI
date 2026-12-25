@@ -52,8 +52,8 @@ private keys, so the web UI is treated as a high-value target.
   administrator's 2FA reset or a new enrolment made meanwhile.
   An enrolment is enabled only with the secret it started with, together
   with its recovery codes: an administrator's 2FA reset, or another
-  enrolment, made while the code was checked is not undone, and opening the
-  enrolment page again does not restart an enrolment completed meanwhile.
+  enrolment, made while the code was checked is not undone. Opening the
+  enrolment page starts nothing; that takes its button.
 - **Passkeys** (WebAuthn, through go-webauthn) are a second factor, and on
   their own a sign-in that proves both factors:
   - User verification is required at every registration and use, and an
@@ -214,7 +214,8 @@ private keys, so the web UI is treated as a high-value target.
   session can create one that reaches everything and take its configuration
   along, so keep sessions short and sign out on shared devices. The audit log
   says once for each page and session that a confirmation was asked for, up to ten
-  in 10 minutes, and how many more there were. Proof is a password, an authenticator code (not
+  in 10 minutes; how many more there were follows when the same session is
+  asked again later. Proof is a password, an authenticator code (not
   for a user who must use their passkey), a
   passkey (also a passwordless sign-in with one), or an OIDC
   sign-in that the provider was asked to repeat (`prompt=login`, `max_age=0`;
@@ -317,8 +318,9 @@ private keys, so the web UI is treated as a high-value target.
   from the workers in distributed mode, so a worker that lies can use up the
   data of the clients it serves, but not make a count too large for the
   database, which would keep the limits from being applied. A clock that jumps
-  by more than 10 minutes is waited out for 5, so that a wrong date does not
-  begin a new period. The counts are in
+  by more than 10 minutes is waited out for 5 before anything is counted, so
+  that the counts survive a wrong date. While the date is wrong, a limit that
+  is used up may not hold. The counts are in
   backups. When speed limits cannot be applied, the
   clients stay connected without them and the server reports it, unlike the
   rules that restrict clients, which fail closed.
@@ -493,8 +495,10 @@ private keys, so the web UI is treated as a high-value target.
   location's. A worker generates its own WireGuard key, which never leaves
   it. The statistics a worker reports count only for the clients its
   location serves, and once for one that it served until 15 minutes before,
-  which is the last reading of what it removed. For 15 minutes after the
-  main server started, that can be any client that may use the location.
+  which is the last reading of what it removed (once more when it got the
+  client again in between). For 15 minutes after a location first gets its
+  configuration from a main server that was restarted, that can be any
+  client that may use the location.
   A worker reaches only one main server: with two behind one address, what
   its clients moved can count almost twice.
 - No change gives a client more locations than it may use: a location

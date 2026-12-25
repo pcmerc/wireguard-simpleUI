@@ -94,7 +94,7 @@ const (
 	settingServerPublic  = "server_public_key"
 )
 
-// ErrWrongKey is returned by Init when the secret key does not decrypt what is
+// ErrWrongKey is returned when the secret key does not decrypt what is
 // in the database.
 var ErrWrongKey = errors.New("core: cannot decrypt server key; is the secret key correct?")
 
@@ -113,7 +113,7 @@ func (svc *Service) Init(ctx context.Context) error {
 			return err
 		}
 		// Another server may start for the first time at the same moment.
-		first, err := svc.Store.AddSettings(ctx, map[string]string{settingServerPrivate: sealed, settingServerPublic: kp.Public})
+		first, err := svc.Store.AddSettings(ctx, map[string]string{settingServerPrivate: sealed, settingServerPublic: kp.Public}, settingServerPrivate, settingServerPublic)
 		if err != nil {
 			return err
 		}
@@ -121,23 +121,12 @@ func (svc *Service) Init(ctx context.Context) error {
 			svc.Log.Info("generated WireGuard server key pair", "public_key", kp.Public)
 		}
 	}
-	// Verify the master key can decrypt the server key; refuse to run with
-	// the wrong key rather than silently generating new secrets.
-	priv, err := svc.serverPrivateKey(ctx)
-	if err != nil {
-		return fmt.Errorf("%w (%v)", ErrWrongKey, err)
-	}
-	// The interface has the private key, the clients are told the public one:
-	// when they do not belong together, nobody can connect.
-	pub, err := wg.PublicKey(priv)
-	if err != nil {
-		return fmt.Errorf("core: the server's private key: %w", err)
-	}
-	if stored, err := svc.ServerPublicKey(ctx); err != nil {
-		return err
-	} else if stored != pub {
-		svc.Log.Error("the stored public key of the server was not that of its private key; corrected: clients that got their configuration before need it again", "was", stored, "public_key", pub)
-		if err := svc.Store.SetSetting(ctx, settingServerPublic, pub); err != nil {
+	for {
+		// Another server may take over a WireGuard server meanwhile, which
+		// stores a new pair.
+		if err := svc.checkServerKey(ctx); err == nil {
+			break
+		} else if !errors.Is(err, store.ErrChanged) {
 			return err
 		}
 	}
@@ -156,11 +145,41 @@ func (svc *Service) Init(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if _, err := svc.Store.AddSettings(ctx, map[string]string{settingsKey: b}); err != nil {
+		if _, err := svc.Store.AddSettings(ctx, map[string]string{settingsKey: b}, settingsKey); err != nil {
 			return err
 		}
 	}
 	return svc.bootstrapAdmin(ctx)
+}
+
+// checkServerKey makes sure that the master key decrypts the server key, and
+// refuses to run with the wrong key rather than silently generating new
+// secrets. It corrects the public key if it is not that of the private one:
+// the interface has the private key and the clients are told the public one,
+// so nobody could connect. It returns store.ErrChanged when the keys were
+// replaced meanwhile.
+func (svc *Service) checkServerKey(ctx context.Context) error {
+	// Read first: a pair stored after that has another one.
+	stored, had, err := svc.Store.GetSetting(ctx, settingServerPublic)
+	if err != nil {
+		return err
+	}
+	priv, err := svc.serverPrivateKey(ctx)
+	if err != nil {
+		return err
+	}
+	pub, err := wg.PublicKey(priv)
+	if err != nil {
+		return fmt.Errorf("core: the server's private key: %w", err)
+	}
+	if stored == pub {
+		return nil
+	}
+	if err := svc.Store.ReplaceSetting(ctx, settingServerPublic, stored, had, pub, nil, nil); err != nil {
+		return err
+	}
+	svc.Log.Error("the stored public key of the server was not that of its private key; corrected: clients that got their configuration before need it again", "was", stored, "public_key", pub)
+	return nil
 }
 
 // SaveSettingsRaw stores settings without applying them.
@@ -196,7 +215,10 @@ func (svc *Service) bootstrapAdmin(ctx context.Context) error {
 		Username: username, DisplayName: "Administrator", PasswordHash: hash, Role: rbac.RoleAdmin,
 		MustChangePassword: true, ClientQuota: -1, Language: "",
 	}
-	if err := svc.Store.CreateUser(ctx, u); err != nil {
+	if err := svc.Store.CreateUser(ctx, u); errors.Is(err, store.ErrConflict) {
+		svc.Log.Info("another server that started at the same moment made the administrator", "username", username)
+		return nil
+	} else if err != nil {
 		return err
 	}
 	svc.Audit(ctx, nil, "", "user.bootstrap", username, "initial administrator created")
@@ -216,9 +238,13 @@ func (svc *Service) serverPrivateKey(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if !ok {
-		return "", errors.New("core: server key missing")
+		return "", ErrNoServerKey
 	}
-	return svc.Box.OpenString(sealed, "server:private_key")
+	priv, err := svc.Box.OpenString(sealed, "server:private_key")
+	if err != nil {
+		return "", fmt.Errorf("%w (%v)", ErrWrongKey, err)
+	}
+	return priv, nil
 }
 
 // ServerPublicKey returns the server public key.

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -456,35 +457,38 @@ func (s *Store) migrate(ctx context.Context) error {
 }
 
 // begun reports whether the first migration began in this MySQL database and
-// did not end: there is nothing but tables of it, and nothing is in them. With
-// anything else the database is not taken for one of this program.
+// did not end: there is nothing but tables of it, with its columns, and
+// nothing is in them. With anything else the database is not taken for one of
+// this program.
 func (s *Store) begun(ctx context.Context) (bool, error) {
-	own := map[string]bool{"schema_migrations": true}
-	for _, stmt := range migrations[0] {
-		if m := createRe.FindStringSubmatch(stmt); m != nil {
-			own[m[1]] = true
+	own := map[string][]string{"schema_migrations": {"version"}}
+	for name, cols := range columnsOf(migrations[:1]) {
+		for _, c := range cols {
+			own[name] = append(own[name], c.Name)
 		}
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()`)
+	rows, err := s.db.QueryContext(ctx, `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = DATABASE() ORDER BY table_name, ordinal_position`)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
-	var there []string
+	there := map[string][]string{}
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+		var name, col string
+		if err := rows.Scan(&name, &col); err != nil {
 			return false, err
 		}
-		if !own[name] {
-			return false, nil
-		}
-		there = append(there, name)
+		there[name] = append(there[name], col)
 	}
 	if err := rows.Err(); err != nil {
 		return false, err
 	}
-	for _, name := range there {
+	for name, cols := range there {
+		if !slices.Equal(cols, own[name]) {
+			return false, nil
+		}
+	}
+	for name := range there {
 		var n int
 		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+name).Scan(&n); err != nil || n > 0 {
 			return false, err

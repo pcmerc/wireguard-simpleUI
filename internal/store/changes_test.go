@@ -21,7 +21,7 @@ func TestAddSettings(t *testing.T) {
 		for i := range firsts {
 			wg.Go(func() {
 				var err error
-				if firsts[i], err = s.AddSettings(ctx, map[string]string{a: fmt.Sprint(i), b: fmt.Sprint(i)}); err != nil {
+				if firsts[i], err = s.AddSettings(ctx, map[string]string{a: fmt.Sprint(i), b: fmt.Sprint(i)}, a, b); err != nil {
 					t.Error(err)
 				}
 			})
@@ -39,12 +39,18 @@ func TestAddSettings(t *testing.T) {
 			t.Errorf("%d were first, the last %s; stored %q and %q (%v, %v)", n, who, x, y, err, err2)
 		}
 	}
-	// With one of them there, none is stored.
-	if first, err := s.AddSettings(ctx, map[string]string{"a0": "x", "c": "x"}); first || err != nil {
+	// With one of them there, none is stored; unless that does not matter.
+	if first, err := s.AddSettings(ctx, map[string]string{"a0": "x", "c": "x"}, "c", "a0"); first || err != nil {
 		t.Error(first, err)
 	}
 	if _, ok, err := s.GetSetting(ctx, "c"); ok || err != nil {
 		t.Error(ok, err)
+	}
+	if first, err := s.AddSettings(ctx, map[string]string{"a0": "x", "c": "x"}, "c"); !first || err != nil {
+		t.Error(first, err)
+	}
+	if v, _, err := s.GetSetting(ctx, "a0"); v != "x" || err != nil {
+		t.Error(v, err)
 	}
 }
 

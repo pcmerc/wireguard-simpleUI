@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"errors"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"testing"
@@ -153,5 +155,48 @@ func TestServerKeyPair(t *testing.T) {
 		if now := pair("repaired"); now != was {
 			t.Errorf("%s, was %s", now, was)
 		}
+	}
+
+	// A new pair that is stored while a server starts stays as it is.
+	for range 60 {
+		kp, err := wg.GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealed, err := a.Box.SealString(kp.Private, "server:private_key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var both sync.WaitGroup
+		both.Go(func() {
+			if err := a.Init(ctx); err != nil {
+				t.Error(err)
+			}
+		})
+		both.Go(func() {
+			time.Sleep(rand.N(time.Millisecond))
+			set, _, err := a.Store.GetSetting(ctx, settingsKey)
+			if err != nil {
+				t.Error(err)
+			}
+			was, _, err := a.Store.GetSetting(ctx, settingServerPrivate)
+			if err != nil {
+				t.Error(err)
+			}
+			if err := a.Store.TakeOverServer(ctx, &store.TakeOver{Name: settingsKey, Old: set, Had: true, Settings: set, KeyName: settingServerPrivate, KeyWas: was,
+				Keys: map[string]string{settingServerPrivate: sealed, settingServerPublic: kp.Public}}); err != nil {
+				t.Error(err)
+			}
+		})
+		both.Wait()
+		if now := pair("stored meanwhile"); now != kp.Public {
+			t.Errorf("%s, stored was %s", now, kp.Public)
+		}
+	}
+
+	// Without the private key, no other is made: the clients have its public one.
+	storetest.Exec(t, a.Store, `DELETE FROM app_settings WHERE name = 'server_private_key'`)
+	if err := a.Init(ctx); !errors.Is(err, ErrNoServerKey) {
+		t.Error(err)
 	}
 }

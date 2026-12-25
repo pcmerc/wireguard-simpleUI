@@ -246,8 +246,9 @@ func TestMigrateInterruptedOnce(t *testing.T) {
 func TestFirstStartAfterSomethingElse(t *testing.T) {
 	ctx := context.Background()
 	for name, there := range map[string][]string{
-		"with rows":    {`CREATE TABLE app_groups (id VARCHAR(64) NOT NULL PRIMARY KEY)`, `INSERT INTO app_groups (id) VALUES ('x')`},
-		"other tables": {migrations[0][0], `CREATE TABLE of_another (id VARCHAR(64) NOT NULL PRIMARY KEY)`},
+		"with rows":     {`CREATE TABLE app_groups (id VARCHAR(64) NOT NULL PRIMARY KEY)`, `INSERT INTO app_groups (id) VALUES ('x')`},
+		"other columns": {`CREATE TABLE sessions (id VARCHAR(64) NOT NULL PRIMARY KEY, user_id BIGINT NOT NULL)`},
+		"other tables":  {migrations[0][0], `CREATE TABLE of_another (id VARCHAR(64) NOT NULL PRIMARY KEY)`},
 	} {
 		s := openRaw(t)
 		defer func() { _, _ = s.db.ExecContext(ctx, `DROP TABLE IF EXISTS of_another`) }()

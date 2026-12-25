@@ -582,12 +582,13 @@ func (s *Store) SetSetting(ctx context.Context, name, val string) error {
 	return s.tx(ctx, func(tx *sql.Tx) error { return s.setSetting(ctx, tx, name, val) })
 }
 
-// AddSettings creates settings that belong together, all of them or, when one
-// is there already, none: then another server did, and first is false.
-func (s *Store) AddSettings(ctx context.Context, vals map[string]string) (first bool, err error) {
+// AddSettings stores settings that belong together, all of them or, when one
+// of those in unless is there already, none: then another server did, and
+// first is false.
+func (s *Store) AddSettings(ctx context.Context, vals map[string]string, unless ...string) (first bool, err error) {
 	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
 		first = false
-		for name := range vals {
+		for _, name := range unless {
 			var n int
 			if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM app_settings WHERE name = ?`, name).Scan(&n); err != nil || n > 0 {
 				return err

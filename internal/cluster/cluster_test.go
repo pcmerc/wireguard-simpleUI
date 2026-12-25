@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -274,6 +275,42 @@ func TestMainIdentity(t *testing.T) {
 	}
 	if _, err := LoadOrCreateMain(ctx, st, box); err == nil {
 		t.Fatal("loaded a certificate of another key")
+	}
+}
+
+// Main servers that start for the first time at the same moment go on with
+// one identity, and what an interrupted start left does not stay in the way.
+func TestMainIdentityTogether(t *testing.T) {
+	ctx := context.Background()
+	st := storetest.Open(t)
+	box := newBox(t)
+	for round := range 10 {
+		storetest.Exec(t, st, `DELETE FROM app_settings`)
+		if round%2 == 1 {
+			if err := st.SetSetting(ctx, settingCert, "of an interrupted one"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var ids [4]*Identity
+		var wg sync.WaitGroup
+		for i := range ids {
+			wg.Go(func() {
+				var err error
+				if ids[i], err = LoadOrCreateMain(ctx, st, box); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		stored, err := LoadOrCreateMain(ctx, st, box)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, id := range ids {
+			if id == nil || !bytes.Equal(id.Cert, stored.Cert) || !bytes.Equal(id.Key, stored.Key) {
+				t.Errorf("round %d: server %d has an identity that is not stored", round, i)
+			}
+		}
 	}
 }
 

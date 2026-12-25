@@ -16,8 +16,8 @@ Security and reliability fixes; upgrading is recommended. The database does not 
 - **Clients without an owner**: a client that was cut off because its owner's account is disabled is disabled when it is left without an owner.
 - **2FA**: setting up the app starts with a button, no longer by opening a page.
 - **Several servers with one database** apply each other's changes within about 10 seconds, all of them, not only those that cut off a client.
-- **Restore**: a damaged or incomplete backup is refused before the restore asks or changes anything, and a service that starts after an interrupted restore says how to go on.
-- An installation or an upgrade that was interrupted with MySQL or MariaDB goes on at the next start in every case.
+- **Restore**: a backup with damaged or missing tables, or without the server's key, is refused before the restore asks or changes anything. A service that starts after an interrupted restore says whether the data was replaced and how to go on, and a restore that loses the connection at the end no longer says that nothing was changed.
+- An installation or an upgrade that was interrupted with MySQL or MariaDB goes on at the next start, wherever it stopped. An interrupted installation needs a database of its own for that.
 - `docker-compose.yml` no longer replaces the base URL and the trusted proxies of a `config.yaml` with nothing when they are not set in `.env`.
 - Updated Alpine to 3.25.1, and two Go modules.
 
@@ -25,9 +25,9 @@ Security and reliability fixes; upgrading is recommended. The database does not 
 - **Clients of others**: the form of a client shows the owner that the client has also to operators who may not choose that owner, and saving it no longer takes the client from its owner. A form whose choices cannot be read is not shown.
 - **Sign-in**: when very many sign-ins arrive at once, those from different networks take turns, accounts that are signed in go first, and the rest is told to try again. Sign-ins from one IPv6 network are limited together.
 - **Lost interface**: a VPN interface that something else on the host set down or replaced has no clients until its firewall rules are in force again, and the server tries again until that is done.
-- **Limits of data**: what a client moved last before it was switched off, given to somebody else or removed by a worker counts once and for the right owner, also when the database or the worker could not be reached at that moment. A clock that is wrong for a few minutes does not begin a new day, week or month.
-- **Email**: messages to the address that a client of a disabled account has are limited to ten a day. The one that data is used up is sent later when too many emails are waiting, instead of never.
-- **Server key**: two servers that start for the first time with the same database use the same keys, and a stored public key that does not belong to the private one is corrected.
+- **Limits of data**: what a client moved last before it was switched off, given to somebody else or removed by a worker counts once and for the right owner, also when the database or the worker could not be reached at that moment. A clock that is wrong for a few minutes no longer resets the counts.
+- **Email**: messages to the address that a client of a disabled account has are limited to ten a day. The one that data is used up is sent later when too many emails are waiting, instead of never, if the service is not restarted meanwhile.
+- **Server key**: servers that start for the first time at the same moment, with the same database and secret key, use the same keys and in distributed mode the same certificate. A stored public key that does not belong to the private one is corrected.
 
 ## [0.14.2] - 2026-12-24
 

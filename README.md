@@ -212,7 +212,9 @@ too.
 - In distributed mode, main server and workers can be upgraded in any order.
 - With `docker-compose.yml`, take over the change to `WGSUI_BASE_URL` and
   `WGSUI_TRUSTED_PROXIES` when you set these in `config.yaml` and not in
-  `.env`: the old file replaced them with nothing.
+  `.env`: the old file replaced them with nothing. Check the values first, as
+  they begin to count: with a base URL of `https://`, signing in over plain
+  HTTP stops working.
 - Administrators are asked to confirm their identity for more changes to
   accounts and groups, and everyone when they sign out their other sessions.
 
@@ -244,8 +246,8 @@ start.
   log has a warning when it does not.
 - A second installation of wireguard-simpleUI on the same host that uses the
   same interface name serves no clients any more and says so on its
-  dashboard. Give it another name in `WGSUI_WG_INTERFACE`, and a network of
-  its own as in a container.
+  dashboard. Give it a network of its own, as in a container: since 0.14.3,
+  another name in `WGSUI_WG_INTERFACE` is not enough.
 - [Emails about clients](#email) no longer go to the address of a client
   whose owner may not choose whom the server writes to. Give accounts with the
   role user or viewer an email address: without one, nobody is told before a
@@ -1797,16 +1799,21 @@ The restore:
   the earlier version can no longer use it. A database of a later version, or
   one that cannot be read, is refused;
 - installs the backup's key as `secret.key` and replaces the data in one
-  transaction, so a restore that fails changes nothing. If it is killed right
-  after that, the service does not start, and its message says to move the
-  backup's key, `secret.key.restoring`, to `secret.key`;
+  transaction, so a restore that fails changes nothing. When the connection
+  to the database is lost at the very end, the restore says that it does not
+  know, and keeps the key: run it again. If a restore is killed, start the
+  service. Its message says whether the data was replaced already, and then
+  to move the backup's key, `secret.key.restoring`, to `secret.key`, or that
+  the restore has to be run again;
 - signs everyone out; one-time links, invitations and join tokens no longer
   work.
 
 If the secret key comes from `WGSUI_SECRET_KEY(_FILE)` and differs from the
 backup's, the restore never overwrites it: run it with `-key-out FILE`, then
 point `WGSUI_SECRET_KEY_FILE` at that file before starting the service.
-The file must not exist yet, and is removed again if the restore fails.
+The file must not exist yet, and is removed again if the restore fails. If
+the service then says that it cannot decrypt the server key, this is the key
+to configure.
 A backup restores on the same or a newer version, not on an older one. With
 [distributed mode](#distributed-mode), the restore says how many workers had
 joined when the backup was made, and `-rejoin-workers` makes every worker

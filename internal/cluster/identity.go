@@ -123,17 +123,16 @@ const (
 // Settings is the part of the store the main identity lives in.
 type Settings interface {
 	GetSetting(ctx context.Context, name string) (string, bool, error)
-	SetSetting(ctx context.Context, name, val string) error
+	AddSettings(ctx context.Context, vals map[string]string, unless ...string) (bool, error)
 }
 
 // LoadOrCreateMain returns the main server's identity, making it on first
-// use.
+// use. Servers that do so at the same moment go on with the same one: that
+// which is stored.
 func LoadOrCreateMain(ctx context.Context, st Settings, box *secure.Box) (*Identity, error) {
-	sealed, ok, err := st.GetSetting(ctx, settingKey)
-	if err != nil {
+	if _, ok, err := st.GetSetting(ctx, settingKey); err != nil {
 		return nil, err
-	}
-	if !ok {
+	} else if !ok {
 		id, err := NewIdentity(true)
 		if err != nil {
 			return nil, err
@@ -142,13 +141,13 @@ func LoadOrCreateMain(ctx context.Context, st Settings, box *secure.Box) (*Ident
 		if err != nil {
 			return nil, err
 		}
-		if err := st.SetSetting(ctx, settingCert, base64.StdEncoding.EncodeToString(id.Cert)); err != nil {
+		if _, err := st.AddSettings(ctx, map[string]string{settingKey: sealed, settingCert: base64.StdEncoding.EncodeToString(id.Cert)}, settingKey); err != nil {
 			return nil, err
 		}
-		if err := st.SetSetting(ctx, settingKey, sealed); err != nil {
-			return nil, err
-		}
-		return id, nil
+	}
+	sealed, _, err := st.GetSetting(ctx, settingKey)
+	if err != nil {
+		return nil, err
 	}
 	seed, err := box.Open(sealed, aadKey)
 	if err != nil || len(seed) != ed25519.SeedSize {

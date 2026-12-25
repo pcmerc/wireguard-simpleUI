@@ -9,6 +9,9 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Column kinds of the portable schema (see migrations).
@@ -87,7 +90,9 @@ type column struct {
 // schemaColumns returns every table's columns, in order, as the migrations
 // define them. The schema uses only VARCHAR, TEXT, BIGINT and BOOLEAN, so a
 // backup is independent of the database it was made from.
-func schemaColumns() map[string][]column {
+func schemaColumns() map[string][]column { return columnsOf(migrations) }
+
+func columnsOf(migrations [][]string) map[string][]column {
 	kind := func(t string) string {
 		switch {
 		case t == "BIGINT":
@@ -393,13 +398,16 @@ var ErrBackupSchema = errors.New("store: the backup was made by a newer version;
 // every value against its column's type. When running is not nil, it is
 // called in the transaction, before anything changes, with the services
 // that recorded that they use the database; an error from it stops the
-// import. No service records meanwhile (see MarkRunning).
+// import. No service records meanwhile (see MarkRunning). With ErrUnsure it is
+// not known whether the database was replaced.
 func (s *Store) Import(ctx context.Context, d *Dump, running func([]*Instance) error) error {
 	inserts, err := d.inserts()
 	if err != nil {
 		return err
 	}
-	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+	done := false
+	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
+		done = false
 		if running != nil {
 			all, err := s.instances(ctx, tx)
 			if err != nil {
@@ -431,8 +439,25 @@ func (s *Store) Import(ctx context.Context, d *Dump, running func([]*Instance) e
 				}
 			}
 		}
+		done = true
 		return nil
 	})
+	if done && s.d != dialectSQLite && !answered(err) {
+		return fmt.Errorf("%w (%w)", ErrUnsure, err)
+	}
+	return err
+}
+
+// ErrUnsure is returned by Import when the connection is lost before the
+// database says that it has the changes, or has not.
+var ErrUnsure = errors.New("store: the connection to the database was lost at the end, so it is not known whether the data was replaced")
+
+// answered reports whether err, that of a commit, is what the database said:
+// it was done, or was not.
+func answered(err error) bool {
+	var my *mysql.MySQLError
+	var pg *pgconn.PgError
+	return err == nil || errors.As(err, &my) || errors.As(err, &pg) && pg.Severity == "ERROR"
 }
 
 // Check reports whether Import can store the dump, and brings it up to this

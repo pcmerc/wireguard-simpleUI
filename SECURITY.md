@@ -13,8 +13,15 @@ wireguard-simpleUI runs with network administration privileges and holds VPN
 private keys, so the web UI is treated as a high-value target.
 
 ### Authentication
-- Passwords are hashed with **Argon2id** (t=3, 64 MiB, p=2). Hashing runs
-  behind a concurrency limit so login floods cannot exhaust memory.
+- Passwords are hashed with **Argon2id** (t=3, 64 MiB, p=2). At most four are
+  hashed at the same time, and at most 32 sign-ins and 32 requests of accounts
+  that are signed in wait for that, so a flood of sign-ins cannot exhaust
+  memory. Those that are signed in go first, and sign-ins from different
+  networks (an IPv4 /24, an IPv6 /48) take turns. When too many wait, the
+  last one of the network that sent the most is refused with an error that
+  says to try again (`503`); it is not counted as a wrong password. A flood
+  from thousands of networks still keeps many sign-ins from getting a turn:
+  limit requests to `/login` at the reverse proxy if you expect one.
 - Policy: at least 12 characters from three character classes, or a passphrase
   of 20+ characters; common passwords and passwords containing the username are
   rejected.
@@ -24,7 +31,8 @@ private keys, so the web UI is treated as a high-value target.
   for each session and 30 for all of an account. So neither someone who knows
   only the password nor someone who has one of the sessions can use up what
   the owner needs to change the password.
-  Per-address limits treat an IPv6 /64 as one client.
+  Per-address limits treat an IPv6 /64 as one client. Sign-ins from an IPv6
+  /48 are limited together too, to ten times as many as from one address.
 - Failed logins are rate-limited per IP and per username, and accounts lock
   with exponential backoff (1 minute up to 1 hour). The passwords for one
   name are checked one after the other, so guesses sent at the same moment do
@@ -194,12 +202,19 @@ private keys, so the web UI is treated as a high-value target.
   did until then is recorded. A bulk action is recorded with the clients it
   changed, not those that were selected.
 - **Step-up authentication**: creating users, changes to administrator
-  accounts, changing or confirming another user's email address, password
+  accounts, whatever gives another account more (a role, a group, enabling
+  it), changing or confirming another user's email address, password
   and 2FA resets, unlocking an account, account links, SSO unlinking, user deletion, audit log
   exports, settings, changes of locations and changes of what groups can
-  reach need proof of identity within the last 10 minutes. So do enrolling a
-  second factor, and, for SSO-only accounts, setting a first password or changing
-  their email address. Proof is a password, an authenticator code (not
+  reach or who is in them (except taking someone out)
+  need proof of identity within the last 10 minutes. So do enrolling a
+  second factor, ending sessions (one's own others, or those of another
+  account), and, for SSO-only accounts, setting a first password or changing
+  their email address. Not among them are clients: an administrator's open
+  session can create one that reaches everything and take its configuration
+  along, so keep sessions short and sign out on shared devices. The audit log
+  says once for each page and session that a confirmation was asked for, up to ten
+  in 10 minutes, and how many more there were. Proof is a password, an authenticator code (not
   for a user who must use their passkey), a
   passkey (also a passwordless sign-in with one), or an OIDC
   sign-in that the provider was asked to repeat (`prompt=login`, `max_age=0`;
@@ -260,7 +275,11 @@ private keys, so the web UI is treated as a high-value target.
   of the client has to be kept in step, and it is checked every 10 seconds
   for changes made by a command or another server. A client that is cut off
   cannot be handed out through a one-time link, and deleting an account
-  disables its clients in the same transaction. Only administrators exempt a
+  disables its clients in the same transaction. So does taking a client that
+  is cut off from its owner without giving it another one: whoever saves it
+  has to enable it. The form shows the owner that a client has also to those who may not
+  choose that owner, and a form whose choices cannot be read is not shown, as
+  saving it would take away what is missing. Only administrators exempt a
   client; the exemption ends when anyone else gives it another group or
   owner, and the audit log records which clients were cut off.
 - **Administration from some networks only**: an administrator (and, if set, an
@@ -288,13 +307,18 @@ private keys, so the web UI is treated as a high-value target.
   it moved before, in emails neither; the count itself goes on, so that giving a
   client away and back does not lift its limit, and neither do new keys,
   another address or a change of location: the last reading of a peer that is
-  removed is counted, for its owner also when the client was deleted. Who gives
+  removed is counted, for its owner also when the client was deleted. When a
+  client changes hands, what it moved since the last count is its last owner's
+  if it was connected before that, and counts for the client alone when that
+  cannot be told (the servers were off for longer than a minute). Who gives
   a client to a user adds what it moves to that user's limit, so the audit log
   and the user's page name the clients that moved the most. The limits share out a connection; they
   are no protection against floods. The counts lag by about a minute and come
   from the workers in distributed mode, so a worker that lies can use up the
   data of the clients it serves, but not make a count too large for the
-  database, which would keep the limits from being applied. The counts are in
+  database, which would keep the limits from being applied. A clock that jumps
+  by more than 10 minutes is waited out for 5, so that a wrong date does not
+  begin a new period. The counts are in
   backups. When speed limits cannot be applied, the
   clients stay connected without them and the server reports it, unlike the
   rules that restrict clients, which fail closed.
@@ -460,14 +484,19 @@ private keys, so the web UI is treated as a high-value target.
 ### Distributed mode
 - The main server holds every secret; a worker gets only what it needs to
   serve its location: its settings and, for each client it serves, the
-  client's ID, public key, tunnel addresses, firewall filter, expiry and a
-  preshared key derived for that location with HKDF-SHA256. Names, private
+  client's ID, public key, tunnel addresses, firewall filter, speed limits, expiry and a
+  preshared key derived for that location with HKDF-SHA256. With a limit of
+  speed that a user's clients share, it also gets the user's ID, and so
+  learns which of them belong together. Names, private
   keys and the client's own preshared key never leave the main server, and
   one location's preshared key reveals neither the client's nor another
   location's. A worker generates its own WireGuard key, which never leaves
   it. The statistics a worker reports count only for the clients its
-  location serves, and once more for one that it served until 15 minutes
-  before.
+  location serves, and once for one that it served until 15 minutes before,
+  which is the last reading of what it removed. For 15 minutes after the
+  main server started, that can be any client that may use the location.
+  A worker reaches only one main server: with two behind one address, what
+  its clients moved can count almost twice.
 - No change gives a client more locations than it may use: a location
   cannot be deleted while clients are narrowed to it alone, and deleting a
   group narrows its clients to the locations they had. Changes that decide
@@ -601,9 +630,11 @@ private keys, so the web UI is treated as a high-value target.
   send emails to any address: administrators, and operators for the clients of
   their groups. To an address that nobody confirmed, or that belongs to a
   disabled account's client, the client is called by its VPN address, not by
-  its name, which users choose. At most 10 a day go to an unconfirmed address. When
+  its name, which users choose. At most 10 a day go to an address that nobody
+  confirmed, and to the address of a disabled account's clients. When
   an account with the role user or viewer is deleted, the addresses of its
-  clients are removed.
+  clients are removed, and so is the address of one that is taken from such
+  an owner.
 - SMTP uses STARTTLS by default and never falls back to plaintext; implicit
   TLS is also supported. Unencrypted delivery is allowed only to a server on
   localhost. Certificates are always verified (TLS 1.2+), and credentials are
@@ -711,14 +742,20 @@ private keys, so the web UI is treated as a high-value target.
   change. Once another server had the name, it stays that server's while the
   interface is there, also without clients, and is left free for 5 minutes
   after that.
-- Only one process of this program serves an interface name on a host (more
-  exactly, in a network namespace). The first one holds a socket with an
-  abstract name, which ends with it; another one leaves the interface alone,
-  serves no clients and says so. It waits for 5 minutes after the first one is
+- Only one process of this program serves clients on a host (more
+  exactly, in a network namespace), whatever its interface is called: the
+  firewall rules of two have the same names, so those of one would replace
+  the other's and leave its clients without theirs. The first one holds
+  sockets with abstract names, which end with it; another one makes no
+  interface and no rules, serves no clients and says so. It waits for 5 minutes after the first one is
   gone, which may only be restarting. A process of another user that takes the
-  name, other than root, does not keep the server from working. If the
+  names, other than root, does not keep the server from working, and they are
+  tried again later. If the
   interface has this server's own key, it still removes the clients that may
   no longer connect.
+- An interface that something else on the host set down has no clients before
+  it comes up again, since the rules may be gone as well. What the server
+  finds lost or changed it repairs every 10 seconds until that worked.
 - An interface of another name that another installation of this program left on
   the host, with another key and clients, cannot be told from that of a second
   one that runs.
@@ -857,9 +894,18 @@ off rather than ended as if it were complete.
 - The service's log names a request to a one-time, invitation or reset link
   without its token, since a link that failed may still work.
 
+### Several servers with one database
+- Each server applies the changes of the others within about 10 seconds: every
+  change is announced in the database. If that fails, they are applied
+  within 5 minutes, and those that cut off a client (its account, its data,
+  its sign-in) still within 10 seconds.
+- Whoever can write to the database can make themselves an administrator:
+  protect its password like an administrator's.
+
 ## Hardening checklist
 
 - [ ] Put the UI behind HTTPS (reverse proxy or built-in ACME) and set `WGSUI_BASE_URL=https://…`.
+- [ ] Limit requests to `/login` at the reverse proxy if the UI can be reached from the internet.
 - [ ] Do not expose port 5000 publicly; bind it to localhost or a management network.
 - [ ] Set `WGSUI_TRUSTED_PROXIES` to your proxy's address only (a link-local one with its interface, such as `fe80::1%eth0`).
 - [ ] Keep 2FA mandatory for admins (and consider operators), and consider requiring passkeys for them.

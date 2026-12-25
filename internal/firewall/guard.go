@@ -146,9 +146,11 @@ func (s *Spec) guard(v6 bool) []gChain {
 		// What a client sends to who opened a connection to it passes. So
 		// one is only opened by who can be the sender: not by a packet that
 		// the client itself, or a friend, sends the server from outside in
-		// the name of what it may not reach. This cannot be told when that is
-		// behind the same interface as the one who sends it.
-		add(&arrive, gRule{notIn: true, conn: newConn, astray: true, verdict: jump, chain: guardLost + "0"})
+		// the name of what it may not reach, nor by the tunnel from a network
+		// that the friend has, but that the host reaches elsewhere. This
+		// cannot be told when that is behind the same interface as the one
+		// who sends it.
+		add(&arrive, gRule{conn: newConn, astray: true, verdict: jump, chain: guardLost + "0"})
 		// Nor does a client get past its rules by sending from outside, with
 		// its address in the VPN, what it may not send by the interface; the
 		// answers come that way. Its own answers may take another way.

@@ -35,6 +35,18 @@ func mainEnv(t *testing.T) *env {
 	return e
 }
 
+// saveLocation posts the form of a location with the fields v, as a form that
+// was opened just now sends it.
+func (b *browser) saveLocation(id string, v url.Values) result {
+	b.e.t.Helper()
+	li, err := b.e.svc.Location(context.Background(), id)
+	if err != nil {
+		b.e.t.Fatal(err)
+	}
+	v.Set("version", li.Version())
+	return b.post("/locations/"+id, v)
+}
+
 var tokenRe = regexp.MustCompile(`wgsjoin1\.[A-Za-z0-9_-]+`)
 
 // joinLocation creates a token on the page and joins with it like a worker.
@@ -287,7 +299,7 @@ func TestLocationsPages(t *testing.T) {
 	}
 
 	// The main server's own settings.
-	r = a.post("/locations/main", url.Values{"name": {"Zurich"}, "worker_offline_hours": {"48"}, "groups": {staff.ID}})
+	r = a.saveLocation("main", url.Values{"name": {"Zurich"}, "worker_offline_hours": {"48"}, "groups": {staff.ID}})
 	if r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("main location: %d %s", r.StatusCode, r.Body)
 	}
@@ -295,10 +307,10 @@ func TestLocationsPages(t *testing.T) {
 	if s.LocationName != "Zurich" || !s.MainLocationOff || s.WorkerOfflineHours != 48 {
 		t.Fatalf("main settings: %q %t %d", s.LocationName, s.MainLocationOff, s.WorkerOfflineHours)
 	}
-	if r := a.post("/locations/main", url.Values{"name": {"frankfurt"}, "worker_offline_hours": {"48"}, "enabled": {"on"}}); r.StatusCode != http.StatusUnprocessableEntity {
+	if r := a.saveLocation("main", url.Values{"name": {"frankfurt"}, "worker_offline_hours": {"48"}, "enabled": {"on"}}); r.StatusCode != http.StatusUnprocessableEntity {
 		t.Fatalf("main named like a worker: %d", r.StatusCode)
 	}
-	if r := a.post("/locations/main", url.Values{"worker_offline_hours": {"0"}, "enabled": {"on"}}); r.StatusCode != http.StatusUnprocessableEntity {
+	if r := a.saveLocation("main", url.Values{"worker_offline_hours": {"0"}, "enabled": {"on"}}); r.StatusCode != http.StatusUnprocessableEntity {
 		t.Fatalf("offline limit 0: %d", r.StatusCode)
 	}
 
@@ -541,7 +553,7 @@ func TestLocationChanges(t *testing.T) {
 	}
 	v := form("10.0.0.2", staff.ID, guests.ID)
 	v.Del("client_isolation")
-	if r := a.post(path, v); r.StatusCode != http.StatusSeeOther {
+	if r := a.saveLocation(fra.ID, v); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("save: %d %s", r.StatusCode, r.Body)
 	}
 	if r := a.post(path+"/delete", nil); r.StatusCode != http.StatusSeeOther {
@@ -565,6 +577,96 @@ func TestLocationChanges(t *testing.T) {
 				t.Errorf("%s: %q does not have %q", action, all[i].Details, w)
 			}
 		}
+	}
+}
+
+// The form of a location writes all its fields, so one that is older than a
+// change of somebody else saves nothing.
+func TestLocationFormOld(t *testing.T) {
+	e := mainEnv(t)
+	a := e.login("admin")
+	staff, guests := e.group("staff"), e.group("guests")
+	worker := func(name string, groups ...string) url.Values {
+		return url.Values{"name": {name}, "enabled": {"on"}, "endpoint": {"b.example.com"}, "listen_port": {"51820"}, "firewall_backend": {"auto"}, "groups": groups}
+	}
+	own := func(name, hours string, groups ...string) url.Values {
+		return url.Values{"name": {name}, "enabled": {"on"}, "worker_offline_hours": {hours}, "groups": groups}
+	}
+	a.post("/locations", worker("berlin", staff.ID, guests.ID))
+	l := e.location("berlin")
+	versionRe := regexp.MustCompile(`name="version" value="([0-9a-f]+)"`)
+	for _, c := range []struct {
+		id             string
+		change, opened url.Values
+	}{
+		{l.ID, worker("berlin", staff.ID), worker("berlin 1", staff.ID, guests.ID)}, // the groups
+		{l.ID, worker("hamburg", staff.ID), worker("berlin", staff.ID)},             // the location itself
+		{"main", own("Zurich", "24", staff.ID, ""), own("Bern", "24", staff.ID, guests.ID, "")},
+		{"main", own("Zurich", "48", staff.ID, ""), own("Bern", "24", staff.ID, "")}, // a setting
+	} {
+		path := "/locations/" + c.id
+		m := versionRe.FindStringSubmatch(a.get(path).Body)
+		if m == nil {
+			t.Fatalf("%s: the form has no version", path)
+		}
+		if r := a.saveLocation(c.id, c.change); r.StatusCode != http.StatusSeeOther {
+			t.Fatalf("%s: %d", path, r.StatusCode)
+		}
+		li, err := e.svc.Location(context.Background(), c.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.opened.Set("version", m[1])
+		if r := a.post(path, c.opened); r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, htmlText(e.srv.i18n.T("en", "location.err_changed"))) {
+			t.Errorf("%s: an old form was answered with %d", path, r.StatusCode)
+		}
+		if now, err := e.svc.Location(context.Background(), c.id); err != nil || now.Version() != li.Version() || now.Name != li.Name {
+			t.Errorf("%s: the old form changed it: %+v %v", path, now, err)
+		}
+	}
+}
+
+// Without distributed mode, a client that may not use this server gets no
+// configuration of it, and the pages say why.
+func TestLocationsWithoutMain(t *testing.T) {
+	e := mainEnv(t)
+	ctx := context.Background()
+	a := e.login("admin")
+	staff := e.group("staff")
+	c := e.client("laptop", staff.ID, "")
+	free := e.client("desktop", "", "")
+	msg, onPage := htmlText(e.srv.i18n.T("en", "dashboard.not_distributed")), htmlText(e.srv.i18n.T("en", "client.not_here"))
+	e.svc.Cfg.Cluster.Mode = ""
+	if a.get("/clients/"+c.ID+"/config").StatusCode != http.StatusOK || strings.Contains(a.get("/").Body, msg) || strings.Contains(a.get("/clients/"+c.ID).Body, onPage) {
+		t.Fatal("a server that never had locations is taken for one that had")
+	}
+	e.svc.Cfg.Cluster.Mode = config.ModeMain
+	if r := a.saveLocation("main", url.Values{"enabled": {"on"}, "worker_offline_hours": {"24"}, "groups": {""}}); r.StatusCode != http.StatusSeeOther {
+		t.Fatal(r.StatusCode)
+	}
+	if strings.Contains(a.get("/").Body, msg) || strings.Contains(a.get("/clients/"+c.ID).Body, onPage) {
+		t.Error("a main server says that it is none")
+	}
+	e.svc.Cfg.Cluster.Mode = ""
+	if r := a.get("/"); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, msg) {
+		t.Errorf("the dashboard does not say it: %d", r.StatusCode)
+	}
+	if r := a.get("/clients/" + c.ID); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, onPage) || strings.Contains(r.Body, `/clients/`+c.ID+`/config"`) {
+		t.Errorf("the page of a client that may not use this server: %d", r.StatusCode)
+	}
+	if r := a.get("/clients/" + c.ID + "/config"); r.StatusCode == http.StatusOK {
+		t.Error("a client that may not use this server gets its configuration")
+	}
+	if r := a.get("/clients/" + free.ID); strings.Contains(r.Body, onPage) || a.get("/clients/"+free.ID+"/config").StatusCode != http.StatusOK {
+		t.Error("a client that may use this server is refused")
+	}
+	// Who cannot do anything about it is not told about the installation.
+	e.user("dave", rbac.RoleViewer)
+	if strings.Contains(e.login("dave").get("/").Body, msg) {
+		t.Error("a viewer is told")
+	}
+	if yes, err := core.MainRestricted(ctx, e.svc.Cfg, e.svc.Store); !yes || err != nil {
+		t.Errorf("restricted: %t %v", yes, err)
 	}
 }
 

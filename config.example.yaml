@@ -86,7 +86,7 @@ wireguard:
 
 firewall:
   backend: auto              # auto, iptables, nftables, none (initial value)
-  # wan_interface: eth0      # restrict masquerading to this interface
+  # wan_interface: eth0      # restrict masquerading to this interface (initial value)
 
 auth:
   local_login: true

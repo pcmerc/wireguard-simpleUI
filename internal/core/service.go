@@ -468,25 +468,23 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.watchHistory(ctx)
 	go svc.watchAlerts(ctx)
 	go svc.watchUpdate(ctx)
+	go svc.watchBackups(ctx, 5*time.Minute, backupHangs)
 	if svc.Mailer != nil {
 		go svc.Mailer.Run(ctx)
 	}
 	expiry := time.NewTicker(30 * time.Second)
 	purge := time.NewTicker(time.Hour)
 	resync := time.NewTicker(5 * time.Minute)
-	backups := time.NewTicker(5 * time.Minute)
 	retry := time.NewTicker(retryInterval)
 	defer retry.Stop()
 	defer expiry.Stop()
 	defer purge.Stop()
 	defer resync.Stop()
-	defer backups.Stop()
 	// The clock may be set only now, when the host has just started.
 	svc.purgeFrom = time.Now()
 	svc.purgeClock.right(svc.purgeFrom.Round(0), 0)
 	first := time.NewTimer(firstPurge)
 	defer first.Stop()
-	svc.scheduledBackup(ctx, time.Now())
 	for {
 		select {
 		case <-ctx.Done():
@@ -497,8 +495,6 @@ func (svc *Service) RunBackground(ctx context.Context) {
 			svc.purge(ctx)
 		case <-first.C:
 			svc.purge(ctx)
-		case <-backups.C:
-			svc.scheduledBackup(ctx, time.Now())
 		case <-retry.C:
 			svc.retrySync(ctx)
 		case <-resync.C:
@@ -638,6 +634,8 @@ func (svc *Service) Shutdown(ctx context.Context) {
 	cancel()
 	// The rules stay in place: a key that was replaced must not stay too.
 	svc.syncSetups(ctx)
+	// A backup may take long to end, such as on a share that hangs.
+	svc.waitBackup(ctx)
 	svc.markStopped(ctx)
 	svc.Log.Info("shutting down; WireGuard interface and firewall rules are left in place")
 }

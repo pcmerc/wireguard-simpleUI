@@ -438,7 +438,9 @@ type clientDetail struct {
 	UnlockURL     string
 	// Distributed lists the client's locations with its state at each.
 	Distributed bool
-	Locations   []clientLocationRow
+	// NotHere: distributed mode is off, and the client may not use this server.
+	NotHere   bool
+	Locations []clientLocationRow
 	// History is nil when none is kept.
 	History *clientHistory
 	// UnusedAfter is after how many days without a connection the client is
@@ -531,12 +533,13 @@ func (s *Server) clientDetailPage(w http.ResponseWriter, r *http.Request, c *sto
 	d.Amnezia = s.cfg.WireGuard.Implementation == "amneziawg"
 	d.MailReady, d.NeedsSetup = s.svc.MailReady(r.Context()), st.NeedsSetup(c)
 	d.CanEmail = s.canEmailClient(rc, c)
+	locs, err := s.svc.ClientLocations(r.Context(), c)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	d.NotHere = !s.svc.Distributed() && len(locs) == 0
 	if d.Distributed = s.svc.Distributed(); d.Distributed {
-		locs, err := s.svc.ClientLocations(r.Context(), c)
-		if err != nil {
-			s.serverError(w, r, err)
-			return
-		}
 		stats := map[string]wg.PeerStat{}
 		for _, st := range s.svc.PeerStatsAt(c.PublicKey) {
 			stats[st.Location] = st.Stat
@@ -924,7 +927,7 @@ func (s *Server) handleClientCreate(w http.ResponseWriter, r *http.Request) {
 		}
 		if limit >= 0 {
 			if used >= limit {
-				errs = append(errs, s.i18n.T(s.i18n.Resolve(rc.user.Language, r), "client.quota_reached", limit))
+				errs = append(errs, s.tr(r, "client.quota_reached", limit))
 			}
 			// Counted again with the insert: requests sent at the same
 			// moment all pass the count above.
@@ -947,7 +950,7 @@ func (s *Server) handleClientCreate(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &ve) {
 			errs = append(errs, ve.Errs...)
 		} else if errors.Is(err, store.ErrQuota) {
-			errs = append(errs, s.i18n.T(s.i18n.Resolve(rc.user.Language, r), "client.quota_reached", *in.OwnerLimit))
+			errs = append(errs, s.tr(r, "client.quota_reached", *in.OwnerLimit))
 		} else if err != nil {
 			s.serverError(w, r, err)
 			return
@@ -1190,6 +1193,10 @@ func (s *Server) handleClientsBulk(w http.ResponseWriter, r *http.Request) {
 	var targets []*store.Client
 	for _, id := range ids {
 		c, err := s.svc.Store.GetClient(ctx, id)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.serverError(w, r, err) // nothing was changed yet
+			return
+		}
 		if err != nil || !rc.subject.CanOnClient(perm, c) {
 			continue // silently skip out-of-scope ids
 		}
@@ -1585,6 +1592,15 @@ func (s *Server) handleClientOTL(w http.ResponseWriter, r *http.Request) {
 			return
 		} else if errors.Is(err, store.ErrOwnerDisabled) {
 			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_link_disabled")
+			return
+		} else if errors.Is(err, store.ErrNotFound) { // deleted meanwhile
+			s.notFound(w, r)
+			return
+		} else if errors.Is(err, store.ErrChanged) { // moved meanwhile: check access again
+			redirect(w, r, "/clients/"+c.ID+"?flash=flash.err_client_changed")
+			return
+		} else if err != nil && !errors.Is(err, core.ErrMailUnavailable) {
+			s.serverError(w, r, err)
 			return
 		} else if err != nil {
 			s.log.Warn("one-time link email not sent", "client", c.ID, "err", err)

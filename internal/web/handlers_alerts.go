@@ -70,7 +70,7 @@ func (s *Server) channelPage(w http.ResponseWriter, r *http.Request, status int,
 
 func (s *Server) handleChannelNew(w http.ResponseWriter, r *http.Request) {
 	s.channelPage(w, r, http.StatusOK, &channelForm{In: core.ChannelInput{
-		Format: store.AlertEmail, Language: getRC(r).lang, Kinds: s.svc.AlertKinds(), Enabled: true}}, nil, "")
+		Format: store.AlertEmail, Language: s.lang(r), Kinds: s.svc.AlertKinds(), Enabled: true}}, nil, "")
 }
 
 // loadChannel returns the form of the channel in the path, or false after a
@@ -224,7 +224,7 @@ func (s *Server) handleChannelTest(w http.ResponseWriter, r *http.Request) {
 		s.audit(r, "alert.channel_test_failed", f.Channel.Name, "aborted")
 	default:
 		s.audit(r, "alert.channel_test_failed", f.Channel.Name, err.Error())
-		s.channelPage(w, r, http.StatusBadGateway, f, []string{s.i18n.T(getRC(r).lang, "alert.err_test", err.Error())}, "")
+		s.channelPage(w, r, http.StatusBadGateway, f, []string{s.tr(r, "alert.err_test", err.Error())}, "")
 	}
 }
 

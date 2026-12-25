@@ -8,11 +8,12 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.14.4](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.4)**:
-security and reliability fixes for single sign-on, the firewall, data limits,
-backups and the audit log. Upgrading is recommended. Read the
-[notes](#upgrading) first, above all with single sign-on that gives roles or
-groups, PostgreSQL, a second Docker Compose file, workers, or a network that
+**Latest release: [v0.14.5](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.5)**:
+security and reliability fixes for preshared keys, scheduled backups, single
+sign-on, distributed mode and moments in which the database fails. Upgrading is
+recommended. Read the [notes](#upgrading) first, above all with distributed
+mode and, coming from 0.14.3 or earlier, with single sign-on that gives roles
+or groups, PostgreSQL, a second Docker Compose file, workers, or a network that
 reaches the server by two interfaces. Coming from 0.11.2 or earlier, **clients
 of disabled accounts stop working** (since 0.12.0).
 
@@ -150,7 +151,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.14.4` in production so upgrades happen only when
+Pin a release tag such as `0.14.5` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -207,6 +208,24 @@ let the earlier version use a new, empty database. Then
 [restore](#backup-and-restore) the backup made before the upgrade with the
 earlier version. What was changed since then is lost.
 
+**Upgrading to 0.14.5.** Security and reliability fixes. The database does not
+change: 0.14.1 to 0.14.4 can use it again. Coming from 0.14.3 or earlier, read
+the notes for 0.14.4 below too.
+
+- **Distributed mode**: a server that runs without `WGSUI_CLUSTER_MODE=main`,
+  but was a main server before, no longer serves the clients that may not use
+  it. If you see this in the log or on the dashboard, set the mode again, or go
+  [back to one server](#distributed-mode) as described there. A server that
+  never had locations is not affected.
+- **Preshared keys**: if a client could not connect after its preshared key was
+  removed, it can after the upgrade.
+- **Clients with restricted access**: the check of the interface by which a new
+  connection to one of them arrives also covers the tunnel. A client with
+  [networks behind it](#networks-behind-clients) opens such connections only
+  from networks that this host reaches through the tunnel.
+- The log names settings that have no effect, such as misspelt `WGSUI_`
+  variables: look at it after the first start.
+
 **Upgrading to 0.14.4.** Security and reliability fixes; upgrading is
 recommended. The database does not change: 0.14.1 to 0.14.3 can use it again.
 Coming from 0.14.2 or earlier, read the notes below too.
@@ -255,7 +274,7 @@ Coming from 0.14.2 or earlier, read the notes below too.
   upgraded in any order.
 - **Distributed mode**: when the log says at the start that distributed mode is
   off although the data has [locations](#distributed-mode), set
-  `WGSUI_CLUSTER_MODE=main`. Until then this server serves every client, also
+  `WGSUI_CLUSTER_MODE=main`. Until then 0.14.4 serves every client, also
   those that may use only other locations.
 - With `docker-compose.yml` or `docker-compose.worker.yml` on a host whose
   kernel has no WireGuard, take over the two new lines under `tmpfs`: the
@@ -779,7 +798,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.14.4
+VERSION=0.14.5
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -857,8 +876,7 @@ configuration are shared), so systemd's and D-Bus's control sockets are out
 of reach; kernel settings and modules are off limits; and system calls are
 filtered. `systemd-analyze security wireguard-simpleui` rates it about 2.1
 ("OK"). Files the service only reads, such as TLS certificates in
-`/etc/letsencrypt`, work as they are (a renewed certificate is
-[used after a restart](#tls)); to keep data elsewhere, override the
+`/etc/letsencrypt`, work as they are; to keep data elsewhere, override the
 unit with `systemctl edit` rather than editing it.
 
 To build from source instead, run `make build` (Go 1.27.5 or later) and use
@@ -1003,11 +1021,13 @@ bob,bob@example.com,,operator,Engineering|Support,
   (default: the username). Commas or semicolons can separate the columns, as
   spreadsheets export them.
 - **Sign-in**: each user either gets an emailed invitation to choose a password
-  (needs email and an address on every row), or no password and signs in with
-  single sign-on (needs a provider). Passwords are never part of the file.
+  (needs email, an address on every row and `WGSUI_LOCAL_LOGIN`), or no password
+  and signs in with single sign-on (needs a provider). Passwords are never part of the file.
 - **Clients**: optionally create one client per user, owned by that user, and
   email each user a one-time link to its configuration. Emailed links count
-  toward the daily limit for client links.
+  toward the daily limit for client links. These clients have no group, whatever
+  groups the users are in: [what they can reach](#access-by-group) is what
+  clients without a group can.
 - **All or nothing**: every row is checked first (usernames and addresses not in
   use or repeated, valid roles and groups). If any row has a problem, the page
   lists them by line and creates nothing.
@@ -1431,6 +1451,9 @@ slow down to about that speed. *Upload* is what a client sends.
   can get the speed twice.
 - With iptables, IPv4 and IPv6 are also counted apart. With nftables they are
   not.
+- With iptables, each packet is compared with the limits one after the other,
+  which costs time when there are thousands of them. Use nftables then: it
+  looks the client up.
 - With the firewall backend `none`, or when the host's kernel cannot do it
   (iptables needs the `hashlimit` module), speeds are not limited. The
   dashboard, or the location's page, then says so, and so does an
@@ -1761,8 +1784,8 @@ administration, where keys are made, email, AmneziaWG) live in the database and 
 | `WGSUI_WG_MANAGE_INTERFACE` | `true` | Create and address the interface |
 | `WGSUI_WG_STATS_INTERVAL` | `10s` | How often the statistics of the clients are read, 1 second or more |
 | `WGSUI_WG_ENABLE_IP_FORWARDING` | `true` | Enable forwarding sysctls at start |
-| `WGSUI_FIREWALL_BACKEND` | `auto` | Initial backend: `auto`, `nftables`, `iptables`, `none` |
-| `WGSUI_WAN_INTERFACE` | – | Restrict masquerading to this interface |
+| `WGSUI_FIREWALL_BACKEND` | `auto` | Backend: `auto`, `nftables`, `iptables`, `none` (initial value; later on the **Settings** page) |
+| `WGSUI_WAN_INTERFACE` | – | Restrict masquerading to this interface (initial value; later on the **Settings** page) |
 | `WGSUI_LOCAL_LOGIN` | `true` | Allow username/password login |
 | `WGSUI_AUDIT_FORWARD` | – | Copy every audit log entry to `stdout` or a syslog server, `tls://`, `tcp://` or `udp://host[:port]` (see [Audit log](#audit-log)) |
 | `WGSUI_AUDIT_FORWARD_CA_FILE` | – | PEM CA bundle for a `tls://` server with a private certificate |
@@ -1802,8 +1825,9 @@ restore fail and leaves that database as it was. Sessions, one-time links, invit
 tokens are left out, and so are the settings outside the database (`.env`,
 `/etc/wireguard-simpleui/env` or `config.yaml`): keep a copy of them, and take
 over `WGSUI_CLUSTER_MODE=main` above all. Without it, a server restored from
-one with [locations](#distributed-mode) serves every client itself, also those
-that may use only other locations; it warns of that at the start. The file is encrypted with AES-256-GCM under a key derived from a
+one with [locations](#distributed-mode) sends its workers nothing, and serves
+only the clients that may use the main server; the log and the dashboard say
+so. The file is encrypted with AES-256-GCM under a key derived from a
 passphrase with Argon2id. It holds every secret of the server (client keys,
 password hashes, 2FA secrets, passkeys), so choose a long passphrase and keep it as
 safe as the file, but not next to it: without the passphrase a backup cannot
@@ -2001,6 +2025,12 @@ connected to each other.
   locations. The **Locations** page shows whether each worker is online and
   up to date, and its version. When a worker cannot apply its configuration,
   the location's page shows its error.
+- **Back to one server**: on the main server's location page, turn it on and
+  tick every group, delete the other locations, and take
+  `WGSUI_CLUSTER_MODE` out. What clients may use does not depend on the mode:
+  a server that runs without `WGSUI_CLUSTER_MODE=main` on the data of a main
+  server does not serve those that may use only other locations, and sends its
+  workers nothing.
 - Only administrators manage locations, and creating, changing or deleting
   one needs a recent sign-in. A location is saved together with its groups,
   or not at all.
@@ -2049,9 +2079,10 @@ WGSUI_CLUSTER_JOIN_TOKEN_FILE=/etc/wireguard-simpleui/join_token
 ```
 
 The worker joins, and the location shows it as online within seconds. From
-then on it is known by its own key, and the token is spent. Before you delete
-the token's file, take `WGSUI_CLUSTER_JOIN_TOKEN_FILE` out, or the worker does
-not start again. In Docker, keep
+then on it is known by its own key, and the token is spent: its file can be
+deleted. A worker that did not join yet does not start without it. In Docker,
+the file must exist, but may be empty, as long as `docker-compose.worker.yml`
+names it. Keep
 the location's listen port at 51820, the container side of the port mapping;
 if `WGSUI_WG_PORT` publishes another port, add it to the location's endpoint.
 
@@ -2373,8 +2404,9 @@ refused.
   pause (30 seconds to 2 minutes, for UDP), that counts as a connection it
   opened, and the client can answer it.
 - A new connection to a restricted client is accepted only on the interface by
-  which this host reaches its sender, so that nobody beside the server can
-  pretend to be a host that the client may not reach. This is what the setting
+  which this host reaches its sender, so that nobody beside the server, and no other
+  client whose routed networks include it, can pretend to be a host that the
+  client may not reach. This is what the setting
   `net.ipv4.conf.all.rp_filter=1` does for all traffic, here for IPv6 too.
   When a network reaches this host by one interface and is reached by another
   one (asymmetric routing), open connections from the client, or add a route
@@ -2459,8 +2491,12 @@ unauthenticated health check (it reports only `ok`/`unhealthy`).
   }
   ```
 - **Certificate files**: `WGSUI_TLS_MODE=file` with `WGSUI_TLS_CERT_FILE` and `WGSUI_TLS_KEY_FILE`.
-  They are read at the start only, so restart the service when they are renewed, with
-  certbot by `--deploy-hook "systemctl restart wireguard-simpleui"`.
+  When they are renewed, new connections use the new certificate without a
+  restart. Until both files are there and belong together, the last one stays
+  in use, and the log says why. The service must be able to read the new files
+  too, as its own user. In Docker, mount the directory they are in, or all of
+  `/etc/letsencrypt` for the links that certbot makes in `live`: a file that is
+  mounted by itself stays the old one when another takes its place.
 - **Let's Encrypt**: `WGSUI_TLS_MODE=acme`, `WGSUI_ACME_DOMAINS=vpn.example.com`,
   `WGSUI_LISTEN=:443` and `WGSUI_HTTP_REDIRECT_LISTEN=:80`.
 

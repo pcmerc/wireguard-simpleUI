@@ -6,6 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.14.5] - 2026-12-25
+
+### Changed
+- **Distributed mode**: which clients may use the main server no longer depends on `WGSUI_CLUSTER_MODE`. A server that runs without `main` on the data of a main server serves only the clients that may use it, and the log, the dashboard and the pages of the other clients say so. The README describes how to go [back to one server](https://github.com/pcmerc/wireguard-simpleUI#distributed-mode).
+- **Certificate files**: with `WGSUI_TLS_MODE=file`, a renewed certificate is used without a restart.
+- A worker that joined starts without the file of its spent join token.
+
+### Fixed
+- The form of a location is refused when somebody else changed the location since it was opened, instead of undoing that change.
+- While the database fails, a correct code or passkey is no longer refused as wrong, an address no longer counts as in use, and an email that was not sent is no longer blamed on the email settings: the page says that something went wrong.
+- Settings that are saved but cannot be applied: the page says first that they are saved.
+- Unlocking an account says when it failed, and a new password that an administrator sets always unlocks the account.
+- Messages that a page puts together, such as the names of clients that a change is about, are in the language of the page. The audit log is in English whatever language the administrator uses.
+- A scheduled backup that is being written when the service stops ends early, leaves no unfinished file and does not count as failed.
+- **Unused clients**: without `WGSUI_CLUSTER_MODE=main`, a day no longer counts for clients that may use the location of a worker.
+- **Import of users**: the page says that the clients it creates have no group, whatever groups the users are in.
+- Without sign-in by password (`WGSUI_LOCAL_LOGIN=false`), nobody is invited to set a password any more.
+- Emails to and from an address with an international domain, such as `bücher.example`, are sent with its ASCII spelling, which every mail server knows.
+- Turning two-factor authentication off when it is off already does nothing, instead of recording it again.
+- **Preshared keys**: removing the preshared key of a client removes it from the running interface too. With wireguard-tools 1.0.20210914, as in Ubuntu, the server went on to ask for it, and the client could not connect with its new configuration.
+- An MTU set back to automatic is used at once, not only when the interface is made again.
+- **Restricted clients**: the check that a new connection arrives on the interface by which the host reaches the sender also holds for what arrives through the tunnel from the routed networks of another client.
+- **AmneziaWG** (experimental): turning the obfuscation off takes effect at once, and H1 to H4 that are not set are written as 1 to 4, the values of WireGuard, as AmneziaWG refuses a configuration in which they are all 0.
+- **Scheduled backups**: a backup directory that does not answer, such as a network share whose server is gone, no longer stops the other regular work: disabling expired and unused clients, emails about them, deleting old entries and synchronising again after a failure. After an hour it counts as a failed backup.
+- **Single sign-on**: a new account is created together with its groups. When the database failed in between, it stayed without them, unless they are applied at each sign-in.
+- **Several clients at once**: when a client that was selected cannot be read, the page says that the action failed, instead of leaving that client out and saying that it is done.
+- A password that is set with a link is in the audit log also when the account cannot be read right after it.
+- With MySQL and PostgreSQL, a client is not disabled when it is given more time in the moment in which it expires.
+- The email that data is used up is sent later when the database fails in the moment in which it is due.
+- With MySQL and PostgreSQL, a server whose connection is lost while it waits to upgrade the database stops with an error, instead of upgrading while another one may.
+- The log names settings that have no effect: misspelt environment variables that begin with `WGSUI_`, values that are out of range, and a second YAML document in the configuration file. The log level `warning` means `warn`.
+- The README says that `WGSUI_WAN_INTERFACE` and `WGSUI_FIREWALL_BACKEND` count only at the first start.
+- Dutch and Chinese translations of some terms.
+
 ## [0.14.4] - 2026-12-25
 
 Security and reliability fixes; upgrading is recommended. The database does not change. Read the [upgrade notes](https://github.com/pcmerc/wireguard-simpleUI#upgrading) if you use single sign-on with groups, PostgreSQL 14 or older, a second Docker Compose file, or a network that reaches the server by two interfaces.

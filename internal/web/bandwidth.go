@@ -124,7 +124,7 @@ func (s *Server) clientBandwidth(r *http.Request, p *Page, a *store.Access, c cl
 		return nil
 	}
 	rc := getRC(r)
-	own := bandwidthRow{BandwidthUse: a.ClientBandwidth(c.Client), P: p, Title: s.i18n.T(rc.lang, "bandwidth.this_client")}
+	own := bandwidthRow{BandwidthUse: a.ClientBandwidth(c.Client), P: p, Title: s.tr(r, "bandwidth.this_client")}
 	if rc.subject.Can(rbac.ResourcesManage) {
 		own.Reset = "/clients/" + c.ID + "/bandwidth"
 	}
@@ -144,7 +144,7 @@ func (s *Server) clientBandwidth(r *http.Request, p *Page, a *store.Access, c cl
 func (s *Server) userBandwidth(r *http.Request, p *Page, a *store.Access, id, name string) bandwidthRow {
 	rc := getRC(r)
 	b := bandwidthRow{BandwidthUse: a.UserBandwidth(id), P: p,
-		Title: s.i18n.T(rc.lang, "bandwidth.all_clients", name), Reset: "/users/" + id + "/action", Linked: rc.subject.Scope().All}
+		Title: s.tr(r, "bandwidth.all_clients", name), Reset: "/users/" + id + "/action", Linked: rc.subject.Scope().All}
 	if b.Bytes > 0 && b.Moved > 0 {
 		var err error
 		if b.By, err = s.svc.Store.UsedBy(r.Context(), id, b.BandwidthUse, !b.Linked, 5); err != nil {

@@ -3,6 +3,7 @@ package backup
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -215,7 +216,7 @@ func TestSizeLimitTrimsAudit(t *testing.T) {
 		c.Tables["audit_log"] = append(c.Tables["audit_log"], map[string]any{
 			"id": fmt.Sprint(i), "at": int64(1000 - i), "details": strings.Repeat("x", 100)})
 	}
-	full, size, err := compress(c)
+	full, size, err := compress(t.Context(), c)
 	if err != nil || len(full) == 0 {
 		t.Fatal(err)
 	}
@@ -398,7 +399,7 @@ func TestPassphraseRules(t *testing.T) {
 func TestWriteFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, FileName(time.Now()))
-	if err := WriteFile(path, sample(), pass); err != nil {
+	if err := WriteFile(context.Background(), path, sample(), pass); err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Stat(path)
@@ -412,7 +413,7 @@ func TestWriteFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An existing file is never overwritten, nor removed on failure.
-	if err := WriteFile(path, sample(), pass); err == nil {
+	if err := WriteFile(context.Background(), path, sample(), pass); err == nil {
 		t.Fatal("overwrote a file")
 	}
 	if _, err := ReadFile(path, pass); err != nil {
@@ -420,7 +421,7 @@ func TestWriteFile(t *testing.T) {
 	}
 	// A failed write leaves nothing behind.
 	bad := filepath.Join(dir, "bad"+Ext)
-	if err := WriteFile(bad, sample(), "short"); err == nil {
+	if err := WriteFile(context.Background(), bad, sample(), "short"); err == nil {
 		t.Fatal("short passphrase accepted")
 	}
 	if _, err := os.Stat(bad); !errors.Is(err, os.ErrNotExist) {
@@ -779,3 +780,29 @@ func TestOtherOwner(t *testing.T) {
 		t.Errorf("%v, %v", l, err)
 	}
 }
+
+// A backup ends early when nobody waits for it any more, whatever it does.
+func TestEncryptUntil(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	var buf bytes.Buffer
+	half := writerFunc(func(p []byte) (int, error) {
+		if buf.Len() > 3<<20 {
+			cancel()
+		}
+		return buf.Write(p)
+	})
+	if n, err := (untilDone{ctx, half}).Write(make([]byte, 20<<20)); !errors.Is(err, context.Canceled) || n != buf.Len() || n > 6<<20 {
+		t.Errorf("%d of %d written, %v", n, buf.Len(), err)
+	}
+	if _, _, err := compress(ctx, sample()); !errors.Is(err, context.Canceled) {
+		t.Error(err)
+	}
+	buf.Reset()
+	if err := encryptUntil(ctx, &buf, sample(), pass); !errors.Is(err, context.Canceled) || buf.Len() != 0 {
+		t.Errorf("%d written, %v", buf.Len(), err)
+	}
+}
+
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

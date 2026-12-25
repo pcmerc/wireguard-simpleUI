@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/net/idna"
 )
@@ -125,5 +126,25 @@ func TestSameAddressAcrossSpellings(t *testing.T) {
 	}
 	if !SameDomain("Bücher.example", "xn--bcher-kva.example") || SameDomain("fintech.example", "xn--fintech-7he.example") || SameDomain("f\u0130ntech.example", "fintech.example") {
 		t.Error("SameDomain does not compare spellings of a domain as one")
+	}
+}
+
+// Every mail server gets an international domain in letters it knows.
+func TestSendable(t *testing.T) {
+	for addr, want := range map[string]string{
+		"ann@example.com": "ann@example.com", "Ann@Example.com": "Ann@Example.com", "ann@bücher.example": "ann@xn--bcher-kva.example",
+		"Ann@BÜCHER.example": "ann@xn--bcher-kva.example", "ann@xn--bcher-kva.example": "ann@xn--bcher-kva.example",
+	} {
+		if got := sendable(addr); got != want {
+			t.Errorf("%s: %s, want %s", addr, got, want)
+		}
+	}
+	msg, err := Build(Config{Host: "mail.example.com", From: "vpn@bücher.example", FromName: "Büro"}, Message{To: "ann@bücher.example", ToName: "Änn", Subject: "x", Body: "y"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, _, _ := strings.Cut(string(msg), "\r\n\r\n")
+	if !isASCII(head) || strings.Count(head, "@xn--bcher-kva.example>") != 3 {
+		t.Error(head)
 	}
 }

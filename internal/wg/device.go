@@ -3,6 +3,7 @@ package wg
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -414,6 +415,9 @@ func isUp(link []byte) bool {
 	return slices.Contains(strings.Split(flags, ","), "UP")
 }
 
+// defaultMTU is what WireGuard gives a new interface.
+const defaultMTU = 1420
+
 func (d *cliDevice) Up(ctx context.Context, addrs []netip.Prefix, mtu int) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -452,10 +456,8 @@ func (d *cliDevice) Up(ctx context.Context, addrs []netip.Prefix, mtu int) error
 			return err
 		}
 	}
-	if mtu > 0 {
-		if _, err := run(ctx, "ip", "link", "set", "dev", d.name, "mtu", strconv.Itoa(mtu)); err != nil {
-			return err
-		}
+	if _, err := run(ctx, "ip", "link", "set", "dev", d.name, "mtu", strconv.Itoa(cmp.Or(mtu, defaultMTU))); err != nil {
+		return err
 	}
 	_, err := run(ctx, "ip", "link", "set", "dev", d.name, "alias", ownerMark)
 	if d.unmarked = ""; err != nil {

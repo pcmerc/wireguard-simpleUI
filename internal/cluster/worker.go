@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
@@ -29,7 +30,7 @@ import (
 
 // StateFile holds a worker's identity and last snapshot in its data
 // directory, sealed with the worker's own secret key.
-const StateFile = "worker.state"
+const StateFile = config.WorkerStateFile
 
 const aadState = "worker:state"
 

@@ -176,7 +176,7 @@ func (svc *Service) PlanTakeOver(ctx context.Context, f *TakeOverFile, keepPort 
 	}
 	p.NewKey, p.Port = p.PublicKey != p.ownKey, p.After.ListenPort
 
-	if svc.Distributed() && p.After.MainLocationOff {
+	if p.After.MainLocationOff {
 		p.problem("takeover.err_main_off")
 	}
 	if q.ListenPort > 0 {
@@ -481,18 +481,16 @@ func (svc *Service) takeOver(ctx context.Context, p *TakeOverPlan, choices []Tak
 		p.problem("takeover.err_changed")
 		return nil, nil
 	}
-	if svc.Distributed() {
-		may, err := svc.Store.LocationGroups(ctx)
-		if err != nil {
-			return nil, err
+	may, err := svc.Store.LocationGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Contains(may[group], store.MainLocation) {
+		if _, err := svc.Store.GetGroup(ctx, group); group != "" && errors.Is(err, store.ErrNotFound) {
+			return nil, store.ErrNoGroup
 		}
-		if !slices.Contains(may[group], store.MainLocation) {
-			if _, err := svc.Store.GetGroup(ctx, group); group != "" && errors.Is(err, store.ErrNotFound) {
-				return nil, store.ErrNoGroup
-			}
-			p.problem("takeover.err_group_location")
-			return nil, nil
-		}
+		p.problem("takeover.err_group_location")
+		return nil, nil
 	}
 	nets := p.After.ServerNetworks()
 	v := &ValidationError{}

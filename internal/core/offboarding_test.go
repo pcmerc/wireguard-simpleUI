@@ -469,3 +469,35 @@ func TestUnusedSettings(t *testing.T) {
 		}
 	}
 }
+
+// A server that runs without distributed mode does not hear the workers, so
+// it does not know whether their clients are used.
+func TestUnusedAtWorkersNotHeard(t *testing.T) {
+	ctx := context.Background()
+	svc := mainService(t)
+	staff := mkGroup(t, svc, "staff")
+	fra := join(t, svc, mkLocation(t, svc, "fra", staff.ID), strings.Repeat("a", 64))
+	at, both, here := mkClient(t, svc, "at fra", staff.ID), mkClient(t, svc, "at both", staff.ID), mkClient(t, svc, "here", "")
+	if err := svc.SetClientLocations(ctx, at, []string{fra.ID}); err != nil {
+		t.Fatal(err)
+	}
+	tr := newTracker(t, svc)
+	tr.restart(true)
+	unusedAfter(t, svc, 30, 7)
+	if _, _, err := svc.UpdateSettings(ctx, func(s *Settings) error { s.UnusedFrom = 0; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	age(t, svc, tr.now, 100)
+	watch(t, svc, store.MainLocation, tr.now, 60)
+	for _, mode := range []string{"main", ""} {
+		svc.Cfg.Cluster.Mode = mode
+		s, err := svc.Settings(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := svc.UnusedClients(ctx, &s, tr.now)
+		if err != nil || u[at.ID].Days != 0 || u[both.ID].Days != 0 || u[here.ID].Days < 30 {
+			t.Errorf("mode %q: %+v, %+v, %+v, %v", mode, u[at.ID], u[both.ID], u[here.ID], err)
+		}
+	}
+}

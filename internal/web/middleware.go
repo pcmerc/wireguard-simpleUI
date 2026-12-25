@@ -355,7 +355,7 @@ func (s *Server) routeErrors(r *http.Request) []string {
 	if err == nil {
 		return nil
 	}
-	return []string{s.i18n.T(s.i18n.Resolve(getRC(r).user.Language, r), "dashboard.route_error") + " " + err.Error()}
+	return []string{s.tr(r, "dashboard.route_error") + " " + err.Error()}
 }
 
 // shutsOut returns why the administrator who sent r must not save the

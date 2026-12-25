@@ -216,3 +216,31 @@ func primaryKey(t testing.TB, d [2]string, table string) []string {
 	}
 	return cols
 }
+
+// Columns returns the names of the columns of a table of s, a store opened by
+// Open on SQLite.
+func Columns(t testing.TB, s *store.Store, table string) (names []string) {
+	t.Helper()
+	d, _ := raw.Load(s)
+	db, err := sql.Open("sqlite", d.([2]string)[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(context.Background(), `SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, c)
+	}
+	if err := rows.Err(); err != nil || len(names) == 0 {
+		t.Fatalf("storetest.Columns: %d columns of %s: %v", len(names), table, err)
+	}
+	return names
+}

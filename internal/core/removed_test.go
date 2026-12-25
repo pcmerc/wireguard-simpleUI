@@ -75,7 +75,7 @@ func TestDataOfRemovedPeers(t *testing.T) {
 	m := &meter{Device: svc.Device, moved: map[string]int64{}}
 	svc.Device = wg.Counted(m)
 	svc.Collector = wg.NewCollector(svc.Device, time.Second, time.Hour, svc.Log)
-	now := time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour)
+	now := noonAhead()
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -159,7 +159,7 @@ func TestDataOfRemovedPeersAtWorker(t *testing.T) {
 	ctx := context.Background()
 	svc := mainService(t)
 	loc := join(t, svc, mkLocation(t, svc, "fra", ""), strings.Repeat("a", 64))
-	now := time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour)
+	now := noonAhead()
 	must := func(err error) {
 		t.Helper()
 		if err != nil {

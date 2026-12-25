@@ -240,7 +240,10 @@ func (s *Server) handleReauthPage(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleReauth(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
 	d := s.reauthData(r)
-	if failed := s.reauth(r, rc.user); failed != "" {
+	if failed, err := s.reauth(r, rc.user); err != nil {
+		s.serverError(w, r, err)
+		return
+	} else if failed != "" {
 		s.auditUnconfirmed(r, "reauth.failed", rc.user.Username, "", failed)
 		s.render(w, r, http.StatusUnprocessableEntity, "reauth", &Page{Title: "reauth.title", Data: d, Errors: []string{failed}})
 		return

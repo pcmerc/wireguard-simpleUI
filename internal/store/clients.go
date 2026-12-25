@@ -564,7 +564,7 @@ func (s *Store) DeleteClient(ctx context.Context, c *Client) error {
 // DisableExpiredClients disables enabled clients whose expiry has passed and
 // returns them.
 func (s *Store) DisableExpiredClients(ctx context.Context, at int64) ([]*Client, error) {
-	var out []*Client
+	var out, found []*Client
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		rows, err := s.query(ctx, tx, `SELECT `+clientColumns+` FROM clients WHERE enabled = ? AND expires_at > 0 AND expires_at <= ?`, true, at)
 		if err != nil {
@@ -576,15 +576,22 @@ func (s *Store) DisableExpiredClients(ctx context.Context, at int64) ([]*Client,
 				rows.Close()
 				return err
 			}
-			out = append(out, c)
+			found = append(found, c)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		for _, c := range out {
-			if _, err := s.exec(ctx, tx, `UPDATE clients SET enabled = ?, updated_at = ? WHERE id = ?`, false, at, c.ID); err != nil {
+		for _, c := range found {
+			// Not one that was given more time since it was read.
+			res, err := s.exec(ctx, tx, `UPDATE clients SET enabled = ?, updated_at = ? WHERE id = ? AND enabled = ? AND expires_at > 0 AND expires_at <= ?`, false, at, c.ID, true, at)
+			if err != nil {
 				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n > 0 {
+				out = append(out, c)
 			}
 		}
 		return nil

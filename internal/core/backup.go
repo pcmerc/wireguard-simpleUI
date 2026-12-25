@@ -103,9 +103,11 @@ type BackupStatus struct {
 }
 
 type backupState struct {
-	mu    sync.Mutex
-	err   error
-	errAt time.Time
+	// running is held while a scheduled backup is written.
+	running sync.Mutex
+	mu      sync.Mutex
+	err     error
+	errAt   time.Time
 	// looked is set once this service looked whether a backup is due: only
 	// before that can one it began have been interrupted.
 	looked bool
@@ -117,6 +119,8 @@ type backupState struct {
 	// that it is not written again at every check.
 	last     time.Time
 	lastSize int64
+	// hangs is set while the backup directory does not answer.
+	hangs bool
 }
 
 // backupRetry is how long a failed scheduled backup waits before the next
@@ -125,11 +129,75 @@ const backupRetry = time.Hour
 
 var errBackupInterrupted = errors.New("the service was stopped or killed while it wrote the last backup, which can be for want of memory; the next one is tried an hour after that")
 
+// backupHangs is how long the work for a scheduled backup takes at most.
+const backupHangs = time.Hour
+
+var errBackupHangs = errors.New("the scheduled backup does not come to an end; does the backup directory answer, for example the server of a network share")
+
+// watchBackups writes the scheduled backups, looking every so often whether
+// one is due. It does nothing else, as a directory on a network share whose
+// server is gone may never answer: that counts as a failed backup.
+func (svc *Service) watchBackups(ctx context.Context, every, hangs time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			svc.scheduledBackup(ctx, time.Now())
+		}()
+		late := time.NewTimer(hangs)
+		select {
+		case <-done:
+		case <-ctx.Done():
+		case <-late.C:
+			svc.backupHangs(ctx, true)
+			select {
+			case <-done:
+				svc.backupHangs(ctx, false)
+			case <-ctx.Done():
+			}
+		}
+		late.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// backupHangs notes that the backup directory does not answer, or does again.
+func (svc *Service) backupHangs(ctx context.Context, hangs bool) {
+	b := &svc.backups
+	b.mu.Lock()
+	wasFailing := b.err != nil
+	b.hangs = hangs
+	if hangs {
+		b.err, b.errAt = errBackupHangs, time.Now()
+	} else if errors.Is(b.err, errBackupHangs) {
+		b.err = nil
+	}
+	b.mu.Unlock()
+	if !hangs {
+		return
+	}
+	svc.Log.Error("scheduled backup failed", "dir", svc.Cfg.Backup.Dir, "err", errBackupHangs)
+	if !wasFailing {
+		svc.Audit(ctx, nil, "", "backup.failed", "", errBackupHangs.Error())
+	}
+}
+
 // BackupStatus returns the state of the scheduled backups.
 func (svc *Service) BackupStatus() BackupStatus {
 	b := svc.Cfg.Backup
 	st := BackupStatus{Enabled: b.Passphrase != "", Dir: b.Dir, Keep: b.Keep, Interval: b.Interval}
-	if files, err := backup.List(b.Dir, time.Now()); err == nil && len(files) > 0 {
+	svc.backups.mu.Lock()
+	hangs := svc.backups.hangs
+	svc.backups.mu.Unlock()
+	if hangs {
+		// Not looked at: that would not come to an end either.
+	} else if files, err := backup.List(b.Dir, time.Now()); err == nil && len(files) > 0 {
 		st.Count = len(files)
 		st.Last, _ = backup.FileTime(files[0].Name())
 		st.LastSize = files[0].Size()
@@ -181,10 +249,20 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 		// the service would never get further than this.
 		now, err = at, errBackupInterrupted
 	} else {
+		svc.backups.running.Lock()
+		defer svc.backups.running.Unlock()
+		if ctx.Err() != nil { // nobody waits for it any more
+			return
+		}
 		if err := backup.RemoveUnfinished(b.Dir, now); err != nil && !errors.Is(err, os.ErrNotExist) {
 			svc.Log.Warn("removing unfinished backups failed", "dir", b.Dir, "err", err)
 		}
-		name, size, note, err = svc.writeBackup(ctx, now)
+		if name, size, note, err = svc.writeBackup(ctx, now); err != nil && ctx.Err() != nil {
+			// The service stops: that is no failure, and the next start makes
+			// this backup.
+			svc.Log.Info("the scheduled backup was not finished, as the service stops", "dir", b.Dir)
+			return
+		}
 	}
 	svc.backups.mu.Lock()
 	wasFailing := svc.backups.err != nil
@@ -224,6 +302,27 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 	}
 }
 
+// waitBackup waits until no scheduled backup is written any more, or ctx is
+// done but for a second for what else is to do. The context of the backup
+// has ended: it removes what it wrote.
+func (svc *Service) waitBackup(ctx context.Context) {
+	if t, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, t.Add(-time.Second))
+		defer cancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		svc.backups.running.Lock()
+		defer svc.backups.running.Unlock()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
 func (svc *Service) writeBackup(ctx context.Context, now time.Time) (name string, size int64, note string, err error) {
 	dir := svc.Cfg.Backup.Dir
 	// A directory this server did not create may be shared on purpose, so
@@ -247,7 +346,7 @@ func (svc *Service) writeBackup(ctx context.Context, now time.Time) (name string
 	// directory) is not reused: another one is tried.
 	for range 5 {
 		name = backup.FileName(now)
-		err = backup.WriteFile(filepath.Join(dir, name), c, svc.Cfg.Backup.Passphrase)
+		err = backup.WriteFile(ctx, filepath.Join(dir, name), c, svc.Cfg.Backup.Passphrase)
 		if !errors.Is(err, fs.ErrExist) {
 			break
 		}

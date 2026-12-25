@@ -450,6 +450,9 @@ func (s *Store) lockMigrations(ctx context.Context) (unlock func(), err error) {
 		if err := c.QueryRowContext(ctx, try).Scan(&got); ctx.Err() != nil {
 			unlock()
 			return nil, ctx.Err()
+		} else if err != nil && c.PingContext(ctx) != nil {
+			unlock()
+			return nil, err // the connection is gone, not the lock unknown
 		} else if err != nil || !got.Valid {
 			unlock()
 			slog.Warn("the database has no lock for changes of its schema: start only one server until it is upgraded", "err", err)

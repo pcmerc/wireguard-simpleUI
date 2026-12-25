@@ -24,7 +24,7 @@ func (s *Server) groupChoices(r *http.Request, a *store.Access) ([]groupChoice, 
 	if err != nil {
 		return nil, err
 	}
-	out := []groupChoice{{Name: s.i18n.T(getRC(r).lang, "location.no_group"), Restricted: a.Restricted[""]}}
+	out := []groupChoice{{Name: s.tr(r, "location.no_group"), Restricted: a.Restricted[""]}}
 	for _, g := range groups {
 		out = append(out, groupChoice{g.ID, g.Name, a.Restricted[g.ID]})
 	}
@@ -377,7 +377,7 @@ func (s *Server) handleResourceUpdate(w http.ResponseWriter, r *http.Request) {
 	f := &resourceForm{ID: id, F: parseResource(r), Shown: r.PostFormValue("shown")}
 	var shown store.ResourceFields
 	if !decodeShown(f.Shown, &shown) {
-		s.resourceFormPage(w, r, http.StatusUnprocessableEntity, f, []string{"group.err_changed"})
+		s.resourceFormPage(w, r, http.StatusUnprocessableEntity, f, []string{"resource.err_changed"})
 		return
 	}
 	if core.ChangesReach(shown, f.F) && !s.confirmResource(w, r, id) {

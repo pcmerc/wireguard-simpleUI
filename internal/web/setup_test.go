@@ -311,7 +311,8 @@ func TestAuditNotApplied(t *testing.T) {
 	c := e.client("laptop", "", "")
 	e.svc.Device = failingDevice{e.svc.Device}
 	if r := admin.saveSettings("/settings", url.Values{"endpoint": {"vpn.example.com"}, "listen_port": {"51820"}, "addresses": {"10.8.0.1/24, fd42:42:42::1/64"}, "mtu": {"1420"},
-		"one_time_link_hours": {"24"}, "audit_retention_days": {"365"}, "firewall_backend": {"none"}, "history_days": {"30"}}); r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "no device") {
+		"one_time_link_hours": {"24"}, "audit_retention_days": {"365"}, "firewall_backend": {"none"}, "history_days": {"30"}}); r.StatusCode != http.StatusUnprocessableEntity ||
+		!regexp.MustCompile(`(?s)class="alert[^"]*error.*The settings are saved, but could not be applied.*no device`).MatchString(r.Body) {
 		t.Fatalf("%d %s", r.StatusCode, regexp.MustCompile(`(?s)class="alert.*?</div>`).FindString(r.Body))
 	}
 	if a := lastAudit(t, e, "settings.updated"); a == nil || !strings.Contains(a.Details, "history_days: 90 -> 30") {

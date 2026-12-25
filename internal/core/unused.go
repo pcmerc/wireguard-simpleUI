@@ -92,11 +92,13 @@ func (svc *Service) unusedClients(ctx context.Context, s *Settings, now time.Tim
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	locs, err := svc.Locations(ctx)
+	clients, a, err := svc.clientAssignments(ctx, true)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	clients, a, err := svc.clientAssignments(ctx, true)
+	// Without distributed mode no worker is heard, and nobody knows whether
+	// its clients use it: these days do not count, as in any other mode.
+	locs, err := svc.storedLocations(ctx, *s, a.groups)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -112,7 +114,7 @@ func (svc *Service) unusedClients(ctx context.Context, s *Settings, now time.Tim
 		}
 		var days []map[int64]bool // of each location it may use
 		for _, l := range locs {
-			if l.Enabled && l.Ready && (!svc.Distributed() || a.allows(c, l.ID)) {
+			if l.Enabled && l.Ready && a.allows(c, l.ID) {
 				days = append(days, watched[l.ID])
 			}
 		}

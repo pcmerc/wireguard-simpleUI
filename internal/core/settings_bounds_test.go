@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
@@ -115,9 +116,11 @@ func TestUpdateSettingsTogether(t *testing.T) {
 		wait.Go(func() { changeSettings(t, svc, func(s *Settings) { s.HistoryDays++ }) })
 		wait.Go(func() { changeSettings(t, svc, func(s *Settings) { s.InviteLinkHours++ }) })
 		wait.Go(func() {
-			s, err := svc.Settings(ctx)
-			if err == nil {
-				err = svc.SaveMainLocation(ctx, "Zurich", true, nil, s.WorkerOfflineHours)
+			// Its own form changed only where another of these saved it.
+			var ve *ValidationError
+			err := svc.SaveMainLocation(ctx, locVersion(t, svc, store.MainLocation), "Zurich", true, nil, 24)
+			if errors.As(err, &ve) && slices.Equal(ve.Errs, []string{"location.err_changed"}) {
+				err = svc.SaveMainLocation(ctx, locVersion(t, svc, store.MainLocation), "Zurich", true, nil, 24)
 			}
 			if err != nil {
 				t.Error(err)

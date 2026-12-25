@@ -28,6 +28,7 @@
 </div>
 
 {{if $c.CutOff}}<div class="alert alert-warn">{{if $d.CanState}}{{.T "client.owner_off_hint"}}{{else}}{{.T "client.owner_off"}}{{end}}</div>{{end}}
+{{if $d.NotHere}}<div class="alert alert-warn">{{.T "client.not_here"}}</div>{{end}}
 {{if $c.NoData}}<div class="alert alert-warn">{{.T "client.data_used"}} <time datetime="{{.ISO $c.CutUntil}}" data-local>{{.When $c.CutUntil}}</time></div>{{else if $c.SlowUntil}}<div class="alert alert-info">{{.T "client.data_slowed"}} <time datetime="{{.ISO $c.SlowUntil}}" data-local>{{.When $c.SlowUntil}}</time></div>{{end}}
 {{if $d.UnusedSoon}}<div class="alert alert-warn">{{if $d.Unused.Left}}{{.T "client.unused_soon" $d.Unused.Left}}{{else}}{{.T "client.unused_now"}}{{end}}</div>{{end}}
 
@@ -137,6 +138,8 @@
   {{else}}
   <p class="hint">{{.T "client.no_locations"}}</p>
   {{end}}
+  {{else if $d.NotHere}}
+  <p class="hint">{{.T "client.not_here"}}</p>
   {{else}}
   <div class="btn-row">
     <a class="btn btn-primary" href="/clients/{{$c.ID}}/config"><span class="ico ico-download"></span>{{if $c.Managed}}{{.T "client.download"}}{{else}}{{.T "client.download_template"}}{{end}}</a>

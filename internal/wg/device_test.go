@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -281,5 +282,23 @@ func TestCheckClearsRenamedInterface(t *testing.T) {
 		if removed := strings.Contains(string(done), "set wgtest0 peer "+peer+" remove"); removed != own {
 			t.Errorf("own %v: %s", own, done)
 		}
+	}
+}
+
+// An MTU that is automatic again replaces the one that was set.
+func TestAutomaticMTU(t *testing.T) {
+	calls := fakeInterfaces(t, testPublicKey(t), testPublicKey(t), testPublicKey(t))
+	d, err := newDevice("wireguard", "wg0", t.TempDir(), true, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mtu := range []int{1280, 0} {
+		if err := d.Up(context.Background(), nil, mtu); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, _ := os.ReadFile(calls)
+	if set := regexp.MustCompile(`set dev wg0 mtu (\d+)`).FindAllStringSubmatch(string(got), -1); len(set) != 2 || set[0][1] != "1280" || set[1][1] != "1420" {
+		t.Errorf("%v in\n%s", set, got)
 	}
 }

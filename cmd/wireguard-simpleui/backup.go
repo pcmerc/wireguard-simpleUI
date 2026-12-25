@@ -130,7 +130,7 @@ func runBackup(configPath, passFile, out string) error {
 		if err := backup.Encrypt(stdout, c, pass); err != nil {
 			return err
 		}
-	} else if err := backup.WriteFile(out, c, pass); err != nil {
+	} else if err := backup.WriteFile(ctx, out, c, pass); err != nil {
 		return err
 	}
 	name := "standard output"
@@ -453,7 +453,7 @@ func runRestore(o restoreOptions) error {
 
 	stamp := time.Now().UTC().Format("20060102-150405")
 	if safety != nil {
-		if err := saveSafetyCopy(cfg, safety, safetyPass, passName, stamp); err != nil {
+		if err := saveSafetyCopy(ctx, cfg, safety, safetyPass, passName, stamp); err != nil {
 			return upgraded(err)
 		}
 	}
@@ -604,7 +604,7 @@ func checkFolder(dir string) error {
 }
 
 // saveSafetyCopy writes the current data before a restore replaces it.
-func saveSafetyCopy(cfg *config.Config, c *backup.Contents, pass, passName, stamp string) error {
+func saveSafetyCopy(ctx context.Context, cfg *config.Config, c *backup.Contents, pass, passName, stamp string) error {
 	if err := os.MkdirAll(cfg.Backup.Dir, 0o700); err != nil {
 		return fmt.Errorf("save the current data: %w", err)
 	}
@@ -612,7 +612,7 @@ func saveSafetyCopy(cfg *config.Config, c *backup.Contents, pass, passName, stam
 	path := base + backup.Ext
 	var err error
 	for i := 2; ; i++ {
-		err = backup.WriteFile(path, c, pass)
+		err = backup.WriteFile(ctx, path, c, pass)
 		if !errors.Is(err, os.ErrExist) || i > 99 {
 			break
 		}

@@ -55,7 +55,7 @@ func (s *Server) handleBackupDownload(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
 	pass := r.PostFormValue("passphrase")
 	if backup.CheckPassphrase(pass) != nil {
-		s.backupPage(w, r, http.StatusUnprocessableEntity, []string{s.i18n.T(rc.lang, "backup.err_passphrase", backup.MinPassphrase, backup.MaxPassphrase)})
+		s.backupPage(w, r, http.StatusUnprocessableEntity, []string{s.tr(r, "backup.err_passphrase", backup.MinPassphrase, backup.MaxPassphrase)})
 		return
 	}
 	if pass != r.PostFormValue("passphrase_confirm") {

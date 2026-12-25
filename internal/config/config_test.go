@@ -443,3 +443,101 @@ func TestComposePassesNoEmptyVariables(t *testing.T) {
 		}
 	}
 }
+
+// A worker that joined does without the file of its token, which is of no use
+// any more; one that did not join, and any other secret, does not.
+func TestJoinTokenFileGone(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WGSUI_DATA_DIR", dir)
+	t.Setenv("WGSUI_CLUSTER_MODE", "worker")
+	file := filepath.Join(dir, "token")
+	t.Setenv("WGSUI_CLUSTER_JOIN_TOKEN_FILE", file)
+	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), file) {
+		t.Fatalf("a worker without a token: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, WorkerStateFile), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := Load(""); err != nil || !c.Cluster.JoinTokenGone || c.Cluster.JoinToken != "" {
+		t.Fatalf("a worker that joined: %v", err)
+	}
+	if err := os.WriteFile(file, []byte("wgsjoin1.x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := Load(""); err != nil || c.Cluster.JoinTokenGone || c.Cluster.JoinToken != "wgsjoin1.x" {
+		t.Fatalf("with a new token: %v", err)
+	}
+	// What is there and cannot be read is a mistake.
+	t.Setenv("WGSUI_CLUSTER_JOIN_TOKEN_FILE", dir)
+	if _, err := Load(""); err == nil {
+		t.Error("a directory was taken for a missing file")
+	}
+	t.Setenv("WGSUI_CLUSTER_JOIN_TOKEN_FILE", file+"2")
+	t.Setenv("WGSUI_CLUSTER_MODE", "main")
+	if _, err := Load(""); err == nil {
+		t.Error("a main server does without it")
+	}
+	t.Setenv("WGSUI_CLUSTER_MODE", "worker")
+	t.Setenv("WGSUI_SECRET_KEY_FILE", file+"3")
+	if _, err := Load(""); err == nil {
+		t.Error("a worker does without its secret key")
+	}
+}
+
+// What has no effect is told: in the file, a value, and a variable.
+func TestWarnings(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "c.yaml")
+	load := func(text string) *Config {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	for _, text := range []string{"", "listen: 127.0.0.1:5000\n", "---\nlisten: 127.0.0.1:5000\n---\n", "log_level: WARN\n", "log_level: warning\n"} {
+		if c := load(text); len(c.Warnings) != 0 {
+			t.Errorf("%q: %q", text, c.Warnings)
+		}
+	}
+	if c := load("log_level: warning\n"); c.LogLevel != "warn" {
+		t.Error(c.LogLevel)
+	}
+	for text, want := range map[string]string{
+		"listen: 127.0.0.1:5000\n---\nadmin_networks: [10.0.0.0/8]\n": "after the second ---",
+		"log_level: loud\n":                   "log_level",
+		"wireguard: {stats_interval: 10ms}\n": "stats_interval",
+		"auth: {login_rate_limit: 0}\n":       "login_rate_limit",
+		"auth: {lockout_threshold: -1}\n":     "lockout_threshold",
+	} {
+		if c := load(text); len(c.Warnings) != 1 || !strings.Contains(c.Warnings[0], want) {
+			t.Errorf("%q: %q", text, c.Warnings)
+		}
+	}
+	t.Setenv("WGSUI_ADMIN_NETWORK", "10.0.0.0/8")
+	t.Setenv("WGSUI_IMAGE", "x")
+	t.Setenv("WGSUI_SERVICE_HOST", "10.96.0.1")
+	t.Setenv("WGSUI_PORT_5000_TCP", "tcp://10.96.0.1:5000")
+	if c := load(""); len(c.Warnings) != 1 || !strings.HasSuffix(c.Warnings[0], "ignored: WGSUI_ADMIN_NETWORK") {
+		t.Errorf("%q", c.Warnings)
+	}
+}
+
+// Every variable that the example for Docker Compose names is known.
+func TestExampleVariables(t *testing.T) {
+	text, err := os.ReadFile("../../.env.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range regexp.MustCompile(`(?m)^#? ?(WGSUI_[A-Z_]+)=`).FindAllStringSubmatch(string(text), -1) {
+		t.Setenv(name[1], "")
+	}
+	c := Default()
+	_ = c.applyEnv() // some may not be empty
+	if len(c.Warnings) != 0 {
+		t.Errorf("%q", c.Warnings)
+	}
+}

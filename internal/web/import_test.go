@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -306,4 +307,55 @@ func TestImportSyncsOnce(t *testing.T) {
 		t.Errorf("%d peers on the interface, want 20", len(peers))
 	}
 	waitMail(t, rec, 40) // 20 invitations and 20 links
+}
+
+// Clients that the import makes have no group, and the page says so.
+func TestImportedClientsHaveNoGroup(t *testing.T) {
+	e := newEnv(t)
+	e.enableMail()
+	e.group("staff")
+	a := e.login("admin")
+	if !strings.Contains(a.get("/users/import").Body, htmlText(e.srv.i18n.T("en", "import.create_client_hint"))) {
+		t.Error("not on the page")
+	}
+	a.post("/users/import", url.Values{"access": {importInvite}, "create_client": {"on"}, "csv": {"username,email,groups\nann,ann@example.com,staff\n"}})
+	if c := e.clientsByName(t)["ann"]; c == nil || c.GroupID != "" {
+		t.Errorf("%+v", c)
+	}
+}
+
+// Nobody is invited to set a password that nobody can sign in with.
+func TestInvitationsNeedPasswords(t *testing.T) {
+	e := newEnv(t)
+	e.enableMail()
+	a := e.login("admin")
+	u := e.user("bob", rbac.RoleUser)
+	e.confirmEmail(u, "bob@example.com")
+	invite := regexp.MustCompile(`value="invite"|name="send_invite"|value="send_link"`)
+	pages := []string{"/users/import", "/users/new", "/users/" + u.ID}
+	for _, p := range pages {
+		if !invite.MatchString(a.get(p).Body) {
+			t.Errorf("%s: no invitation", p)
+		}
+	}
+	e.srv.cfg.Auth.LocalLogin = false
+	e.srv.cfg.Auth.Providers = []config.ProviderConfig{{ID: "corp", Type: "oidc", DisplayName: "Corp", IssuerURL: "https://sso.example.com"}}
+	for _, p := range pages {
+		if r := a.get(p); r.StatusCode != http.StatusOK || invite.MatchString(r.Body) {
+			t.Errorf("%s: %d, offers an invitation", p, r.StatusCode)
+		}
+	}
+	if !regexp.MustCompile(`value="sso" checked`).MatchString(a.get("/users/import").Body) {
+		t.Error("single sign-on is not chosen")
+	}
+	if to := a.post("/users/"+u.ID+"/action", url.Values{"action": {"send_link"}}).Header.Get("Location"); !strings.Contains(to, "err_invite_not_sent") {
+		t.Error("a link was sent:", to)
+	}
+	if r := a.post("/users", url.Values{"username": {"eve"}, "email": {"eve@example.com"}, "role": {"user"}, "send_invite": {"on"}}); r.StatusCode != http.StatusOK || e.auditCount("user.invited", "") != 0 {
+		t.Errorf("a new user: %d, %d invited", r.StatusCode, e.auditCount("user.invited", ""))
+	}
+	n := e.userCount(t)
+	if r := a.post("/users/import", url.Values{"access": {importInvite}, "csv": {"username,email\nann,ann@example.com\n"}}); r.StatusCode != http.StatusUnprocessableEntity || e.userCount(t) != n {
+		t.Errorf("%d, %d users", r.StatusCode, e.userCount(t)-n)
+	}
 }

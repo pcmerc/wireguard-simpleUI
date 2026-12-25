@@ -79,6 +79,18 @@ func TestDeviceConfigRender(t *testing.T) {
 			t.Errorf("missing %q in\n%s", want, s)
 		}
 	}
+	// Said in words, as syncconf keeps what is left out.
+	d.Peers[0].PresharedKey = ""
+	d.Amnezia = &Amnezia{}
+	out, err = d.Render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"\nPresharedKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n", "\nJc = 0\nJmin = 0\nJmax = 0\nS1 = 0\nS2 = 0\nH1 = 1\nH2 = 2\nH3 = 3\nH4 = 4\n"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("missing %q in\n%s", want, out)
+		}
+	}
 	d.Peers[0].PublicKey = "bad\nPrivateKey = x"
 	if _, err := d.Render(); err == nil {
 		t.Fatal("invalid peer key must be rejected (config injection)")
@@ -103,6 +115,15 @@ func TestClientConfigRender(t *testing.T) {
 			t.Errorf("missing %q in\n%s", want, s)
 		}
 	}
+	// Headers that are not set are those of WireGuard.
+	c.Amnezia = &Amnezia{Jc: 4, Jmin: 40, Jmax: 70, H3: 9}
+	if s, err = c.Render(); err != nil || !strings.Contains(s, "\nS2 = 0\nH1 = 1\nH2 = 2\nH3 = 9\nH4 = 4\n") {
+		t.Errorf("%v\n%s", err, s)
+	}
+	c.Amnezia = &Amnezia{}
+	if s, err = c.Render(); err != nil || strings.Contains(s, "Jc") || strings.Contains(s, "H1") {
+		t.Errorf("%v\n%s", err, s)
+	}
 }
 
 func TestAmneziaValidate(t *testing.T) {
@@ -115,6 +136,9 @@ func TestAmneziaValidate(t *testing.T) {
 		{Jc: 3, S1: 10, S2: 66},
 		{Jc: 3, H1: 5, H2: 5},
 		{Jc: 3, H1: 2},
+	}
+	if err := (Amnezia{Jc: 3, Jmin: 1, Jmax: 2, H1: 1, H2: 2, H3: 3, H4: 4}).Validate(); err != nil {
+		t.Error(err)
 	}
 	for _, a := range bad {
 		if a.Validate() == nil {

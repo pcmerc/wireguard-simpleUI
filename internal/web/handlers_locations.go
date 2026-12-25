@@ -11,6 +11,7 @@ import (
 
 	"github.com/pcmerc/wireguard-simpleui/internal/cluster"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
+	"github.com/pcmerc/wireguard-simpleui/internal/i18n"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
@@ -43,8 +44,9 @@ type locationRow struct {
 	RouteErr   string // why networks behind clients have no route
 }
 
-func (s *Server) groupNames(r *http.Request) map[string]string {
-	names := map[string]string{"": s.i18n.T(getRC(r).lang, "location.no_group")}
+// groupNames names the groups, and in lang the clients without one.
+func (s *Server) groupNames(r *http.Request, lang string) map[string]string {
+	names := map[string]string{"": s.i18n.T(lang, "location.no_group")}
 	groups, _ := s.svc.Store.ListGroups(r.Context())
 	for _, g := range groups {
 		names[g.ID] = g.Name
@@ -58,7 +60,7 @@ func (s *Server) locationRows(r *http.Request) ([]locationRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	names := s.groupNames(r)
+	names := s.groupNames(r, s.lang(r))
 	now := time.Now()
 	var out []locationRow
 	for _, li := range locs {
@@ -131,6 +133,7 @@ type locationForm struct {
 	Groups         []string
 	AllGroups      []*store.Group
 	OfflineHours   int
+	Version        string // see core.LocationInfo.Version
 	Defaults       core.Settings
 	Implementation string
 	// Joined worker, for an existing location.
@@ -189,6 +192,7 @@ func (s *Server) handleLocationNew(w http.ResponseWriter, r *http.Request) {
 // parseLocationForm reads the fields shared by both kinds of location.
 func parseLocationForm(r *http.Request, f *locationForm) (errs []string) {
 	_ = r.ParseForm()
+	f.Version = r.PostFormValue("version")
 	f.Name = r.PostFormValue("name")
 	f.Enabled = r.PostFormValue("enabled") == "on"
 	f.Groups = r.PostForm["groups"]
@@ -289,15 +293,8 @@ func (s *Server) loadLocationForm(w http.ResponseWriter, r *http.Request) (*loca
 		s.serverError(w, r, err)
 		return nil, false
 	}
-	f := &locationForm{ID: li.ID, Main: li.Main, Name: li.Name, Enabled: li.Enabled, S: li.Settings, Groups: li.Groups, Location: li.Location}
-	if li.Main {
-		st, err := s.svc.Settings(r.Context())
-		if err != nil {
-			s.serverError(w, r, err)
-			return nil, false
-		}
-		f.OfflineHours = st.WorkerOfflineHours
-	}
+	f := &locationForm{ID: li.ID, Main: li.Main, Name: li.Name, Enabled: li.Enabled, S: li.Settings, Groups: li.Groups, Location: li.Location, OfflineHours: li.OfflineHours}
+	f.Version = li.Version()
 	return f, true
 }
 
@@ -322,9 +319,9 @@ func (s *Server) handleLocationUpdate(w http.ResponseWriter, r *http.Request) {
 	if len(errs) == 0 {
 		var err error
 		if f.Main {
-			err = s.svc.SaveMainLocation(r.Context(), f.Name, f.Enabled, f.Groups, f.OfflineHours)
+			err = s.svc.SaveMainLocation(r.Context(), f.Version, f.Name, f.Enabled, f.Groups, f.OfflineHours)
 		} else {
-			err = s.svc.UpdateLocation(r.Context(), f.Location, f.Name, f.Enabled, f.S, f.Groups)
+			err = s.svc.UpdateLocation(r.Context(), f.Location, f.Version, f.Name, f.Enabled, f.S, f.Groups)
 		}
 		saved := err == nil || notApplied(err)
 		if saved {
@@ -332,7 +329,7 @@ func (s *Server) handleLocationUpdate(w http.ResponseWriter, r *http.Request) {
 			d.text(fmt.Sprintf("enabled=%t", f.Enabled))
 			d.fields(before.fields(), f.fields())
 			d.change("groups", s.auditGroups(r, before.Groups), s.auditGroups(r, f.Groups))
-			s.auditAll(r, "location.updated", s.locationLabel(r, f), d)
+			s.auditAll(r, "location.updated", s.locationLabel(f), d)
 		}
 		if errs = validationErrs(err); err != nil && errs == nil {
 			s.serverError(w, r, err)
@@ -363,15 +360,15 @@ func (f *locationForm) fields() locationFields {
 
 // auditGroups names the groups of a location in the audit log.
 func (s *Server) auditGroups(r *http.Request, ids []string) []string {
-	return names(s.groupNames(r), ids)
+	return names(s.groupNames(r, i18n.Fallback), ids)
 }
 
 // locationLabel names a location in the audit log.
-func (s *Server) locationLabel(r *http.Request, f *locationForm) string {
+func (s *Server) locationLabel(f *locationForm) string {
 	if f.Name != "" {
 		return f.Name
 	}
-	return s.i18n.T(getRC(r).lang, "location.main")
+	return s.i18n.T(i18n.Fallback, "location.main")
 }
 
 // handleLocationToken creates a join token for a worker location. The
@@ -424,7 +421,7 @@ func (s *Server) handleLocationDelete(w http.ResponseWriter, r *http.Request) {
 	var we *core.WidenError
 	err := s.svc.DeleteLocation(r.Context(), f.Location)
 	if errors.As(err, &we) {
-		msg := s.i18n.T(getRC(r).lang, "location.err_widen", strings.Join(we.Clients, ", "))
+		msg := s.tr(r, "location.err_widen", strings.Join(we.Clients, ", "))
 		s.locationFormPage(w, r, http.StatusConflict, f, []string{msg})
 		return
 	} else if err != nil && !notApplied(err) {

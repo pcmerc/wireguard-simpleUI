@@ -17,7 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Settings that are saved but cannot be applied: the page says first that they are saved.
 - Unlocking an account says when it failed, and a new password that an administrator sets always unlocks the account.
 - Messages that a page puts together, such as the names of clients that a change is about, are in the language of the page. The audit log is in English whatever language the administrator uses.
-- A scheduled backup that is being written when the service stops leaves no unfinished file, and does not count as failed.
+- A scheduled backup that is being written when the service stops ends early, leaves no unfinished file and does not count as failed.
+- **Unused clients**: without `WGSUI_CLUSTER_MODE=main`, a day no longer counts for clients that may use the location of a worker.
 - Dutch and Chinese translations of some terms.
 
 ## [0.14.4] - 2026-12-25

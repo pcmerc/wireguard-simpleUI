@@ -609,6 +609,7 @@ func certificateFiles(cert, key string, log *slog.Logger) (func(*tls.ClientHello
 	}
 	var mu sync.Mutex
 	last, looked := &pair, time.Now()
+	failed := "" // why they could not be used when they were read last
 	return func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -617,14 +618,19 @@ func certificateFiles(cert, key string, log *slog.Logger) (func(*tls.ClientHello
 		}
 		looked = time.Now()
 		is := look()
-		if same(is[0], was[0]) && same(is[1], was[1]) {
+		// What kept them from being used, such as who may read them, need not
+		// change the files.
+		if failed == "" && same(is[0], was[0]) && same(is[1], was[1]) {
 			return last, nil
 		}
 		was = is
 		if pair, err := tls.LoadX509KeyPair(cert, key); err != nil {
-			log.Error("the TLS certificate files changed, but cannot be used; the last certificate stays in use", "err", err)
+			if failed != err.Error() {
+				failed = err.Error()
+				log.Error("the TLS certificate files changed, but cannot be used; the last certificate stays in use", "err", err)
+			}
 		} else {
-			last = &pair
+			last, failed = &pair, ""
 			log.Info("the TLS certificate was read again, as its files changed")
 		}
 		return last, nil

@@ -867,8 +867,7 @@ configuration are shared), so systemd's and D-Bus's control sockets are out
 of reach; kernel settings and modules are off limits; and system calls are
 filtered. `systemd-analyze security wireguard-simpleui` rates it about 2.1
 ("OK"). Files the service only reads, such as TLS certificates in
-`/etc/letsencrypt`, work as they are (a renewed certificate is
-[used after a restart](#tls)); to keep data elsewhere, override the
+`/etc/letsencrypt`, work as they are; to keep data elsewhere, override the
 unit with `systemctl edit` rather than editing it.
 
 To build from source instead, run `make build` (Go 1.27.5 or later) and use
@@ -2483,8 +2482,9 @@ unauthenticated health check (it reports only `ok`/`unhealthy`).
   When they are renewed, new connections use the new certificate without a
   restart. Until both files are there and belong together, the last one stays
   in use, and the log says why. The service must be able to read the new files
-  too, as its own user. In Docker, mount the directory they are in: a file that
-  is mounted by itself stays the old one when another takes its place.
+  too, as its own user. In Docker, mount the directory they are in, or all of
+  `/etc/letsencrypt` for the links that certbot makes in `live`: a file that is
+  mounted by itself stays the old one when another takes its place.
 - **Let's Encrypt**: `WGSUI_TLS_MODE=acme`, `WGSUI_ACME_DOMAINS=vpn.example.com`,
   `WGSUI_LISTEN=:443` and `WGSUI_HTTP_REDIRECT_LISTEN=:80`.
 

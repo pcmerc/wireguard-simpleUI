@@ -295,3 +295,43 @@ func TestLanguageOfRequestTexts(t *testing.T) {
 		}
 	}
 }
+
+// The audit log is in English, whatever language the administrator uses.
+func TestAuditLogInEnglish(t *testing.T) {
+	e := mainEnv(t)
+	a := e.login("admin")
+	a.get("/lang?l=de&next=%2F")
+	staff := e.group("staff")
+	form := func(groups ...string) url.Values {
+		return url.Values{"name": {"berlin"}, "enabled": {"on"}, "endpoint": {"b.example.com"}, "listen_port": {"51820"}, "firewall_backend": {"auto"}, "groups": groups}
+	}
+	if r := a.post("/locations", form("", staff.ID)); r.StatusCode != http.StatusSeeOther {
+		t.Fatal(r.StatusCode)
+	}
+	l := e.location("berlin")
+	for what, r := range map[string]result{
+		"a location":      a.saveLocation(l.ID, form(staff.ID)),
+		"the main server": a.saveLocation("main", url.Values{"enabled": {"on"}, "worker_offline_hours": {"24"}, "groups": {staff.ID}}),
+		"a resource":      a.post("/resources", url.Values{"name": {"web"}, "rules": {"10.1.2.3"}, "groups": {""}}),
+	} {
+		if r.StatusCode != http.StatusSeeOther {
+			t.Errorf("%s: %d", what, r.StatusCode)
+		}
+	}
+	log, _, err := e.svc.Store.ListAudit(t.Context(), store.AuditFilter{}, 100, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	named := 0
+	for _, x := range log {
+		if strings.Contains(x.Details, e.srv.i18n.T("en", "location.no_group")) {
+			named++
+		}
+		if strings.Contains(x.Target+x.Details, e.srv.i18n.T("de", "location.no_group")) || strings.Contains(x.Target+x.Details, "Hauptserver") {
+			t.Errorf("German: %+v", x)
+		}
+	}
+	if named < 3 {
+		t.Errorf("only %d entries name the clients without a group", named)
+	}
+}

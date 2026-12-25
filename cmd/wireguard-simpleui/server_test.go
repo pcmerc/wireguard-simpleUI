@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"io"
 	"log/slog"
 	"math/big"
@@ -120,6 +121,30 @@ func TestCertificateFiles(t *testing.T) {
 	replaceFile(t, cert, c1)
 	replaceFile(t, key, k1)
 	serial("again", 1)
+	// What made them unusable, such as their permissions, was put right
+	// without a change that shows.
+	for i, b := range [][]byte{bytes.Repeat([]byte("x"), len(k2)), k2} {
+		if i == 0 {
+			replaceFile(t, cert, c2)
+			replaceFile(t, key, b)
+			if err := os.Chtimes(key, st.ModTime(), st.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+			out.Reset()
+			serial("with an unusable key", 1)
+			if n := strings.Count(out.String(), "cannot be used"); n != 1 {
+				t.Errorf("logged %d times: %s", n, out.String())
+			}
+			continue
+		}
+		if err := errors.Join(os.WriteFile(key, b, 0o600), os.Chtimes(key, st.ModTime(), st.ModTime())); err != nil {
+			t.Fatal(err)
+		}
+		serial("put right", 2)
+	}
+	replaceFile(t, cert, c1)
+	replaceFile(t, key, k1)
+	serial("back again", 1)
 	// Not more often than this.
 	certificateEvery = time.Hour
 	replaceFile(t, cert, c2)

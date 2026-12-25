@@ -193,10 +193,16 @@ func (svc *Service) Locations(ctx context.Context) ([]LocationInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := []LocationInfo{svc.mainInfo(s, groups)}
 	if !svc.Distributed() {
-		return out, nil
+		return []LocationInfo{svc.mainInfo(s, groups)}, nil
 	}
+	return svc.storedLocations(ctx, s, groups)
+}
+
+// storedLocations returns every location in the data, also when this server
+// is not one of distributed mode.
+func (svc *Service) storedLocations(ctx context.Context, s Settings, groups map[string][]string) ([]LocationInfo, error) {
+	out := []LocationInfo{svc.mainInfo(s, groups)}
 	ls, err := svc.Store.ListLocations(ctx)
 	if err != nil {
 		return nil, err

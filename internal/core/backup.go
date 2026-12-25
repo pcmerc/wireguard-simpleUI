@@ -237,8 +237,14 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 }
 
 // waitBackup waits until no scheduled backup is written any more, or ctx is
-// done. The context of the backup has ended: it removes what it wrote.
+// done but for a second for what else is to do. The context of the backup
+// has ended: it removes what it wrote.
 func (svc *Service) waitBackup(ctx context.Context) {
+	if t, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, t.Add(-time.Second))
+		defer cancel()
+	}
 	done := make(chan struct{})
 	go func() {
 		svc.backups.running.Lock()

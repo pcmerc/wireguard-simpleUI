@@ -631,7 +631,6 @@ func (svc *Service) purge(ctx context.Context) {
 // interface stays up would fail open). The rules are replaced atomically on
 // the next start.
 func (svc *Service) Shutdown(ctx context.Context) {
-	svc.waitBackup(ctx)
 	hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	if err := svc.recordHistory(hctx, time.Now(), true); err != nil {
 		svc.Log.Warn("saving the history of connections failed", "err", err)
@@ -639,6 +638,8 @@ func (svc *Service) Shutdown(ctx context.Context) {
 	cancel()
 	// The rules stay in place: a key that was replaced must not stay too.
 	svc.syncSetups(ctx)
+	// A backup may take long to end, such as on a share that hangs.
+	svc.waitBackup(ctx)
 	svc.markStopped(ctx)
 	svc.Log.Info("shutting down; WireGuard interface and firewall rules are left in place")
 }

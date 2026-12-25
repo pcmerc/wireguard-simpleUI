@@ -172,3 +172,29 @@ func TestClockJumps(t *testing.T) {
 		}
 	}
 }
+
+// What clients moved until the service stops is saved, also when a backup
+// does not come to an end.
+func TestStopWhileBackupHangs(t *testing.T) {
+	svc := mainService(t)
+	tr := newTracker(t, svc)
+	tr.now = time.Now().Add(-30 * time.Second)
+	tr.restart(true)
+	c := mkClient(t, svc, "laptop", "")
+	tr.at(c, "192.0.2.1:1000", 1000, 1000)
+	tr.step(20 * time.Second)
+	tr.at(c, "192.0.2.1:1000", 6000, 8000)
+	svc.Collector.Ingest([]wg.PeerStat{tr.peers[c.PublicKey]}, tr.now)
+	svc.backups.running.Lock()
+	defer svc.backups.running.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	defer cancel()
+	svc.Shutdown(ctx)
+	if ctx.Err() != nil {
+		t.Error("no time was left for the last step")
+	}
+	conns, _, err := svc.Store.ListConnections(t.Context(), store.HistoryFilter{Scope: store.ClientScope{All: true}}, 10, 0)
+	if err != nil || len(conns) != 1 || conns[0].RxBytes < 5000 || conns[0].TxBytes < 7000 {
+		t.Errorf("%+v %v", conns, err)
+	}
+}

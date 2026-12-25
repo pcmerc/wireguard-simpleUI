@@ -165,6 +165,11 @@ var ErrContentsTooLarge = errors.New("backup: the contents are too large")
 // them in c.AuditOmitted; contents that do not fit even without the audit
 // log are refused.
 func Encrypt(w io.Writer, c *Contents, passphrase string) error {
+	return encryptUntil(context.Background(), w, c, passphrase)
+}
+
+// encryptUntil is Encrypt, ending early once ctx is done.
+func encryptUntil(ctx context.Context, w io.Writer, c *Contents, passphrase string) error {
 	if err := CheckPassphrase(passphrase); err != nil {
 		return err
 	}
@@ -183,7 +188,7 @@ func Encrypt(w io.Writer, c *Contents, passphrase string) error {
 			return err
 		}
 	}
-	plain, size, err := compress(c)
+	plain, size, err := compress(ctx, c)
 	if err != nil {
 		return err
 	}
@@ -191,14 +196,14 @@ func Encrypt(w io.Writer, c *Contents, passphrase string) error {
 		if err := trimAudit(c, 0, 0, size); err != nil {
 			return err
 		}
-		if plain, size, err = compress(c); err != nil {
+		if plain, size, err = compress(ctx, c); err != nil {
 			return err
 		}
 		if size > plainLimit {
 			return fmt.Errorf("%w: %d MiB; a backup holds at most %d MiB", ErrContentsTooLarge, size>>20, plainLimit>>20)
 		}
 	}
-	return seal(w, plain, passphrase)
+	return seal(untilDone{ctx, w}, plain, passphrase)
 }
 
 // OmittedNote says how many audit log entries Encrypt left out, or is empty
@@ -210,11 +215,12 @@ func (c *Contents) OmittedNote() string {
 	return fmt.Sprintf("the %d oldest audit log entries were left out to fit the backup limits", c.AuditOmitted)
 }
 
-// compress returns the gzip-compressed JSON of c and its size uncompressed.
-func compress(c *Contents) ([]byte, int64, error) {
+// compress returns the gzip-compressed JSON of c and its size uncompressed,
+// or an error once ctx is done.
+func compress(ctx context.Context, c *Contents) ([]byte, int64, error) {
 	var plain bytes.Buffer
 	zw := gzip.NewWriter(&plain)
-	cw := &countWriter{w: zw}
+	cw := &countWriter{w: untilDone{ctx, zw}}
 	if err := json.NewEncoder(cw).Encode(c); err != nil {
 		return nil, 0, err
 	}
@@ -486,7 +492,7 @@ func FileTime(name string) (time.Time, bool) {
 // The file is readable by its owner only, and there once it is complete.
 func WriteFile(ctx context.Context, path string, c *Contents, passphrase string) error {
 	return secure.WriteNew(path, func(w io.Writer) error {
-		if err := Encrypt(untilDone{ctx, w}, c, passphrase); err != nil {
+		if err := encryptUntil(ctx, w, c, passphrase); err != nil {
 			return err
 		}
 		return ctx.Err()
@@ -500,10 +506,18 @@ type untilDone struct {
 }
 
 func (u untilDone) Write(p []byte) (int, error) {
-	if err := u.ctx.Err(); err != nil {
-		return 0, err
+	n := 0
+	for part := range slices.Chunk(p, 1<<20) {
+		if err := u.ctx.Err(); err != nil {
+			return n, err
+		}
+		m, err := u.w.Write(part)
+		n += m
+		if err != nil {
+			return n, err
+		}
 	}
-	return u.w.Write(p)
+	return n, nil
 }
 
 // ReadFile decrypts the backup at path.

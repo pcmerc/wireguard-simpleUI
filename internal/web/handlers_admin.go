@@ -197,14 +197,17 @@ type userForm struct {
 }
 
 func (s *Server) userFormPage(w http.ResponseWriter, r *http.Request, status int, f *userForm, errs []string, flash string) {
-	f.Groups, _ = s.svc.Store.ListGroups(r.Context())
+	var err error
+	if f.Groups, err = s.svc.Store.ListGroups(r.Context()); err != nil {
+		s.serverError(w, r, err) // saving a form without them would end the memberships
+		return
+	}
 	f.MailReady = s.svc.MailReady(r.Context())
 	if !f.IsNew {
 		f.SSO, _ = s.svc.Store.ListSSOIdentities(r.Context(), f.U.ID)
 		f.Recovery, _ = s.svc.Store.CountRecoveryCodes(r.Context(), f.U.ID)
 		f.Self = f.U.ID == getRC(r).user.ID
 		f.Locked = f.U.Locked(time.Now())
-		var err error
 		if f.Sessions, err = s.sessionRows(r, f.U.ID); err != nil {
 			s.serverError(w, r, err)
 			return
@@ -281,13 +284,17 @@ func (s *Server) parseUserForm(r *http.Request, u *store.User) (groups []string,
 		}
 		errs = append(errs, ve...)
 	}
-	all, _ := s.svc.Store.ListGroups(r.Context())
+	all, err := s.svc.Store.ListGroups(r.Context())
+	if err != nil {
+		s.log.Error("listing the groups failed", "err", err)
+		errs = append(errs, "error.internal")
+	}
 	known := make(map[string]bool, len(all))
 	for _, g := range all {
 		known[g.ID] = true
 	}
 	for _, id := range r.PostForm["groups"] {
-		if known[id] {
+		if err != nil || known[id] { // not saved without the list, but shown again
 			groups = append(groups, id)
 		}
 	}
@@ -448,11 +455,13 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	if !decodeShown(r.PostFormValue("shown"), &shown) {
 		errs = append(errs, "user.err_changed")
 	}
-	// Changes to administrator accounts, making someone an administrator,
-	// and changing where an account's password resets go (or which SSO
-	// identity it links to) need a recent sign-in.
+	// Changes to administrator accounts, whatever gives an account more (its
+	// role, a group, or that it can be used again), and changing where its
+	// password resets go (or which SSO identity it links to) need a recent
+	// sign-in.
 	emailChanged := !mail.SameAddress(shown.Email, want.Email) || shown.EmailVerified != want.EmailVerified
-	if (u.Role == rbac.RoleAdmin || want.Role == rbac.RoleAdmin || emailChanged) && !s.requireRecentAuth(w, r, "/users/"+u.ID) {
+	more := shown.Role != want.Role || shown.Disabled && !want.Disabled || hasNew(shown.Groups, want.Groups)
+	if (u.Role == rbac.RoleAdmin || more || emailChanged) && !s.requireRecentAuth(w, r, "/users/"+u.ID) {
 		return
 	}
 	if u.ID == getRC(r).user.ID && (want.Disabled != shown.Disabled || want.Role != shown.Role) {
@@ -519,6 +528,11 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	redirect(w, r, "/users/"+u.ID+"?flash=flash.user_updated")
 }
 
+// hasNew reports whether want has any that shown has not.
+func hasNew(shown, want []string) bool {
+	return slices.ContainsFunc(want, func(id string) bool { return !slices.Contains(shown, id) })
+}
+
 // offboarded adds to d which clients are cut off with the account u, or work
 // again with it.
 func (s *Server) offboarded(ctx context.Context, d *auditDetails, u *store.User) error {
@@ -562,10 +576,11 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		keep = getRC(r).session.IDHash
 	}
 	switch r.PostFormValue("action") {
-	case "reset_password", "reset_2fa", "send_link", "unlink_sso", "unlock", "delete":
+	case "reset_password", "reset_2fa", "send_link", "unlink_sso", "unlock", "delete", "revoke_sessions", "end_session":
 		// Actions that hand over or remove someone's access need a recent
 		// sign-in, and so does lifting a lock: it is what holds up guesses of
-		// the password.
+		// the password. Ending sessions does too: whoever has one that is not
+		// theirs could keep everybody else signed out.
 		if !s.requireRecentAuth(w, r, "/users/"+u.ID) {
 			return
 		}
@@ -749,8 +764,11 @@ type groupForm struct {
 }
 
 func (s *Server) groupFormPage(w http.ResponseWriter, r *http.Request, status int, f *groupForm, errs []string) {
-	f.Users, _ = s.svc.Store.ListUsers(r.Context())
 	var err error
+	if f.Users, err = s.svc.Store.ListUsers(r.Context()); err != nil {
+		s.serverError(w, r, err) // saving a form without them would end the memberships
+		return
+	}
 	if f.Access.All, err = s.svc.Store.ListResources(r.Context()); err != nil {
 		s.serverError(w, r, err)
 		return
@@ -796,13 +814,17 @@ func (s *Server) parseGroupForm(r *http.Request, g *store.Group) (members []stri
 		}
 		g.ClientQuota = n
 	}
-	users, _ := s.svc.Store.ListUsers(r.Context())
+	users, err := s.svc.Store.ListUsers(r.Context())
+	if err != nil {
+		s.log.Error("listing the users failed", "err", err)
+		errs = append(errs, "error.internal")
+	}
 	known := make(map[string]bool, len(users))
 	for _, u := range users {
 		known[u.ID] = true
 	}
 	for _, id := range r.PostForm["members"] {
-		if known[id] {
+		if err != nil || known[id] { // not saved without the list, but shown again
 			members = append(members, id)
 		}
 	}
@@ -882,7 +904,8 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	sentShown := r.PostFormValue("shown")
 	access := parseAccess(r)
-	if shown.Access != nil && !shown.Access.SameReach(access) && !s.requireRecentAuth(w, r, "/groups/"+g.ID) {
+	more := hasNew(shown.Members, members) || shown.Access != nil && !shown.Access.SameReach(access)
+	if more && !s.requireRecentAuth(w, r, "/groups/"+g.ID) {
 		return
 	}
 	var saved *store.GroupSaved

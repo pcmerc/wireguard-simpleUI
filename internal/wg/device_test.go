@@ -86,20 +86,28 @@ func TestClearPeersNoInterface(t *testing.T) {
 	}
 }
 
+// fakeInterfaces has the interfaces wg0 and wg1 with the key own, wg5 with the
+// key foreign, and wg2 without one, each with peer.
+func fakeInterfaces(t *testing.T, own, foreign, peer string) (calls string) {
+	t.Helper()
+	calls = fakeTools(t, []string{peer}, false)
+	dir := filepath.Dir(calls)
+	script := "#!/bin/sh\necho \"wg $@\" >> " + calls + "\nif [ \"$2\" = all ]; then printf 'wg0\\t" + own + "\\nwg5\\t" + foreign + "\\nwg1\\t" + own + "\\nwg2\\t(none)\\n'; fi\n" +
+		"if [ \"$3\" = peers ]; then echo '" + peer + "'; fi\n"
+	for name, body := range map[string]string{"wg": script, "ip": "#!/bin/sh\necho \"ip $@\" >> " + calls + "\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return calls
+}
+
 // The interface that an earlier run left up under another name goes, and
 // no other does.
 func TestRemoveOthers(t *testing.T) {
 	own, foreign, peer := testPublicKey(t), testPublicKey(t), testPublicKey(t)
 	for _, manage := range []bool{true, false} {
-		calls := fakeTools(t, []string{peer}, false)
-		dir := filepath.Dir(calls)
-		script := "#!/bin/sh\necho \"wg $@\" >> " + calls + "\nif [ \"$2\" = all ]; then printf 'wg0\\t" + own + "\\nwg5\\t" + foreign + "\\nwg1\\t" + own + "\\nwg2\\t(none)\\n'; fi\n" +
-			"if [ \"$3\" = peers ]; then echo '" + peer + "'; fi\n"
-		for name, body := range map[string]string{"wg": script, "ip": "#!/bin/sh\necho \"ip $@\" >> " + calls + "\n"} {
-			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o700); err != nil {
-				t.Fatal(err)
-			}
-		}
+		calls := fakeInterfaces(t, own, foreign, peer)
 		d, err := NewDevice("wireguard", "wg1", t.TempDir(), manage, slog.New(slog.DiscardHandler))
 		if err != nil {
 			t.Fatal(err)
@@ -175,7 +183,7 @@ echo '    alias `+ownerMark+`'`)
 			t.Fatal(err)
 		}
 		d := dev.(*cliDevice)
-		d.claimed = true
+		d.served.held, d.host.held = true, true
 		if tt.read {
 			if at, err := d.Check(context.Background(), key); at != Present || err != nil {
 				t.Fatalf("%s: %d %v", name, at, err)

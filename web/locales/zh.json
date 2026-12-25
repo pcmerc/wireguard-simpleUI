@@ -422,6 +422,7 @@
   "flash.client_locked": "已锁定。正在断开设备。",
   "flash.client_unlocked": "已解锁。设备现在可以连接。",
   "flash.client_updated": "客户端已保存。",
+  "flash.client_updated_off": "客户端已保存并禁用：它此前随原所有者的账户一起被断开。如果它应在没有所有者的情况下工作，请启用它。",
   "flash.data_reset": "从现在起重新计算流量。",
   "flash.err_2fa_changed": "您设置期间双因素认证已被更改。请重新开始。",
   "flash.err_2fa_required": "您的角色必须启用双因素认证。",

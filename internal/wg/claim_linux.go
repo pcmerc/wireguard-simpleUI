@@ -73,6 +73,27 @@ func claim(name string) (other string, err error) {
 	return "", nil
 }
 
+// unclaim gives a name that this process claimed back.
+func unclaim(name string) {
+	claims.Lock()
+	defer claims.Unlock()
+	if l := claims.held[name]; l != nil {
+		_ = l.Close()
+		delete(claims.held, name)
+	}
+}
+
+// claimedBy returns which other process has claimed name, "" for none, without
+// claiming it.
+func claimedBy(name string) (string, error) {
+	claims.Lock()
+	defer claims.Unlock()
+	if claims.held[name] != nil {
+		return "", nil
+	}
+	return claimant(name)
+}
+
 // claimant returns which other process has claimed name, "" for none. It is an
 // error when that process has other rights than this one: any user of the host
 // could make the socket, and must not keep this server from doing its work.

@@ -422,6 +422,7 @@
   "flash.client_locked": "ロックしました。デバイスを切断しています。",
   "flash.client_unlocked": "ロックを解除しました。デバイスは接続できます。",
   "flash.client_updated": "クライアントを保存しました。",
+  "flash.client_updated_off": "クライアントを保存し、無効にしました。以前の所有者のアカウントとともに切断されていたためです。所有者なしで使用する場合は有効にしてください。",
   "flash.data_reset": "データ量を今から数え直します。",
   "flash.err_2fa_changed": "設定中に 2 要素認証が変更されました。最初からやり直してください。",
   "flash.err_2fa_required": "あなたのロールでは 2 要素認証が必須です。",

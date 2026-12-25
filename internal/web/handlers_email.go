@@ -142,6 +142,10 @@ func (s *Server) handleAccountSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h, err := auth.HashPassword(ctx, pw)
+	if errors.Is(err, auth.ErrBusy) {
+		s.accountPage(w, r, http.StatusServiceUnavailable, t, u, []string{"login.err_rate_limited"})
+		return
+	}
 	if err != nil {
 		s.serverError(w, r, err)
 		return

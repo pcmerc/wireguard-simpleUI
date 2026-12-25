@@ -71,8 +71,8 @@ func TestTOTPEnrolmentNeedsRecentAuth(t *testing.T) {
 	e.user("dave", rbac.RoleUser)
 	b := e.login("dave")
 	e.later()
-	if r := b.get("/profile/2fa"); !strings.HasPrefix(r.Header.Get("Location"), "/reauth?next=%2Fprofile%2F2fa") {
-		t.Fatalf("enrolment page without recent auth: %d %s", r.StatusCode, r.Header.Get("Location"))
+	if r := b.post("/profile/2fa/setup", nil); !strings.HasPrefix(r.Header.Get("Location"), "/reauth?next=%2Fprofile%2F2fa") || e.fresh("dave").TOTPSecret != "" {
+		t.Fatalf("set-up without recent auth: %d %s", r.StatusCode, r.Header.Get("Location"))
 	}
 	if r := b.post("/profile/2fa/enable", url.Values{"code": {"123456"}}); !strings.HasPrefix(r.Header.Get("Location"), "/reauth") {
 		t.Fatalf("enable without recent auth: %d %s", r.StatusCode, r.Header.Get("Location"))
@@ -80,8 +80,8 @@ func TestTOTPEnrolmentNeedsRecentAuth(t *testing.T) {
 	if r := b.post("/reauth", url.Values{"next": {"/profile/2fa"}, "password": {testPassword}}); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("reauth: %d", r.StatusCode)
 	}
-	if r := b.get("/profile/2fa"); r.StatusCode != http.StatusOK {
-		t.Fatalf("enrolment page after reauth: %d %s", r.StatusCode, r.Header.Get("Location"))
+	if r := b.post("/profile/2fa/setup", nil); r.StatusCode != http.StatusOK {
+		t.Fatalf("set-up after reauth: %d %s", r.StatusCode, r.Header.Get("Location"))
 	}
 }
 
@@ -165,8 +165,9 @@ func TestAccountChangesNeedRecentAuth(t *testing.T) {
 	}
 }
 
-// Starting to set up an app changes the account and is recorded, also by a
-// link: it counts like the other changes to it.
+// Starting to set up an app changes the account: it counts like the other
+// changes to it. A session that is asked to confirm who has it can bring that
+// about without an end, and does not fill the audit log.
 func TestEnrolmentLimited(t *testing.T) {
 	e := newEnv(t)
 	e.user("us", rbac.RoleUser)
@@ -176,7 +177,7 @@ func TestEnrolmentLimited(t *testing.T) {
 		e.srv.now = func() time.Time { return recent().Add(later) }
 		done := 0
 		for range ownWritesPerHour + 20 {
-			switch r := b.get("/profile/2fa?setup=app"); r.StatusCode {
+			switch r := b.post("/profile/2fa/setup", nil); r.StatusCode {
 			case http.StatusOK, http.StatusSeeOther:
 				done++
 			case http.StatusTooManyRequests:
@@ -187,17 +188,17 @@ func TestEnrolmentLimited(t *testing.T) {
 		if done > ownWritesPerHour+1 {
 			t.Errorf("%d times", done)
 		}
-		if n := e.auditCount("reauth.required", "/profile/2fa"); later == 0 && n != 0 || n > ownWritesPerHour+1 {
+		if n := e.auditCount("reauth.required", "/profile/2fa/setup"); later == 0 && n != 0 || later != 0 && n != 1 {
 			t.Errorf("%d entries", n)
 		}
-		if r := other.get("/profile/2fa?setup=app"); r.StatusCode == http.StatusTooManyRequests {
+		if r := other.post("/profile/2fa/setup", nil); r.StatusCode == http.StatusTooManyRequests {
 			t.Error("the limit of one session is that of another")
 		}
 		e.srv.now = recent
 	}
 	admin := e.login("admin")
 	for range ownWritesPerHour + 5 {
-		if r := admin.get("/profile/2fa?setup=app"); r.StatusCode != http.StatusOK {
+		if r := admin.post("/profile/2fa/setup", nil); r.StatusCode != http.StatusOK {
 			t.Fatal("administrators are not limited", r.StatusCode)
 		}
 	}

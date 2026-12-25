@@ -19,13 +19,21 @@ func TestPasswordHashVerify(t *testing.T) {
 	if !strings.HasPrefix(h, "$argon2id$") {
 		t.Fatalf("unexpected hash format %q", h)
 	}
-	if !VerifyPassword(ctx, h, "Correct-Horse-9") {
+	valid := func(encoded, password string) bool {
+		t.Helper()
+		ok, err := VerifyPassword(ctx, encoded, password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if !valid(h, "Correct-Horse-9") {
 		t.Fatal("correct password rejected")
 	}
-	if VerifyPassword(ctx, h, "Correct-Horse-8") {
+	if valid(h, "Correct-Horse-8") {
 		t.Fatal("wrong password accepted")
 	}
-	if VerifyPassword(ctx, "", "x") || VerifyPassword(ctx, "$argon2id$garbage", "x") {
+	if valid("", "x") || valid("$argon2id$garbage", "x") {
 		t.Fatal("malformed hash accepted")
 	}
 	h2, _ := HashPassword(ctx, "Correct-Horse-9")

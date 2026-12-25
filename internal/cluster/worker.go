@@ -1190,9 +1190,6 @@ func (w *Worker) watchdog(ctx context.Context) {
 		if unchecked >= w.rulesCheck {
 			unchecked = 0
 			lost := w.Applier.Lost(ctx)
-			if lost {
-				core.LogLost(w.Log)
-			}
 			gone, err := w.Applier.RestoreRules(ctx)
 			if gone {
 				core.LogRestored(w.Log, err)

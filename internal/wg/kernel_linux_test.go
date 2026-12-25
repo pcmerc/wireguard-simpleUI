@@ -99,11 +99,17 @@ func TestDeviceOnKernelChild(t *testing.T) {
 	if at, err := d.Check(ctx, other.Public); at != Stale || err != nil {
 		t.Errorf("with the key: %d %v", at, err)
 	}
-	// One that somebody set down is to be brought up again.
-	ip("link", "set", "dev", name, "alias", ownerMark)
+	// One that somebody set down is to be brought up again, which may have
+	// clients.
 	ip("link", "set", "dev", name, "down")
-	if at, err := d.Check(ctx, other.Public); at != Stale || err != nil {
-		t.Errorf("set down: %d %v", at, err)
+	if at, err := d.Check(ctx, other.Public); at != SetDown || err != nil {
+		t.Errorf("set down, not marked: %d %v", at, err)
+	}
+	ip("link", "set", "dev", name, "alias", ownerMark)
+	for _, key := range []string{own.Public, other.Public} {
+		if at, err := d.Check(ctx, key); at != SetDown || err != nil {
+			t.Errorf("set down: %d %v", at, err)
+		}
 	}
 	if err := d.Up(ctx, []netip.Prefix{pfx("10.7.0.1/24")}, 1400); err != nil {
 		t.Fatal(err)

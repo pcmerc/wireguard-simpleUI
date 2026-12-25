@@ -455,7 +455,9 @@ func TestAccessNeedsRecentSignIn(t *testing.T) {
 	asked("a resource for clients without a group", old.post(resourcePath, resource(rules, "")), resourcePath)
 	asked("a deleted resource", old.post(resourcePath+"/delete", nil), resourcePath)
 	asked("clients without a group", old.post("/resources/no-group", url.Values{"restricted": {"on"}, "shown": {old.shown("/resources")}}), "/resources")
-	if n := e.auditCount("reauth.required", ""); n != 14 {
+	asked("another member", old.post(groupPath, group(url.Values{"members": {bob.ID}})), groupPath)
+	// Each path once.
+	if n := e.auditCount("reauth.required", ""); n != 9 {
 		t.Errorf("%d entries in the audit log", n)
 	}
 
@@ -466,8 +468,8 @@ func TestAccessNeedsRecentSignIn(t *testing.T) {
 			t.Errorf("%s: %d %s", what, r.StatusCode, r.Header.Get("Location"))
 		}
 	}
-	saved("the group's name, quota, limits and members", old.post(groupPath, group(url.Values{"name": {"team"}, "client_quota": {"3"},
-		"members": {bob.ID}, "client_down": {"5"}})), "/groups")
+	saved("the group's name, quota and limits", old.post(groupPath, group(url.Values{"name": {"team"}, "client_quota": {"3"},
+		"client_down": {"5"}})), "/groups")
 	if got, err := e.svc.Store.GetGroup(ctx, g.ID); err != nil || got.Name != "team" || got.ClientQuota != 3 {
 		t.Errorf("the group: %+v, %v", got, err)
 	}

@@ -108,7 +108,7 @@ func (s *Server) handlePasskeySignInBegin(w http.ResponseWriter, r *http.Request
 		return
 	}
 	// The same limit as password attempts: every sign-in starts here.
-	if !s.loginIP.Allow(ipKey(rc.ip)) {
+	if !s.maySignIn(rc.ip) {
 		s.countRateLimited(r, "")
 		s.beginError(w, r, http.StatusTooManyRequests, "login.err_rate_limited")
 		return

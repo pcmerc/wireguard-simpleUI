@@ -422,6 +422,7 @@
   "flash.client_locked": "Locked. The device is being disconnected.",
   "flash.client_unlocked": "Unlocked. The device can connect now.",
   "flash.client_updated": "Client saved.",
+  "flash.client_updated_off": "Client saved and disabled: it was cut off with the account of the owner it had. Enable it if it is to work without an owner.",
   "flash.data_reset": "The data is counted anew from now on.",
   "flash.err_2fa_changed": "Two-factor authentication was changed while you were setting it up. Start again.",
   "flash.err_2fa_required": "Two-factor authentication is mandatory for your role.",

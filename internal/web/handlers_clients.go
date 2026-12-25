@@ -613,27 +613,43 @@ func formPerms(r *http.Request, c *store.Client) func(rbac.Permission) bool {
 	return func(p rbac.Permission) bool { return sub.CanOnClient(p, c) }
 }
 
-func (s *Server) formOptions(r *http.Request, f *clientForm, can func(rbac.Permission) bool) {
+// formOptions fills in what the form of the client c, or of a new one (nil),
+// offers. What cannot be read is an error: a form without it would take it off
+// the client when it is saved.
+func (s *Server) formOptions(r *http.Request, f *clientForm, c *store.Client) error {
 	rc := getRC(r)
 	ctx := r.Context()
+	can := formPerms(r, c)
 	f.CanState = can(rbac.ClientsState)
 	f.CanNetwork = can(rbac.ClientsNetwork)
 	f.CanExempt = can(rbac.ResourcesManage)
-	f.Settings, _ = s.svc.Settings(ctx)
+	var err error
+	if f.Settings, err = s.svc.Settings(ctx); err != nil {
+		return err
+	}
 	if f.CanNetwork && s.svc.Distributed() {
-		f.Locations, _ = s.svc.Locations(ctx)
-		ids := f.In.Locations
-		if !f.In.SetLocations && f.ID != "" && f.haveNarrowed {
-			ids = f.narrowed
-		} else if !f.In.SetLocations && f.ID != "" {
-			var err error
-			if ids, err = s.svc.Store.ClientLocationIDs(ctx, f.ID); err != nil {
-				// Without the client's locations every box would be
-				// ticked, and saving would widen it: offer none, so a
-				// save keeps them.
-				s.log.Error("reading the locations of a client failed", "client", f.ID, "err", err)
-				f.Locations = nil
+		var narrowed []string // of the client as it is stored
+		if f.haveNarrowed {
+			narrowed = f.narrowed
+		} else if c != nil {
+			if narrowed, err = s.svc.Store.ClientLocationIDs(ctx, c.ID); err != nil {
+				return err
 			}
+		}
+		all, err := s.svc.Locations(ctx)
+		if err != nil {
+			return err
+		}
+		for _, l := range all {
+			// Operators are offered those of their groups, and the ones that
+			// the client has.
+			if rc.subject.IsAdmin() || slices.ContainsFunc(l.Groups, rc.subject.InGroup) || slices.Contains(narrowed, l.ID) {
+				f.Locations = append(f.Locations, l)
+			}
+		}
+		ids := f.In.Locations
+		if !f.In.SetLocations {
+			ids = narrowed
 		}
 		f.LocationIDs, f.AllLocations = ids, len(ids) == 0
 		if r.Method == http.MethodPost && r.PostFormValue("locations_shown") == "1" {
@@ -647,58 +663,89 @@ func (s *Server) formOptions(r *http.Request, f *clientForm, can func(rbac.Permi
 		}
 	}
 	if !f.CanState {
-		return
+		return nil
 	}
-	groups, _ := s.svc.Store.ListGroups(ctx)
+	groups, err := s.svc.Store.ListGroups(ctx)
+	if err != nil {
+		return err
+	}
 	access := s.access(r)
 	for _, g := range groups {
 		if rc.subject.CanAssignGroup(g.ID) {
 			f.Groups = append(f.Groups, groupChoice{g.ID, g.Name, restricts(access, g.ID)})
 		}
 	}
-	users, _ := s.svc.Store.ListUsers(ctx)
+	users, err := s.svc.Store.ListUsers(ctx)
+	if err != nil {
+		return err
+	}
 	for _, u := range users {
-		ug, _ := s.svc.Store.UserGroupIDs(ctx, u.ID)
-		if rc.subject.CanAssignOwner(u.ID, ug) {
+		ug, err := s.svc.Store.UserGroupIDs(ctx, u.ID)
+		if err != nil {
+			return err
+		}
+		// The owner that the client has stays one of the choices, also when
+		// they may not give it to them. Not one that the form was sent with:
+		// that would tell whose the ID is.
+		if rc.subject.CanAssignOwner(u.ID, ug) || c != nil && u.ID == c.OwnerID {
 			f.Users = append(f.Users, u)
 		}
 	}
+	return nil
 }
 
-func (s *Server) quota(r *http.Request) (limit, used int64) {
+func (s *Server) quota(r *http.Request) (limit, used int64, err error) {
 	rc := getRC(r)
 	if rc.subject.Role != rbac.RoleUser {
-		return -1, 0
+		return -1, 0, nil
 	}
 	ctx := r.Context()
 	var gq []int64
 	for _, id := range rc.subject.GroupIDs {
-		if g, err := s.svc.Store.GetGroup(ctx, id); err == nil {
-			gq = append(gq, g.ClientQuota)
+		g, err := s.svc.Store.GetGroup(ctx, id)
+		if errors.Is(err, store.ErrNotFound) {
+			continue // deleted meanwhile
+		} else if err != nil {
+			return 0, 0, err
+		}
+		gq = append(gq, g.ClientQuota)
+	}
+	st, err := s.svc.Settings(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	limit = rbac.EffectiveQuota(rc.user.ClientQuota, gq, st.DefaultUserQuota)
+	used, err = s.svc.Store.CountClientsOwnedBy(ctx, rc.user.ID)
+	return limit, used, err
+}
+
+// clientFormPage shows the form f of the client c, or of a new one (nil).
+func (s *Server) clientFormPage(w http.ResponseWriter, r *http.Request, status int, f *clientForm, c *store.Client, errs []string) {
+	err := s.formOptions(r, f, c)
+	if err == nil && f.IsNew {
+		f.Quota, f.Used, err = s.quota(r)
+	}
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	title := "client.edit"
+	if f.IsNew {
+		title = "client.new"
+		if status == http.StatusOK { // as it is offered first
+			if f.Settings.DeviceKeysOnly {
+				f.KeyMode = "setup"
+			}
+			if getRC(r).subject.Role == rbac.RoleOperator && len(f.Groups) > 0 {
+				f.In.GroupID = f.Groups[0].ID
+			}
 		}
 	}
-	st := s.settings(r)
-	def := int64(3)
-	if st != nil {
-		def = st.DefaultUserQuota
-	}
-	limit = rbac.EffectiveQuota(rc.user.ClientQuota, gq, def)
-	used, _ = s.svc.Store.CountClientsOwnedBy(ctx, rc.user.ID)
-	return limit, used
+	s.render(w, r, status, "client_form", &Page{Title: title, Active: "clients", Data: f, Errors: errs})
 }
 
 func (s *Server) handleClientNew(w http.ResponseWriter, r *http.Request) {
-	rc := getRC(r)
-	f := &clientForm{IsNew: true, KeyMode: "generate", PSK: true, In: core.ClientInput{Enabled: true, Keepalive: -1}}
-	s.formOptions(r, f, formPerms(r, nil))
-	if f.Settings.DeviceKeysOnly {
-		f.KeyMode = "setup"
-	}
-	if rc.subject.Role == rbac.RoleOperator && len(f.Groups) > 0 {
-		f.In.GroupID = f.Groups[0].ID
-	}
-	f.Quota, f.Used = s.quota(r)
-	s.render(w, r, http.StatusOK, "client_form", &Page{Title: "client.new", Active: "clients", Data: f})
+	s.clientFormPage(w, r, http.StatusOK, &clientForm{IsNew: true, KeyMode: "generate", PSK: true, In: core.ClientInput{Enabled: true, Keepalive: -1}}, nil, nil)
 }
 
 // splitList splits a comma, semicolon or newline separated list and trims
@@ -868,7 +915,12 @@ func (s *Server) handleClientCreate(w http.ResponseWriter, r *http.Request) {
 	case rbac.RoleUser:
 		// Self-service: always owned by the user, enabled, no expiry.
 		in.OwnerID, in.GroupID, in.Enabled, in.ExpiresAt = rc.user.ID, "", true, 0
-		if limit, used := s.quota(r); limit >= 0 {
+		limit, used, err := s.quota(r)
+		if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
+		if limit >= 0 {
 			if used >= limit {
 				errs = append(errs, s.i18n.T(s.i18n.Resolve(rc.user.Language, r), "client.quota_reached", limit))
 			}
@@ -901,9 +953,7 @@ func (s *Server) handleClientCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(errs) > 0 {
 		f := &clientForm{IsNew: true, In: in, KeyMode: keyMode, PublicKey: in.PublicKey, PSK: in.PresharedKey}
-		s.formOptions(r, f, formPerms(r, nil))
-		f.Quota, f.Used = s.quota(r)
-		s.render(w, r, http.StatusUnprocessableEntity, "client_form", &Page{Title: "client.new", Active: "clients", Data: f, Errors: errs})
+		s.clientFormPage(w, r, http.StatusUnprocessableEntity, f, nil, errs)
 		return
 	}
 	details := fmt.Sprintf("id=%s managed_key=%t psk=%t", c.ID, c.Managed(), c.HasPSK()) + locationsDetail(in)
@@ -940,8 +990,7 @@ func (s *Server) handleClientEdit(w http.ResponseWriter, r *http.Request) {
 	}
 	f := &clientForm{ID: c.ID, In: core.InputFromClient(c), Version: store.ClientVersion(c, narrowed),
 		narrowed: narrowed, haveNarrowed: true}
-	s.formOptions(r, f, formPerms(r, c))
-	s.render(w, r, http.StatusOK, "client_form", &Page{Title: "client.edit", Active: "clients", Data: f})
+	s.clientFormPage(w, r, http.StatusOK, f, c, nil)
 }
 
 func (s *Server) handleClientUpdate(w http.ResponseWriter, r *http.Request) {
@@ -973,13 +1022,18 @@ func (s *Server) handleClientUpdate(w http.ResponseWriter, r *http.Request) {
 	if len(errs) > 0 {
 		// As sent, with the version it was sent with: a refused stale
 		// form stays refused until it is reloaded.
-		f := &clientForm{ID: c.ID, In: in, Version: in.Version}
-		s.formOptions(r, f, can)
-		s.render(w, r, http.StatusUnprocessableEntity, "client_form", &Page{Title: "client.edit", Active: "clients", Data: f, Errors: errs})
+		s.clientFormPage(w, r, http.StatusUnprocessableEntity, &clientForm{ID: c.ID, In: in, Version: in.Version}, c, errs)
 		return
 	}
-	s.auditAll(r, "client.updated", c.Name, clientDiff(before, core.InputFromClient(c), in))
-	redirect(w, r, "/clients/"+c.ID+"?flash=flash.client_updated")
+	d := clientDiff(before, core.InputFromClient(c), in)
+	flash := "flash.client_updated"
+	if in.Enabled && !c.Enabled {
+		// See store.UpdatePlacedClient.
+		d.text("disabled: it was cut off with the account of the owner it had")
+		flash = "flash.client_updated_off"
+	}
+	s.auditAll(r, "client.updated", c.Name, d)
+	redirect(w, r, "/clients/"+c.ID+"?flash="+flash)
 }
 
 // locationsDetail records the locations a form set, for the audit log.

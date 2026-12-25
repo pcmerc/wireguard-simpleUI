@@ -39,6 +39,7 @@ type unlockState struct {
 	// bandwidth is what limits whom, and over whose data was used up.
 	bandwidth store.BandwidthPolicy
 	over      map[string]string
+	change    string // see store.LastChange
 }
 
 func newUnlockState(clients []*store.Client, a *store.Access, now time.Time) unlockState {
@@ -112,8 +113,8 @@ func (svc *Service) watchUnlocks(ctx context.Context) {
 
 // applyLocks synchronises when an unlock that the applied configuration
 // was made from has ended or changed, other accounts are disabled, clients
-// were disabled, such as those of an account that was deleted, or other
-// limits of data and speed hold.
+// were disabled, such as those of an account that was deleted, other limits
+// of data and speed hold, or another server applied a change.
 func (svc *Service) applyLocks(ctx context.Context, now time.Time) error {
 	svc.statusMu.RLock()
 	snap := svc.applied
@@ -131,7 +132,7 @@ func (svc *Service) applyLocks(ctx context.Context, now time.Time) error {
 			return nil
 		}
 	}
-	return svc.Sync(ctx)
+	return svc.resync(ctx)
 }
 
 // sameLocks reports whether the unlocks, the disabled accounts and clients
@@ -139,6 +140,10 @@ func (svc *Service) applyLocks(ctx context.Context, now time.Time) error {
 func (svc *Service) sameLocks(ctx context.Context, st unlockState) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
+	change, err := svc.Store.LastChange(ctx)
+	if err != nil || change != st.change {
+		return false, err
+	}
 	disabled, err := svc.Store.DisabledUsers(ctx)
 	if err != nil || !maps.Equal(disabled, st.disabled) {
 		return false, err

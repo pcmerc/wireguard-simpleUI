@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/mail"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
@@ -145,7 +144,7 @@ func TestForgotPasswordFlow(t *testing.T) {
 		t.Fatalf("used link: %d", r.StatusCode)
 	}
 	u, _ := e.svc.Store.GetUser(context.Background(), alice.ID)
-	if !auth.VerifyPassword(context.Background(), u.PasswordHash, "New-Passw0rd-456") {
+	if !hasPassword(u.PasswordHash, "New-Passw0rd-456") {
 		t.Fatal("password not changed")
 	}
 	if r := victim.get("/profile"); r.StatusCode != http.StatusSeeOther {

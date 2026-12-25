@@ -1,0 +1,174 @@
+package core
+
+import (
+	"context"
+	"maps"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
+)
+
+// What a client moved around the moment it got another owner counts for the
+// last one only as long as it can be told to be of it.
+func TestWhoMovedItAtHandover(t *testing.T) {
+	const old, idle, fresh = 100, 40, 5000
+	for name, tt := range map[string]struct {
+		gap        time.Duration // without contact, from before the client got its new owner
+		handshake  bool          // the device of the new owner connected in it
+		restart    bool          // the service was started again in it
+		alice, bob int64         // of what the first reading after it says
+	}{
+		"at once":                      {gap: 10 * time.Second, handshake: true, alice: fresh},
+		"not used after a gap":         {gap: 4 * time.Hour}, // it can have been given to others in it
+		"used after a gap":             {gap: 4 * time.Hour, handshake: true},
+		"used after a start":           {gap: 4 * time.Hour, handshake: true, restart: true},
+		"not used after a start":       {gap: 4 * time.Hour, restart: true},
+		"used after a start of a blip": {gap: 5 * time.Second, handshake: true, restart: true, alice: fresh},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			svc := mainService(t)
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			alice, bob, c := handedClient(t, svc)
+			loc := join(t, svc, mkLocation(t, svc, "fra", ""), strings.Repeat("a", 64))
+			limitClient(t, svc, c, dataLimit(1<<40, store.ActionCut, 0))
+			limitGroup(t, svc, "", store.Bandwidth{}, dataLimit(1<<40, store.ActionCut, 0))
+			now := time.Now().Add(-time.Minute) // when the client is given to bob: a minute later
+			var rx int64
+			hs := now
+			look := func(more int64) {
+				t.Helper()
+				rx += more
+				must(svc.LocationReport(ctx, loc, Report{Version: "1.0.0", Implementation: "wireguard"}))
+				svc.collectors()[loc.ID].Ingest([]wg.PeerStat{{PublicKey: c.PublicKey, Endpoint: "192.0.2.10:1", LatestHandshake: hs, RxBytes: rx}}, now)
+				must(svc.recordHistory(ctx, now, true))
+			}
+			check := func(when string, a, b, all int64) {
+				t.Helper()
+				if x, y, z := movedBy(t, svc, store.UserSubject(alice.ID)), movedBy(t, svc, store.UserSubject(bob.ID)), movedBy(t, svc, store.ClientSubject(c.ID)); x != a || y != b || z != all {
+					t.Errorf("%s: alice %d, bob %d, the client %d; want %d, %d, %d", when, x, y, z, a, b, all)
+				}
+			}
+			look(idle)
+			now = now.Add(10 * time.Second)
+			look(old)
+			check("before", old, 0, old)
+			now = now.Add(50 * time.Second)
+			c, err := svc.Store.GetClient(ctx, c.ID)
+			must(err)
+			give(t, svc, c, bob.ID)
+			now = now.Add(tt.gap)
+			if tt.handshake {
+				hs = now.Add(-time.Second)
+			}
+			if tt.restart {
+				svc.history.reset()
+			}
+			look(fresh)
+			check("the first reading", old+tt.alice, tt.bob, old+fresh)
+			hs, now = now.Add(5*time.Second), now.Add(10*time.Second)
+			look(7)
+			check("the next one", old+tt.alice, tt.bob+7, old+fresh+7)
+		})
+	}
+}
+
+// What a peer moved until it was removed is not lost when it is not known at
+// that moment whether what was counted before was saved.
+func TestUncertainSaveOfRemovedPeers(t *testing.T) {
+	ctx := context.Background()
+	for name, saved := range map[string]bool{"it was": true, "it was not": false} {
+		t.Run(name, func(t *testing.T) {
+			svc := mainService(t)
+			m := &meter{Device: svc.Device, moved: map[string]int64{}}
+			svc.Device = wg.Counted(m)
+			svc.Collector = wg.NewCollector(svc.Device, time.Second, time.Hour, svc.Log)
+			now := time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour)
+			alice, _, c := handedClient(t, svc)
+			limitGroup(t, svc, "", store.Bandwidth{}, dataLimit(1<<40, store.ActionCut, 0))
+			h := &svc.history
+			look := func(save bool) {
+				t.Helper()
+				svc.Collector.Poll(ctx)
+				now = now.Add(10 * time.Second)
+				if err := svc.recordHistory(ctx, now, save); err != nil {
+					t.Fatal(err)
+				}
+			}
+			look(true)
+			m.add(c.PublicKey, 100)
+			look(false)
+			if saved {
+				// The answer was lost: the state is as before.
+				was := h.historyState
+				was.usage, was.changed, was.open = maps.Clone(h.usage), maps.Clone(h.changed), map[connKey]*openConn{}
+				for k, o := range h.open {
+					is := *o
+					was.open[k] = &is
+				}
+				if err := svc.saveHistory(ctx, h, now); err != nil {
+					t.Fatal(err)
+				}
+				was.clients, was.mark = h.clients, h.mark
+				h.historyState = was
+			} else {
+				h.mark++
+			}
+			h.unsure = true
+			m.add(c.PublicKey, 9<<30)
+			kp, err := wg.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cur, err := svc.Store.GetClient(ctx, c.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.RotateKeys(ctx, cur, kp.Public); err != nil {
+				t.Fatal(err)
+			}
+			for range 3 {
+				look(false)
+			}
+			m.add(kp.Public, 5)
+			look(true)
+			if got := movedBy(t, svc, store.UserSubject(alice.ID)); got != 9<<30+105 {
+				t.Errorf("counted %d", got)
+			}
+		})
+	}
+}
+
+// Nothing is counted for a time that is wrong for a moment.
+func TestClockJumps(t *testing.T) {
+	start := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	type at struct {
+		up, wall time.Duration // since the start
+		right    bool
+	}
+	const day = 24 * time.Hour
+	for name, seq := range map[string][]at{
+		"for a moment":     {{0, 0, true}, {10 * time.Second, day, false}, {20 * time.Second, day, false}, {30 * time.Second, 30 * time.Second, true}, {40 * time.Second, day, false}, {6 * time.Minute, 6 * time.Minute, true}},
+		"set, or asleep":   {{0, 0, true}, {time.Minute, day, false}, {5 * time.Minute, day + 4*time.Minute, false}, {6 * time.Minute, day + 5*time.Minute, true}, {7 * time.Minute, day + 6*time.Minute, true}, {8 * time.Minute, 8 * time.Minute, false}},
+		"back":             {{0, 0, true}, {time.Minute, -time.Hour, false}, {6 * time.Minute, -time.Hour, true}},
+		"a little":         {{0, 0, true}, {time.Minute, 9 * time.Minute, true}, {2 * time.Minute, 3 * time.Minute, true}},
+		"slowly":           {{0, 0, true}, {day, day + 9*time.Minute, true}, {2 * day, 2*day + 18*time.Minute, true}},
+		"a long time off":  {{0, 0, true}, {3 * day, 3 * day, true}},
+		"a jump while off": {{0, 0, true}, {3 * day, 5 * day, false}},
+	} {
+		var c clock
+		for i, s := range seq {
+			if got := c.right(start.Add(s.wall), s.up); got != s.right {
+				t.Errorf("%s, %d: %t", name, i, got)
+			}
+		}
+	}
+}

@@ -423,3 +423,23 @@ func TestAdminNetworksValid(t *testing.T) {
 		}
 	}
 }
+
+// An empty variable replaces what config.yaml says with nothing: the compose
+// files do not pass any that .env does not set.
+func TestComposePassesNoEmptyVariables(t *testing.T) {
+	files, err := filepath.Glob("../../docker-compose*.yml")
+	if err != nil || len(files) < 2 {
+		t.Fatal(files, err)
+	}
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, line := range strings.Split(string(b), "\n") {
+			if strings.Contains(line, "WGSUI_") && strings.Contains(line, ":-}") {
+				t.Errorf("%s:%d: %s", f, i+1, strings.TrimSpace(line))
+			}
+		}
+	}
+}

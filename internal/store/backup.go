@@ -9,6 +9,9 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Column kinds of the portable schema (see migrations).
@@ -87,7 +90,9 @@ type column struct {
 // schemaColumns returns every table's columns, in order, as the migrations
 // define them. The schema uses only VARCHAR, TEXT, BIGINT and BOOLEAN, so a
 // backup is independent of the database it was made from.
-func schemaColumns() map[string][]column {
+func schemaColumns() map[string][]column { return columnsOf(migrations) }
+
+func columnsOf(migrations [][]string) map[string][]column {
 	kind := func(t string) string {
 		switch {
 		case t == "BIGINT":
@@ -393,78 +398,16 @@ var ErrBackupSchema = errors.New("store: the backup was made by a newer version;
 // every value against its column's type. When running is not nil, it is
 // called in the transaction, before anything changes, with the services
 // that recorded that they use the database; an error from it stops the
-// import. No service records meanwhile (see MarkRunning).
+// import. No service records meanwhile (see MarkRunning). With ErrUnsure it is
+// not known whether the database was replaced.
 func (s *Store) Import(ctx context.Context, d *Dump, running func([]*Instance) error) error {
-	if d == nil || d.Tables == nil {
-		return errors.New("store: the backup holds no data")
+	inserts, err := d.inserts()
+	if err != nil {
+		return err
 	}
-	if d.SchemaVersion > SchemaVersion() {
-		return ErrBackupSchema
-	}
-	if d.SchemaVersion < minBackupSchema {
-		return fmt.Errorf("store: unsupported backup schema version %d", d.SchemaVersion)
-	}
-	for v := d.SchemaVersion + 1; v <= SchemaVersion(); v++ {
-		up, ok := dumpUpgrades[v]
-		if !ok {
-			return fmt.Errorf("store: no upgrade for backups to schema version %d", v)
-		}
-		if err := up(d); err != nil {
-			return fmt.Errorf("store: upgrade backup to schema version %d: %w", v, err)
-		}
-		d.SchemaVersion = v
-	}
-	schema := schemaColumns()
-	for table := range d.Tables {
-		if !slices.Contains(backupTables, table) {
-			return fmt.Errorf("store: the backup has an unexpected table %q", table)
-		}
-	}
-	// Validate everything before touching the database.
-	type insert struct {
-		table string
-		names []string
-		args  []any
-	}
-	var inserts []insert
-	for _, table := range backupTables {
-		kinds := map[string]string{}
-		for _, c := range schema[table] {
-			kinds[c.Name] = c.Kind
-		}
-		for i, row := range d.Tables[table] {
-			if table == "app_settings" && isPassingRow(row) {
-				continue
-			}
-			voidRow(table, row)
-			names := make([]string, 0, len(row))
-			for name := range row {
-				if _, ok := kinds[name]; !ok {
-					return fmt.Errorf("store: %s row %d: unknown column %q", table, i+1, name)
-				}
-				names = append(names, name)
-			}
-			slices.Sort(names) // a stable statement per column set
-			args := make([]any, len(names))
-			for j, name := range names {
-				v, err := convert(row[name], kinds[name])
-				if err != nil {
-					return fmt.Errorf("store: %s row %d, column %s: %w", table, i+1, name, err)
-				}
-				args[j] = v
-			}
-			// A backup from an older schema lacks newer columns; those all
-			// have defaults. Any other missing column is an error.
-			for _, c := range schema[table] {
-				if _, ok := row[c.Name]; !ok && d.SchemaVersion == SchemaVersion() {
-					return fmt.Errorf("store: %s row %d: missing column %q", table, i+1, c.Name)
-				}
-			}
-			inserts = append(inserts, insert{table, names, args})
-		}
-	}
-
-	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+	done := false
+	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
+		done = false
 		if running != nil {
 			all, err := s.instances(ctx, tx)
 			if err != nil {
@@ -496,8 +439,118 @@ func (s *Store) Import(ctx context.Context, d *Dump, running func([]*Instance) e
 				}
 			}
 		}
+		done = true
 		return nil
 	})
+	if done && s.d != dialectSQLite && !answered(err) {
+		return fmt.Errorf("%w (%w)", ErrUnsure, err)
+	}
+	return err
+}
+
+// ErrUnsure is returned by Import when the connection is lost before the
+// database says that it has the changes, or has not.
+var ErrUnsure = errors.New("store: the connection to the database was lost at the end, so it is not known whether the data was replaced")
+
+// answered reports whether err, that of a commit, is what the database said:
+// it was done, or was not.
+func answered(err error) bool {
+	var my *mysql.MySQLError
+	var pg *pgconn.PgError
+	return err == nil || errors.As(err, &my) || errors.As(err, &pg) && pg.Severity == "ERROR"
+}
+
+// Check reports whether Import can store the dump, and brings it up to this
+// version.
+func (d *Dump) Check() error {
+	_, err := d.inserts()
+	return err
+}
+
+// insert is a row to restore.
+type insert struct {
+	table string
+	names []string
+	args  []any
+}
+
+// inserts brings the dump up to the current schema and checks every table,
+// column and value against it.
+func (d *Dump) inserts() ([]insert, error) {
+	if d == nil || d.Tables == nil {
+		return nil, errors.New("store: the backup holds no data")
+	}
+	if d.SchemaVersion > SchemaVersion() {
+		return nil, ErrBackupSchema
+	}
+	if d.SchemaVersion < minBackupSchema {
+		return nil, fmt.Errorf("store: unsupported backup schema version %d", d.SchemaVersion)
+	}
+	for table, rows := range d.Tables {
+		for i, row := range rows {
+			if row == nil {
+				return nil, fmt.Errorf("store: %s row %d is empty", table, i+1)
+			}
+		}
+	}
+	for v := d.SchemaVersion + 1; v <= SchemaVersion(); v++ {
+		up, ok := dumpUpgrades[v]
+		if !ok {
+			return nil, fmt.Errorf("store: no upgrade for backups to schema version %d", v)
+		}
+		if err := up(d); err != nil {
+			return nil, fmt.Errorf("store: upgrade backup to schema version %d: %w", v, err)
+		}
+		d.SchemaVersion = v
+	}
+	schema := schemaColumns()
+	for table := range d.Tables {
+		if !slices.Contains(backupTables, table) {
+			return nil, fmt.Errorf("store: the backup has an unexpected table %q", table)
+		}
+	}
+	var out []insert
+	for _, table := range backupTables {
+		// Every version has written all tables it knew, also those without rows.
+		if d.Tables[table] == nil {
+			return nil, fmt.Errorf("store: the backup has no table %q", table)
+		}
+		kinds := map[string]string{}
+		for _, c := range schema[table] {
+			kinds[c.Name] = c.Kind
+		}
+		for i, row := range d.Tables[table] {
+			if table == "app_settings" && isPassingRow(row) {
+				continue
+			}
+			voidRow(table, row)
+			names := make([]string, 0, len(row))
+			for name := range row {
+				if _, ok := kinds[name]; !ok {
+					return nil, fmt.Errorf("store: %s row %d: unknown column %q", table, i+1, name)
+				}
+				names = append(names, name)
+			}
+			slices.Sort(names) // a stable statement per column set
+			args := make([]any, len(names))
+			for j, name := range names {
+				v, err := convert(row[name], kinds[name])
+				if err != nil {
+					return nil, fmt.Errorf("store: %s row %d, column %s: %w", table, i+1, name, err)
+				}
+				args[j] = v
+			}
+			// A backup from an older schema lacks newer columns; those all
+			// have defaults. Any other missing column is an error.
+			for _, c := range schema[table] {
+				if _, ok := row[c.Name]; !ok && d.SchemaVersion == SchemaVersion() {
+					return nil, fmt.Errorf("store: %s row %d: missing column %q", table, i+1, c.Name)
+				}
+			}
+			out = append(out, insert{table, names, args})
+		}
+	}
+	return out, nil
 }
 
 // handover is the HandedAt and OwnedFrom of a client.

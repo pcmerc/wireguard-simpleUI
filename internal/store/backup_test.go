@@ -416,6 +416,13 @@ func TestImportRejects(t *testing.T) {
 			d.Tables["clients"] = append(d.Tables["clients"], nil)
 			return d
 		}, nil},
+		{"null row of an earlier version", func(d *Dump) *Dump {
+			d.SchemaVersion = 12
+			d.Tables["clients"] = append(d.Tables["clients"], nil)
+			return d
+		}, nil},
+		{"no table of clients", func(d *Dump) *Dump { delete(d.Tables, "clients"); return d }, nil},
+		{"null for a table", func(d *Dump) *Dump { d.Tables["resources"] = nil; return d }, nil},
 		// The duplicate fails only at INSERT time, after every table was
 		// cleared: the transaction must roll all of it back.
 		{"duplicate key", func(d *Dump) *Dump {
@@ -505,6 +512,9 @@ func TestBackupLeavesOutTokensAndInstances(t *testing.T) {
 	if err := s.SaveRelease(ctx, Release{Version: "9.9.9", At: 1}); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.NoteChange(ctx); err != nil {
+		t.Fatal(err)
+	}
 	raw, d := exportJSON(t, s)
 	for _, row := range d.Tables["locations"] {
 		if row["join_hash"] != "" || row["join_expires"] != int64(0) {
@@ -512,8 +522,8 @@ func TestBackupLeavesOutTokensAndInstances(t *testing.T) {
 		}
 	}
 	for _, row := range d.Tables["app_settings"] {
-		if name, _ := row["name"].(string); strings.HasPrefix(name, "instance:") || name == "release" {
-			t.Fatalf("exported a running service or the latest release: %v", row)
+		if name, _ := row["name"].(string); strings.HasPrefix(name, "instance:") || name == "release" || name == "change" {
+			t.Fatalf("exported a running service, the latest release or the last change: %v", row)
 		}
 	}
 

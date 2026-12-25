@@ -144,8 +144,14 @@ type locationForm struct {
 }
 
 func (s *Server) locationFormPage(w http.ResponseWriter, r *http.Request, status int, f *locationForm, errs []string) {
-	f.AllGroups, _ = s.svc.Store.ListGroups(r.Context())
-	f.Defaults, _ = s.svc.Settings(r.Context())
+	var err error
+	if f.AllGroups, err = s.svc.Store.ListGroups(r.Context()); err == nil {
+		f.Defaults, err = s.svc.Settings(r.Context())
+	}
+	if err != nil {
+		s.serverError(w, r, err) // saving a form without them would change who may use it
+		return
+	}
 	f.Implementation = s.cfg.WireGuard.Implementation
 	if l := f.Location; l != nil && l.JoinHash != "" && l.JoinExpires > time.Now().Unix() && f.Token == "" {
 		f.PendingUntil = l.JoinExpires

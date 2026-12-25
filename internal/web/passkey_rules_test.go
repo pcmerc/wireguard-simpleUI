@@ -221,8 +221,11 @@ func TestPasskeysOfAnotherHostName(t *testing.T) {
 			}
 			page := b.get("/profile/2fa")
 			if origin == "" {
-				if !strings.Contains(page.Body, "qr-box") {
+				if !strings.Contains(page.Body, `action="/profile/2fa/setup"`) {
 					t.Fatal("no app offered")
+				}
+				if r := b.post("/profile/2fa/setup", nil); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, "qr-box") {
+					t.Fatal("no app set up")
 				}
 				return
 			}

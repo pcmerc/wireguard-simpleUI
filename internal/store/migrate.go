@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -185,8 +186,10 @@ var migrations = [][]string{
 			PRIMARY KEY (client_id, location_id)
 		)`,
 		`CREATE INDEX idx_client_locations_location ON client_locations (location_id)`,
-		`INSERT INTO group_locations (group_id, location_id) SELECT id, 'main' FROM app_groups`,
-		`INSERT INTO group_locations (group_id, location_id) VALUES ('', 'main')`,
+		`INSERT INTO group_locations (group_id, location_id) SELECT g.id, 'main' FROM app_groups g
+			WHERE NOT EXISTS (SELECT 1 FROM group_locations l WHERE l.group_id = g.id AND l.location_id = 'main')`,
+		`INSERT INTO group_locations (group_id, location_id) SELECT '', 'main' FROM
+			(SELECT COUNT(*) AS n FROM group_locations WHERE group_id = '' AND location_id = 'main') x WHERE x.n = 0`,
 	},
 	// 5: passkeys (WebAuthn credentials). credential_hash is the hex
 	// SHA-256 of the raw credential ID, which can be longer than a unique
@@ -361,7 +364,8 @@ var migrations = [][]string{
 			PRIMARY KEY (location_id, day)
 		)`,
 		// Whoever used a location that day was recorded there.
-		`INSERT INTO watched_days (location_id, day) SELECT DISTINCT location_id, day FROM client_usage`,
+		`INSERT INTO watched_days (location_id, day) SELECT DISTINCT u.location_id, u.day FROM client_usage u
+			WHERE NOT EXISTS (SELECT 1 FROM watched_days w WHERE w.location_id = u.location_id AND w.day = u.day)`,
 	},
 	// 14: limits of data and speed (Bandwidth as JSON, "" for none or for
 	// those of the groups), what clients and users moved in the present
@@ -409,13 +413,23 @@ func (s *Store) migrate(ctx context.Context) error {
 	if current > int64(len(migrations)) {
 		return fmt.Errorf("store: database schema version %d is newer than this binary supports (%d)", current, len(migrations))
 	}
+	// MySQL commits each change of the schema at once: what is left of an
+	// upgrade that was interrupted, or of the first start, is there already.
+	left := false
+	if s.d == dialectMySQL {
+		left = current > 0
+		if !left {
+			var err error
+			if left, err = s.begun(ctx); err != nil {
+				return fmt.Errorf("store: %w", err)
+			}
+		}
+	}
 	for v := current + 1; v <= int64(len(migrations)); v++ {
 		stmts := migrations[v-1]
 		err := s.tx(ctx, func(tx *sql.Tx) error {
 			for _, stmt := range stmts {
-				// MySQL commits each change of the schema at once: what is
-				// left of an upgrade that was interrupted is there already.
-				if s.d == dialectMySQL && current > 0 {
+				if left {
 					if done, err := s.hasMade(ctx, tx, stmt); err != nil {
 						return fmt.Errorf("migration %d: %w\n%s", v, err, stmt)
 					} else if done {
@@ -442,14 +456,55 @@ func (s *Store) migrate(ctx context.Context) error {
 	return nil
 }
 
+// begun reports whether the first migration began in this MySQL database and
+// did not end: there is nothing but tables of it, with its columns, and
+// nothing is in them. With anything else the database is not taken for one of
+// this program.
+func (s *Store) begun(ctx context.Context) (bool, error) {
+	own := map[string][]string{"schema_migrations": {"version"}}
+	for name, cols := range columnsOf(migrations[:1]) {
+		for _, c := range cols {
+			own[name] = append(own[name], c.Name)
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = DATABASE() ORDER BY table_name, ordinal_position`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	there := map[string][]string{}
+	for rows.Next() {
+		var name, col string
+		if err := rows.Scan(&name, &col); err != nil {
+			return false, err
+		}
+		there[name] = append(there[name], col)
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	for name, cols := range there {
+		if !slices.Equal(cols, own[name]) {
+			return false, nil
+		}
+	}
+	for name := range there {
+		var n int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+name).Scan(&n); err != nil || n > 0 {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 // indexRe matches the statements that make an index; createRe and alterRe
 // those that make a table and a column.
 var indexRe = regexp.MustCompile(`^\s*CREATE (?:UNIQUE )?INDEX (\w+) ON (\w+) `)
 
 // hasMade reports whether what the statement of a migration makes, a table, a
 // column or an index, is in the MySQL database already. The others change the
-// data. They come after the changes of the schema that they need, and do the
-// same when they are done again.
+// data. They come after the changes of the schema that they need, and add
+// nothing when they are done again.
 func (s *Store) hasMade(ctx context.Context, tx *sql.Tx, stmt string) (bool, error) {
 	var q string
 	var args []any

@@ -76,6 +76,9 @@ type Service struct {
 	unlockCheck chan struct{}
 
 	history historian
+	// untold is about whose data an email could not be sent, and at which
+	// level (of noteBandwidth).
+	untold map[string]int64
 
 	setups        signal // devices were set up; see applySetups
 	alerts        alertState
@@ -91,6 +94,10 @@ const (
 	settingServerPublic  = "server_public_key"
 )
 
+// ErrWrongKey is returned when the secret key does not decrypt what is
+// in the database.
+var ErrWrongKey = errors.New("core: cannot decrypt server key; is the secret key correct?")
+
 // Init prepares first-run state: server keys, settings and the bootstrap
 // administrator.
 func (svc *Service) Init(ctx context.Context) error {
@@ -105,18 +112,23 @@ func (svc *Service) Init(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := svc.Store.SetSetting(ctx, settingServerPrivate, sealed); err != nil {
+		// Another server may start for the first time at the same moment.
+		first, err := svc.Store.AddSettings(ctx, map[string]string{settingServerPrivate: sealed, settingServerPublic: kp.Public}, settingServerPrivate, settingServerPublic)
+		if err != nil {
 			return err
 		}
-		if err := svc.Store.SetSetting(ctx, settingServerPublic, kp.Public); err != nil {
-			return err
+		if first {
+			svc.Log.Info("generated WireGuard server key pair", "public_key", kp.Public)
 		}
-		svc.Log.Info("generated WireGuard server key pair", "public_key", kp.Public)
 	}
-	// Verify the master key can decrypt the server key; refuse to run with
-	// the wrong key rather than silently generating new secrets.
-	if _, err := svc.serverPrivateKey(ctx); err != nil {
-		return fmt.Errorf("core: cannot decrypt server key; is the secret key correct? %w", err)
+	for {
+		// Another server may take over a WireGuard server meanwhile, which
+		// stores a new pair.
+		if err := svc.checkServerKey(ctx); err == nil {
+			break
+		} else if !errors.Is(err, store.ErrChanged) {
+			return err
+		}
 	}
 	if _, ok, err := svc.Store.GetSetting(ctx, settingsKey); err != nil {
 		return err
@@ -129,11 +141,45 @@ func (svc *Service) Init(ctx context.Context) error {
 		if err := s.Validate(); err != nil {
 			return err
 		}
-		if err := svc.SaveSettingsRaw(ctx, s); err != nil {
+		b, err := encodeSettings(s)
+		if err != nil {
+			return err
+		}
+		if _, err := svc.Store.AddSettings(ctx, map[string]string{settingsKey: b}, settingsKey); err != nil {
 			return err
 		}
 	}
 	return svc.bootstrapAdmin(ctx)
+}
+
+// checkServerKey makes sure that the master key decrypts the server key, and
+// refuses to run with the wrong key rather than silently generating new
+// secrets. It corrects the public key if it is not that of the private one:
+// the interface has the private key and the clients are told the public one,
+// so nobody could connect. It returns store.ErrChanged when the keys were
+// replaced meanwhile.
+func (svc *Service) checkServerKey(ctx context.Context) error {
+	// Read first: a pair stored after that has another one.
+	stored, had, err := svc.Store.GetSetting(ctx, settingServerPublic)
+	if err != nil {
+		return err
+	}
+	priv, err := svc.serverPrivateKey(ctx)
+	if err != nil {
+		return err
+	}
+	pub, err := wg.PublicKey(priv)
+	if err != nil {
+		return fmt.Errorf("core: the server's private key: %w", err)
+	}
+	if stored == pub {
+		return nil
+	}
+	if err := svc.Store.ReplaceSetting(ctx, settingServerPublic, stored, had, pub, nil, nil); err != nil {
+		return err
+	}
+	svc.Log.Error("the stored public key of the server was not that of its private key; corrected: clients that got their configuration before need it again", "was", stored, "public_key", pub)
+	return nil
 }
 
 // SaveSettingsRaw stores settings without applying them.
@@ -169,7 +215,10 @@ func (svc *Service) bootstrapAdmin(ctx context.Context) error {
 		Username: username, DisplayName: "Administrator", PasswordHash: hash, Role: rbac.RoleAdmin,
 		MustChangePassword: true, ClientQuota: -1, Language: "",
 	}
-	if err := svc.Store.CreateUser(ctx, u); err != nil {
+	if err := svc.Store.CreateUser(ctx, u); errors.Is(err, store.ErrConflict) {
+		svc.Log.Info("another server that started at the same moment made the administrator", "username", username)
+		return nil
+	} else if err != nil {
 		return err
 	}
 	svc.Audit(ctx, nil, "", "user.bootstrap", username, "initial administrator created")
@@ -189,9 +238,13 @@ func (svc *Service) serverPrivateKey(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if !ok {
-		return "", errors.New("core: server key missing")
+		return "", ErrNoServerKey
 	}
-	return svc.Box.OpenString(sealed, "server:private_key")
+	priv, err := svc.Box.OpenString(sealed, "server:private_key")
+	if err != nil {
+		return "", fmt.Errorf("%w (%v)", ErrWrongKey, err)
+	}
+	return priv, nil
 }
 
 // ServerPublicKey returns the server public key.
@@ -202,6 +255,18 @@ func (svc *Service) ServerPublicKey(ctx context.Context) (string, error) {
 
 // Sync brings the WireGuard device and firewall in line with the database.
 func (svc *Service) Sync(ctx context.Context) error {
+	// Without it the other servers see the change when they apply everything
+	// again.
+	nctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	if err := svc.Store.NoteChange(nctx); err != nil {
+		svc.Log.Warn("other servers with this database apply the change later: it could not be announced", "err", err)
+	}
+	cancel()
+	return svc.resync(ctx)
+}
+
+// resync is Sync when nothing was changed here.
+func (svc *Service) resync(ctx context.Context) error {
 	svc.syncMu.Lock()
 	defer svc.syncMu.Unlock()
 	err := svc.sync(ctx)
@@ -255,6 +320,11 @@ const readTimeout = 30 * time.Second
 func (svc *Service) ownSnapshot(ctx context.Context) (*Snapshot, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
+	// First: what follows then has that change.
+	change, err := svc.Store.LastChange(ctx)
+	if err != nil {
+		return nil, "", err
+	}
 	s, err := svc.Settings(ctx)
 	if err != nil {
 		return nil, "", err
@@ -271,6 +341,7 @@ func (svc *Service) ownSnapshot(ctx context.Context) (*Snapshot, string, error) 
 	if err != nil {
 		return nil, "", err
 	}
+	snap.unlocked.change = change
 	svc.NoteGiven(store.MainLocation, snap)
 	return snap, priv, nil
 }
@@ -418,7 +489,7 @@ func (svc *Service) RunBackground(ctx context.Context) {
 		case <-resync.C:
 			// Periodically re-assert state in case something else changed
 			// the interface or firewall.
-			_ = svc.Sync(ctx)
+			_ = svc.resync(ctx)
 		}
 	}
 }
@@ -435,13 +506,8 @@ func (svc *Service) RouteErr() error { return svc.applier.RouteErr() }
 // Whether another server still has the interface is for restoreRules to see.
 func (svc *Service) retrySync(ctx context.Context) {
 	if _, err := svc.Status(); err != nil && !svc.applier.Foreign() {
-		_ = svc.Sync(ctx)
+		_ = svc.resync(ctx)
 	}
-}
-
-// LogLost logs why the configuration is applied again (see Applier.Lost).
-func LogLost(log *slog.Logger) {
-	log.Warn("the WireGuard interface is not the one that this server made last: something else on this host removed it, set it down or changed it, or another server no longer has it; applying the configuration again")
 }
 
 // LogRestored logs what RestoreRules did.
@@ -472,11 +538,10 @@ func (svc *Service) restoreRules(ctx context.Context) {
 	lost := svc.applier.Lost(ctx)
 	svc.applyMu.Unlock()
 	if lost {
-		LogLost(svc.Log)
 		// First without the database, which may not answer: until then
 		// clients could be connected that no rule restricts.
 		_ = svc.applyLast(ctx)
-		_ = svc.Sync(ctx)
+		_ = svc.resync(ctx)
 	}
 	svc.applyMu.Lock()
 	gone, err := svc.applier.RestoreRules(ctx)

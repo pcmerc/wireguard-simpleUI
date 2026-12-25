@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"html/template"
 	"io/fs"
@@ -51,6 +52,7 @@ type Server struct {
 	passkeys *auth.Passkeys
 
 	loginIP   *auth.RateLimiter
+	loginNet  *auth.RateLimiter // sign-ins of a whole IPv6 network (maySignIn)
 	loginUser *auth.RateLimiter
 	failures  failureLimit
 	// reports bounds the summaries the failure window's timer writes; Close
@@ -82,7 +84,8 @@ type Server struct {
 	secrets     *auth.RateLimiter // configurations shown to a user who is no administrator, per hour
 	addresses   *auth.RateLimiter // changes of one's own email address, per day
 
-	stepUp stepUps          // recent identity confirmations per session
+	stepUp stepUps // recent identity confirmations per session
+	asked  askedFor
 	now    func() time.Time // clock (replaced in tests)
 
 	metricsSrc     *metrics.Source
@@ -111,6 +114,7 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 		static:     static,
 		providers:  map[string]*auth.Provider{},
 		loginIP:    auth.NewRateLimiter(svc.Cfg.Auth.LoginRateLimit),
+		loginNet:   auth.NewRateLimiter(networkSignIns * svc.Cfg.Auth.LoginRateLimit),
 		loginUser:  auth.NewRateLimiter(svc.Cfg.Auth.LoginRateLimit),
 		mfa:        auth.NewRateLimiter(6),
 		mfaSignIn:  auth.NewRateLimiterPer(mfaAttemptsPerHour, time.Hour),
@@ -388,6 +392,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.Handle("GET /profile/password", s.authed(s.handlePasswordPage))
 	mux.Handle("POST /profile/password", s.authed(s.handlePasswordChange))
 	mux.Handle("GET /profile/2fa", s.authed(s.handle2FAPage))
+	mux.Handle("POST /profile/2fa/setup", s.authed(s.handle2FASetup))
 	mux.Handle("POST /profile/2fa/enable", s.authed(s.handle2FAEnable))
 	mux.Handle("POST /profile/2fa/disable", s.authed(s.handle2FADisable))
 	mux.Handle("POST /profile/2fa/recovery", s.authed(s.handle2FARecovery))
@@ -484,6 +489,10 @@ func logPath(r *http.Request) string {
 }
 
 func (s *Server) serverError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, auth.ErrBusy) {
+		s.errorPage(w, r, http.StatusServiceUnavailable, "login.err_rate_limited")
+		return
+	}
 	s.log.Error("request failed", "path", logPath(r), "err", err)
 	s.errorPage(w, r, http.StatusInternalServerError, "error.internal")
 }

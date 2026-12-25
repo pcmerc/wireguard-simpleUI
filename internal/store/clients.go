@@ -170,7 +170,9 @@ func (s *Store) UpdateClientLocations(ctx context.Context, c *Client, version st
 }
 
 // UpdatePlacedClient is UpdateClientLocations, or UpdateClient without
-// setLocations, for a client that place completes.
+// setLocations, for a client that place completes. A client that was cut off
+// with its owner's account, and has no owner any more, is disabled, as when
+// that account is deleted: nobody asked for it to work again.
 func (s *Store) UpdatePlacedClient(ctx context.Context, c *Client, version string, place Place, setLocations bool, locations []string) error {
 	if version == "" {
 		return errors.New("store: update of a client without the version it was loaded at")
@@ -196,6 +198,11 @@ func (s *Store) UpdatePlacedClient(ctx context.Context, c *Client, version strin
 		}
 		if err := s.checkGroup(ctx, tx, c.GroupID); err != nil {
 			return err
+		}
+		if c.OwnerID != cur.OwnerID && cur.OwnerID != "" {
+			if err := s.leaveOwner(ctx, tx, c, cur); err != nil {
+				return err
+			}
 		}
 		idle := cur.IdleFrom
 		if c.Enabled && !cur.Enabled || c.OwnerID != cur.OwnerID {
@@ -248,6 +255,30 @@ func (s *Store) UpdatePlacedClient(ctx context.Context, c *Client, version strin
 	}
 	return err
 }
+
+// leaveOwner changes what c, saved over cur, has from an owner that it does
+// not have any more.
+func (s *Store) leaveOwner(ctx context.Context, tx *sql.Tx, c, cur *Client) error {
+	var role string
+	var off bool
+	err := s.queryRow(ctx, tx, `SELECT role, disabled FROM app_users WHERE id = ?`, cur.OwnerID).Scan(&role, &off)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if off && cur.Enabled && !cur.KeepWithoutOwner && c.OwnerID == "" && !c.KeepWithoutOwner {
+		c.Enabled = false
+	}
+	if selfService(role) && c.Email == cur.Email {
+		c.Email = "" // see DeleteUser
+	}
+	return nil
+}
+
+// selfService reports whether accounts with role may choose an address for
+// their clients, but not to whom the server writes.
+func selfService(role string) bool { return role == "user" || role == "viewer" }
 
 // forUpdate returns the clause that locks the rows a SELECT reads until the
 // transaction ends. SQLite transactions here take the write lock when they

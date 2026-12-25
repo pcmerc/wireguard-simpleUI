@@ -150,7 +150,7 @@ func (svc *Service) watchBandwidth(ctx context.Context) error {
 	snap := svc.applied
 	svc.statusMu.RUnlock()
 	if over, _ := bandwidthOver(clients, as.access); snap != nil && !maps.Equal(over, snap.unlocked.over) {
-		_ = svc.Sync(ctx)
+		_ = svc.resync(ctx)
 	}
 	return svc.noteBandwidth(ctx, clients, as.access)
 }
@@ -162,11 +162,12 @@ func (svc *Service) noteBandwidth(ctx context.Context, clients []*store.Client, 
 	if err != nil {
 		return err
 	}
-	// level returns what is new: that the data is used up (100), or that
-	// much of it is; 0: nothing.
-	level := func(u store.BandwidthUse) (int64, error) {
+	// level returns what to tell: that the data is used up (100), or that
+	// much of it is; 0: nothing. It is not new when only the email about it
+	// could not be sent before.
+	level := func(u store.BandwidthUse) (_ int64, news bool, _ error) {
 		if u.Bytes == 0 {
-			return 0, nil
+			return 0, false, nil
 		}
 		is, warn := int64(0), int64(s.BandwidthWarnPercent)
 		if u.Over() {
@@ -175,29 +176,46 @@ func (svc *Service) noteBandwidth(ctx context.Context, clients []*store.Client, 
 			is = warn
 		}
 		was := u.Noted()
+		if svc.untold[u.Subject] != is {
+			delete(svc.untold, u.Subject)
+		}
 		if is == was {
-			return 0, nil
+			return svc.untold[u.Subject], false, nil
 		}
 		first, err := svc.Store.NoteBandwidth(ctx, u, is)
 		if err != nil || !first || is < was || was > 0 && !u.Over() {
-			return 0, err // also when it is told later now, and was already
+			return 0, false, err // also when it is told later now, and was already
 		}
-		return is, nil
+		return is, true, nil
+	}
+	tell := func(r recipient, kind string, is int64, news bool, u store.BandwidthUse, before bool) {
+		err := svc.mailBandwidth(ctx, r, kind, is, u, before)
+		if err == nil {
+			delete(svc.untold, u.Subject)
+			return
+		}
+		if news {
+			svc.Log.Warn("telling about a limit of data failed; trying again", "subject", u.Subject, "err", err)
+		}
+		if svc.untold == nil {
+			svc.untold = map[string]int64{}
+		}
+		svc.untold[u.Subject] = is
 	}
 	users := map[string]bool{}
 	for _, c := range clients {
 		if c.Enabled && !c.Expired(time.Now()) {
 			u := a.ClientBandwidth(c)
-			is, err := level(u)
+			is, news, err := level(u)
 			if err != nil {
 				return err
 			}
-			if is == 100 {
+			if is == 100 && news {
 				svc.Audit(ctx, nil, "", "client.data_used", c.Name, usedUp(u))
 			}
 			if is > 0 {
 				if r, err := svc.clientRecipient(ctx, c); err == nil {
-					svc.mailBandwidth(ctx, r, "client", is, u, u.Before(c))
+					tell(r, "client", is, news, u, u.Before(c))
 				}
 			}
 		}
@@ -206,7 +224,7 @@ func (svc *Service) noteBandwidth(ctx context.Context, clients []*store.Client, 
 		}
 		users[c.OwnerID] = true
 		u := a.UserBandwidth(c.OwnerID)
-		is, err := level(u)
+		is, news, err := level(u)
 		if err != nil {
 			return err
 		}
@@ -217,11 +235,11 @@ func (svc *Service) noteBandwidth(ctx context.Context, clients []*store.Client, 
 		if err != nil {
 			continue // deleted meanwhile
 		}
-		if is == 100 {
+		if is == 100 && news {
 			svc.Audit(ctx, nil, "", "user.data_used", owner.Username, usedUp(u)+svc.usedBy(ctx, owner.ID, u))
 		}
 		if !owner.Disabled {
-			svc.mailBandwidth(ctx, svc.ownerRecipient(owner, owner.Username), "user", is, u, false)
+			tell(svc.ownerRecipient(owner, owner.Username), "user", is, news, u, false)
 		}
 	}
 	return nil
@@ -250,9 +268,9 @@ func (svc *Service) usedBy(ctx context.Context, id string, u store.BandwidthUse)
 // mailBandwidth tells r how much of the data of a client or a user (kind) is
 // used: level is 100 when all of it is. With before it does not say how much:
 // see store.BandwidthUse.Before.
-func (svc *Service) mailBandwidth(ctx context.Context, r recipient, kind string, level int64, u store.BandwidthUse, before bool) {
+func (svc *Service) mailBandwidth(ctx context.Context, r recipient, kind string, level int64, u store.BandwidthUse, before bool) error {
 	if r.to == "" || !svc.MailConfigured(ctx) {
-		return
+		return nil
 	}
 	what := "soon"
 	then := "mail.bandwidth.soon_" + u.Action
@@ -269,9 +287,7 @@ func (svc *Service) mailBandwidth(ctx context.Context, r recipient, kind string,
 		used = svc.tr(r.lang, "mail.bandwidth.before", limit, ends)
 	}
 	m := svc.compose(r.lang, r.to, r.name, svc.tr(r.lang, "mail.bandwidth."+kind+"_"+what, r.about), used, svc.tr(r.lang, then, args...))
-	if err := svc.enqueueAbout(ctx, r, m); err != nil {
-		svc.Log.Warn("telling about a limit of data failed", "subject", u.Subject, "err", err)
-	}
+	return svc.enqueueAbout(ctx, r, m)
 }
 
 // FormatSpeed writes kbit/s as people read it.

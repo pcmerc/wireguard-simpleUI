@@ -8,7 +8,7 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.14.2](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.2)**:
+**Latest release: [v0.14.3](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.3)**:
 an existing WireGuard server can be
 [taken over](#taking-over-a-wireguard-server) with its clients from its
 `wg0.conf`, and the devices go on without a change. The server can also make
@@ -146,7 +146,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.14.2` in production so upgrades happen only when
+Pin a release tag such as `0.14.3` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -196,6 +196,29 @@ let the earlier version use a new, empty database. Then
 [restore](#backup-and-restore) the backup made before the upgrade with the
 earlier version. What was changed since then is lost.
 
+**Upgrading to 0.14.3.** Security and reliability fixes. No configuration
+changes are needed, and the database does not change: 0.14.1 and 0.14.2 can
+use it again. Coming from 0.14.0 or earlier, read the notes for 0.14.1 below
+too.
+
+- **Two installations of wireguard-simpleUI on one host**: only the one that
+  serves clients first does so now, also when their interfaces have different
+  names. The other one says so on its dashboard. Their firewall rules have the
+  same names, so each replaced those of the other. Give each a network of its
+  own, as in a container, or put all clients into one of them, and upgrade or
+  stop all installations on the host: an older one goes on replacing the rules.
+  Workers count as installations too.
+- If you run several servers with one database, update all of them: only then
+  does each apply the changes of the others within seconds.
+- In distributed mode, main server and workers can be upgraded in any order.
+- With `docker-compose.yml`, take over the change to `WGSUI_BASE_URL` and
+  `WGSUI_TRUSTED_PROXIES` when you set these in `config.yaml` and not in
+  `.env`: the old file replaced them with nothing. Check the values first, as
+  they begin to count: with a base URL of `https://`, signing in over plain
+  HTTP stops working.
+- Administrators are asked to confirm their identity for more changes to
+  accounts and groups, and everyone when they sign out their other sessions.
+
 **Upgrading to 0.14.2.** No configuration changes are needed, and the database
 does not change: 0.14.1 can use it again. Coming from 0.14.0 or earlier, read
 the notes for 0.14.1 below too.
@@ -224,8 +247,8 @@ start.
   log has a warning when it does not.
 - A second installation of wireguard-simpleUI on the same host that uses the
   same interface name serves no clients any more and says so on its
-  dashboard. Give it another name in `WGSUI_WG_INTERFACE`, and a network of
-  its own as in a container.
+  dashboard. Give it a network of its own, as in a container: since 0.14.3,
+  another name in `WGSUI_WG_INTERFACE` is not enough.
 - [Emails about clients](#email) no longer go to the address of a client
   whose owner may not choose whom the server writes to. Give accounts with the
   role user or viewer an email address: without one, nobody is told before a
@@ -679,7 +702,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.14.2
+VERSION=0.14.3
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -1193,7 +1216,8 @@ database did it. A [worker](#distributed-mode) that has no contact with the
 main server learns it when it has again, and stops by itself after the time
 set in the settings (24 hours by default). The clients keep their settings and keys and
 work again as soon as the account is enabled, or when they get another
-owner. The user's page lists the clients, so you see what you cut off, and
+owner. A client that you leave without an owner is disabled instead, until
+you enable it. The user's page lists the clients, so you see what you cut off, and
 so does the audit log. On the **Clients** page, the filter *Owner disabled*
 finds them.
 
@@ -1293,7 +1317,9 @@ who is cut off or slowed down.
 - The count of a client goes on when it gets another owner, so that operators
   cannot start it from zero. The new owner sees the limit, but not how much
   was used, until the next period. The limit of a user counts what clients
-  move while they are that user's: an operator who takes a client from its
+  move while they are that user's, and what one moved just before it was given
+  away counts for the owner it had, or for nobody when a worker had no contact
+  at that time: an operator who takes a client from its
   owner takes it out of that limit, and one who gives them a client puts what
   it moves from then on into it. The audit log names the clients that moved
   the most when a user's data is used up, and the user's page and their
@@ -1497,7 +1523,8 @@ another server with the same database makes.
 - Days and months are counted in UTC. In distributed mode the workers report
   what they see; while one has no contact, its connections are missing, but
   the data is counted once it is back, unless the worker was restarted
-  meanwhile.
+  meanwhile: then what it moved since the restart is counted, or only what
+  goes beyond the last count if that is more.
 
 ### Alerts
 
@@ -1634,7 +1661,7 @@ administration, where keys are made, email, AmneziaWG) live in the database and 
 | `WGSUI_DB_DSN` / `_FILE` | – | DSN for MySQL/PostgreSQL. MySQL and MariaDB sessions use a strict `sql_mode`: leave `sql_mode` out of the DSN, or include `STRICT_ALL_TABLES` or `STRICT_TRANS_TABLES` |
 | `WGSUI_SESSION_IDLE_TIMEOUT` | `30m` | Idle session timeout. A page that updates itself, such as an open dashboard, does not count as use |
 | `WGSUI_SESSION_ABSOLUTE_TIMEOUT` | `12h` | Maximum session lifetime |
-| `WGSUI_WG_INTERFACE` | `wg0` | Interface name. After a change, the interface with the old name is removed at the next start. One that belongs to another WireGuard server is left alone |
+| `WGSUI_WG_INTERFACE` | `wg0` | Interface name. After a change, the interface with the old name is removed at the next start. One that belongs to another WireGuard server is left alone. Another name does not let two installations share a host: each needs a network of its own |
 | `WGSUI_WG_IMPLEMENTATION` | `wireguard` | `wireguard`, `amneziawg`, `mock` |
 | `WGSUI_WG_MANAGE_INTERFACE` | `true` | Create and address the interface |
 | `WGSUI_WG_ENABLE_IP_FORWARDING` | `true` | Enable forwarding sysctls at start |
@@ -1774,14 +1801,21 @@ The restore:
   the earlier version can no longer use it. A database of a later version, or
   one that cannot be read, is refused;
 - installs the backup's key as `secret.key` and replaces the data in one
-  transaction, so a restore that fails changes nothing;
+  transaction, so a restore that fails changes nothing. When the connection
+  to the database is lost at the very end, the restore says that it does not
+  know, and keeps the key: run it again. If a restore is killed, start the
+  service. Its message says whether the data was replaced already, and then
+  to move the backup's key, `secret.key.restoring`, to `secret.key`, or that
+  the restore has to be run again;
 - signs everyone out; one-time links, invitations and join tokens no longer
   work.
 
 If the secret key comes from `WGSUI_SECRET_KEY(_FILE)` and differs from the
 backup's, the restore never overwrites it: run it with `-key-out FILE`, then
 point `WGSUI_SECRET_KEY_FILE` at that file before starting the service.
-The file must not exist yet, and is removed again if the restore fails.
+The file must not exist yet, and is removed again if the restore fails. If
+the service then says that it cannot decrypt the server key, this is the key
+to configure.
 A backup restores on the same or a newer version, not on an older one. With
 [distributed mode](#distributed-mode), the restore says how many workers had
 joined when the backup was made, and `-rejoin-workers` makes every worker

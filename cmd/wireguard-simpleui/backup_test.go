@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -722,27 +723,146 @@ func TestRestoreKeyOutCleanedUp(t *testing.T) {
 	src := t.TempDir()
 	startServer(t, src, "laptop")
 	file := makeBackup(t, src)
-	c, err := backup.ReadFile(file, testPass)
+	for name, tt := range map[string]struct {
+		change func(tables map[string][]map[string]any)
+		want   string
+	}{
+		"unknown column": {func(ts map[string][]map[string]any) { ts["clients"][0]["no_such_column"] = "x" }, "nothing was changed"},
+		"empty row":      {func(ts map[string][]map[string]any) { ts["clients"] = append(ts["clients"], nil) }, "clients row 2 is empty; nothing was changed"},
+		// Refused by the database, once the key files are written.
+		"twice the same": {func(ts map[string][]map[string]any) { ts["clients"] = append(ts["clients"], ts["clients"][0]) }, "no data was changed"},
+	} {
+		c, err := backup.ReadFile(file, testPass)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tt.change(c.Tables)
+		bad := filepath.Join(t.TempDir(), "bad.wgsbk")
+		if err := backup.WriteFile(bad, c, testPass); err != nil {
+			t.Fatal(err)
+		}
+		dst := t.TempDir()
+		cli(t, dst)
+		keyOut := filepath.Join(t.TempDir(), "restored.key")
+		err = runRestore(restoreOptions{passFile: passFile(t, testPass), yes: true, file: bad, keyOut: keyOut})
+		if err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if _, err := os.Stat(keyOut); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: -key-out left behind: %v", name, err)
+		}
+		if m, _ := filepath.Glob(filepath.Join(dst, "secret.key*")); len(m) != 0 {
+			t.Fatalf("%s: key files left behind: %v", name, m)
+		}
+	}
+}
+
+// A service that starts after an interrupted restore says how to go on, and
+// makes no key of its own.
+func TestStartAfterInterruptedRestore(t *testing.T) {
+	t.Setenv("WGSUI_FIREWALL_BACKEND", "none")
+	t.Setenv("WGSUI_LISTEN", "127.0.0.1:0")
+	for _, between := range []bool{false, true} {
+		dir := t.TempDir()
+		right := startServer(t, dir, "laptop")
+		key := filepath.Join(dir, "secret.key")
+		if err := os.Rename(key, key+".restoring"); err != nil {
+			t.Fatal(err)
+		}
+		if !between { // the renames had not begun
+			if err := writeKey(key, bytes.Repeat([]byte{1}, 32)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := run("")
+		if err == nil || !strings.Contains(err.Error(), "has the data of its backup already") || !strings.Contains(err.Error(), "move that file to "+key) {
+			t.Fatalf("between the renames %t: %v", between, err)
+		}
+		if _, err := os.Stat(key); between && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a key was made: %v", err)
+		}
+		// As it says.
+		if err := os.Rename(key+".restoring", key); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		initService(t, cfg, right).Close()
+	}
+
+	// Interrupted before it had stored anything: moving the key would start
+	// a new server.
+	for name, prepare := range map[string]func(dir string){
+		"no database": func(string) {},
+		"empty database": func(dir string) {
+			st, err := store.Open(context.Background(), "sqlite", "", dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st.Close()
+		},
+	} {
+		dir := t.TempDir()
+		cli(t, dir)
+		prepare(dir)
+		key := filepath.Join(dir, "secret.key")
+		if err := writeKey(key+".restoring", bytes.Repeat([]byte{1}, 32)); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(""); err == nil || !strings.Contains(err.Error(), "restore again") || strings.Contains(err.Error(), "move that file") {
+			t.Errorf("%s: %v", name, err)
+		}
+		if _, err := os.Stat(key); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: a key was made: %v", name, err)
+		}
+	}
+
+	// A key that does not decrypt the data either is not advised.
+	dir := t.TempDir()
+	startServer(t, dir, "laptop")
+	cli(t, dir)
+	key := filepath.Join(dir, "secret.key")
+	if err := writeKey(key+".restoring", bytes.Repeat([]byte{1}, 32)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(key, key+".elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeKey(key, bytes.Repeat([]byte{2}, 32)); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(""); !errors.Is(err, core.ErrWrongKey) || strings.Contains(err.Error(), "a restore was interrupted") {
+		t.Errorf("another key: %v", err)
+	}
+	// With a configured key, the service has not seen the file.
+	t.Setenv("WGSUI_SECRET_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 32)))
+	if err := run(""); !errors.Is(err, core.ErrWrongKey) || !strings.Contains(err.Error(), "-key-out") {
+		t.Errorf("a configured key: %v", err)
+	}
+}
+
+// A backup without the server's private key is refused: nobody could connect.
+func TestRestoreWithoutServerKey(t *testing.T) {
+	src := t.TempDir()
+	startServer(t, src, "laptop")
+	c, err := backup.ReadFile(makeBackup(t, src), testPass)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.Tables["clients"][0]["no_such_column"] = "x"
+	c.Tables["app_settings"] = slices.DeleteFunc(c.Tables["app_settings"], func(row map[string]any) bool { return row["name"] == "server_private_key" })
 	bad := filepath.Join(t.TempDir(), "bad.wgsbk")
 	if err := backup.WriteFile(bad, c, testPass); err != nil {
 		t.Fatal(err)
 	}
 	dst := t.TempDir()
 	cli(t, dst)
-	keyOut := filepath.Join(t.TempDir(), "restored.key")
-	err = runRestore(restoreOptions{passFile: passFile(t, testPass), yes: true, file: bad, keyOut: keyOut})
-	if err == nil || !strings.Contains(err.Error(), "no data was changed") {
-		t.Fatalf("bad backup: %v", err)
+	if err := runRestore(restoreOptions{passFile: passFile(t, testPass), yes: true, file: bad}); err == nil || !strings.Contains(err.Error(), "incomplete") {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(keyOut); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("-key-out left behind: %v", err)
-	}
-	if m, _ := filepath.Glob(filepath.Join(dst, "secret.key*")); len(m) != 0 {
-		t.Fatalf("key files left behind: %v", m)
+	if left, err := os.ReadDir(dst); err != nil || len(left) > 1 { // the lock
+		t.Errorf("%v, %v", left, err)
 	}
 }
 

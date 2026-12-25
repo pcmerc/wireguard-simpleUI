@@ -73,7 +73,10 @@
 <section class="card form-narrow">
   <h2>{{.T "mfa.app"}} <span class="badge badge-idle">{{.T "mfa.app_off"}}</span></h2>
   <p class="hint">{{.T "mfa.app_intro"}}</p>
-  <a class="btn" href="/profile/2fa?setup=app">{{.T "mfa.app_setup"}}</a>
+  <form method="post" action="/profile/2fa/setup">
+    {{template "csrf" .}}
+    <button type="submit" class="btn{{if not (or $d.PasskeysOn $d.Has2FA)}} btn-primary{{end}}">{{.T "mfa.app_setup"}}</button>
+  </form>
 </section>
 {{end}}
 

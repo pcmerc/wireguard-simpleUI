@@ -46,18 +46,15 @@ func (b *browser) saveUser(id string, v url.Values) result {
 // flight.
 func (b *browser) postDuringChange(path string, form url.Values, change func()) *httptest.ResponseRecorder {
 	b.e.t.Helper()
+	if form == nil {
+		form = url.Values{}
+	}
 	if !form.Has("csrf_token") {
 		form.Set("csrf_token", b.csrf())
 	}
 	req := httptest.NewRequest(http.MethodPost, b.e.ts.URL+path, strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	return b.duringChange(req, change)
-}
-
-// getDuringChange is postDuringChange for a GET of path.
-func (b *browser) getDuringChange(path string, change func()) *httptest.ResponseRecorder {
-	b.e.t.Helper()
-	return b.duringChange(httptest.NewRequest(http.MethodGet, b.e.ts.URL+path, nil), change)
 }
 
 func (b *browser) duringChange(req *http.Request, change func()) *httptest.ResponseRecorder {
@@ -170,7 +167,7 @@ func TestPasswordChangeKeepsAdministratorReset(t *testing.T) {
 		"new_password": {"Mine-Passw0rd-123456"}, "confirm_password": {"Mine-Passw0rd-123456"}}); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("password change: %d", r.StatusCode)
 	}
-	if got, _ := e.svc.Store.GetUser(context.Background(), jo.ID); got.MustChangePassword || !auth.VerifyPassword(context.Background(), got.PasswordHash, "Mine-Passw0rd-123456") {
+	if got, _ := e.svc.Store.GetUser(context.Background(), jo.ID); got.MustChangePassword || !hasPassword(got.PasswordHash, "Mine-Passw0rd-123456") {
 		t.Fatal("password not changed")
 	}
 }
@@ -295,7 +292,7 @@ func TestAdminPasswordResetKeepsForm(t *testing.T) {
 		t.Fatal("no shown fields after the reset")
 	}
 	got, _ := e.svc.Store.GetUser(context.Background(), bob.ID)
-	if !got.MustChangePassword || auth.VerifyPassword(context.Background(), got.PasswordHash, testPassword) {
+	if !got.MustChangePassword || hasPassword(got.PasswordHash, testPassword) {
 		t.Fatal("password not reset")
 	}
 	// The form shows "must change" checked: saved as shown, it stays.
@@ -333,7 +330,7 @@ func TestAccountLinkKeepsAdministratorChange(t *testing.T) {
 		t.Fatalf("set via link: %d", w.Code)
 	}
 	got, _ := e.svc.Store.GetUser(context.Background(), bob.ID)
-	if set := auth.VerifyPassword(context.Background(), got.PasswordHash, "Link-Passw0rd-12345"); got.Role != rbac.RoleViewer || !set {
+	if set := hasPassword(got.PasswordHash, "Link-Passw0rd-12345"); got.Role != rbac.RoleViewer || !set {
 		t.Fatalf("role %s, password set %t", got.Role, set)
 	}
 }
@@ -436,8 +433,24 @@ func TestTOTPEnrolmentAndRecoveryCodes(t *testing.T) {
 	ctx := context.Background()
 	dave := e.user("dave", rbac.RoleOperator)
 	b := e.login("dave")
-	if r := b.get("/profile/2fa"); r.StatusCode != http.StatusOK {
-		t.Fatalf("2FA page: %d", r.StatusCode)
+	// Opening the page changes nothing, also as links to it did before.
+	for _, page := range []string{"/profile/2fa", "/profile/2fa?setup=app"} {
+		if r := b.get(page); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, `action="/profile/2fa/setup"`) || strings.Contains(r.Body, "qr-box") {
+			t.Fatalf("%s: %d", page, r.StatusCode)
+		}
+	}
+	if u, _ := e.svc.Store.GetUser(ctx, dave.ID); u.TOTPSecret != "" {
+		t.Fatal("a secret was made for a page that was only opened")
+	}
+	if r := b.post("/profile/2fa/setup", nil); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, "qr-box") {
+		t.Fatalf("set-up: %d", r.StatusCode)
+	}
+	// A wrong code shows the same secret again.
+	made, _ := e.svc.Store.GetUser(ctx, dave.ID)
+	secret, _ := e.svc.Box.OpenString(made.TOTPSecret, totpAAD(dave.ID))
+	if r := b.post("/profile/2fa/enable", url.Values{"code": {"abc"}}); r.StatusCode != http.StatusUnprocessableEntity ||
+		!strings.Contains(r.Body, ">"+secret+"<") || !strings.Contains(r.Body, e.srv.i18n.T("en", "flash.err_code_invalid")) || e.fresh("dave").TOTPSecret != made.TOTPSecret {
+		t.Fatalf("wrong code: %d", r.StatusCode)
 	}
 	if r := b.post("/profile/2fa/enable", url.Values{"code": {e.pendingCode(dave.ID)}}); r.StatusCode != http.StatusOK {
 		t.Fatalf("enable: %d %s", r.StatusCode, r.Header.Get("Location"))
@@ -470,18 +483,18 @@ func TestTOTPEnrolmentAndRecoveryCodes(t *testing.T) {
 	}
 }
 
-// The enrolment page, opened again while 2FA was enabled in another tab,
-// does not turn it off with a new pending secret.
+// The set-up, started again while 2FA was enabled in another tab, does not
+// turn it off with a new pending secret.
 func TestTOTPPageKeepsEnrolmentMadeMeanwhile(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 	dave := e.user("dave", rbac.RoleOperator)
 	b := e.login("dave")
-	if r := b.get("/profile/2fa"); r.StatusCode != http.StatusOK {
-		t.Fatalf("2FA page: %d", r.StatusCode)
+	if r := b.post("/profile/2fa/setup", nil); r.StatusCode != http.StatusOK {
+		t.Fatalf("set-up: %d", r.StatusCode)
 	}
 	pending, _ := e.svc.Store.GetUser(ctx, dave.ID)
-	w := b.getDuringChange("/profile/2fa", func() {
+	w := b.postDuringChange("/profile/2fa/setup", nil, func() {
 		if _, err := e.svc.Store.EnableTOTP(ctx, dave.ID, pending.TOTPSecret, 1, nil, ""); err != nil {
 			t.Fatal(err)
 		}

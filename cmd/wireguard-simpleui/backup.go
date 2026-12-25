@@ -270,8 +270,13 @@ func runRestore(o restoreOptions) error {
 	if err != nil {
 		return err
 	}
-	if err := core.CheckBackupKey(&c.Dump, c.MasterKey); err != nil {
+	if err := core.CheckBackupKey(&c.Dump, c.MasterKey); errors.Is(err, core.ErrNoServerKey) {
+		return errors.New("the backup is incomplete: it has no private key of the server; nothing was changed")
+	} else if err != nil {
 		return errors.New("the secret key in the backup does not decrypt its data")
+	}
+	if err := c.Dump.Check(); err != nil {
+		return fmt.Errorf("%w; nothing was changed", err)
 	}
 	cur, keyPath, keyErr := currentKey(cfg)
 	configured := cfg.SecretKey != ""
@@ -441,38 +446,44 @@ func runRestore(o restoreOptions) error {
 			return upgraded(err)
 		}
 	}
+	// Without the data of the backup, its key is of no use.
+	var keyFiles []string
+	defer func() {
+		for _, f := range keyFiles {
+			os.Remove(f)
+		}
+	}()
 	if o.keyOut != "" {
 		if err := writeKey(o.keyOut, c.MasterKey); err != nil {
 			return upgraded(fmt.Errorf("-key-out: %w", err))
 		}
+		keyFiles = append(keyFiles, o.keyOut)
 	}
 	var newKey string
 	if !configured && !sameKey {
-		newKey = keyPath + ".restoring"
+		newKey = keyPath + restoringExt
 		if err := os.Remove(newKey); err != nil && !errors.Is(err, os.ErrNotExist) {
-			if o.keyOut != "" {
-				os.Remove(o.keyOut)
-			}
 			return upgraded(fmt.Errorf("secret key: %w; no data was changed", err))
 		}
 		if err := writeKey(newKey, c.MasterKey); err != nil {
-			if o.keyOut != "" {
-				os.Remove(o.keyOut)
-			}
 			return upgraded(fmt.Errorf("secret key: %w", err))
 		}
+		keyFiles = append(keyFiles, newKey)
 	}
 	// A service that started meanwhile has recorded that it runs before
 	// reading the database; the import refuses then.
-	if err := st.Import(ctx, &c.Dump, func(all []*store.Instance) error { return refuseRunning(all, o.force, false) }); err != nil {
-		if newKey != "" {
-			os.Remove(newKey)
+	if err := st.Import(ctx, &c.Dump, func(all []*store.Instance) error { return refuseRunning(all, o.force, false) }); errors.Is(err, store.ErrUnsure) {
+		err = fmt.Errorf("%w: run the restore again", err)
+		if len(keyFiles) > 0 {
+			// It may be the only one that decrypts what is there now.
+			err = fmt.Errorf("%w; until then, the backup's secret key is kept as %s", err, strings.Join(keyFiles, " and "))
+			keyFiles = nil
 		}
-		if o.keyOut != "" {
-			os.Remove(o.keyOut)
-		}
+		return err
+	} else if err != nil {
 		return upgraded(fmt.Errorf("%w; no data was changed", err))
 	}
+	keyFiles = nil
 	if o.keyOut != "" {
 		fmt.Fprintf(stderr, "The backup's secret key was written to %s.\n", o.keyOut)
 	}
@@ -591,6 +602,43 @@ func saveSafetyCopy(cfg *config.Config, c *backup.Contents, pass, passName, stam
 		fmt.Fprintf(stderr, "Note: in that copy, %s.\n", note)
 	}
 	return nil
+}
+
+// restoringExt ends the name of the backup's key until it is installed.
+const restoringExt = ".restoring"
+
+// afterRestore says how to go on when a restore was interrupted, left the key
+// of its backup beside keyPath, and the key at keyPath is missing or does not
+// decrypt the data. It returns "" when none was interrupted, or when that key
+// is of no use either. Nothing is changed.
+func afterRestore(ctx context.Context, cfg *config.Config, keyPath string) (string, error) {
+	left := keyPath + restoringExt
+	if _, err := os.Lstat(left); err != nil {
+		return "", nil
+	}
+	cannotTell := func(err error) (string, error) {
+		return "", fmt.Errorf("a restore was interrupted, and whether it replaced the data cannot be told: %w", err)
+	}
+	key, err := secure.LoadOrCreateMasterKey(left, "")
+	if err != nil {
+		return cannotTell(fmt.Errorf("%s: %w", left, err))
+	}
+	st, _, err := store.OpenAsIs(ctx, cfg.Database.Driver, cfg.Database.DSN, cfg.DataDir)
+	has := false
+	if err == nil {
+		defer st.Close()
+		has, err = core.HasServerKey(ctx, st)
+	}
+	if err != nil && !errors.Is(err, store.ErrNoDatabase) {
+		return cannotTell(err)
+	}
+	if !has {
+		return fmt.Sprintf("a restore was interrupted before the data of its backup was in the database, which is empty: restore again. To start a new server instead, remove %s", left), nil
+	}
+	if core.CheckKey(ctx, st, key) != nil {
+		return "", nil
+	}
+	return fmt.Sprintf("a restore was interrupted before it was done: the database has the data of its backup already, whose key is %s: move that file to %s (keep the key that is there under another name, if there is one), or restore again with -no-safety-copy", left, keyPath), nil
 }
 
 // installKey moves the new key file into place, keeping the old one.

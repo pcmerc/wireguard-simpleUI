@@ -182,10 +182,15 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 	if u.PasswordHash == "" && !s.requireRecentAuth(w, r, "/profile/password") {
 		return
 	}
-	if u.PasswordHash != "" && !auth.VerifyPassword(ctx, u.PasswordHash, current) {
-		s.audit(r, "password.change_failed", u.Username, "wrong current password")
-		fail("password.err_current")
-		return
+	if u.PasswordHash != "" {
+		if ok, err := auth.VerifyPassword(ctx, u.PasswordHash, current); err != nil {
+			fail(errReauthLimited)
+			return
+		} else if !ok {
+			s.audit(r, "password.change_failed", u.Username, "wrong current password")
+			fail("password.err_current")
+			return
+		}
 	}
 	h, err := auth.HashPassword(ctx, next)
 	if err != nil {
@@ -259,6 +264,12 @@ type twoFAData struct {
 }
 
 func (s *Server) handle2FAPage(w http.ResponseWriter, r *http.Request) {
+	s.twoFAPage(w, r, http.StatusOK, "", nil)
+}
+
+// twoFAPage shows the second factors of the user, and the secret of the app
+// that is being set up, if any.
+func (s *Server) twoFAPage(w http.ResponseWriter, r *http.Request, status int, secret string, errs []string) {
 	ctx := r.Context()
 	rc := getRC(r)
 	u := rc.user
@@ -279,53 +290,50 @@ func (s *Server) handle2FAPage(w http.ResponseWriter, r *http.Request) {
 	}
 	d.Recovery, _ = s.svc.Store.CountRecoveryCodes(ctx, u.ID)
 	// The app is offered unless the role must use passkeys (which an app
-	// code no longer replaces once there is one). Its enrolment starts on
-	// request, or at once without passkeys on this site and a second
-	// factor yet.
-	appOK := !u.TOTPEnabled && !d.PasskeyRequired
-	setup := appOK && (r.URL.Query().Get("setup") == "app" || (!d.PasskeysOn && !u.Usable2FA()))
-	d.OfferApp = appOK && !setup
-	if setup {
-		// This changes the account, although it is only a link.
-		if !s.mayWrite(w, r) {
-			return
-		}
-		// Enrolling a second factor needs a recent sign-in: with a stolen
-		// session alone, an attacker could otherwise add their own
-		// authenticator and use it to pass every identity confirmation.
-		next := "/profile/2fa"
-		if d.PasskeysOn {
-			next += "?setup=app"
-		}
-		if !s.requireRecentAuth(w, r, next) {
-			return
-		}
-		// Start (or restart) enrolment with a fresh secret stored sealed
-		// but not yet active.
-		secret := auth.NewTOTPSecret()
-		sealed, err := s.svc.Box.SealString(secret, totpAAD(u.ID))
-		if err != nil {
-			s.serverError(w, r, err)
-			return
-		}
-		// Not over an enrolment confirmed since this request loaded the
-		// account (in another tab, say): that would turn 2FA off.
-		if err := s.svc.Store.SetPendingTOTP(ctx, u.ID, sealed); errors.Is(err, store.ErrUserChanged) {
-			redirect(w, r, "/profile/2fa")
-			return
-		} else if err != nil {
-			s.serverError(w, r, err)
-			return
-		}
-		d.SetupApp, d.Secret = true, secret
+	// code no longer replaces once there is one).
+	d.OfferApp = !u.TOTPEnabled && !d.PasskeyRequired
+	if d.OfferApp && secret != "" {
 		png, err := qrcode.Encode(auth.TOTPURL("wireguard-simpleUI", u.Username, secret), qrcode.Medium, 256)
 		if err != nil {
 			s.serverError(w, r, err)
 			return
 		}
+		d.OfferApp, d.SetupApp, d.Secret = false, true, secret
 		d.QR = template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(png))
 	}
-	s.render(w, r, http.StatusOK, "twofa", &Page{Title: "mfa.setup_title", Active: "profile", Data: d})
+	s.render(w, r, status, "twofa", &Page{Title: "mfa.setup_title", Active: "profile", Data: d, Errors: errs})
+}
+
+// handle2FASetup starts to set up an app: it stores a new secret, sealed but
+// not yet active, and shows it.
+func (s *Server) handle2FASetup(w http.ResponseWriter, r *http.Request) {
+	u := getRC(r).user
+	if u.TOTPEnabled || s.requiresPasskey(r, u.Role) {
+		redirect(w, r, "/profile/2fa")
+		return
+	}
+	// Enrolling a second factor needs a recent sign-in: with a stolen
+	// session alone, an attacker could otherwise add their own
+	// authenticator and use it to pass every identity confirmation.
+	if !s.requireRecentAuth(w, r, "/profile/2fa") {
+		return
+	}
+	secret := auth.NewTOTPSecret()
+	sealed, err := s.svc.Box.SealString(secret, totpAAD(u.ID))
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	// Not over an enrolment confirmed since this request loaded the
+	// account (in another tab, say): that would turn 2FA off.
+	if err := s.svc.Store.SetPendingTOTP(r.Context(), u.ID, sealed); errors.Is(err, store.ErrUserChanged) {
+		redirect(w, r, "/profile/2fa")
+		return
+	} else if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.twoFAPage(w, r, http.StatusOK, secret, nil)
 }
 
 func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
@@ -350,7 +358,8 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 	secret, err := s.svc.Box.OpenString(u.TOTPSecret, totpAAD(u.ID))
 	step, ok := auth.ValidateTOTP(secret, r.PostFormValue("code"), time.Now())
 	if err != nil || secret == "" || !ok {
-		redirect(w, r, "/profile/2fa?setup=app&flash=flash.err_code_invalid")
+		// Once more, with the secret that the app may have by now.
+		s.twoFAPage(w, r, http.StatusUnprocessableEntity, secret, []string{"flash.err_code_invalid"})
 		return
 	}
 	// Enabled with the secret the code was checked against, and only
@@ -424,13 +433,17 @@ func (s *Server) reauth(r *http.Request, u *store.User) (failed string) {
 	if !s.mayConfirm(getRC(r)) {
 		return errReauthLimited
 	}
-	if !s.proven(r, u) {
+	if ok, err := s.proven(r, u); err != nil {
+		return errReauthLimited
+	} else if !ok {
 		return errReauth
 	}
 	return ""
 }
 
-func (s *Server) proven(r *http.Request, u *store.User) bool {
+// proven reports whether the password or code of r is that of u; with an error
+// it was not checked.
+func (s *Server) proven(r *http.Request, u *store.User) (bool, error) {
 	ctx := r.Context()
 	if pw := r.PostFormValue("password"); pw != "" && u.PasswordHash != "" {
 		return auth.VerifyPassword(ctx, u.PasswordHash, pw)
@@ -438,14 +451,14 @@ func (s *Server) proven(r *http.Request, u *store.User) bool {
 	if code := r.PostFormValue("code"); code != "" && s.totpAccepted(r, u) {
 		secret, err := s.svc.Box.OpenString(u.TOTPSecret, totpAAD(u.ID))
 		if err != nil {
-			return false
+			return false, nil
 		}
 		if step, ok := auth.ValidateTOTP(secret, code, time.Now()); ok {
 			ok, _ := s.svc.Store.AdvanceTOTPStep(ctx, u.ID, step)
-			return ok
+			return ok, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {

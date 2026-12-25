@@ -17,6 +17,10 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 )
 
+// ErrNoServerKey is returned for data without the private key of the server,
+// which is made before anything else.
+var ErrNoServerKey = errors.New("core: the server's private key is missing in the data")
+
 // MakeBackup returns the contents of a backup of st, once it is sure that
 // master decrypts the secrets in it.
 func MakeBackup(ctx context.Context, st *store.Store, master []byte, version string) (*backup.Contents, error) {
@@ -40,6 +44,13 @@ func CheckKey(ctx context.Context, st *store.Store, master []byte) error {
 	return checkServerKey(sealed, master)
 }
 
+// HasServerKey reports whether the database has a server key: it was used by
+// a server, or has the data of one.
+func HasServerKey(ctx context.Context, st *store.Store) (bool, error) {
+	_, ok, err := st.GetSetting(ctx, settingServerPrivate)
+	return ok, err
+}
+
 func checkServerKey(sealed string, master []byte) error {
 	box, err := secure.NewBox(master)
 	if err != nil {
@@ -52,14 +63,17 @@ func checkServerKey(sealed string, master []byte) error {
 }
 
 // CheckBackupKey reports whether master decrypts the secrets in a dump: the
-// server key stands for all of them. A dump without a server key (of a
-// server that was never started) passes.
+// server key stands for all of them. A dump without a server key passes only
+// without accounts, as one of a server that was never started.
 func CheckBackupKey(d *store.Dump, master []byte) error {
 	for _, row := range d.Tables["app_settings"] {
 		if name, _ := row["name"].(string); name == settingServerPrivate {
 			sealed, _ := row["val"].(string)
 			return checkServerKey(sealed, master)
 		}
+	}
+	if len(d.Tables["app_users"]) > 0 {
+		return ErrNoServerKey
 	}
 	return nil
 }

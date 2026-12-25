@@ -55,7 +55,7 @@
       <label class="field"><span>{{.T "client.owner"}}</span>
         <select name="owner_id">
           <option value="">{{.T "client.no_owner"}}</option>
-          {{range $f.Users}}<option value="{{.ID}}" {{if eq .ID $f.In.OwnerID}}selected{{end}}>{{.Username}}{{if .DisplayName}} ({{.DisplayName}}){{end}}</option>{{end}}
+          {{range $f.Users}}<option value="{{.ID}}" {{if eq .ID $f.In.OwnerID}}selected{{end}}>{{.Username}}{{if .DisplayName}} ({{.DisplayName}}){{end}}{{if .Disabled}} · {{$.T "status.disabled"}}{{end}}</option>{{end}}
         </select></label>
     </div>
     {{if $f.CanExempt}}<label class="check"><input type="checkbox" name="sign_in_exempt" {{if $f.In.SignInExempt}}checked{{end}}> {{.T "client.sign_in_exempt"}}</label>

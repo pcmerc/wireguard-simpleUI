@@ -422,6 +422,7 @@
   "flash.client_locked": "Vergrendeld. De verbinding van het apparaat wordt verbroken.",
   "flash.client_unlocked": "Ontgrendeld. Het apparaat kan nu verbinding maken.",
   "flash.client_updated": "Client opgeslagen.",
+  "flash.client_updated_off": "Client opgeslagen en uitgeschakeld: hij was afgesloten samen met het account van de vorige eigenaar. Schakel hem in als hij zonder eigenaar moet werken.",
   "flash.data_reset": "De data wordt vanaf nu opnieuw geteld.",
   "flash.err_2fa_changed": "Tweestapsverificatie is gewijzigd terwijl u deze instelde. Begin opnieuw.",
   "flash.err_2fa_required": "Tweestapsverificatie is verplicht voor uw rol.",

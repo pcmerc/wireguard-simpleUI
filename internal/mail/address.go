@@ -79,6 +79,15 @@ func canonicalAddress(addr string) string {
 	return addr[:at+1] + canonicalDomain(addr[at+1:])
 }
 
+// sendable is addr as every mail server knows it: with an international
+// domain in A-labels. Not every server takes other letters (RFC 6531).
+func sendable(addr string) string {
+	if n, ok := NormalizeAddress(addr); ok && !isASCII(addr) {
+		return canonicalAddress(n)
+	}
+	return addr
+}
+
 // canonicalDomain is the normalized domain d in A-labels.
 func canonicalDomain(d string) string {
 	if isASCII(d) {

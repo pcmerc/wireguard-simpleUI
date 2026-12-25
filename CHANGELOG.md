@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Messages that a page puts together, such as the names of clients that a change is about, are in the language of the page. The audit log is in English whatever language the administrator uses.
 - A scheduled backup that is being written when the service stops ends early, leaves no unfinished file and does not count as failed.
 - **Unused clients**: without `WGSUI_CLUSTER_MODE=main`, a day no longer counts for clients that may use the location of a worker.
+- **Import of users**: the page says that the clients it creates have no group, whatever groups the users are in.
+- Without sign-in by password (`WGSUI_LOCAL_LOGIN=false`), nobody is invited to set a password any more.
+- Emails to and from an address with an international domain, such as `bücher.example`, are sent with its ASCII spelling, which every mail server knows.
+- Turning two-factor authentication off when it is off already does nothing, instead of recording it again.
 - Dutch and Chinese translations of some terms.
 
 ## [0.14.4] - 2026-12-25

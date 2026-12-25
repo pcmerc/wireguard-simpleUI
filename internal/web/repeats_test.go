@@ -21,6 +21,7 @@ func TestRepeatsInAuditLog(t *testing.T) {
 	e := passkeyEnv(t)
 	b := e.login("admin")
 	e.later()
+	e.srv.mfa = auth.NewRateLimiterPer(6, time.Hour) // none more after 10 seconds, on a slow machine
 	pass := url.Values{"passphrase": {"a-very-long-passphrase-1"}, "passphrase_confirm": {"a-very-long-passphrase-1"}, "password": {"x"}}
 	for _, c := range []struct {
 		what, action string

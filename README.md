@@ -1012,11 +1012,13 @@ bob,bob@example.com,,operator,Engineering|Support,
   (default: the username). Commas or semicolons can separate the columns, as
   spreadsheets export them.
 - **Sign-in**: each user either gets an emailed invitation to choose a password
-  (needs email and an address on every row), or no password and signs in with
-  single sign-on (needs a provider). Passwords are never part of the file.
+  (needs email, an address on every row and `WGSUI_LOCAL_LOGIN`), or no password
+  and signs in with single sign-on (needs a provider). Passwords are never part of the file.
 - **Clients**: optionally create one client per user, owned by that user, and
   email each user a one-time link to its configuration. Emailed links count
-  toward the daily limit for client links.
+  toward the daily limit for client links. These clients have no group, whatever
+  groups the users are in: [what they can reach](#access-by-group) is what
+  clients without a group can.
 - **All or nothing**: every row is checked first (usernames and addresses not in
   use or repeated, valid roles and groups). If any row has a problem, the page
   lists them by line and creates nothing.

@@ -191,6 +191,7 @@ type userForm struct {
 	Locked         bool
 	QuotaInherited bool
 	MailReady      bool
+	LocalLogin     bool // links to set a password are of use
 	Sessions       []sessionRow
 	Invite         bool // "send invitation" checked on the new-user form
 	// Clients are those the account owns: disabling it cuts them off.
@@ -208,7 +209,7 @@ func (s *Server) userFormPage(w http.ResponseWriter, r *http.Request, status int
 		s.serverError(w, r, err) // saving a form without them would end the memberships
 		return
 	}
-	f.MailReady = s.svc.MailReady(r.Context())
+	f.MailReady, f.LocalLogin = s.svc.MailReady(r.Context()), s.cfg.Auth.LocalLogin
 	if !f.IsNew {
 		f.SSO, _ = s.svc.Store.ListSSOIdentities(r.Context(), f.U.ID)
 		f.Recovery, _ = s.svc.Store.CountRecoveryCodes(r.Context(), f.U.ID)
@@ -243,7 +244,7 @@ func (s *Server) userFormPage(w http.ResponseWriter, r *http.Request, status int
 }
 
 func (s *Server) handleUserNew(w http.ResponseWriter, r *http.Request) {
-	invite := s.svc.MailReady(r.Context())
+	invite := s.svc.MailReady(r.Context()) && s.cfg.Auth.LocalLogin
 	s.userFormPage(w, r, http.StatusOK, &userForm{IsNew: true, Invite: invite, U: &store.User{Role: rbac.RoleUser, ClientQuota: -1, MustChangePassword: !invite}}, nil, "")
 }
 
@@ -321,7 +322,7 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 	if !s.requireRecentAuth(w, r, "/users/new") {
 		return
 	}
-	invite := r.PostFormValue("send_invite") == "on"
+	invite := r.PostFormValue("send_invite") == "on" && s.cfg.Auth.LocalLogin
 	password := r.PostFormValue("password")
 	generated := false
 	if invite {
@@ -652,6 +653,10 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		}
 		redirect(w, r, "/users/"+u.ID+"?flash=flash.2fa_reset")
 	case "send_link":
+		if !s.cfg.Auth.LocalLogin { // nobody signs in with a password
+			redirect(w, r, "/users/"+u.ID+"?flash=flash.err_invite_not_sent")
+			return
+		}
 		rc := getRC(r)
 		if !s.mailSend.Allow("u:" + rc.user.ID) {
 			redirect(w, r, "/users/"+u.ID+"?flash=flash.err_rate_limited")

@@ -377,7 +377,7 @@ func (s *Server) handleResourceUpdate(w http.ResponseWriter, r *http.Request) {
 	f := &resourceForm{ID: id, F: parseResource(r), Shown: r.PostFormValue("shown")}
 	var shown store.ResourceFields
 	if !decodeShown(f.Shown, &shown) {
-		s.resourceFormPage(w, r, http.StatusUnprocessableEntity, f, []string{"group.err_changed"})
+		s.resourceFormPage(w, r, http.StatusUnprocessableEntity, f, []string{"resource.err_changed"})
 		return
 	}
 	if core.ChangesReach(shown, f.F) && !s.confirmResource(w, r, id) {

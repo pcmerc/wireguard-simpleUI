@@ -33,6 +33,7 @@ var importColumns = []string{"username", "email", "display_name", "role", "group
 
 type importForm struct {
 	MailReady     bool
+	LocalLogin    bool
 	SSO           bool
 	Access        string
 	EmailVerified bool
@@ -57,8 +58,12 @@ type importRow struct {
 	Notes       []string // translated warnings
 }
 
+// CanInvite reports whether users can be invited to set a password: not when
+// nobody can sign in with one.
+func (f *importForm) CanInvite() bool { return f.MailReady && f.LocalLogin }
+
 func (s *Server) importOptions(r *http.Request, f *importForm) {
-	f.MailReady = s.svc.MailReady(r.Context())
+	f.MailReady, f.LocalLogin = s.svc.MailReady(r.Context()), s.cfg.Auth.LocalLogin
 	f.SSO = len(s.cfg.Auth.Providers) > 0
 	f.Columns = importColumns
 	f.MaxRows = importMaxRows
@@ -77,7 +82,7 @@ func (s *Server) handleUsersImport(w http.ResponseWriter, r *http.Request) {
 	f := &importForm{EmailVerified: true}
 	s.importOptions(r, f)
 	f.Access = importSSO
-	if f.MailReady {
+	if f.CanInvite() {
 		f.Access = importInvite
 	}
 	s.importPage(w, r, http.StatusOK, f, nil)
@@ -106,12 +111,12 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var errs []string
-	switch f.Access {
-	case importInvite:
+	switch {
+	case f.Access == importInvite && f.LocalLogin:
 		if !f.MailReady {
 			errs = append(errs, "user.err_mail_unavailable")
 		}
-	case importSSO:
+	case f.Access == importSSO:
 		if !f.SSO {
 			errs = append(errs, "import.err_no_sso")
 		}

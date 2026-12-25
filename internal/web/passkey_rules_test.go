@@ -473,3 +473,28 @@ func TestUserFormTellsOfPasskeys(t *testing.T) {
 		t.Errorf("name of %d characters", got)
 	}
 }
+
+// Turning the app off when it is off already does nothing, as when the form
+// is sent twice.
+func TestAppOffTwice(t *testing.T) {
+	e := newEnv(t)
+	u := e.user("bob", rbac.RoleUser)
+	a := e.login("bob")
+	e.enableApp(u.ID)
+	off := func() string {
+		return a.post("/profile/2fa/disable", url.Values{"password": {testPassword}}).Header.Get("Location")
+	}
+	if to := off(); to != "/profile?flash=flash.2fa_disabled" {
+		t.Fatal(to)
+	}
+	other := e.login("bob")
+	if to := off(); to != "/profile/2fa" {
+		t.Error(to)
+	}
+	if n := e.auditCount("2fa.disabled", "bob"); n != 1 {
+		t.Errorf("recorded %d times", n)
+	}
+	if r := other.get("/profile"); r.StatusCode != http.StatusOK {
+		t.Errorf("another session ended: %d", r.StatusCode)
+	}
+}

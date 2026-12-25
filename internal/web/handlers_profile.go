@@ -475,6 +475,10 @@ func (s *Server) proven(r *http.Request, u *store.User) (bool, error) {
 
 func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
+	if !rc.user.TOTPEnabled { // sent twice
+		redirect(w, r, "/profile/2fa")
+		return
+	}
 	rule := store.FactorRule{Role: rc.user.Role, Keep2FA: s.requires2FA(r, rc.user.Role)}
 	if rule.Keep2FA && !s.usesPasskey(rc.user) {
 		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_required")

@@ -469,7 +469,7 @@ func (s *Store) DisableTOTP(ctx context.Context, userID string, rule FactorRule,
 		if err != nil {
 			return err
 		}
-		if !rule.isFor(cur.Role) {
+		if !rule.isFor(cur.Role) || !cur.TOTPEnabled {
 			return ErrUserChanged
 		}
 		if err := s.ownSession(ctx, tx, userID, keep); err != nil {

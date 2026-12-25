@@ -173,9 +173,10 @@ func Build(cfg Config, m Message, now time.Time) ([]byte, error) {
 	if !utf8.ValidString(m.Body) {
 		return nil, errors.New("mail: body must be UTF-8")
 	}
-	from := (&mail.Address{Name: cfg.FromName, Address: cfg.From}).String()
-	to := (&mail.Address{Name: m.ToName, Address: m.To}).String()
-	_, domain, _ := strings.Cut(cfg.From, "@")
+	sender := sendable(cfg.From)
+	from := (&mail.Address{Name: cfg.FromName, Address: sender}).String()
+	to := (&mail.Address{Name: m.ToName, Address: sendable(m.To)}).String()
+	_, domain, _ := strings.Cut(sender, "@")
 
 	var b bytes.Buffer
 	h := func(k, v string) { b.WriteString(k + ": " + v + "\r\n") }
@@ -325,10 +326,10 @@ func send(ctx context.Context, cfg Config, m Message) error {
 			return fmt.Errorf("mail: authentication failed: %w", err)
 		}
 	}
-	if err := c.Mail(cfg.From); err != nil {
+	if err := c.Mail(sendable(cfg.From)); err != nil {
 		return fmt.Errorf("mail: MAIL FROM: %w", err)
 	}
-	if err := c.Rcpt(m.To); err != nil {
+	if err := c.Rcpt(sendable(m.To)); err != nil {
 		return fmt.Errorf("mail: RCPT TO: %w", err)
 	}
 	w, err := c.Data()

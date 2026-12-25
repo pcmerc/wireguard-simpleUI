@@ -38,6 +38,9 @@ const (
 	midStream
 	// answer is an established connection that the other side opened.
 	answer
+	// opensToo is such a one that begins with a TCP SYN from here as well, as
+	// no answer does.
+	opensToo
 	// errorOf is an ICMP error about a connection that is known.
 	errorOf
 )
@@ -45,6 +48,7 @@ const (
 // gRule is a rule of the guard; what is not set matches everything.
 type gRule struct {
 	notIn, out bool // does not come from the interface; leaves by it
+	astray     bool // the host reaches the sender by another interface
 	conn       connState
 	src, dst   netip.Prefix
 	// The connection was opened from here, or is answered from here.
@@ -63,17 +67,20 @@ type gChain struct {
 }
 
 // Chains of the guard. guardForward, guardInput and guardOutput see the
-// packets the host forwards, receives and sends.
+// packets the host forwards, receives and sends, and guardArrive those that
+// arrive, before it is known which they are.
 const (
 	guardForward = "FORWARD"
 	guardInput   = "INPUT"
 	guardOutput  = "OUTPUT"
+	guardArrive  = "PREROUTING"
 
 	guardFrom   = "FROM-"  // finds the client that sent a packet
 	guardAllow  = "ALLOW-" // what clients may reach
 	guardTo     = "TO-"    // finds the client an answer is for
 	guardBack   = "BACK-"  // answers from what clients may reach
 	guardLost   = "LOST-"  // finds the client of a lost connection
+	guardStray  = "STRAY-" // finds the network of a client that cannot be the sender
 	guardError  = "ERROR-" // finds the client that sent an ICMP error
 	guardParty  = "PARTY-" // errors about the connections of a client
 	guardNone   = "NONE"   // nothing passes
@@ -82,11 +89,11 @@ const (
 )
 
 // guard returns the chains that restrict the clients of s, for one address
-// family. The three for the hooks come first; one may be empty, and no
+// family. The four for the hooks come first; one may be empty, and no
 // other is, as nftables has no empty chains.
 func (s *Spec) guard(v6 bool) []gChain {
 	allow, back := newLists(v6, false), newLists(v6, true)
-	var from, to, lost []leaf
+	var from, to, lost, stray []leaf
 	for _, c := range s.Clients {
 		if !c.Filter {
 			continue
@@ -99,10 +106,18 @@ func (s *Spec) guard(v6 bool) []gChain {
 			lost = append(lost, leaf{prefix: src.Masked(), chain: guardNone, client: c.ID})
 			if s.ClientIsolation {
 				to = append(to, leaf{prefix: src.Masked(), chain: back.client(c.Within, nil), client: c.ID})
+				if !slices.ContainsFunc(s.Networks, func(n netip.Prefix) bool { return n.Bits() <= src.Bits() && n.Contains(src.Addr()) }) {
+					stray = append(stray, leaf{prefix: src.Masked(), chain: guardNone, client: c.ID})
+				}
 			}
 		}
 	}
 	filtered := len(from) > 0
+	for _, n := range s.Networks {
+		if n.Addr().Is6() == v6 {
+			stray = append(stray, leaf{prefix: n.Masked(), chain: guardNone})
+		}
+	}
 	others := ""
 	if s.ClientIsolation {
 		others = guardOthers
@@ -123,9 +138,19 @@ func (s *Spec) guard(v6 bool) []gChain {
 	if len(errors) > 0 {
 		wrong.verdict, wrong.chain = goTo, guardError+"0"
 	}
-	forward, input, output := gChain{name: guardForward}, gChain{name: guardInput}, gChain{name: guardOutput}
+	forward, input, output, arrive := gChain{name: guardForward}, gChain{name: guardInput}, gChain{name: guardOutput}, gChain{name: guardArrive}
 	add := func(c *gChain, rules ...gRule) { c.rules = append(c.rules, rules...) }
 
+	if filtered && !s.anywhere {
+		// What a client sends to who opened a connection to it passes. So
+		// one is only opened by who can be the sender: not by a packet that
+		// the client itself, or a friend, sends the server from outside in
+		// the name of what it may not reach.
+		add(&arrive, gRule{notIn: true, conn: newConn, astray: true, verdict: jump, chain: guardLost + "0"})
+		if s.ClientIsolation { // nor in that of another client
+			add(&arrive, gRule{notIn: true, conn: newConn, astray: true, verdict: goTo, chain: guardStray + "0"})
+		}
+	}
 	if filtered {
 		// A client that lost access to a server cannot tell it to close
 		// their connection, but can make this host forget it, with a RST.
@@ -141,6 +166,11 @@ func (s *Spec) guard(v6 bool) []gChain {
 	}
 	if filtered || s.ClientIsolation {
 		add(&forward, gRule{notIn: true, verdict: pass}, wrong)
+		opens := gRule{conn: opensToo, verdict: goTo, chain: guardFrom + "0"}
+		if filtered {
+			add(&forward, opens)
+			add(&input, gRule{notIn: true, verdict: pass}, wrong, opens)
+		}
 		if s.ClientIsolation {
 			// Between clients, answers pass only from where the rules of
 			// the one that opened the connection make an exception.
@@ -164,10 +194,10 @@ func (s *Spec) guard(v6 bool) []gChain {
 	if filtered {
 		// Filtered clients reach the host itself only as their rules allow
 		// (plus DNS on its addresses they use as resolvers).
-		add(&input, gRule{notIn: true, verdict: pass}, wrong, gRule{conn: answer, verdict: pass}, gRule{verdict: goTo, chain: guardFrom + "0"})
+		add(&input, gRule{conn: answer, verdict: pass}, gRule{verdict: goTo, chain: guardFrom + "0"})
 	}
 
-	out := []gChain{forward, input, output}
+	out := []gChain{forward, input, output, arrive}
 	if len(errors) > 0 {
 		out = append(out, lookup(guardError, false, errors, "")...)
 		out = append(out, parties...)
@@ -181,6 +211,9 @@ func (s *Spec) guard(v6 bool) []gChain {
 	out = append(out, gChain{guardNone, []gRule{{verdict: drop}}})
 	if len(inside) > 0 {
 		out = append(out, gChain{guardOpen, []gRule{{verdict: pass}}})
+	}
+	if s.ClientIsolation && !s.anywhere {
+		out = append(out, lookup(guardStray, false, stray, "")...)
 	}
 	if s.ClientIsolation {
 		out = append(out, gChain{guardOthers, []gRule{{out: true, verdict: drop}}})

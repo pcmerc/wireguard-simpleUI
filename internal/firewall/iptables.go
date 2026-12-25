@@ -25,8 +25,9 @@ const iptPrefix = "WGSUI-"
 // to them that are missing (--noflush keeps every other chain untouched),
 // atomically per table, the guard first.
 type IPTables struct {
-	run    Runner
-	marked [2]marks // the marks of each address family
+	run      Runner
+	marked   [2]marks // the marks of each address family
+	anywhere [2]bool  // see Spec
 }
 
 func (*IPTables) Name() string { return BackendIPTables }
@@ -55,7 +56,7 @@ type iptHook struct{ table, chain string }
 var (
 	iptTables = []string{"mangle", "filter", "nat"} // in the order they are loaded
 	iptHooks  = []iptHook{
-		{"mangle", guardForward}, {"mangle", guardInput}, {"mangle", guardOutput},
+		{"mangle", guardForward}, {"mangle", guardInput}, {"mangle", guardOutput}, {"mangle", guardArrive},
 		{"filter", "FORWARD"}, {"filter", "INPUT"}, {"nat", "POSTROUTING"},
 	}
 	// iptMarked is the chain of each table that has the mark.
@@ -96,19 +97,39 @@ func (b *IPTables) applyFamily(ctx context.Context, s *Spec, f family) error {
 			missing = append(missing, h)
 		}
 	}
-	tables, mark := RenderIPTables(s, f.v6, missing)
-	script := strings.Join(tables, "")
+	noTable := false // nothing to restrict, and no table for it
 	if !s.restricts(f.v6) {
-		if _, err := b.run(ctx, "", f.bin, "-w", "-t", iptTables[0], "-S", guardForward); err != nil {
-			script = strings.Join(tables[1:], "") // nothing to restrict, and no table for it
+		_, err := b.run(ctx, "", f.bin, "-w", "-t", iptTables[0], "-S", guardForward)
+		noTable = err != nil
+	}
+	var tables []string
+	script := ""
+	load := func() error {
+		var mark string
+		tables, mark = RenderIPTables(s.AsAnywhere(b.anywhere[f.index()]), f.v6, missing)
+		if script = strings.Join(tables, ""); noTable {
+			script = strings.Join(tables[1:], "")
 		}
+		marked := &b.marked[f.index()]
+		marked.applying(mark)
+		if _, err := b.run(ctx, script, f.restore, "-w", "--noflush"); err != nil {
+			return fmt.Errorf("firewall: %s: %w", f.restore, err)
+		}
+		marked.applied(mark)
+		return nil
 	}
-	marked := &b.marked[f.index()]
-	marked.applying(mark)
-	if _, err := b.run(ctx, script, f.restore, "-w", "--noflush"); err != nil {
-		return fmt.Errorf("firewall: %s: %w", f.restore, err)
+	anywhere := &b.anywhere[f.index()]
+	if *anywhere && s.restricts(f.v6) {
+		*anywhere = b.noOrigin(ctx, f) // still
 	}
-	marked.applied(mark)
+	err := load()
+	if err != nil && !*anywhere && s.restricts(f.v6) && !errors.Is(err, context.DeadlineExceeded) && b.noOrigin(ctx, f) {
+		*anywhere = true
+		err = load()
+	}
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, tidyTimeout+timeLimit(len(script))-commandTimeout)
 	defer cancel()
 	for i, table := range iptTables {
@@ -118,6 +139,20 @@ func (b *IPTables) applyFamily(ctx context.Context, s *Spec, f family) error {
 	}
 	return nil
 }
+
+func (b *IPTables) lacksOrigin() bool { return b.anywhere[0] || b.anywhere[1] }
+
+// noOrigin reports whether the kernel, or iptables, cannot tell by which
+// interface a sender is reached, but could load the rest of a rule.
+func (b *IPTables) noOrigin(ctx context.Context, f family) bool {
+	const try, table = iptPrefix + "TRY", "*mangle\n"
+	_, err := b.run(ctx, table+":"+try+" - [0:0]\n-A "+try+" "+iptAstray+" -j DROP\nCOMMIT\n"+table+"-F "+try+"\n-X "+try+"\nCOMMIT\n", f.restore, "-w", "--noflush")
+	return err != nil && !errors.Is(err, context.DeadlineExceeded)
+}
+
+// iptAstray is there for the first chain only that a packet passes, which is
+// before the addresses of a forwarded port are translated.
+const iptAstray = "-m rpfilter --validmark --invert"
 
 // removeChains removes the chains of a table that script, which was
 // applied, does not have; nothing refers to them any more. One that stays
@@ -321,8 +356,13 @@ func iptRule(r gRule, iface string, v6 bool) string {
 		add("-p tcp ! --tcp-flags SYN,ACK SYN -m conntrack --ctstate NEW")
 	case answer:
 		add("-m conntrack --ctstate ESTABLISHED --ctdir REPLY")
+	case opensToo:
+		add("-p tcp --tcp-flags SYN,ACK SYN -m conntrack --ctstate ESTABLISHED --ctdir REPLY")
 	case errorOf:
 		add("-p %s -m conntrack --ctstate RELATED", icmp)
+	}
+	if r.astray {
+		add(iptAstray)
 	}
 	if r.opener.IsValid() {
 		add("-m conntrack --ctorigsrc %s", r.opener)

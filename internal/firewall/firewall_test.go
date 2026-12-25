@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -411,10 +412,10 @@ func TestManagerGone(t *testing.T) {
 func TestStatusDoesNotWait(t *testing.T) {
 	ctx := context.Background()
 	mem, began, end := NewMemoryRunner(), make(chan struct{}), make(chan struct{})
-	hang := false
+	hang, once := false, sync.Once{}
 	m := NewManager(func(ctx context.Context, stdin, name string, args ...string) (string, error) {
 		if hang && stdin != "" {
-			close(began)
+			once.Do(func() { close(began) })
 			<-end
 			return "", errors.New("it hung")
 		}

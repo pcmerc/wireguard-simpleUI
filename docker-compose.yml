@@ -69,6 +69,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
+      - /run/wireguard:size=1m,mode=0700   # socket of the userspace fallback
+      - /run/amneziawg:size=1m,mode=0700
     sysctls:
       net.ipv4.ip_forward: "1"
       net.ipv4.conf.all.src_valid_mark: "1"

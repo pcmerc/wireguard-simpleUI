@@ -23,6 +23,8 @@ func NewMemoryRunner() Runner {
 		}
 		if strings.HasPrefix(name, "nft") {
 			switch {
+			case strings.Contains(line, " -c "):
+				return "", nil // it only checks
 			case strings.Contains(stdin, "chain "):
 				loaded[name] = stdin
 			case stdin != "":
@@ -34,6 +36,7 @@ func NewMemoryRunner() Runner {
 		}
 		tool := strings.NewReplacer("-restore", "", "-save", "").Replace(name)
 		switch {
+		case strings.Contains(stdin, iptPrefix+"TRY"):
 		case stdin != "":
 			if !strings.Contains(stdin, "\n-X ") { // that removes unused chains
 				loaded[tool] = stdin

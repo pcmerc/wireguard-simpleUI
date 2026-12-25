@@ -18,13 +18,15 @@ type flow struct {
 	sport    int
 	conn     connState
 	midStart bool // newConn that does not begin with a SYN
+	syn      bool // answer that is a TCP SYN from the side that did not open it
+	astray   bool // the host reaches the sender by another interface
 	// The connection an errorOf is about: who opened and who answers it.
 	opener, answerer netip.Addr
 }
 
 func (r gRule) matches(f flow) bool {
 	switch {
-	case r.notIn && f.in, r.out && !f.out:
+	case r.notIn && f.in, r.out && !f.out, r.astray && !f.astray, r.conn == opensToo && !(f.conn == answer && f.syn && f.proto == "tcp"):
 		return false
 	case r.conn == newConn && f.conn != newConn, r.conn == answer && f.conn != answer, r.conn == errorOf && f.conn != errorOf,
 		r.conn == midStream && !(f.conn == newConn && f.midStart && f.proto == "tcp"):
@@ -122,6 +124,12 @@ func (c *Client) has(a netip.Addr) bool {
 
 // want says what the guard should do with a packet.
 func (s *Spec) want(f flow) bool {
+	if f.hook == guardArrive {
+		// Nobody can seem to be who is elsewhere, towards a client that is
+		// restricted, nor another client.
+		return f.in || !f.astray || f.conn != newConn || s.clientAt(f.dst) == nil && !(s.ClientIsolation && s.filters(f.src.Is6()) &&
+			(slices.ContainsFunc(s.Networks, func(p netip.Prefix) bool { return p.Contains(f.src) }) || s.within(f.src)))
+	}
 	if f.hook != guardInput && f.out && f.conn == newConn && (f.midStart && f.proto == "tcp" || f.proto == "sctp") && s.clientAt(f.dst) != nil {
 		return false // not part of a connection that is known
 	}
@@ -130,16 +138,14 @@ func (s *Spec) want(f flow) bool {
 	}
 	if f.conn == errorOf {
 		// Input has no rules when nobody is filtered.
-		if f.hook == guardInput && !slices.ContainsFunc(s.Clients, func(c Client) bool {
-			return c.Filter && slices.ContainsFunc(c.Sources, func(p netip.Prefix) bool { return p.Addr().Is6() == f.src.Is6() })
-		}) {
+		if f.hook == guardInput && !s.filters(f.src.Is6()) {
 			return true
 		}
 		c := s.peerAt(f.src)
 		return c == nil || !c.Filter && !s.ClientIsolation || c.has(f.opener) || c.has(f.answerer)
 	}
 	isolated := s.ClientIsolation && f.hook == guardForward && f.out
-	if f.conn == answer {
+	if f.conn == answer && !(f.syn && f.proto == "tcp") {
 		c := s.clientAt(f.dst)
 		return !isolated || c != nil && c.mayReach(packet{f.src, f.proto, f.sport})
 	}
@@ -148,6 +154,18 @@ func (s *Spec) want(f flow) bool {
 		return !isolated
 	}
 	return f.port == 53 && (f.proto == "tcp" || f.proto == "udp") && slices.Contains(c.HostDNS, f.dst) || c.mayReach(f.packet)
+}
+
+// filters reports whether a client with an address of the family is filtered.
+func (s *Spec) filters(v6 bool) bool {
+	return slices.ContainsFunc(s.Clients, func(c Client) bool {
+		return c.Filter && slices.ContainsFunc(c.Sources, func(p netip.Prefix) bool { return p.Addr().Is6() == v6 })
+	})
+}
+
+// within reports whether a filtered client has the address in its networks.
+func (s *Spec) within(a netip.Addr) bool {
+	return slices.ContainsFunc(s.Clients, func(c Client) bool { return c.Filter && c.has(a) })
 }
 
 func (c *Client) mayReach(p packet) bool {
@@ -182,6 +200,9 @@ func TestGuardMeaning(t *testing.T) {
 	passed, dropped := 0, 0
 	for round := range 400 {
 		s := &Spec{Interface: "wg0", ClientIsolation: rng.IntN(2) == 0}
+		if rng.IntN(4) > 0 {
+			s.Networks = []netip.Prefix{netip.MustParsePrefix("10.0.1.1/24"), netip.MustParsePrefix("fd00:0:0:1::1/64")}
+		}
 		shared := list()
 		for i := range []int{0, 1, 3, 40, 300}[round%5] {
 			c := Client{ID: fmt.Sprintf("%x", i+1), Filter: rng.IntN(3) > 0}
@@ -218,7 +239,7 @@ func TestGuardMeaning(t *testing.T) {
 		}
 		chains := map[bool][]gChain{false: s.guard(false), true: s.guard(true)}
 		for _, cs := range chains {
-			for _, c := range cs[3:] {
+			for _, c := range cs[4:] {
 				if len(c.rules) == 0 {
 					t.Fatalf("chain %s is empty", c.name)
 				}
@@ -226,8 +247,8 @@ func TestGuardMeaning(t *testing.T) {
 		}
 		for range 300 {
 			v6 := rng.IntN(2) == 0
-			f := flow{hook: pick([]string{guardForward, guardForward, guardInput, guardOutput}), src: addr(v6),
-				conn: connState(rng.IntN(5)), midStart: rng.IntN(2) == 0}
+			f := flow{hook: pick([]string{guardForward, guardForward, guardInput, guardOutput, guardArrive}), src: addr(v6),
+				conn: connState(rng.IntN(6)), midStart: rng.IntN(2) == 0, syn: rng.IntN(2) == 0, astray: rng.IntN(4) > 0}
 			f.packet = packet{dst: addr(v6), proto: pick([]string{"tcp", "udp", "icmp", "gre", "sctp"})}
 			if f.proto == "tcp" || f.proto == "udp" {
 				f.port, f.sport = 50+rng.IntN(8), 50+rng.IntN(8)
@@ -243,9 +264,9 @@ func TestGuardMeaning(t *testing.T) {
 					}
 				}
 			}
-			f.in = f.hook == guardInput || f.hook == guardForward && rng.IntN(3) > 0
+			f.in = f.hook == guardInput || f.hook == guardForward && rng.IntN(3) > 0 || f.hook == guardArrive && rng.IntN(4) == 0
 			f.out = f.hook == guardOutput || f.hook == guardForward && (!f.in || rng.IntN(2) == 0)
-			if f.conn == midStream { // of a rule, not of a packet
+			if f.conn == midStream || f.conn == opensToo { // of a rule, not of a packet
 				f.conn = anyConn
 			}
 			if f.conn == errorOf {

@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -730,12 +731,15 @@ const keyFiles = "wg-*.conf"
 // removeKeyFiles removes the files that a process left that was killed during
 // a Sync.
 func (d *cliDevice) removeKeyFiles() error {
-	left, err := filepath.Glob(filepath.Join(d.runDir, keyFiles))
+	left, err := os.ReadDir(d.runDir)
 	if err != nil {
 		return err
 	}
-	for _, path := range left {
-		if err := removeKeyFile(path); err != nil {
+	for _, f := range left {
+		if is, _ := path.Match(keyFiles, f.Name()); !is {
+			continue
+		}
+		if err := removeKeyFile(filepath.Join(d.runDir, f.Name())); err != nil {
 			return fmt.Errorf("wg: removing a file with the server's private key: %w", err)
 		}
 	}

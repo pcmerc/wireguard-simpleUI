@@ -33,6 +33,9 @@ type Identity struct {
 	Username      string
 	Groups        []string
 	Orgs          []string
+	// GroupsErr is why the provider did not tell the groups: Groups is then
+	// empty although there may be some.
+	GroupsErr error
 	// HostedDomain is Google's "hd" claim: the Google Workspace domain that
 	// manages the account. It is empty for personal Google accounts.
 	HostedDomain string
@@ -259,23 +262,46 @@ func (p *Provider) oidcIdentity(ctx context.Context, tok *oauth2.Token, st *Logi
 	// Some IdPs (e.g. Authelia, Authentik) only release email/groups from the
 	// userinfo endpoint; merge it in when the ID token lacks them.
 	if id.Email == "" || len(id.Groups) == 0 {
-		op, err := oidc.NewProvider(oidc.ClientContext(ctx, p.client), p.Cfg.IssuerURL)
-		if err == nil {
-			if ui, err := op.UserInfo(oidc.ClientContext(ctx, p.client), oauth2.StaticTokenSource(tok)); err == nil && ui.Subject == id.Subject {
-				var uc map[string]any
-				if ui.Claims(&uc) == nil {
-					if id.Email == "" {
-						id.Email = ui.Email
-						id.EmailVerified = ui.EmailVerified
-					}
-					if len(id.Groups) == 0 {
-						id.Groups = claimStrings(uc[p.Cfg.GroupsClaim])
-					}
-				}
+		ui, uc, err := p.userInfo(ctx, tok, id.Subject)
+		if err == nil && ui != nil {
+			if id.Email == "" {
+				id.Email = ui.Email
+				id.EmailVerified = ui.EmailVerified
 			}
+			if len(id.Groups) == 0 {
+				id.Groups = claimStrings(uc[p.Cfg.GroupsClaim])
+			}
+		}
+		if _, told := claims[p.Cfg.GroupsClaim]; !told {
+			id.GroupsErr = err
 		}
 	}
 	return finishIdentity(id)
+}
+
+// userInfo asks the provider's userinfo endpoint about subject. All it returns
+// is nil when the provider has none.
+func (p *Provider) userInfo(ctx context.Context, tok *oauth2.Token, subject string) (*oidc.UserInfo, map[string]any, error) {
+	ctx = oidc.ClientContext(ctx, p.client)
+	op, err := oidc.NewProvider(ctx, p.Cfg.IssuerURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	if op.UserInfoEndpoint() == "" {
+		return nil, nil, nil
+	}
+	ui, err := op.UserInfo(ctx, oauth2.StaticTokenSource(tok))
+	if err != nil {
+		return nil, nil, err
+	}
+	if ui.Subject != subject {
+		return nil, nil, errors.New("userinfo is about another subject")
+	}
+	var claims map[string]any
+	if err := ui.Claims(&claims); err != nil {
+		return nil, nil, err
+	}
+	return ui, claims, nil
 }
 
 func (p *Provider) githubIdentity(ctx context.Context, tok *oauth2.Token) (*Identity, error) {

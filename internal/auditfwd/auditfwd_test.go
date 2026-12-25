@@ -25,6 +25,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -672,5 +673,23 @@ func TestLostGapCounts(t *testing.T) {
 	}
 	if n := count([]message{{nil, 500}, {nil, 1}}); n != 501 {
 		t.Errorf("count: %d", n)
+	}
+}
+
+// A name in a failed sign-in is anyone's text, and whoever watches the log
+// server's output may do so in a terminal.
+func TestHiddenCharactersAreEscaped(t *testing.T) {
+	const text = "a\u009b31mb\u007fc\u202ed\U000e0041é\"\n"
+	b, err := json.Marshal(Entry{Target: text})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = plain(b)
+	if bytes.ContainsFunc(b, func(r rune) bool { return unicode.In(r, unicode.Cc, unicode.Cf) }) || !bytes.Contains(b, []byte(`a\u009b31mb\u007fc\u202ed\udb40\udc41é\"\n`)) {
+		t.Errorf("%q", b)
+	}
+	var e Entry
+	if err := json.Unmarshal(b, &e); err != nil || e.Target != text {
+		t.Errorf("%q, %v", e.Target, err)
 	}
 }

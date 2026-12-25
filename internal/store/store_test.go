@@ -140,3 +140,22 @@ func TestDisableExpired(t *testing.T) {
 		t.Fatalf("expired: %d %v", len(got), err)
 	}
 }
+
+// A code that was used while the clock was ahead does not refuse every later
+// one until that time.
+func TestTOTPStepOfClockAhead(t *testing.T) {
+	s := open(t)
+	ctx := t.Context()
+	u := &User{Username: "jo", Role: "user"}
+	if err := s.CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		step int64
+		ok   bool
+	}{{100_000, true}, {99_999, false}, {99_998, false}, {99_990, false}, {90_000, true}, {90_000, false}, {89_999, false}, {90_001, true}} {
+		if ok, err := s.AdvanceTOTPStep(ctx, u.ID, c.step); err != nil || ok != c.ok {
+			t.Errorf("step %d: %v, %v", c.step, ok, err)
+		}
+	}
+}

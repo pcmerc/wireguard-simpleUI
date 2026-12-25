@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 )
 
@@ -21,5 +22,12 @@ func TestRedirectHTTPS(t *testing.T) {
 		if got := w.Header().Get("Location"); w.Code != http.StatusMovedPermanently || got != c.want {
 			t.Errorf("base %q host %q: %d %q, want %q", c.base, c.host, w.Code, got, c.want)
 		}
+	}
+	// Not a path: it would become part of the host name.
+	r := httptest.NewRequest(http.MethodGet, "http://vpn.example.com/", nil)
+	r.URL = &url.URL{Scheme: "foo", Opaque: ".evil.example"}
+	w := httptest.NewRecorder()
+	if redirectHTTPS("").ServeHTTP(w, r); w.Code != http.StatusBadRequest {
+		t.Errorf("%d %q", w.Code, w.Header().Get("Location"))
 	}
 }

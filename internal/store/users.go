@@ -502,11 +502,16 @@ func (s *Store) UnlockUser(ctx context.Context, userID string) error {
 	return err
 }
 
+// maxStepAhead is how many time steps (30 seconds each) the last code used can
+// be ahead of the present one. Codes are accepted one step early or late.
+const maxStepAhead = 10
+
 // AdvanceTOTPStep atomically records that the TOTP time step was consumed.
 // It returns false if the step (or a later one) was already used, which
-// prevents replay of a code within its validity window.
+// prevents replay of a code within its validity window. A step far ahead was
+// recorded with a clock that was: it would refuse every code until then.
 func (s *Store) AdvanceTOTPStep(ctx context.Context, userID string, step int64) (bool, error) {
-	res, err := s.exec(ctx, s.db, `UPDATE app_users SET totp_last_step = ? WHERE id = ? AND totp_last_step < ?`, step, userID, step)
+	res, err := s.exec(ctx, s.db, `UPDATE app_users SET totp_last_step = ? WHERE id = ? AND (totp_last_step < ? OR totp_last_step > ?)`, step, userID, step, step+maxStepAhead)
 	if err != nil {
 		return false, err
 	}

@@ -299,11 +299,11 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /lang", s.handleLang)
 	mux.HandleFunc("GET /login/forgot", s.handleForgotPage)
 	mux.HandleFunc("POST /login/forgot", s.handleForgot)
-	mux.HandleFunc("GET /account/{token}", s.handleAccountPage)
+	mux.HandleFunc("GET /account/{token}", s.inLang(s.handleAccountPage))
 	mux.HandleFunc("POST /account/{token}", s.handleAccountSet)
 
 	// One-time links (public, token protected).
-	mux.HandleFunc("GET /l/{token}", s.handleOTLPage)
+	mux.HandleFunc("GET /l/{token}", s.inLang(s.handleOTLPage))
 	mux.HandleFunc("POST /l/{token}/download", s.handleOTLDownload)
 	mux.HandleFunc("POST /l/{token}/qr", s.handleOTLQR)
 	mux.HandleFunc("POST /l/{token}/setup", s.handleOTLSetup)

@@ -293,12 +293,30 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLang(w http.ResponseWriter, r *http.Request) {
-	l := r.URL.Query().Get("l")
+	s.setLang(w, r.URL.Query().Get("l"))
+	http.Redirect(w, r, safeNext(r.URL.Query().Get("next")), http.StatusSeeOther)
+}
+
+// setLang remembers the language l in the browser, if there is one.
+func (s *Server) setLang(w http.ResponseWriter, l string) {
 	if s.i18n.Has(l) {
 		http.SetCookie(w, &http.Cookie{Name: "wgsui_lang", Value: l, Path: "/", MaxAge: 365 * 86400,
 			HttpOnly: true, Secure: s.cfg.SecureCookies(), SameSite: http.SameSiteLaxMode})
 	}
-	http.Redirect(w, r, safeNext(r.URL.Query().Get("next")), http.StatusSeeOther)
+}
+
+// inLang is h, for a page whose address has a secret: it changes the language
+// itself, so that the secret is not in the query of /lang, which proxies log
+// under another path.
+func (s *Server) inLang(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if l := r.URL.Query().Get("lang"); l != "" {
+			s.setLang(w, l)
+			http.Redirect(w, r, safeNext(r.URL.Path), http.StatusSeeOther)
+			return
+		}
+		h(w, r)
+	}
 }
 
 // ---- SSO ----
@@ -574,6 +592,9 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 		case len(matches) > 1:
 			return nil, errors.New("several accounts share this email address")
 		case p.Cfg.AutoCreate:
+			if len(p.Cfg.RoleMappings)+len(p.Cfg.GroupMappings) > 0 && id.GroupsErr != nil {
+				return nil, s.ssoGroupsUnknown(p, id.Email, id.GroupsErr)
+			}
 			if !rbac.ValidRole(d.Role) {
 				d.Role = rbac.RoleUser
 			}
@@ -601,11 +622,32 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 		return nil, ssoDisabled(u)
 	}
 	if created || p.Cfg.SyncOnLogin {
+		if len(p.Cfg.RoleMappings) == 0 {
+			d.Role = "" // what an administrator chose stays
+		}
+		if id.GroupsErr != nil {
+			// Without the groups, mapped roles and groups would be taken
+			// away or, where a mapping gives less than the default, given.
+			had, err := s.svc.Store.UserGroupIDs(ctx, u.ID)
+			if err != nil {
+				return nil, err
+			}
+			if (d.Role != "" && d.Role != u.Role) || (len(p.Cfg.GroupMappings) > 0 && len(had) > 0) {
+				return nil, &ssoAccountError{u, s.ssoGroupsUnknown(p, u.Username, id.GroupsErr).Error()}
+			}
+		}
 		if err := s.applySSOMappings(r, u, d, created, len(p.Cfg.GroupMappings) > 0); err != nil {
 			return nil, err
 		}
 	}
 	return u, nil
+}
+
+// ssoGroupsUnknown refuses the sign-in of who, whose groups p did not tell
+// because of err.
+func (s *Server) ssoGroupsUnknown(p *auth.Provider, who string, err error) error {
+	s.log.Warn("the provider did not tell the groups of a user; the sign-in was refused, as roles and groups depend on them", "provider", p.Cfg.ID, "err", err)
+	return errors.New("the provider did not tell the groups of " + who + "; try again")
 }
 
 // applySSOMappings applies the role and group claim mappings. Group

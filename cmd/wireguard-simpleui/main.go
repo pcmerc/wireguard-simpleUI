@@ -512,6 +512,11 @@ func redirectHTTPS(baseURL string) http.Handler {
 		target = "https://" + u.Host
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uri := r.URL.RequestURI()
+		if !strings.HasPrefix(uri, "/") { // it would become part of the host name
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
 		to := target
 		if to == "" {
 			host, _, err := net.SplitHostPort(r.Host)
@@ -520,7 +525,7 @@ func redirectHTTPS(baseURL string) http.Handler {
 			}
 			to = "https://" + host
 		}
-		http.Redirect(w, r, to+r.URL.RequestURI(), http.StatusMovedPermanently)
+		http.Redirect(w, r, to+uri, http.StatusMovedPermanently)
 	})
 }
 

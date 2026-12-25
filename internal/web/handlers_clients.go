@@ -1193,6 +1193,10 @@ func (s *Server) handleClientsBulk(w http.ResponseWriter, r *http.Request) {
 	var targets []*store.Client
 	for _, id := range ids {
 		c, err := s.svc.Store.GetClient(ctx, id)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.serverError(w, r, err) // nothing was changed yet
+			return
+		}
 		if err != nil || !rc.subject.CanOnClient(perm, c) {
 			continue // silently skip out-of-scope ids
 		}

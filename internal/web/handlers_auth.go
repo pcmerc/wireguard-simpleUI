@@ -582,7 +582,6 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
-	created := false
 	if u == nil {
 		// Link a pre-created account with the same email address, but only
 		// if an administrator confirmed that address: users can type any
@@ -630,10 +629,18 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 			if err != nil {
 				return nil, err
 			}
+			var groups []string
+			if len(p.Cfg.GroupMappings) > 0 {
+				if groups, err = s.ssoGroups(r, username, d.GroupNames); err != nil {
+					return nil, err
+				}
+			}
 			u = &store.User{Username: username, Email: id.Email, EmailVerified: true, DisplayName: ssoDisplayName(id.Name), Role: d.Role, ClientQuota: -1}
-			// Created and linked in one step: a concurrent sign-in with the
-			// same address finds the account already linked.
-			err = s.svc.Store.CreateSSOUser(ctx, u, &store.SSOIdentity{Provider: p.Cfg.ID, Subject: id.Subject, Email: id.Email})
+			// Created, linked and put into its groups in one step: a
+			// concurrent sign-in with the same address finds the account
+			// already linked, and none finds it without its groups, which
+			// later ones do not have to apply (sync_on_login).
+			err = s.svc.Store.CreateSSOUser(ctx, u, &store.SSOIdentity{Provider: p.Cfg.ID, Subject: id.Subject, Email: id.Email}, groups...)
 			if errors.Is(err, store.ErrEmailInUse) {
 				return nil, ssoRefused("an account with this email address was created meanwhile")
 			} else if errors.Is(err, store.ErrConflict) {
@@ -641,8 +648,9 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 			} else if err != nil {
 				return nil, err
 			}
-			created = true
 			s.audit(r, "user.provisioned", username, fmt.Sprintf("sso %s, role %s", p.Cfg.ID, d.Role))
+			s.auditSSOGroups(r, u, nil, groups)
+			return u, nil
 		default:
 			return nil, ssoRefused("no account for " + id.Email + " and auto_create is disabled")
 		}
@@ -651,7 +659,7 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 		// account later must not bring back a role mapped meanwhile.
 		return nil, ssoDisabled(u)
 	}
-	if created || p.Cfg.SyncOnLogin {
+	if p.Cfg.SyncOnLogin {
 		if len(p.Cfg.RoleMappings) == 0 {
 			d.Role = "" // what an administrator chose stays
 		}
@@ -676,7 +684,7 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 				return nil, &ssoAccountError{u, s.ssoGroupsUnknown(p, u.Username, id.GroupsErr).Error()}
 			}
 		}
-		if err := s.applySSOMappings(r, u, d, created, len(p.Cfg.GroupMappings) > 0); err != nil {
+		if err := s.applySSOMappings(r, u, d, len(p.Cfg.GroupMappings) > 0); err != nil {
 			return nil, err
 		}
 	}
@@ -693,9 +701,9 @@ func (s *Server) ssoGroupsUnknown(p *auth.Provider, who string, err error) error
 // applySSOMappings applies the role and group claim mappings. Group
 // memberships are replaced only when the provider defines group mappings, so
 // manually assigned groups are otherwise preserved.
-func (s *Server) applySSOMappings(r *http.Request, u *store.User, d auth.Decision, created, hasGroupMappings bool) error {
+func (s *Server) applySSOMappings(r *http.Request, u *store.User, d auth.Decision, hasGroupMappings bool) error {
 	ctx := r.Context()
-	if !created && rbac.ValidRole(d.Role) && d.Role != u.Role {
+	if rbac.ValidRole(d.Role) && d.Role != u.Role {
 		// Only the role is written, and only while the account still has
 		// the role read and is enabled: an administrator's change meanwhile
 		// is kept, and the sign-in is refused. The last enabled
@@ -717,8 +725,37 @@ func (s *Server) applySSOMappings(r *http.Request, u *store.User, d auth.Decisio
 	if !hasGroupMappings {
 		return nil
 	}
-	var ids []string
-	for _, given := range d.GroupNames {
+	ids, err := s.ssoGroups(r, u.Username, d.GroupNames)
+	if err != nil {
+		return err
+	}
+	before, err := s.svc.Store.SyncUserGroups(ctx, u.ID, ids)
+	switch {
+	case errors.Is(err, store.ErrUserChanged):
+		return ssoDisabled(u)
+	case errors.Is(err, store.ErrNotFound):
+		return ssoRefused("account " + u.Username + " no longer exists")
+	case err != nil:
+		return err
+	}
+	s.auditSSOGroups(r, u, before, ids)
+	return nil
+}
+
+// auditSSOGroups records that single sign-on changed the groups of u.
+func (s *Server) auditSSOGroups(r *http.Request, u *store.User, before, ids []string) {
+	if b, a := s.auditGroups(r, before), s.auditGroups(r, ids); !slices.Equal(b, a) {
+		det := &auditDetails{}
+		det.change("groups", b, a)
+		s.auditAll(r, "user.groups_synced", u.Username, det)
+	}
+}
+
+// ssoGroups returns the IDs of the groups with the names that the mappings
+// give username. Those that do not exist are made.
+func (s *Server) ssoGroups(r *http.Request, username string, names []string) (ids []string, err error) {
+	ctx := r.Context()
+	for _, given := range names {
 		name, ok := core.CleanText(given, 128)
 		if !ok || name == "" {
 			s.log.Warn("a group mapping of single sign-on is ignored: groups cannot have this name", "group", given)
@@ -738,39 +775,25 @@ func (s *Server) applySSOMappings(r *http.Request, u *store.User, d auth.Decisio
 			switch err = s.svc.CreateGroup(ctx, g, nil, access); {
 			case errors.Is(err, store.ErrConflict): // by another sign-in meanwhile
 				if g, err = s.svc.Store.GetGroupByName(ctx, name); err != nil {
-					return err
+					return nil, err
 				}
 			case err != nil:
-				return err
+				return nil, err
 			default:
 				s.log.Warn("a group that single sign-on assigns did not exist; it was created, and its clients reach nothing until an administrator allows it", "group", name)
 				det := &auditDetails{}
-				det.text("sso mapping, for " + u.Username)
+				det.text("sso mapping, for " + username)
 				s.accessDetail(r, det, access)
 				s.auditAll(r, "group.created", name, det)
 			}
 		} else if err != nil {
-			return err
+			return nil, err
 		}
 		if !slices.Contains(ids, g.ID) {
 			ids = append(ids, g.ID)
 		}
 	}
-	before, err := s.svc.Store.SyncUserGroups(ctx, u.ID, ids)
-	switch {
-	case errors.Is(err, store.ErrUserChanged):
-		return ssoDisabled(u)
-	case errors.Is(err, store.ErrNotFound):
-		return ssoRefused("account " + u.Username + " no longer exists")
-	case err != nil:
-		return err
-	}
-	if b, a := s.auditGroups(r, before), s.auditGroups(r, ids); !slices.Equal(b, a) {
-		det := &auditDetails{}
-		det.change("groups", b, a)
-		s.auditAll(r, "user.groups_synced", u.Username, det)
-	}
-	return nil
+	return ids, nil
 }
 
 func (s *Server) uniqueUsername(r *http.Request, id *auth.Identity) (string, error) {

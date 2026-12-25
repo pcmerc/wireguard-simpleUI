@@ -481,6 +481,24 @@ func TestDataWarningSentLater(t *testing.T) {
 		{ClientID: c.ID, OwnerID: u.ID, LocationID: store.MainLocation, Day: time.Now().Unix() / 86400, RxBytes: 5000}}}); err != nil {
 		t.Fatal(err)
 	}
+	// Not noted as told while it cannot be read whom to tell.
+	clients, a, err := svc.clientAssignments(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storetest.Exec(t, svc.Store, "ALTER TABLE app_users RENAME TO gone")
+	err = svc.noteBandwidth(ctx, clients, a.access)
+	storetest.Exec(t, svc.Store, "ALTER TABLE gone RENAME TO app_users")
+	if err == nil {
+		t.Error("the owner was read")
+	}
+	// Nor when it cannot be read whether there are emails.
+	storetest.Exec(t, svc.Store, "ALTER TABLE app_settings RENAME TO gone")
+	err = svc.mailBandwidth(ctx, recipient{to: u.Email}, "user", 100, store.BandwidthUse{}, false)
+	storetest.Exec(t, svc.Store, "ALTER TABLE gone RENAME TO app_settings")
+	if err == nil {
+		t.Error("the settings were read")
+	}
 	look()
 	look()
 	waitMessages(t, rec, 0)

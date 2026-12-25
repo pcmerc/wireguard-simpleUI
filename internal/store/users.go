@@ -85,8 +85,8 @@ func (s *Store) CreateUser(ctx context.Context, u *User, groupIDs ...string) err
 // CreateSSOUser creates u, as CreateUser does, and links the identity i to
 // it in the same transaction, so no other sign-in can link to the new
 // account first.
-func (s *Store) CreateSSOUser(ctx context.Context, u *User, i *SSOIdentity) error {
-	return s.createUser(ctx, u, i, nil)
+func (s *Store) CreateSSOUser(ctx context.Context, u *User, i *SSOIdentity, groupIDs ...string) error {
+	return s.createUser(ctx, u, i, groupIDs)
 }
 
 // createUser inserts u, and links the identity link to it if one is given.

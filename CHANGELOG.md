@@ -26,6 +26,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Preshared keys**: removing the preshared key of a client removes it from the running interface too. With wireguard-tools 1.0.20210914, as in Ubuntu, the server went on to ask for it, and the client could not connect with its new configuration.
 - An MTU set back to automatic is used at once, not only when the interface is made again.
 - **AmneziaWG** (experimental): turning the obfuscation off takes effect at once, and H1 to H4 that are not set are written as 1 to 4, the values of WireGuard, as AmneziaWG refuses a configuration in which they are all 0.
+- **Scheduled backups**: a backup directory that does not answer, such as a network share whose server is gone, no longer stops the other regular work: disabling expired and unused clients, emails about them, deleting old entries and synchronising again after a failure. After an hour it counts as a failed backup.
+- **Single sign-on**: a new account is created together with its groups. When the database failed in between, it stayed without them, unless they are applied at each sign-in.
+- **Several clients at once**: when a client that was selected cannot be read, the page says that the action failed, instead of leaving that client out and saying that it is done.
+- A password that is set with a link is in the audit log also when the account cannot be read right after it.
+- With MySQL and PostgreSQL, a client is not disabled when it is given more time in the moment in which it expires.
+- The email that data is used up is sent later when the database fails in the moment in which it is due.
+- With MySQL and PostgreSQL, a server whose connection is lost while it waits to upgrade the database stops with an error, instead of upgrading while another one may.
 - The log names settings that have no effect: misspelt environment variables that begin with `WGSUI_`, values that are out of range, and a second YAML document in the configuration file. The log level `warning` means `warn`.
 - The README says that `WGSUI_WAN_INTERFACE` and `WGSUI_FIREWALL_BACKEND` count only at the first start.
 - Dutch and Chinese translations of some terms.

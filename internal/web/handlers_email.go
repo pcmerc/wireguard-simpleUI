@@ -166,16 +166,18 @@ func (s *Server) handleAccountSet(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	u, err = s.svc.Store.GetUser(ctx, u.ID)
-	if err != nil {
-		s.serverError(w, r, err)
-		return
-	}
 	// Whoever held the old password (or a session) was signed out, and
 	// the account's other links revoked, with the password.
 	s.svc.Audit(ctx, nil, getRC(r).ip, "password.set_via_link", u.Username, t.Purpose)
 	if t.Purpose == store.TokenReset {
-		s.svc.NotifySecurity(ctx, u, core.NoticePasswordChanged, getRC(r).ip)
+		// To the address as it is now or, if that cannot be read, was.
+		now, err := s.svc.Store.GetUser(ctx, u.ID)
+		if err == nil {
+			u = now
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			s.svc.NotifySecurity(ctx, u, core.NoticePasswordChanged, getRC(r).ip)
+		}
 	}
 	http.Redirect(w, r, "/login?flash=flash.password_set", http.StatusSeeOther)
 }

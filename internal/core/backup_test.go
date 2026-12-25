@@ -192,6 +192,45 @@ func TestScheduledBackupFailure(t *testing.T) {
 	}
 }
 
+// A backup directory that does not answer counts as a failed backup, until it
+// answers again.
+func TestBackupHangs(t *testing.T) {
+	svc := backupService(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	svc.backups.running.Lock() // it gets no further
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		svc.watchBackups(ctx, time.Hour, 20*time.Millisecond)
+	}()
+	wait := func(what string, ok func(BackupStatus) bool) {
+		t.Helper()
+		for start := time.Now(); !ok(svc.BackupStatus()); time.Sleep(5 * time.Millisecond) {
+			if time.Since(start) > 30*time.Second {
+				t.Fatalf("%s: %+v", what, svc.BackupStatus())
+			}
+		}
+	}
+	wait("hangs", func(st BackupStatus) bool { return strings.Contains(st.Err, "does not come to an end") })
+	wait("recorded", func(BackupStatus) bool { return slices.Equal(auditActions(t, svc), []string{"backup.failed"}) })
+	svc.backups.running.Unlock()
+	wait("answers", func(st BackupStatus) bool { return st.Err == "" && st.Count == 1 })
+	cancel()
+	select {
+	case <-ended:
+	case <-time.After(30 * time.Second):
+		t.Fatal("still running")
+	}
+	// It does not wait for a directory that hangs when the service stops.
+	svc = backupService(t)
+	svc.backups.running.Lock()
+	defer svc.backups.running.Unlock()
+	ctx, cancel = context.WithCancel(t.Context())
+	cancel()
+	svc.watchBackups(ctx, time.Hour, time.Hour)
+}
+
 // A backup is refused when the key does not decrypt the data.
 func TestMakeBackupChecksKey(t *testing.T) {
 	ctx := context.Background()

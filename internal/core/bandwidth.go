@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
@@ -164,8 +165,9 @@ func (svc *Service) noteBandwidth(ctx context.Context, clients []*store.Client, 
 	}
 	// level returns what to tell: that the data is used up (100), or that
 	// much of it is; 0: nothing. It is not new when only the email about it
-	// could not be sent before.
-	level := func(u store.BandwidthUse) (_ int64, news bool, _ error) {
+	// could not be sent before. who reads whom to tell: before it is noted, as
+	// it then counts as told.
+	level := func(u store.BandwidthUse, who func() error) (_ int64, news bool, _ error) {
 		if u.Bytes == 0 {
 			return 0, false, nil
 		}
@@ -181,6 +183,11 @@ func (svc *Service) noteBandwidth(ctx context.Context, clients []*store.Client, 
 		}
 		if is == was {
 			return svc.untold[u.Subject], false, nil
+		}
+		if err := who(); errors.Is(err, store.ErrNotFound) {
+			return 0, false, nil // deleted meanwhile
+		} else if err != nil {
+			return 0, false, err
 		}
 		first, err := svc.Store.NoteBandwidth(ctx, u, is)
 		if err != nil || !first || is < was || was > 0 && !u.Over() {
@@ -206,17 +213,26 @@ func (svc *Service) noteBandwidth(ctx context.Context, clients []*store.Client, 
 	for _, c := range clients {
 		if c.Enabled && !c.Expired(time.Now()) {
 			u := a.ClientBandwidth(c)
-			is, news, err := level(u)
+			var r *recipient
+			who := func() error {
+				if r != nil {
+					return nil
+				}
+				to, err := svc.clientRecipient(ctx, c)
+				if err == nil {
+					r = &to
+				}
+				return err
+			}
+			is, news, err := level(u, who)
 			if err != nil {
 				return err
 			}
 			if is == 100 && news {
 				svc.Audit(ctx, nil, "", "client.data_used", c.Name, usedUp(u))
 			}
-			if is > 0 {
-				if r, err := svc.clientRecipient(ctx, c); err == nil {
-					tell(r, "client", is, news, u, u.Before(c))
-				}
+			if is > 0 && who() == nil {
+				tell(*r, "client", is, news, u, u.Before(c))
 			}
 		}
 		if c.OwnerID == "" || users[c.OwnerID] {
@@ -224,16 +240,19 @@ func (svc *Service) noteBandwidth(ctx context.Context, clients []*store.Client, 
 		}
 		users[c.OwnerID] = true
 		u := a.UserBandwidth(c.OwnerID)
-		is, news, err := level(u)
+		var owner *store.User
+		who := func() (err error) {
+			if owner == nil {
+				owner, err = svc.Store.GetUser(ctx, c.OwnerID)
+			}
+			return err
+		}
+		is, news, err := level(u, who)
 		if err != nil {
 			return err
 		}
-		if is == 0 {
+		if is == 0 || who() != nil {
 			continue
-		}
-		owner, err := svc.Store.GetUser(ctx, c.OwnerID)
-		if err != nil {
-			continue // deleted meanwhile
 		}
 		if is == 100 && news {
 			svc.Audit(ctx, nil, "", "user.data_used", owner.Username, usedUp(u)+svc.usedBy(ctx, owner.ID, u))
@@ -269,8 +288,11 @@ func (svc *Service) usedBy(ctx context.Context, id string, u store.BandwidthUse)
 // used: level is 100 when all of it is. With before it does not say how much:
 // see store.BandwidthUse.Before.
 func (svc *Service) mailBandwidth(ctx context.Context, r recipient, kind string, level int64, u store.BandwidthUse, before bool) error {
-	if r.to == "" || !svc.MailConfigured(ctx) {
+	if r.to == "" || svc.Mailer == nil {
 		return nil
+	}
+	if cfg, err := svc.MailConfig(ctx); err != nil || !cfg.Enabled() {
+		return err // when it cannot be read, it is told later
 	}
 	what := "soon"
 	then := "mail.bandwidth.soon_" + u.Action

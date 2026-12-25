@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/auth/webauthntest"
+	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
@@ -148,4 +150,98 @@ func TestReasonsWhileTheDatabaseFails(t *testing.T) {
 			t.Errorf("a one-time link: %d %s", r.StatusCode, r.Header.Get("Location"))
 		}
 	})
+}
+
+// unreadable makes reading the row id of a table fail while f runs: json()
+// fails for its value of column.
+func (e *env) unreadable(table, id, column string, f func()) {
+	e.t.Helper()
+	db := e.svc.Store
+	storetest.Exec(e.t, db, "ALTER TABLE "+table+" RENAME TO real_rows")
+	defer storetest.Exec(e.t, db, "ALTER TABLE real_rows RENAME TO "+table)
+	cols := storetest.Columns(e.t, db, "real_rows")
+	for i, c := range cols {
+		if c == column {
+			cols[i] = "CASE WHEN id = '" + id + "' THEN json('{') ELSE " + c + " END AS " + c
+		}
+	}
+	storetest.Exec(e.t, db, "CREATE VIEW "+table+" AS SELECT "+strings.Join(cols, ", ")+" FROM real_rows")
+	defer storetest.Exec(e.t, db, "DROP VIEW "+table)
+	f()
+}
+
+// A client that cannot be read is not left out of a bulk action without a
+// word.
+func TestBulkWhileTheDatabaseFails(t *testing.T) {
+	e := newEnv(t)
+	e.sqliteOnly()
+	a := e.login("admin")
+	one, two := e.client("one", "", ""), e.client("two", "", "")
+	disable := func() result {
+		return a.post("/clients/bulk", url.Values{"action": {"disable"}, "ids": {one.ID, two.ID}})
+	}
+	e.unreadable("clients", two.ID, "name", func() {
+		if r := disable(); r.StatusCode != http.StatusInternalServerError {
+			t.Errorf("%d %s", r.StatusCode, r.Header.Get("Location"))
+		}
+	})
+	if !e.reload(one).Enabled || e.auditCount("client.bulk_disable", "") != 0 {
+		t.Error("the first client was changed")
+	}
+	if r := disable(); !strings.Contains(r.Header.Get("Location"), "bulk_done") || e.reload(one).Enabled || e.reload(two).Enabled {
+		t.Errorf("%d %s", r.StatusCode, r.Header.Get("Location"))
+	}
+}
+
+// A password set with a link is in the audit log whatever happens to the
+// account next.
+func TestLinkPasswordAudited(t *testing.T) {
+	e := newEnv(t)
+	e.sqliteOnly()
+	bob := e.user("bob", rbac.RoleUser)
+	tok, _, err := e.svc.IssueAccountToken(t.Context(), bob, store.TokenReset, "", time.Hour, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := e.anon()
+	b.get("/account/" + tok)
+	storetest.Exec(t, e.svc.Store, "CREATE TRIGGER bye AFTER UPDATE OF password_hash ON app_users BEGIN DELETE FROM app_users WHERE id = NEW.id; END")
+	r := b.post("/account/"+tok, url.Values{"new_password": {"Another-Passw0rd-1"}, "confirm_password": {"Another-Passw0rd-1"}})
+	if n := e.auditCount("password.set_via_link", "bob"); r.StatusCode != http.StatusSeeOther || n != 1 {
+		t.Errorf("%d, %d entries", r.StatusCode, n)
+	}
+}
+
+// An account that single sign-on makes has its groups from the start, or is
+// not made: later sign-ins do not have to apply them.
+func TestSSOAccountWithItsGroups(t *testing.T) {
+	e := newEnv(t)
+	e.sqliteOnly()
+	g := e.group("staff")
+	p := ssoProvider()
+	p.Cfg.AutoCreate, p.Cfg.SyncOnLogin = true, false
+	p.Cfg.GroupMappings = []config.ClaimMapping{{Claim: "ops", Value: "staff"}}
+	signIn := func() (*store.User, error) {
+		return e.srv.resolveSSOUser(httptest.NewRequest("GET", "/auth/corp/callback", nil), p, ssoIdentity("sue@example.test"),
+			auth.Decision{Allowed: true, Role: rbac.RoleUser, GroupNames: []string{"staff"}})
+	}
+	n := e.userCount(t)
+	e.refuseWrites("INSERT", "group_members", func() {
+		if u, err := signIn(); err == nil {
+			t.Errorf("signed in: %+v", u)
+		}
+	})
+	if e.userCount(t) != n || e.auditCount("user.provisioned", "") != 0 {
+		t.Error("there is an account without its groups")
+	}
+	u, err := signIn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := e.svc.Store.UserGroupIDs(t.Context(), u.ID); err != nil || len(ids) != 1 || ids[0] != g.ID {
+		t.Errorf("%v %v", ids, err)
+	}
+	if d := lastAudit(t, e, "user.groups_synced"); d.Target != u.Username || d.Details != "groups added=[staff]" {
+		t.Errorf("%s %q", d.Target, d.Details)
+	}
 }

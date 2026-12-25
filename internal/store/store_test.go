@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -138,6 +139,37 @@ func TestDisableExpired(t *testing.T) {
 	got, err := s.DisableExpiredClients(ctx, now)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("expired: %d %v", len(got), err)
+	}
+}
+
+// A client that is given more time while the expired ones are disabled stays
+// enabled.
+func TestExtendedWhileExpiring(t *testing.T) {
+	if d := os.Getenv("WGSUI_TEST_DB_DRIVER"); d != "" && d != "sqlite" {
+		t.Skip("uses a trigger of SQLite")
+	}
+	ctx := t.Context()
+	s := open(t)
+	now := time.Now().Unix()
+	for _, key := range []string{"a", "b"} {
+		if err := s.CreateClient(ctx, &Client{Name: key, PublicKey: key, Enabled: true, ExpiresAt: now - 10}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// As if somebody saved the other client in this moment.
+	storetest.Exec(t, s, "CREATE TRIGGER more AFTER UPDATE OF enabled ON clients BEGIN UPDATE clients SET expires_at = expires_at + 1000 WHERE id <> NEW.id; END")
+	got, err := s.DisableExpiredClients(ctx, now)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("%d disabled, %v", len(got), err)
+	}
+	all, err := s.ListClients(ctx, ClientScope{All: true})
+	if err != nil || len(all) != 2 {
+		t.Fatal(len(all), err)
+	}
+	for _, c := range all {
+		if c.Enabled == (c.ID == got[0].ID) {
+			t.Errorf("%s: enabled %v", c.Name, c.Enabled)
+		}
 	}
 }
 

@@ -362,7 +362,7 @@ func TestSSOSyncKeepsAdministratorChange(t *testing.T) {
 			if c.groups {
 				d.Role, d.GroupNames = stale.Role, []string{"ops"}
 			}
-			err := e.srv.applySSOMappings(r, stale, d, false, c.groups)
+			err := e.srv.applySSOMappings(r, stale, d, c.groups)
 			if ae, ok := errors.AsType[*ssoAccountError](err); !ok || ae.user.ID != eve.ID {
 				t.Fatalf("sync not refused for the account: %v", err)
 			}

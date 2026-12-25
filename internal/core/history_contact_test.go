@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -25,6 +26,7 @@ type contactWorld struct {
 	stat             wg.PeerStat
 	contact          bool
 	there            bool // the peer is on the worker's interface
+	asks             bool // for its configuration, before each report
 	run              string
 	n                int64
 }
@@ -34,7 +36,7 @@ func newContactWorld(t *testing.T) *contactWorld {
 	svc.Device = wg.Counted(&meter{Device: svc.Device, moved: map[string]int64{}}) // moves nothing itself
 	svc.Collector = wg.NewCollector(svc.Device, time.Second, time.Hour, svc.Log)
 	alice, bob, c := handedClient(t, svc)
-	w := &contactWorld{T: t, svc: svc, alice: alice, bob: bob, dora: &store.User{Username: "dora", Role: "user"}, key: c.PublicKey, id: c.ID, contact: true, there: true, run: "r"}
+	w := &contactWorld{T: t, svc: svc, alice: alice, bob: bob, dora: &store.User{Username: "dora", Role: "user"}, key: c.PublicKey, id: c.ID, contact: true, there: true, asks: true, run: "r"}
 	w.stat = wg.PeerStat{PublicKey: w.key, Endpoint: "192.0.2.10:1"}
 	w.loc = join(t, svc, mkLocation(t, svc, "fra", ""), strings.Repeat("a", 64))
 	w.must(svc.Store.CreateUser(t.Context(), w.dora))
@@ -103,7 +105,7 @@ func (w *contactWorld) pass(d time.Duration) {
 		time.Sleep(step)
 		if w.contact {
 			var removed []RemovedPeer
-			if has := w.ask(); w.there && !has {
+			if w.asks && !w.ask() && w.there {
 				removed, w.there = append(removed, w.gone(0)), false
 			}
 			w.report(removed...)
@@ -248,6 +250,55 @@ func TestMovedWithoutContact(t *testing.T) {
 	}
 }
 
+// What a client moved last counts for the owner it has, also when its worker
+// was given its configuration before it was.
+func TestMovedLastByNewOwner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newContactWorld(t)
+		w.asks = false
+		w.give(w.bob)
+		w.pass(time.Minute)
+		w.moves(2)
+		w.pass(time.Minute)
+		w.moves(3)
+		w.off("disabled")
+		w.asks = true
+		w.pass(30 * time.Second)
+		w.moved("disabled", 1, 5, 0)
+	})
+}
+
+// A client is not seen connected for its new owner before its device sent
+// something: until then the address can be that of the last owner's device.
+func TestConnectedAfterHandover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newContactWorld(t)
+		addresses := func() (out []string) {
+			t.Helper()
+			w.count(true)
+			list, _, err := w.svc.Store.ListConnections(t.Context(), store.HistoryFilter{Scope: store.ClientScope{OwnerID: w.bob.ID}}, 10, 0)
+			w.must(err)
+			for _, c := range list {
+				out = append(out, c.Address)
+			}
+			return out
+		}
+		w.give(w.bob)
+		w.pass(time.Minute)
+		w.moves(0)
+		w.pass(time.Minute)
+		if got := addresses(); len(got) != 0 {
+			t.Errorf("connected before it sent something: %v", got)
+		}
+		w.stat.Endpoint = "198.51.100.7:1"
+		w.moves(1)
+		w.pass(time.Minute)
+		if got := addresses(); !slices.Equal(got, []string{"198.51.100.7"}) {
+			t.Errorf("connected: %v", got)
+		}
+	})
+}
+
 // What a device moves counts for its owner some minutes after it was given to
 // them, whatever its worker says of its last handshake.
 func TestMovedWithOldHandshake(t *testing.T) {
@@ -307,17 +358,30 @@ func TestLastReadingsAreFew(t *testing.T) {
 		w.report(w.gone(1000))
 		w.moved("once more", 8, 0, 0)
 
+		// It has a while for that after the first report without it.
+		w = newContactWorld(t)
+		w.off("disabled")
+		w.there = false
+		w.report()
+		time.Sleep(servedAfter)
+		w.report(w.gone(1000))
+		w.moved("long after it was off", 1, 0, 0)
+
+		w = newContactWorld(t)
+		w.off("disabled")
 		restart := func() {
+			w.count(true)
 			w.svc.served, w.svc.givenFrom, w.svc.removals, w.svc.remote, w.svc.locStatus = nil, nil, nil, nil, nil
 			w.svc.history.reset()
 			w.count(true)
 		}
 		restart()
+		w.there = false
 		w.report()
 		time.Sleep(servedAfter)
 		w.ask()
 		w.report(w.gone(1000))
-		w.moved("some time after a start", 8, 0, 0)
+		w.moved("some time after a start", 1, 0, 0)
 	})
 }
 

@@ -226,7 +226,7 @@ func (c *claimed) get(name string, take bool, log *slog.Logger) (other string, g
 	var err error
 	wait := c.other != "" && time.Since(c.seen) < otherWait
 	if wait || !take {
-		other, err = claimant(name) // so that the other one can have it again
+		other, err = claimedBy(name) // so that the other one can have it again
 	} else {
 		other, err = claim(name)
 	}
@@ -815,7 +815,7 @@ func (d *cliDevice) RemoveOthers(ctx context.Context, publicKey string) ([]strin
 			if name == d.name || key != publicKey {
 				continue
 			}
-			if by := servedBy(name); by != "" {
+			if by, _ := claimedBy(name); by != "" {
 				if out, err := run(ctx, tool, "show", name, "peers"); err == nil && len(bytes.TrimSpace(out)) == 0 {
 					continue // that one serves nobody, as this one may
 				}

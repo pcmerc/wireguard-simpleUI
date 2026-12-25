@@ -83,16 +83,15 @@ func unclaim(name string) {
 	}
 }
 
-// servedBy returns the process of this program that serves the interface name,
-// "" if none does that is known, or this one.
-func servedBy(name string) string {
+// claimedBy returns which other process has claimed name, "" for none, without
+// claiming it.
+func claimedBy(name string) (string, error) {
 	claims.Lock()
 	defer claims.Unlock()
 	if claims.held[name] != nil {
-		return ""
+		return "", nil
 	}
-	by, _ := claimant(name)
-	return by
+	return claimant(name)
 }
 
 // claimant returns which other process has claimed name, "" for none. It is an

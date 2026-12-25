@@ -343,9 +343,21 @@ func TestWarningsSentLater(t *testing.T) {
 	if err := svc.Store.CreateClient(ctx, c); err != nil {
 		t.Fatal(err)
 	}
+	// One of few emails a day: those that were not sent are not counted.
+	u := &store.User{Username: "eve", Role: rbac.RoleUser, Disabled: true}
+	if err := svc.Store.CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	few := &store.Client{Name: "phone", OwnerID: u.ID, Email: "few@example.test", Enabled: true, KeepWithoutOwner: true, PublicKey: "few", Addresses: []string{"10.8.0.3/32"}, ExpiresAt: time.Now().Add(24 * time.Hour).Unix()}
+	if err := svc.Store.CreateClient(ctx, few); err != nil {
+		t.Fatal(err)
+	}
 	working := svc.Mailer
 	svc.Mailer = mail.NewMailer(svc.MailConfig, rec, svc.Log) // sends nothing
 	for svc.Mailer.Enqueue(ctx, mail.Message{To: "x@example.test"}) {
+	}
+	for range unconfirmedClientsPerDay {
+		svc.expiryWarnings(ctx)
 	}
 	warn := func() {
 		svc.expiryWarnings(ctx)
@@ -355,7 +367,7 @@ func TestWarningsSentLater(t *testing.T) {
 	svc.Mailer = working
 	warn()
 	warn() // once
-	waitMessages(t, rec, 2)
+	waitMessages(t, rec, 3)
 }
 
 // A user can write down one address for many clients, and have them go on
@@ -382,14 +394,20 @@ func TestFewEmailsToChosenAddress(t *testing.T) {
 		client("", "devices@example.test") // of an administrator
 	}
 	client(u.ID, "team@example.test")
-	storetest.Exec(t, svc.Store, `UPDATE app_users SET disabled = TRUE WHERE username = 'eve'`)
+	// Another account's clients are not counted with hers.
+	mallory := &store.User{Username: "mallory", Role: rbac.RoleUser, Email: "mallory@example.test", EmailVerified: true}
+	if err := svc.Store.CreateUser(ctx, mallory); err != nil {
+		t.Fatal(err)
+	}
+	client(mallory.ID, "stranger@elsewhere.example")
+	storetest.Exec(t, svc.Store, `UPDATE app_users SET disabled = TRUE`)
 	svc.expiryWarnings(ctx)
 	svc.expiryWarnings(ctx)
 	got := map[string]int{}
-	for _, m := range waitMessages(t, rec, 2*unconfirmedClientsPerDay+6) {
+	for _, m := range waitMessages(t, rec, 2*unconfirmedClientsPerDay+7) {
 		got[m.To]++
 	}
-	if got["stranger@elsewhere.example"] != unconfirmedClientsPerDay || got["team@example.test"] != 1 {
+	if got["stranger@elsewhere.example"] != unconfirmedClientsPerDay+1 || got["team@example.test"] != 1 {
 		t.Error(got)
 	}
 }

@@ -90,8 +90,16 @@ func TestOtherInstallation(t *testing.T) {
 			if by, err := claim(name); by != "" || err != nil {
 				t.Fatalf("claimed twice by one process: %q %v", by, err)
 			}
-			unclaim(name)
 		}
+		again, err := newDevice("wireguard", "wg7", t.TempDir(), manage, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := again.Check(ctx, ""); err != nil {
+			t.Fatalf("another installation, though it is this process: %v", err)
+		}
+		unclaim("wg7")
+		unclaim(hostClaim)
 	}
 }
 

@@ -423,14 +423,14 @@ func (svc *Service) observe(ctx context.Context, h *historian, now time.Time) er
 	// The removed peers first: what is there now began after them.
 	h.countRemoved(svc.servedTo, read, now)
 	for loc, peers := range stats {
-		at, ok := read[loc]
-		if !ok || at.Equal(h.read[loc]) {
-			continue // nothing new: a worker had no contact since
+		when, ok := read[loc]
+		if !ok {
+			when = now
 		}
 		moved := h.movedOn(loc, now)
 		for pub, st := range peers {
 			if c := h.clients[pub]; c != nil {
-				h.observe(c, loc, st, reading{at, now, moved, c.HandedAt})
+				h.observe(c, loc, st, reading{when, now, moved, c.HandedAt})
 			}
 		}
 	}

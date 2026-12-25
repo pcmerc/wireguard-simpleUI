@@ -229,6 +229,7 @@
   "client.allowed_ips_hint": "Redes que o dispositivo encaminha pelo túnel. Vazio usa o padrão do servidor.",
   "client.auto": "automático",
   "client.chart_empty": "Nenhum tráfego registrado ainda",
+  "client.choice_gone": "Não está mais disponível, escolha novamente",
   "client.configuration": "Configuração",
   "client.create": "Criar cliente",
   "client.created": "Criado",

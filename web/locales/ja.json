@@ -229,6 +229,7 @@
   "client.allowed_ips_hint": "デバイスがトンネル経由で送るネットワーク。空欄の場合はサーバーの既定値を使用します。",
   "client.auto": "自動",
   "client.chart_empty": "まだ通信は記録されていません",
+  "client.choice_gone": "利用できなくなりました。選び直してください",
   "client.configuration": "設定ファイル",
   "client.create": "クライアントを作成",
   "client.created": "作成日時",

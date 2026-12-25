@@ -85,8 +85,10 @@ type Server struct {
 	addresses   *auth.RateLimiter // changes of one's own email address, per day
 
 	stepUp stepUps // recent identity confirmations per session
-	asked  askedFor
-	now    func() time.Time // clock (replaced in tests)
+	// asked counts how often sessions were asked to confirm whose they
+	// are, unchecked how often a confirmation was refused unchecked.
+	asked, unchecked repeats
+	now              func() time.Time // clock (replaced in tests)
 
 	metricsSrc     *metrics.Source
 	metricsHandler http.Handler

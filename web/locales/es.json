@@ -229,6 +229,7 @@
   "client.allowed_ips_hint": "Redes que el dispositivo enruta por el túnel. Vacío usa el valor predeterminado del servidor.",
   "client.auto": "automático",
   "client.chart_empty": "Aún no se ha registrado tráfico",
+  "client.choice_gone": "Ya no está disponible, elija de nuevo",
   "client.configuration": "Configuración",
   "client.create": "Crear cliente",
   "client.created": "Creado",

@@ -229,6 +229,7 @@
   "client.allowed_ips_hint": "设备通过隧道转发的网络。留空使用服务器默认值。",
   "client.auto": "自动",
   "client.chart_empty": "尚无流量记录",
+  "client.choice_gone": "已不可用，请重新选择",
   "client.configuration": "配置",
   "client.create": "创建客户端",
   "client.created": "创建时间",

@@ -229,6 +229,7 @@
   "client.allowed_ips_hint": "Réseaux que l'appareil fait passer par le tunnel. Vide : valeur par défaut du serveur.",
   "client.auto": "automatique",
   "client.chart_empty": "Aucun trafic enregistré pour l'instant",
+  "client.choice_gone": "N'est plus disponible, choisissez à nouveau",
   "client.configuration": "Configuration",
   "client.create": "Créer le client",
   "client.created": "Créé",

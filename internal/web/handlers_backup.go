@@ -55,7 +55,7 @@ func (s *Server) handleBackupDownload(w http.ResponseWriter, r *http.Request) {
 	if failed, handled := s.confirmChange(w, r, "/backup", "settings.err_reauth"); handled {
 		return
 	} else if failed != "" {
-		s.audit(r, "backup.download_failed", "", "re-authentication failed")
+		s.auditUnconfirmed(r, "backup.download_failed", "", "re-authentication failed", failed)
 		s.backupPage(w, r, http.StatusUnprocessableEntity, []string{failed})
 		return
 	}

@@ -98,7 +98,7 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 			// SSO-only accounts confirm by signing in again.
 			return
 		} else if failed != "" {
-			s.audit(r, "profile.email_change_failed", u.Username, "re-authentication failed")
+			s.auditUnconfirmed(r, "profile.email_change_failed", u.Username, "re-authentication failed", failed)
 			errs = append(errs, failed)
 		} else if u.Email != "" && !s.addresses.Allow(u.ID) {
 			// Removing it always works: it tells nothing about other
@@ -471,7 +471,7 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 	if failed, handled := s.confirmChange(w, r, "/profile/2fa", errReauth); handled {
 		return
 	} else if failed != "" {
-		s.audit(r, "2fa.disable_failed", rc.user.Username, "re-authentication failed")
+		s.auditUnconfirmed(r, "2fa.disable_failed", rc.user.Username, "re-authentication failed", failed)
 		redirect(w, r, "/profile/2fa?flash="+failed)
 		return
 	}

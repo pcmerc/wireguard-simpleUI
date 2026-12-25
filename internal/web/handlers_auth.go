@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -631,6 +632,9 @@ func (s *Server) applySSOMappings(r *http.Request, u *store.User, d auth.Decisio
 			u.Role = d.Role
 		}
 	}
+	if !hasGroupMappings {
+		return nil
+	}
 	var ids []string
 	for _, name := range d.GroupNames {
 		name, ok := core.CleanText(name, 128)
@@ -639,24 +643,45 @@ func (s *Server) applySSOMappings(r *http.Request, u *store.User, d auth.Decisio
 		}
 		g, err := s.svc.Store.GetGroupByName(ctx, name)
 		if errors.Is(err, store.ErrNotFound) {
+			// Nobody decided what its clients reach: nothing, until an
+			// administrator does. It may stand in for a restricted group
+			// that was renamed.
 			g = &store.Group{Name: name, ClientQuota: -1, Description: "Created from SSO group mapping"}
-			if err = s.svc.Store.CreateGroup(ctx, g); err != nil {
+			access := store.GroupAccess{Restricted: true}
+			switch err = s.svc.CreateGroup(ctx, g, nil, access); {
+			case errors.Is(err, store.ErrConflict): // by another sign-in meanwhile
+				if g, err = s.svc.Store.GetGroupByName(ctx, name); err != nil {
+					return err
+				}
+			case err != nil:
 				return err
+			default:
+				s.log.Warn("a group that single sign-on assigns did not exist; it was created, and its clients reach nothing until an administrator allows it", "group", name)
+				det := &auditDetails{}
+				det.text("sso mapping, for " + u.Username)
+				s.accessDetail(r, det, access)
+				s.auditAll(r, "group.created", name, det)
 			}
 		} else if err != nil {
 			return err
 		}
-		ids = append(ids, g.ID)
-	}
-	if hasGroupMappings {
-		switch err := s.svc.Store.SyncUserGroups(ctx, u.ID, ids); {
-		case errors.Is(err, store.ErrUserChanged):
-			return ssoDisabled(u)
-		case errors.Is(err, store.ErrNotFound):
-			return errors.New("account " + u.Username + " no longer exists")
-		default:
-			return err
+		if !slices.Contains(ids, g.ID) {
+			ids = append(ids, g.ID)
 		}
+	}
+	before, err := s.svc.Store.SyncUserGroups(ctx, u.ID, ids)
+	switch {
+	case errors.Is(err, store.ErrUserChanged):
+		return ssoDisabled(u)
+	case errors.Is(err, store.ErrNotFound):
+		return errors.New("account " + u.Username + " no longer exists")
+	case err != nil:
+		return err
+	}
+	if b, a := s.auditGroups(r, before), s.auditGroups(r, ids); !slices.Equal(b, a) {
+		det := &auditDetails{}
+		det.change("groups", b, a)
+		s.auditAll(r, "user.groups_synced", u.Username, det)
 	}
 	return nil
 }

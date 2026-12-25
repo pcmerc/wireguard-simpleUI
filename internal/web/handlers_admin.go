@@ -904,7 +904,9 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	sentShown := r.PostFormValue("shown")
 	access := parseAccess(r)
-	more := hasNew(shown.Members, members) || shown.Access != nil && !shown.Access.SameReach(access)
+	// Another name gives other accounts the group: single sign-on finds the
+	// groups of its mappings by their names.
+	more := hasNew(shown.Members, members) || shown.Name != g.Name || shown.Access != nil && !shown.Access.SameReach(access)
 	if more && !s.requireRecentAuth(w, r, "/groups/"+g.ID) {
 		return
 	}

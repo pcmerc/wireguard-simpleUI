@@ -647,9 +647,9 @@ func (s *Store) SetUserGroups(ctx context.Context, userID string, groupIDs []str
 // but only while the account is enabled: it returns ErrUserChanged for an
 // account disabled meanwhile and ErrNotFound for a deleted one. Single
 // sign-on uses it, so that a sign-in an administrator disabled the account
-// during changes nothing.
-func (s *Store) SyncUserGroups(ctx context.Context, userID string, groupIDs []string) error {
-	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+// during changes nothing. before are the groups that it had.
+func (s *Store) SyncUserGroups(ctx context.Context, userID string, groupIDs []string) (before []string, err error) {
+	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
 		var disabled bool
 		if err := s.queryRow(ctx, tx, `SELECT disabled FROM app_users WHERE id = ?`+s.forUpdate(), userID).Scan(&disabled); err != nil {
 			return wrapErr(err)
@@ -657,8 +657,16 @@ func (s *Store) SyncUserGroups(ctx context.Context, userID string, groupIDs []st
 		if disabled {
 			return ErrUserChanged
 		}
+		rows, err := s.query(ctx, tx, `SELECT group_id FROM group_members WHERE user_id = ? ORDER BY group_id`, userID)
+		if err != nil {
+			return err
+		}
+		if before, err = scanStrings(rows); err != nil {
+			return err
+		}
 		return s.setUserGroups(ctx, tx, userID, groupIDs)
 	})
+	return before, err
 }
 
 func (s *Store) setUserGroups(ctx context.Context, q querier, userID string, groupIDs []string) error {

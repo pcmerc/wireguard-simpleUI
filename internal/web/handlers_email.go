@@ -192,7 +192,7 @@ func (s *Server) handleSMTPSave(w http.ResponseWriter, r *http.Request) {
 	if failed, handled := s.confirmChange(w, r, "/settings", "settings.err_reauth"); handled {
 		return
 	} else if failed != "" {
-		s.audit(r, "settings.smtp_failed", "smtp", "re-authentication failed")
+		s.auditUnconfirmed(r, "settings.smtp_failed", "smtp", "re-authentication failed", failed)
 		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, st, []string{failed}, "")
 		return
 	}

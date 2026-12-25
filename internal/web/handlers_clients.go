@@ -578,9 +578,13 @@ type clientForm struct {
 	CanState   bool
 	CanNetwork bool
 	CanExempt  bool // may serve the client without its owner's sign-in
-	Settings   core.Settings
-	Quota      int64
-	Used       int64
+	// GroupGone and OwnerGone: the one that the form was sent with is no
+	// longer a choice. It stays chosen, and refused, until another one is
+	// picked: a select without it would silently offer the first, "none".
+	GroupGone, OwnerGone bool
+	Settings             core.Settings
+	Quota                int64
+	Used                 int64
 	// Locations are offered on a main server to those who may change a
 	// client's network; LocationIDs are ticked. AllLocations: the client
 	// is not narrowed, and follows its group.
@@ -691,6 +695,8 @@ func (s *Server) formOptions(r *http.Request, f *clientForm, c *store.Client) er
 			f.Users = append(f.Users, u)
 		}
 	}
+	f.GroupGone = f.In.GroupID != "" && !slices.ContainsFunc(f.Groups, func(g groupChoice) bool { return g.ID == f.In.GroupID })
+	f.OwnerGone = f.In.OwnerID != "" && !slices.ContainsFunc(f.Users, func(u *store.User) bool { return u.ID == f.In.OwnerID })
 	return nil
 }
 

@@ -300,15 +300,15 @@ func (s *Server) handlePasskeyConfirm(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
 	d := s.reauthData(r)
 	fail := func(why string) {
-		s.audit(r, "reauth.failed", rc.user.Username, "passkey")
+		s.auditUnconfirmed(r, "reauth.failed", rc.user.Username, "passkey", why)
 		s.render(w, r, http.StatusUnprocessableEntity, "reauth", &Page{Title: "reauth.title", Data: d, Errors: []string{why}})
-	}
-	if !s.usesPasskey(rc.user) {
-		fail("flash.err_reauth_passkey")
-		return
 	}
 	if !s.mayConfirm(rc) {
 		fail(errReauthLimited)
+		return
+	}
+	if !s.usesPasskey(rc.user) {
+		fail("flash.err_reauth_passkey")
 		return
 	}
 	pu, err := s.passkeyUser(ctx, rc.user)
@@ -342,7 +342,7 @@ func (s *Server) handlePasskeyAddBegin(w http.ResponseWriter, r *http.Request) {
 	// Like the authenticator app: a stolen session alone must not add a
 	// lasting second factor.
 	if !s.recentAuth(r) {
-		s.audit(r, "reauth.required", r.URL.Path, "")
+		s.auditAsked(r)
 		s.beginJSON(w, http.StatusOK, beginReply{Redirect: "/reauth?next=/profile/2fa"})
 		return
 	}

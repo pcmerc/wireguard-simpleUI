@@ -165,10 +165,10 @@ func TestSetUserRoleComparesRoleAndDisabled(t *testing.T) {
 	if err := s.SetUserRole(ctx, "missing", "viewer", "admin"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted account: %v", err)
 	}
-	if err := s.SyncUserGroups(ctx, u.ID, nil); !errors.Is(err, ErrUserChanged) {
+	if _, err := s.SyncUserGroups(ctx, u.ID, nil); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("group sync on a disabled account: %v", err)
 	}
-	if err := s.SyncUserGroups(ctx, "missing", nil); !errors.Is(err, ErrNotFound) {
+	if _, err := s.SyncUserGroups(ctx, "missing", nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("group sync on a deleted account: %v", err)
 	}
 }

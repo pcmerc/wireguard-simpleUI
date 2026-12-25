@@ -24,14 +24,16 @@ private keys, so the web UI is treated as a high-value target.
   getting a turn: limit requests to `/login` at the reverse proxy if you
   expect one.
 - Policy: at least 12 characters from three character classes, or a passphrase
-  of 20+ characters; common passwords and passwords containing the username are
-  rejected.
+  of 20+ characters; at least 6 different ones. Common passwords and passwords
+  containing the username (of 3 characters or more) are rejected.
 - Second-factor attempts at sign-in are limited per account (10 per hour), so
   guesses cannot be spread over addresses. Attempts of sessions that are signed
   in, to confirm an identity or change the password, count apart: 10 per hour
   for each session and 30 for all of an account. So neither someone who knows
   only the password nor someone who has one of the sessions can use up what
-  the owner needs to change the password.
+  the owner needs to change the password. These and all other numbers per hour
+  or day refill steadily, so up to twice as many can fit into the first one,
+  and they start again with the service.
   Per-address limits treat an IPv6 /64 as one client. Sign-ins from an IPv6
   /48 are limited together too, to ten times as many as from one address: where
   a provider gives its customers less than a /48 each, one of them can use up
@@ -41,7 +43,11 @@ private keys, so the web UI is treated as a high-value target.
   name are checked one after the other, so guesses sent at the same moment do
   not get past the lockout. Of several servers with one database each does
   this, and counts for its limits, on its own. Login errors are generic, and
-  unknown usernames take as long as known ones (no user enumeration).
+  unknown usernames take as long as known ones, also with a password that is
+  too long to be one (no user enumeration).
+- A session ends when it runs out, is ended or its account is disabled, not
+  because the database cannot be read for a moment: the page then says so, and
+  shows and changes nothing.
 - **TOTP 2FA** (RFC 6238) with replay protection: each time step is accepted
   at most once. Ten single-use recovery codes are stored as keyed HMACs.
   Administrators can make 2FA mandatory per role (admins by default). When
@@ -122,7 +128,13 @@ private keys, so the web UI is treated as a high-value target.
   nothing then. The account is read again before the session starts, and
   the session is created only if it is still enabled then, the check and
   the write in one step; an identity cannot be linked to an account that
-  is being deleted. Each sign-in started is answered once, whatever the
+  is being deleted. When the provider does not tell the groups of an account
+  whose role or groups depend on them, or says that there are more than it
+  tells, the sign-in is refused: nothing is given or taken away on a guess.
+  Only the last administrator is let in then, unchanged. A group that a mapping names and that does
+  not exist, such as one that was renamed, is created without access for its
+  clients, and each change of an account's groups by a sign-in is in the
+  audit log. Each sign-in started is answered once, whatever the
   browser does with its cookie, and answers are limited per address, as an
   answer makes the server ask the provider for tokens.
 - An SSO identity is linked to an existing local account only if an
@@ -209,7 +221,8 @@ private keys, so the web UI is treated as a high-value target.
   it), changing or confirming another user's email address, password
   and 2FA resets, unlocking an account, account links, SSO unlinking, user deletion, audit log
   exports, settings, changes of locations and changes of what groups can
-  reach or who is in them (except taking someone out)
+  reach, what they are called (single sign-on finds them by their names) or
+  who is in them (except taking someone out)
   need proof of identity within the last 10 minutes. So do enrolling a
   second factor, ending sessions (one's own others, or those of another
   account), and, for SSO-only accounts, setting a first password or changing
@@ -217,8 +230,9 @@ private keys, so the web UI is treated as a high-value target.
   session can create one that reaches everything and take its configuration
   along, so keep sessions short and sign out on shared devices. The audit log
   says once for each page and session that a confirmation was asked for, up to ten
-  in 10 minutes; how many more there were follows when the same session is
-  asked again later, and the service's log has each of them. Proof is a password, an authenticator code (not
+  in 10 minutes, and likewise that one was refused because there had been too
+  many. How many more there were follows later, at the latest when the server
+  stops, and the service's log has each of them. Proof is a password, an authenticator code (not
   for a user who must use their passkey), a
   passkey (also a passwordless sign-in with one), or an OIDC
   sign-in that the provider was asked to repeat (`prompt=login`, `max_age=0`;
@@ -311,7 +325,10 @@ private keys, so the web UI is treated as a high-value target.
   it moved before, in emails neither; the count itself goes on, so that giving a
   client away and back does not lift its limit, and neither do new keys,
   another address or a change of location: the last reading of a peer that is
-  removed is counted, for its owner also when the client was deleted. When a
+  removed is counted, for its owner also when the client was deleted. What a key
+  moved counts for the client that had it until the server or worker that
+  serves it has the change, also when the client is deleted and made again
+  with the same key at once. When a
   client changes hands, what it moved since the last count is its last owner's
   if it was connected before that, and counts for the client alone when that
   cannot be told: when it was not counted for longer than a minute, as while the
@@ -380,11 +397,16 @@ private keys, so the web UI is treated as a high-value target.
   **AES-256-GCM** using keys derived (HKDF) from a master key. Each ciphertext
   is bound to its record (associated data), so values cannot be swapped
   between rows.
+- A connection to MySQL or PostgreSQL carries password hashes, names and
+  addresses. Over a network, have it check the database's certificate:
+  `sslmode=verify-full` or `tls=true`. With `sslmode=require`, whoever is in
+  between can read and change everything.
 - The master key comes from `WGSUI_SECRET_KEY(_FILE)` or a generated
   `secret.key` (mode 0600) in the data directory. Keep it out of database
   dumps and volume snapshots if you can (use the `_FILE` option with a Docker
   secret). The application's own backups do include it, encrypted (see
-  Backups).
+  Backups). Key files are written under another name first, so that one is
+  there whole or not at all.
 - One-time link tokens are 256-bit random values stored as SHA-256 hashes.
   They expire, and they are consumed atomically, only on an explicit download
   or QR request (link previews do not consume them). A link is created,
@@ -463,29 +485,33 @@ private keys, so the web UI is treated as a high-value target.
   `-force` is given. A server writes its record before it reads anything
   else from the database and removes it when it stops; the record is not
   judged by its age, as the hosts' clocks may differ, and only the record of
-  a process of the same host that no longer runs is ignored. The restore
+  a process that no longer runs is ignored, if the record is from the same
+  start of the same host and the same container (process id namespace): two
+  hosts of the same name are not taken for one. The restore
   checks again in the transaction that replaces the data, and a server that
   starts meanwhile waits for it, also past the database's lock wait timeout
   (it reads nothing before its record is written), so the server either
-  stops the restore or reads the restored data. This assumes that servers
-  sharing a database have different host names, and that a restore on the
-  server's host sees its processes (it runs in the same container, or both
-  on the host, as with the shipped Docker and systemd setups). It saves the current data and key first, before asking, and refuses
+  stops the restore or reads the restored data. A server that starts removes
+  the records of processes that surely no longer run, and after some minutes
+  those under its host name that nobody renewed. A restore saves the current data and key first, before asking, and refuses
   if it cannot (`-no-safety-copy` skips this). It replaces the database in
   one transaction and never overwrites a key set with
-  `WGSUI_SECRET_KEY(_FILE)`; `-key-out` writes only a new file.
+  `WGSUI_SECRET_KEY(_FILE)`; `-key-out` writes only a new file. A key that
+  data may still need, also one that an interrupted restore left, is never
+  removed before that data is replaced.
 - Scheduled backups are written with mode 0600 in a directory the service
   creates with mode 0700; an existing directory keeps its permissions, and a
   warning is logged once if others can access it. Their names have a random
   part, so nobody can take them ahead. Only files named like scheduled
   backups, owned by the service's user, accessible to nobody else and last
-  written after the time in their name count as backups; a file with
-  another hard link must also begin like a backup, and a file with several
+  written after the time in their name count as backups. They must also begin
+  like one, and a file with several
   names counts once, by its newest name, and is pruned under all of them.
   So files others put in a shared directory, or links
   they make to the service's files, neither delay backups nor make pruning
   remove real ones, and a link made elsewhere does not hide a backup; files
-  dated in the future are ignored. They
+  dated in the future are ignored. A backup gets its name when it is
+  complete, and what a killed process left of one is removed after an hour. They
   sit on the server's disk, so they protect against mistakes rather than the
   loss of the server: copy them elsewhere.
 
@@ -628,8 +654,19 @@ private keys, so the web UI is treated as a high-value target.
   configuration, a refusal by the main server and the time a host was
   suspended are saved, and saved again later if that fails, at the latest
   when the worker stops; a worker that cannot save its state at start
-  serves no clients. It applies firewall rules before peers and never
+  serves no clients. While it cannot save (its disk is full, for example), it
+  goes on with the newest configuration and logs an error, but a restart
+  without the main server would begin with the last one saved, in which a
+  client that was disabled since may still be enabled: watch the disk.
+  It applies firewall rules before peers and never
   removes them while the interface is up, as the main server does.
+- The state of a worker belongs to one worker. A copy of its data directory
+  that runs on another host reports as the same worker, and both serve its
+  clients; the main server's log warns when it notices. A copy on the same
+  host serves nobody while the first one runs. When the first one was killed
+  and the copy has another name for its interface, clients that were
+  disabled meanwhile can stay connected through the old interface for up to 5
+  minutes. To replace a worker, let the new one join with a new token.
 - A worker has no database, web UI, users, backups or email. Its health
   endpoint listens on the loopback interface only and says only `ok` or
   `unhealthy`.
@@ -642,9 +679,9 @@ private keys, so the web UI is treated as a high-value target.
   send emails to any address: administrators, and operators for the clients of
   their groups. To an address that nobody confirmed, or that belongs to a
   disabled account's client, the client is called by its VPN address, not by
-  its name, which users choose. At most 10 a day go to an address that nobody
-  confirmed, and to the address of a disabled account's clients. When
-  an account with the role user or viewer is deleted, the addresses of its
+  its name, which users choose. At most 10 a day go to an account's address that
+  nobody confirmed, and to the address of a disabled account's clients. When an
+  account with the role user or viewer is deleted, the addresses of its
   clients are removed, and so is the address of one that is taken from such
   an owner.
 - SMTP uses STARTTLS by default and never falls back to plaintext; implicit
@@ -661,15 +698,18 @@ private keys, so the web UI is treated as a high-value target.
   of 10 a day to an address nobody confirmed. An email to such an address has
   neither the display name nor the new address, which users choose: the server
   cannot be used to write to strangers. That an account was locked, which
-  anyone can cause, does not count for these limits: it is told once an hour,
-  and three times a day to an address nobody confirmed.
+  anyone can cause, does not count for these limits: it is told once per hour of
+  the clock, and three times a day to an address nobody confirmed.
 - Links in emails, and one-time links shown in the UI, are built only from the
   configured `base_url`, never from the request's `Host` header (no reset-link
   poisoning). Without `base_url`, the UI shows the link's path and the browser
-  completes it with the address it is using.
+  completes it with the address it is using. Such a link is a secret: changing
+  the language on its page does not put it into the address of another page,
+  and the service's log leaves it out. A reverse proxy in front may log it.
 - Invitation and reset links carry 256-bit random tokens stored as SHA-256
   hashes. They are single-use, expire (invitations after 72 hours by default,
-  resets after 30 minutes), and issuing a new link invalidates the user's
+  resets after 30 minutes when the user asked for one, after 72 hours when an
+  administrator sent it), and issuing a new link invalidates the user's
   older ones. A link is issued only for the account as it was chosen: still
   enabled, with the address it is sent to, and, for an invitation, without
   a password, for a reset, with one. The check, the limit on reset links
@@ -693,14 +733,17 @@ private keys, so the web UI is treated as a high-value target.
   download links. Users with the *user* role can send them only to their own
   confirmed address, and link emails are capped per user and per day.
 - Header values are validated against CR/LF injection, and email addresses
-  are redacted in logs.
+  are redacted in logs, also in the answers of the mail server.
 
 ### System interaction
 - No shell is ever invoked. `ip`, `wg`, `nft` and `iptables-restore` are run
   with argument vectors; all values (interface names, keys, CIDRs, ports,
   protocols, IDs) are parsed into typed values and validated before rendering.
+  They get none of the settings of this program in their environment, some of
+  which are secrets.
 - WireGuard configuration is written to a 0600 temporary file in a 0700
-  directory and removed immediately after `wg syncconf`.
+  directory and removed immediately after `wg syncconf`. One that is left
+  because the process was killed at that moment is removed before the next.
 - Firewall rules are applied atomically (with iptables, per table, the
   restrictions first) and stay in place while the service is stopped, so per-client filtering does not fail open during restarts.
 - Firewall rules are applied before WireGuard peers, and a peer whose rules
@@ -720,7 +763,16 @@ private keys, so the web UI is treated as a high-value target.
   ends on open connections. Packets towards a restricted client that belong
   to no known TCP connection are dropped, so a connection that was cut
   cannot come back as one opened by the other side; for the same reason SCTP
-  associations cannot be opened towards one. UDP does not tell the two apart:
+  associations cannot be opened towards one. A new connection towards one is
+  accepted only on the interface by which the host reaches its sender, so a
+  machine beside the server cannot forge the address of one that the client
+  may not reach, to have the client's packets to it pass as answers. This
+  needs a module of the kernel; without it the log has a warning, and
+  `rp_filter` should be set. With iptables it does not cover ports that are
+  forwarded (DNAT) to a restricted client. Whoever has the address that the
+  client may not reach, or is behind the same interface as it, can still open
+  connections to the client. What arrives outside the tunnel with an address of
+  the VPN is dropped, so a client cannot send past its rules either. UDP does not tell the two apart:
   a server that sends something on its own after the connection was forgotten
   (30 seconds to 2 minutes without a packet) opens a new one, which the client
   can answer. Stop or restrict such a service itself when access to it is
@@ -742,7 +794,8 @@ private keys, so the web UI is treated as a high-value target.
   the rights to do more. If it cannot, it disconnects
   the clients that they restrict. Load other firewalls before this service,
   and do not flush the whole ruleset while it runs.
-- When the interface gets another name, the one with the old name, which has
+- When the interface gets another name in the configuration, the one with the
+  old name, which has
   the same private key, is removed before the rules are replaced (its clients
   are disconnected when the interface is not managed here), so none stays
   connected without rules.
@@ -769,10 +822,14 @@ private keys, so the web UI is treated as a high-value target.
   clients that these restrict, and those that may
   no longer connect. A process of another user that takes the
   names, other than root, does not keep the server from working, and they are
-  tried again later. Versions before 0.14.3 do not know the socket of the host.
+  tried again later. While it has them, a second installation cannot be told
+  from none: do not start one, such as an old copy, on a host where others can
+  run programs. Versions before 0.14.3 do not know the socket of the host.
 - An interface that something else on the host set down has no clients before
   it comes up again, since the rules may be gone as well. What the server
-  finds lost or changed it repairs every 10 seconds until that worked.
+  finds lost or changed, also among its clients, it repairs every 10 seconds
+  until that worked. When something gives a userspace interface another name,
+  for which there are no rules, its clients are disconnected.
 - An interface of another name that another installation of this program left on
   the host, with another key and clients, cannot be told from that of a second
   one that runs.
@@ -910,6 +967,13 @@ off rather than ended as if it were complete.
 ### Logs
 - The service's log names a request to a one-time, invitation or reset link
   without its token, since a link that failed may still work.
+- Names of accounts, clients, groups and the like cannot have control
+  characters. Format characters, which are invisible or change the direction of
+  the text, are taken out when a name is saved, except those that join or
+  separate letters. A few others that languages and emoji use can still make a
+  name look like another.
+  Where text comes from elsewhere, forwarded audit log entries have all these
+  characters escaped.
 
 ### Several servers with one database
 - Each server applies the changes of the others within about 10 seconds: every
@@ -927,6 +991,7 @@ off rather than ended as if it were complete.
 - [ ] Set `WGSUI_TRUSTED_PROXIES` to your proxy's address only (a link-local one with its interface, such as `fe80::1%eth0`).
 - [ ] Keep 2FA mandatory for admins (and consider operators), and consider requiring passkeys for them.
 - [ ] Use SSO allowlists and a low `default_role` for auto-provisioned users.
+- [ ] With MySQL or PostgreSQL over a network, verify the database's certificate (`tls=true`, `sslmode=verify-full`).
 - [ ] Store `WGSUI_SECRET_KEY` as a secret separate from the data volume, and back it up.
 - [ ] Turn on scheduled backups with a long passphrase stored apart from them, and copy the backups off the server.
 - [ ] Use a dedicated metrics token, and scrape over TLS or a private network.

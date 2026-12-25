@@ -14,8 +14,10 @@ import (
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/auth/webauthntest"
+	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 const pkOrigin = "http://localhost:8080"
@@ -661,3 +663,59 @@ func (b *browser) saveSettings(path string, v url.Values) result {
 }
 
 func httptestRequest() *http.Request { return httptest.NewRequest(http.MethodGet, "/", nil) }
+
+// While the database cannot be read, a passkey, a recovery code and a single
+// sign-on are not refused as wrong.
+func TestUnreadableSignIns(t *testing.T) {
+	e := passkeyEnv(t)
+	p := newOIDCProvider(t, e, config.ProviderConfig{})
+	if !p.signIn() {
+		t.Fatal("not signed in")
+	}
+	without := func(table string, f func()) {
+		storetest.Exec(t, e.svc.Store, "ALTER TABLE "+table+" RENAME TO gone")
+		defer storetest.Exec(t, e.svc.Store, "ALTER TABLE gone RENAME TO "+table)
+		f()
+	}
+	b := e.anon()
+	u, err := url.Parse(b.get("/auth/corp/start").Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.nonce = u.Query().Get("nonce")
+	without("app_users", func() {
+		if r := b.get("/auth/corp/callback?state=" + url.QueryEscape(u.Query().Get("state")) + "&code=c"); r.StatusCode != http.StatusInternalServerError {
+			t.Errorf("single sign-on: %d", r.StatusCode)
+		}
+	})
+	e.user("dave", rbac.RoleUser)
+	d := e.login("dave")
+	a := webauthntest.New(pkOrigin)
+	codes := shownCodes(d.addPasskey(a, "Laptop").Body)
+	for _, table := range []string{"passkeys", "app_users"} {
+		b := e.anon()
+		b.get("/login")
+		reply, _ := b.begin("/login/passkey/begin")
+		body, err := a.Get(reply.Options, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		without(table, func() {
+			if r := b.post("/login/passkey", url.Values{"credential": {string(body)}}); r.StatusCode != http.StatusInternalServerError {
+				t.Errorf("a passkey without %s: %d", table, r.StatusCode)
+			}
+		})
+	}
+	b = e.passwordStep("dave")
+	without("recovery_codes", func() {
+		if r := b.post("/login/2fa", url.Values{"code": {codes[0]}}); r.StatusCode != http.StatusInternalServerError {
+			t.Errorf("a recovery code: %d", r.StatusCode)
+		}
+	})
+	if n := e.auditCount("login.failed", "") + e.auditCount("login.mfa_failed", "") + e.auditCount("login.sso_failed", ""); n != 0 {
+		t.Errorf("%d refusals are recorded", n)
+	}
+	if r := b.post("/login/2fa", url.Values{"code": {codes[0]}}); r.Header.Get("Location") != "/" {
+		t.Errorf("the same code afterwards: %d", r.StatusCode)
+	}
+}

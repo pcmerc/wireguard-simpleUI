@@ -229,6 +229,7 @@
   "client.allowed_ips_hint": "Reti che il dispositivo instrada nel tunnel. Vuoto usa il valore predefinito del server.",
   "client.auto": "automatico",
   "client.chart_empty": "Nessun traffico registrato finora",
+  "client.choice_gone": "Non più disponibile, scegliere di nuovo",
   "client.configuration": "Configurazione",
   "client.create": "Crea client",
   "client.created": "Creato",

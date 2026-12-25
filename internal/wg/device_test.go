@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeTools puts scripts named wg and ip first on PATH. wg prints peers
@@ -194,6 +195,91 @@ echo '    alias `+ownerMark+`'`)
 		got, _ := os.ReadFile(calls)
 		if gone := strings.Contains(string(got), "link del"); gone != tt.gone || gone == (err != nil) || (at == Absent) != gone {
 			t.Errorf("%s: removed %v, %d %v", name, gone, at, err)
+		}
+	}
+}
+
+// A process that was killed during a Sync leaves the file with the server's
+// private key: the next one removes it.
+func TestSyncRemovesKeyFiles(t *testing.T) {
+	fakeTools(t, nil, false)
+	dir := t.TempDir()
+	left := filepath.Join(dir, "wg-123.conf")
+	if err := os.WriteFile(left, []byte("[Interface]\nPrivateKey = x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "other")
+	if err := os.WriteFile(other, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dev, err := NewDevice("wireguard", "wgtest0", dir, true, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kp, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dev.Sync(context.Background(), DeviceConfig{PrivateKey: kp.Private}); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := filepath.Glob(filepath.Join(dir, "*")); err != nil || !slices.Equal(list, []string{other}) {
+		t.Errorf("left: %v, %v", list, err)
+	}
+}
+
+// The userspace implementation goes on in the background, and with LOG_LEVEL
+// it writes to the output of the command that started it: that must not keep
+// the server from starting.
+func TestRunLeavesBackground(t *testing.T) {
+	t.Setenv("LOG_LEVEL", "debug")
+	if out, err := run(t.Context(), "sh", "-c", `echo "level $LOG_LEVEL"`); err != nil || string(out) != "level \n" {
+		t.Errorf("%q, %v", out, err)
+	}
+	start := time.Now()
+	out, err := run(t.Context(), "sh", "-c", "sleep 60 & echo started")
+	if err != nil || string(out) != "started\n" || time.Since(start) > 30*time.Second {
+		t.Errorf("%q, %v after %v", out, err, time.Since(start))
+	}
+	if _, err := run(t.Context(), "sh", "-c", "sleep 60 & exit 3"); err == nil {
+		t.Error("the error is lost")
+	}
+}
+
+// The userspace implementation answers to the name that its interface had
+// before it was given another one, for which there are no firewall rules: the
+// clients must go.
+func TestCheckClearsRenamedInterface(t *testing.T) {
+	const key, peer = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	for _, own := range []bool{true, false} {
+		dir := t.TempDir()
+		calls := filepath.Join(dir, "calls")
+		for name, body := range map[string]string{
+			"wg": "echo \"$@\" >> " + calls + "\ncase \"$3\" in public-key) echo " + key + ";; peers) echo " + peer + ";; esac\n",
+			"ip": "echo 'Device \"wgtest0\" does not exist.' >&2\nexit 1\n",
+		} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("PATH", dir)
+		dev, err := NewDevice("wireguard", "wgtest0", t.TempDir(), true, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		public := key
+		if !own {
+			public = "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+		}
+		if at, err := dev.Check(t.Context(), public); at != Absent || err != nil {
+			t.Fatalf("%v, %v", at, err)
+		}
+		done, err := os.ReadFile(calls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if removed := strings.Contains(string(done), "set wgtest0 peer "+peer+" remove"); removed != own {
+			t.Errorf("own %v: %s", own, done)
 		}
 	}
 }

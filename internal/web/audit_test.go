@@ -334,3 +334,63 @@ func TestAuditForwarded(t *testing.T) {
 		t.Errorf("recorded %v", found)
 	}
 }
+
+// The entries say who joins and leaves a group, its name before, and what a
+// new account and a new client have.
+func TestAuditWhoAndWhat(t *testing.T) {
+	e := newEnv(t)
+	a := e.login("admin")
+	ann, olga := e.user("ann", rbac.RoleUser), e.user("olga", rbac.RoleOperator)
+	post := func(b *browser, path string, form url.Values) {
+		t.Helper()
+		if r := b.post(path, form); r.StatusCode != http.StatusSeeOther && r.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, r.StatusCode, r.Body)
+		}
+	}
+	says := func(action string, want ...string) {
+		t.Helper()
+		got := lastAudit(t, e, action).Details
+		for _, w := range want {
+			if !strings.Contains(got, w) {
+				t.Errorf("%s: %q does not say %q", action, got, w)
+			}
+		}
+	}
+	post(a, "/groups", url.Values{"name": {"staff"}, "members": {ann.ID}})
+	says("group.created", "members=[ann]")
+	g, err := e.svc.Store.GetGroupByName(t.Context(), "staff")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := "/groups/" + g.ID
+	post(a, p, url.Values{"name": {"staff"}, "members": {olga.ID}, "shown": {a.shown(p)}})
+	says("group.updated", "members=1", "members added=[olga]", "members removed=[ann]")
+	post(a, p, url.Values{"name": {"sales"}, "members": {olga.ID}, "shown": {a.shown(p)}})
+	says("group.updated", "name: staff -> sales")
+	if d := lastAudit(t, e, "group.updated").Details; strings.Contains(d, "added") {
+		t.Errorf("a new name: %q", d)
+	}
+	post(a, "/users", url.Values{"username": {"zoe"}, "password": {testPassword}, "role": {"user"}, "groups": {g.ID}})
+	says("user.created", "role=user", "groups=[sales]")
+
+	b := e.login("olga")
+	post(b, "/clients", url.Values{"name": {"box"}, "group_id": {g.ID}, "owner_id": {olga.ID}, "enabled": {"on"}, "key_mode": {"generate"},
+		"routed_ips": {"192.168.1.0/24"}, "notes": {"for nobody"}})
+	says("client.created", "owner=olga", "group=sales", "RoutedIPs=[192.168.1.0/24]", "Addresses=[")
+	if d := lastAudit(t, e, "client.created").Details; strings.Contains(d, "nobody") || strings.Contains(d, "Enabled") || strings.Contains(d, "Name") {
+		t.Errorf("a new client: %q", d)
+	}
+	post(a, "/groups/"+e.group("other").ID+"/delete", nil)
+	says("group.deleted", "members=[]")
+	c, err := e.svc.Store.ListClients(t.Context(), store.ClientScope{All: true})
+	if err != nil || len(c) != 1 {
+		t.Fatal(c, err)
+	}
+	if r := a.saveClient(c[0].ID, url.Values{"name": {"box"}, "group_id": {g.ID}, "owner_id": {ann.ID}, "enabled": {"on"}}); r.StatusCode != http.StatusSeeOther {
+		t.Fatal(r.StatusCode, r.Body)
+	}
+	says("client.updated", "OwnerID: olga -> ann")
+	if d := lastAudit(t, e, "client.updated").Details; strings.Contains(d, "GroupID") {
+		t.Errorf("another owner: %q", d)
+	}
+}

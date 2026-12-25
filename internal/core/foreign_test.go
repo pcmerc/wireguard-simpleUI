@@ -841,3 +841,42 @@ func TestRulesOfAnotherInstallation(t *testing.T) {
 		t.Errorf("clients without rules: %v", ps)
 	}
 }
+
+// selfless is WireGuard, which leaves out a peer with the key of the interface
+// itself and says nothing.
+type selfless struct{ *hostDev }
+
+func (d selfless) Sync(ctx context.Context, c wg.DeviceConfig) error {
+	own, err := wg.PublicKey(c.PrivateKey)
+	if err != nil {
+		return err
+	}
+	c.Peers = slices.DeleteFunc(slices.Clone(c.Peers), func(p wg.ServerPeer) bool { return p.PublicKey == own })
+	return d.hostDev.Sync(ctx, c)
+}
+
+// A client that has the key of a worker does not end the check whether
+// something else on its host changed the clients.
+func TestLostWithOwnKey(t *testing.T) {
+	ctx := t.Context()
+	worker, a := genKeys(t), genKeys(t)
+	for name, second := range map[string]string{"another key": genKeys(t).Public, "the worker's key": worker.Public} {
+		peers := []wg.ServerPeer{{PublicKey: a.Public, AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.8.0.2/32")}},
+			{PublicKey: second, AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.8.0.3/32")}}}
+		plan := &Plan{Spec: &firewall.Spec{}, Backend: firewall.BackendIPTables, PeerIDs: []string{"aa", "bb"}, Device: wg.DeviceConfig{Peers: peers}}
+		ap, dev, _ := hostApplier(t)
+		ap.Device = selfless{dev}
+		if err := ap.Apply(ctx, plan, worker.Private); err != nil || ap.Lost(ctx) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if err := dev.ClearPeers(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !ap.Lost(ctx) {
+			t.Errorf("%s: that the clients were removed is not noticed", name)
+		}
+		if len(plan.Device.Peers) != 2 || len(plan.PeerIDs) != 2 {
+			t.Errorf("%s: the plan was changed", name)
+		}
+	}
+}

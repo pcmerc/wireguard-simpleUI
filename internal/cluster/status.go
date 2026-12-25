@@ -69,6 +69,8 @@ func readStatus(r io.Reader, maxPeers int) (*statusRequest, error) {
 			err = dec.Decode(&req.Time)
 		case "run":
 			err = dec.Decode(&req.Run)
+		case "seq":
+			err = dec.Decode(&req.Seq)
 		case "peers":
 			err = readList(dec, v, &peers, maxPeers, func(p peerStat) {
 				if p.valid() {

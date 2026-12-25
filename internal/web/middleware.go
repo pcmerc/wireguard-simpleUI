@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
@@ -45,6 +46,8 @@ type reqCtx struct {
 	// bodyErr is why the body of a change could not be read
 	// (requestContext); the request is then refused (csrfMiddleware).
 	bodyErr error
+	// sessionErr is why the session could not be read (requestContext).
+	sessionErr error
 }
 
 func getRC(r *http.Request) *reqCtx {
@@ -91,6 +94,21 @@ func detached(r *http.Request) bool {
 	return changes(r) || strings.HasPrefix(r.URL.Path, "/auth/")
 }
 
+// plainURL reports whether the path and the query of u are text that every
+// database takes: PostgreSQL refuses invalid UTF-8 and the character 0.
+func plainURL(u *url.URL) bool { return plainText(u.Path) && plainValues(u.Query()) }
+
+func plainText(s string) bool { return utf8.ValidString(s) && !strings.Contains(s, "\x00") }
+
+func plainValues(form url.Values) bool {
+	for name, values := range form {
+		if !plainText(name) || slices.ContainsFunc(values, func(v string) bool { return !plainText(v) }) {
+			return false
+		}
+	}
+	return true
+}
+
 // requestContext resolves the client IP, CSRF token and session, and reads
 // the body of a change in full before the session.
 func (s *Server) requestContext(next http.Handler) http.Handler {
@@ -104,6 +122,10 @@ func (s *Server) requestContext(next http.Handler) http.Handler {
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), detachedTimeout)
 			defer cancel()
 			r = r.WithContext(ctx)
+		}
+		if !plainURL(r.URL) {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
 		}
 		rc := &reqCtx{}
 		rc.ip, rc.unsure = s.clientIP(r)
@@ -138,7 +160,9 @@ func (s *Server) requestContext(next http.Handler) http.Handler {
 			})
 		}
 		if rc.bodyErr == nil {
-			s.loadSession(w, r, rc)
+			if rc.sessionErr = s.loadSession(w, r, rc); rc.sessionErr != nil {
+				rc.session, rc.user = nil, nil
+			}
 		}
 		ctx := auth.From(r.Context(), networkKey(rc.ip), false)
 		if rc.user != nil && !rc.session.MFAPending {
@@ -169,39 +193,46 @@ func (s *Server) hasSession(r *http.Request) bool {
 	return err == nil && !sess.MFAPending && time.Now().Unix() < sess.ExpiresAt
 }
 
-func (s *Server) loadSession(w http.ResponseWriter, r *http.Request, rc *reqCtx) {
+// loadSession sets the session and account of r in rc. An error is one of the
+// database: whether there is a session is not known then, and it stays.
+func (s *Server) loadSession(w http.ResponseWriter, r *http.Request, rc *reqCtx) error {
 	token := s.sessionToken(r)
 	if token == "" {
-		return
+		return nil
 	}
 	ctx := r.Context()
 	hash := secure.HashToken(token)
 	sess, err := s.svc.Store.GetSession(ctx, hash)
-	if err != nil {
+	if errors.Is(err, store.ErrNotFound) {
 		s.clearSessionCookie(w)
-		return
+		return nil
+	} else if err != nil {
+		return err
 	}
 	now := time.Now()
 	if now.Unix() >= sess.ExpiresAt || now.Sub(time.Unix(sess.LastSeen, 0)) > s.cfg.Session.IdleTimeout || sess.Ahead(now) {
 		_ = s.svc.Store.DeleteSession(ctx, hash)
 		s.clearSessionCookie(w)
-		return
+		return nil
 	}
 	u, err := s.svc.Store.GetUser(ctx, sess.UserID)
-	if err != nil || u.Disabled {
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	} else if err != nil || u.Disabled {
 		_ = s.svc.Store.DeleteSession(ctx, hash)
 		s.clearSessionCookie(w)
-		return
+		return nil
 	}
 	if now.Unix()-sess.LastSeen >= 60 && !polls(r) {
 		_ = s.svc.Store.TouchSession(ctx, hash, now.Unix())
 	}
 	groups, err := s.svc.Store.UserGroupIDs(ctx, u.ID)
 	if err != nil {
-		return
+		return err
 	}
 	rc.session, rc.rawToken, rc.user = sess, token, u
 	rc.subject, rc.away = s.subjectOf(ctx, u, groups, rc)
+	return nil
 }
 
 // subjectOf returns what the account u, a member of groups, may do in the
@@ -701,14 +732,19 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 			s.errorPage(w, r, status, "error.bad_request")
 			return
 		}
-		token := r.Header.Get("X-CSRF-Token")
+		token, sent := r.Header.Get("X-CSRF-Token"), r.PostFormValue("csrf_token")
 		if token == "" {
-			token = r.PostFormValue("csrf_token")
+			token = sent
 		}
 		c, err := r.Cookie(s.cookieName("wgsui_csrf"))
 		if err != nil || token == "" || !secure.Equal(token, c.Value) || !secure.Equal(token, rc.csrf) {
 			s.log.Warn("CSRF validation failed", "path", logPath(r), "ip", rc.ip)
 			s.errorPage(w, r, http.StatusForbidden, "error.csrf")
+			return
+		}
+		// A sign-in with such a name is an attempt, and recorded as one.
+		if rc.user != nil && !plainValues(r.PostForm) {
+			s.errorPage(w, r, http.StatusBadRequest, "error.bad_request")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -740,6 +776,10 @@ var gatePaths = []string{"/profile/password", "/profile/2fa", "/profile/2fa/setu
 func (s *Server) authed(h http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rc := getRC(r)
+		if rc.sessionErr != nil {
+			s.serverError(w, r, rc.sessionErr)
+			return
+		}
 		if rc.user == nil || rc.session == nil {
 			if r.Header.Get("HX-Request") == "true" {
 				w.Header().Set("HX-Redirect", "/login")

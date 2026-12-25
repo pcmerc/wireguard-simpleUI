@@ -432,7 +432,7 @@ func TestAskedToConfirmOnce(t *testing.T) {
 	e := newEnv(t)
 	a, b := e.login("admin"), e.login("admin")
 	var paths []string
-	for i := range maxAsked + 5 {
+	for i := range maxRepeats + 5 {
 		paths = append(paths, "/groups/"+e.group(fmt.Sprint("g", i)).ID+"/delete")
 	}
 	at := time.Now().Add(time.Hour)
@@ -454,11 +454,11 @@ func TestAskedToConfirmOnce(t *testing.T) {
 	for _, p := range paths {
 		ask(a, p)
 	}
-	if n := e.auditCount("reauth.required", ""); n != maxAsked {
+	if n := e.auditCount("reauth.required", ""); n != maxRepeats {
 		t.Errorf("%d entries for many pages", n)
 	}
 	ask(b, paths[0])
-	if n := e.auditCount("reauth.required", ""); n != maxAsked+1 {
+	if n := e.auditCount("reauth.required", ""); n != maxRepeats+1 {
 		t.Errorf("%d entries with another session", n)
 	}
 	at = at.Add(reauthWindow + time.Second)

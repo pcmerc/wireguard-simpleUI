@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -93,8 +94,8 @@ func OpenAsIs(ctx context.Context, driver, dsn, dataDir string) (*Store, int64, 
 	if err != nil {
 		return nil, 0, err
 	}
-	var v int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&v); err != nil && !isNoTable(err) {
+	v, err := s.version(ctx)
+	if err != nil && !isNoTable(err) {
 		s.Close()
 		return nil, 0, fmt.Errorf("store: read the version of the database schema: %w", err)
 	} else if v == 0 {
@@ -117,6 +118,9 @@ func open(ctx context.Context, driver, dsn, dataDir string, migrate bool) (*Stor
 		s.d = dialectSQLite
 		if dsn == "" {
 			path := filepath.Join(dataDir, "wireguard-simpleui.db")
+			if err := checkMovedFile(path); err != nil {
+				return nil, err
+			}
 			if migrate {
 				if err := os.MkdirAll(dataDir, 0o700); err != nil {
 					return nil, err
@@ -126,7 +130,7 @@ func open(ctx context.Context, driver, dsn, dataDir string, migrate bool) (*Stor
 					f.Close()
 				}
 			}
-			dsn = "file:" + path
+			dsn = fileURI(path)
 		}
 		sep := "?"
 		if strings.Contains(dsn, "?") {
@@ -181,6 +185,50 @@ func open(ctx context.Context, driver, dsn, dataDir string, migrate bool) (*Stor
 		}
 	}
 	return s, nil
+}
+
+// fileURI returns path for SQLite, which would take a ?, # or % in it for the
+// end of the name or an escape.
+func fileURI(path string) string { return "file:" + (&url.URL{Path: path}).EscapedPath() }
+
+// checkMovedFile returns an error when the database that belongs at path is
+// where versions before 0.14.4 made it, with one of those characters in path.
+func checkMovedFile(path string) error {
+	old := path
+	if i := strings.IndexAny(old, "?#"); i >= 0 {
+		old = old[:i]
+	}
+	old = unescape(old)
+	size := func(name string) int64 {
+		if fi, err := os.Stat(name); err == nil && fi.Mode().IsRegular() {
+			return fi.Size()
+		}
+		return 0
+	}
+	if old == path || size(path) > 0 || size(old) == 0 {
+		return nil
+	}
+	return fmt.Errorf("store: an earlier version may have put the database of this server in %s, as the name of its data directory has a ?, # or %%: move that file there, as %s, with those next to it that end in -wal and -shm; or, if it is something else, use another data directory", old, path)
+}
+
+// unescape returns the file that SQLite takes the path of a URI for: with the
+// escapes that are none left as they are, and until one of a zero byte.
+func unescape(path string) string {
+	var b strings.Builder
+	for i := 0; i < len(path); i++ {
+		if path[i] == '%' && i+2 < len(path) {
+			if n, err := strconv.ParseUint(path[i+1:i+3], 16, 8); err == nil {
+				if n == 0 {
+					break
+				}
+				b.WriteByte(byte(n))
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(path[i])
+	}
+	return b.String()
 }
 
 // Close closes the database.
@@ -322,11 +370,12 @@ func retry(ctx context.Context, run func() error) error {
 
 // isTransient detects a transaction aborted by the database to resolve a
 // deadlock (MySQL 1213, PostgreSQL 40P01) or a serialization failure
-// (PostgreSQL 40001), which may succeed when run again.
+// (PostgreSQL 40001; MariaDB 1020, with innodb_snapshot_isolation, which is on
+// by default since 11.6), which may succeed when run again.
 func isTransient(err error) bool {
 	var my *mysql.MySQLError
 	if errors.As(err, &my) {
-		return my.Number == 1213
+		return my.Number == 1213 || my.Number == 1020
 	}
 	var pg *pgconn.PgError
 	if errors.As(err, &pg) {

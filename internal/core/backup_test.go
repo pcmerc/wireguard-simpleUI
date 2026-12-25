@@ -2,10 +2,12 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -336,5 +338,49 @@ func TestPurgeEmptiesLog(t *testing.T) {
 	}
 	if svc.purge(ctx); size() != 0 {
 		t.Errorf("%d bytes left in the log", size())
+	}
+}
+
+// When the process was killed while it wrote a backup, the next start does
+// not do the same at once, and says so.
+func TestBackupInterrupted(t *testing.T) {
+	ctx := t.Context()
+	svc := backupService(t)
+	dir := svc.Cfg.Backup.Dir
+	now := time.Now()
+	left := filepath.Join(dir, strings.TrimSuffix(secure.UnfinishedName(backup.FileName(now)), "*")+"1")
+	if err := errors.Join(os.MkdirAll(dir, 0o700), os.WriteFile(left, []byte("WG"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	backups := func() int {
+		t.Helper()
+		files, err := backup.List(dir, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(files)
+	}
+	for range 3 {
+		svc.scheduledBackup(ctx, now)
+	}
+	if st := svc.BackupStatus(); backups() != 0 || st.Err == "" || !slices.Equal(auditActions(t, svc), []string{"backup.failed"}) {
+		t.Errorf("%d backups, %+v, %v", backups(), st, auditActions(t, svc))
+	}
+	ago := now.Add(-61 * time.Minute)
+	if err := os.Chtimes(left, ago, ago); err != nil {
+		t.Fatal(err)
+	}
+	svc.backups.errAt = ago
+	svc.scheduledBackup(ctx, now)
+	if _, err := os.Stat(left); backups() != 1 || svc.BackupStatus().Err != "" || !os.IsNotExist(err) {
+		t.Errorf("%d backups, %+v, %v", backups(), svc.BackupStatus(), err)
+	}
+	// A service that runs already does not take the file of another for its own.
+	if err := errors.Join(os.RemoveAll(dir), os.MkdirAll(dir, 0o700), os.WriteFile(left, []byte("WG"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	svc.backups.last = time.Time{}
+	if svc.scheduledBackup(ctx, now); backups() != 1 {
+		t.Errorf("%d backups", backups())
 	}
 }

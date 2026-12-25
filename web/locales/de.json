@@ -229,6 +229,7 @@
   "client.allowed_ips_hint": "Netze, die das Gerät durch den Tunnel leitet. Leer bedeutet Server-Standard.",
   "client.auto": "automatisch",
   "client.chart_empty": "Noch kein Datenverkehr aufgezeichnet",
+  "client.choice_gone": "Nicht mehr verfügbar, bitte neu wählen",
   "client.configuration": "Konfiguration",
   "client.create": "Client erstellen",
   "client.created": "Erstellt",

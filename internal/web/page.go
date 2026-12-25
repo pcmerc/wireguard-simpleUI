@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 	"unicode"
@@ -109,6 +110,33 @@ func (p *Page) Address() string { return p.rc.ip }
 
 // Path returns the request path.
 func (p *Page) Path() string { return p.r.URL.Path }
+
+// LangLink returns the address that changes the language to l and then shows
+// this page.
+func (p *Page) LangLink(l string) string {
+	if logPath(p.r) != p.r.URL.Path { // it has a secret: see inLang
+		link := strings.SplitN(path.Clean(p.r.URL.Path), "/", 4)
+		return "/" + link[1] + "/" + url.PathEscape(link[2]) + "?lang=" + url.QueryEscape(l)
+	}
+	return "/lang?l=" + url.QueryEscape(l) + "&next=" + url.QueryEscape(p.s.pageOf(p.r))
+}
+
+// pageOf returns the path of the page that r belongs to: its own, or, for a
+// change with an address of its own, the nearest one above that can be opened.
+func (s *Server) pageOf(r *http.Request) string {
+	at := r.URL.Path
+	_, route := s.mux.Handler(r)
+	method, route, ok := strings.Cut(route, " ")
+	if !changes(r) || !ok || method == http.MethodGet {
+		return at
+	}
+	for ; at != "/"; at, route = path.Dir(at), path.Dir(route) {
+		if _, page := s.mux.Handler(&http.Request{Method: http.MethodGet, Host: r.Host, URL: &url.URL{Path: at}}); page == http.MethodGet+" "+route {
+			break
+		}
+	}
+	return at
+}
 
 // ActiveIs reports whether the navigation section matches.
 func (p *Page) ActiveIs(s string) bool { return p.Active == s }

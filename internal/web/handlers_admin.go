@@ -344,15 +344,12 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 			}
 			u.PasswordHash = h
 		}
-		err := s.svc.Store.CreateUser(ctx, u)
+		err := s.svc.Store.CreateUser(ctx, u, groups...)
 		if errors.Is(err, store.ErrConflict) {
 			errs = append(errs, "username already exists")
 		} else if errors.Is(err, store.ErrEmailInUse) {
 			errs = append(errs, "user.err_email_in_use")
 		} else if err != nil {
-			s.serverError(w, r, err)
-			return
-		} else if err := s.svc.Store.SetUserGroups(ctx, u.ID, groups); err != nil {
 			s.serverError(w, r, err)
 			return
 		}
@@ -361,11 +358,13 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 		s.userFormPage(w, r, http.StatusUnprocessableEntity, &userForm{IsNew: true, Invite: invite, U: u, GroupIDs: groups}, errs, "")
 		return
 	}
-	details := fmt.Sprintf("role=%s groups=%d", u.Role, len(groups))
+	d := &auditDetails{}
+	d.text("role=" + u.Role)
+	d.list("groups", s.auditGroups(r, groups))
 	if u.Bandwidth.Set {
-		details += "; their own bandwidth: " + u.Bandwidth.String()
+		d.text("their own bandwidth: " + u.Bandwidth.String())
 	}
-	s.audit(r, "user.created", u.Username, details)
+	s.auditAll(r, "user.created", u.Username, d)
 	f := &userForm{U: u, GroupIDs: groups, Shown: encodeShown(store.FormFields(u, groups))}
 	if generated {
 		f.NewPassword = password // shown once
@@ -416,11 +415,24 @@ func setUserFields(u *store.User, f store.UserFields) {
 
 func (s *Server) loadUser(w http.ResponseWriter, r *http.Request) (*store.User, bool) {
 	u, err := s.svc.Store.GetUser(r.Context(), r.PathValue("id"))
-	if err != nil {
+	return u, s.found(w, r, err)
+}
+
+func (s *Server) loadGroup(w http.ResponseWriter, r *http.Request) (*store.Group, bool) {
+	g, err := s.svc.Store.GetGroup(r.Context(), r.PathValue("id"))
+	return g, s.found(w, r, err)
+}
+
+// found reports whether err, of reading what the address names, is nil, and
+// answers otherwise.
+func (s *Server) found(w http.ResponseWriter, r *http.Request, err error) bool {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
 		s.notFound(w, r)
-		return nil, false
+	case err != nil:
+		s.serverError(w, r, err)
 	}
-	return u, true
+	return err == nil
 }
 
 func (s *Server) handleUserEdit(w http.ResponseWriter, r *http.Request) {
@@ -853,16 +865,15 @@ func (s *Server) handleGroupCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := &auditDetails{}
-	d.text(fmt.Sprintf("members=%d", len(members)))
+	d.list("members", s.userLabels(r)(members))
 	s.accessDetail(r, d, access)
 	s.auditAll(r, "group.created", g.Name, d)
 	redirect(w, r, "/groups?flash=flash.group_saved")
 }
 
 func (s *Server) handleGroupEdit(w http.ResponseWriter, r *http.Request) {
-	g, err := s.svc.Store.GetGroup(r.Context(), r.PathValue("id"))
-	if err != nil {
-		s.notFound(w, r)
+	g, ok := s.loadGroup(w, r)
+	if !ok {
 		return
 	}
 	f, err := s.storedGroupForm(r, g)
@@ -888,9 +899,8 @@ func (s *Server) storedGroupForm(r *http.Request, g *store.Group) (*groupForm, e
 }
 
 func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
-	g, err := s.svc.Store.GetGroup(r.Context(), r.PathValue("id"))
-	if err != nil {
-		s.notFound(w, r)
+	g, ok := s.loadGroup(w, r)
+	if !ok {
 		return
 	}
 	members, errs := s.parseGroupForm(r, g)
@@ -904,12 +914,15 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	sentShown := r.PostFormValue("shown")
 	access := parseAccess(r)
-	more := hasNew(shown.Members, members) || shown.Access != nil && !shown.Access.SameReach(access)
+	// Another name gives other accounts the group: single sign-on finds the
+	// groups of its mappings by their names.
+	more := hasNew(shown.Members, members) || shown.Name != g.Name || shown.Access != nil && !shown.Access.SameReach(access)
 	if more && !s.requireRecentAuth(w, r, "/groups/"+g.ID) {
 		return
 	}
 	var saved *store.GroupSaved
 	if len(errs) == 0 {
+		var err error
 		want := store.GroupFormFields(g, members, &access)
 		saved, err = s.svc.UpdateGroup(r.Context(), g.ID, shown, want)
 		ve := validationErrs(err)
@@ -949,18 +962,27 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	d := &auditDetails{}
 	d.text(fmt.Sprintf("members=%d quota=%d", len(saved.Members), saved.ClientQuota))
+	if saved.NameWas != saved.Name {
+		d.text("name: " + auditText(saved.NameWas) + " -> " + auditText(saved.Name))
+	}
+	label := s.userLabels(r)
+	d.change("members", label(saved.MembersWere), label(saved.Members))
 	s.accessDiff(r, d, saved.Before, saved.After)
 	s.auditAll(r, "group.updated", saved.Name, d)
 	redirect(w, r, "/groups?flash=flash.group_saved")
 }
 
 func (s *Server) handleGroupDelete(w http.ResponseWriter, r *http.Request) {
-	g, err := s.svc.Store.GetGroup(r.Context(), r.PathValue("id"))
-	if err != nil {
-		s.notFound(w, r)
+	g, ok := s.loadGroup(w, r)
+	if !ok {
 		return
 	}
 	if !s.requireRecentAuth(w, r, "/groups/"+g.ID) {
+		return
+	}
+	members, err := s.svc.Store.GroupMemberIDs(r.Context(), g.ID)
+	if err != nil {
+		s.serverError(w, r, err)
 		return
 	}
 	var we *core.WidenError
@@ -978,11 +1000,11 @@ func (s *Server) handleGroupDelete(w http.ResponseWriter, r *http.Request) {
 		}
 		s.groupFormPage(w, r, http.StatusConflict, f, []string{msg})
 		return
-	} else if err != nil {
-		s.serverError(w, r, err)
+	} else if !s.found(w, r, err) {
 		return
 	}
 	d := &auditDetails{}
+	d.list("members", s.userLabels(r)(members))
 	s.accessDetail(r, d, access)
 	s.auditAll(r, "group.deleted", g.Name, d)
 	redirect(w, r, "/groups?flash=flash.group_deleted")

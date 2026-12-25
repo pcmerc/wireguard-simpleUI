@@ -216,6 +216,24 @@ func (s *Server) groupLabels(r *http.Request, ids []string) []string {
 	return names(byID, ids)
 }
 
+// userLabels returns what names accounts by their IDs in the audit log.
+func (s *Server) userLabels(r *http.Request) func(ids []string) []string {
+	var byID map[string]string // read once, so that two lists can be compared
+	return func(ids []string) []string {
+		if byID == nil && len(ids) > 0 {
+			byID = map[string]string{}
+			users, err := s.svc.Store.ListUsers(r.Context())
+			if err != nil {
+				s.log.Error("reading the names of the accounts failed", "err", err)
+			}
+			for _, u := range users {
+				byID[u.ID] = u.Username
+			}
+		}
+		return names(byID, ids)
+	}
+}
+
 func accessState(a store.GroupAccess) string {
 	if a.Restricted {
 		return "restricted"

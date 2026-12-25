@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 )
 
@@ -433,13 +435,13 @@ func TestPrune(t *testing.T) {
 	for i := range 10 {
 		n := FileName(base.Add(time.Duration(i) * 24 * time.Hour))
 		names = append(names, n)
-		if err := os.WriteFile(filepath.Join(dir, n), nil, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte(magic), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	others := []string{"notes.txt", "wireguard-simpleui-backup-latest.wgsbk", "wireguard-simpleui-backup-20261201-030000.wgsbk.bak", "manual" + Ext}
 	for _, n := range others {
-		if err := os.WriteFile(filepath.Join(dir, n), nil, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte(magic), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -452,7 +454,7 @@ func TestPrune(t *testing.T) {
 	future := []string{FileName(now.Add(FutureSlack + time.Minute)), FileName(now.AddDate(1, 0, 0)), "wireguard-simpleui-backup-20371231-235959.wgsbk"}
 	// Written while the clock was ahead: last written then, too.
 	for _, n := range future {
-		if err := os.WriteFile(filepath.Join(dir, n), nil, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte(magic), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		at, _ := FileTime(n)
@@ -462,7 +464,7 @@ func TestPrune(t *testing.T) {
 	}
 	others = append(others, future...)
 	soon := FileName(now.Add(FutureSlack))
-	if err := os.WriteFile(filepath.Join(dir, soon), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, soon), []byte(magic), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(filepath.Join(dir, soon), now.Add(FutureSlack), now.Add(FutureSlack)); err != nil {
@@ -545,20 +547,25 @@ func TestListOwnFilesOnly(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	mine := FileName(now.Add(-48 * time.Hour))
-	if err := os.WriteFile(filepath.Join(dir, mine), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, mine), []byte(magic), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	loose := FileName(now.Add(-time.Hour))
-	if err := os.WriteFile(filepath.Join(dir, loose), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, loose), []byte(magic), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(filepath.Join(dir, loose), 0o664); err != nil {
 		t.Fatal(err)
 	}
-	planted := []string{loose}
+	// What a version before 0.14.4 left when it was killed meanwhile.
+	empty := FileName(now.Add(-30 * time.Minute))
+	if err := os.WriteFile(filepath.Join(dir, empty), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	planted := []string{loose, empty}
 	if os.Geteuid() == 0 {
 		other := FileName(now.Add(-2 * time.Hour))
-		if err := os.WriteFile(filepath.Join(dir, other), nil, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, other), []byte(magic), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Chown(filepath.Join(dir, other), 65534, 65534); err != nil {
@@ -579,6 +586,65 @@ func TestListOwnFilesOnly(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, n)); err != nil {
 			t.Fatalf("%s: %v", n, err)
 		}
+	}
+}
+
+// A process that is killed while it writes a backup leaves nothing that
+// counts as one, and it is removed later.
+func TestRemoveUnfinished(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	name := FileName(now)
+	err := secure.WriteNew(filepath.Join(dir, name), func(w io.Writer) error {
+		if _, err := io.WriteString(w, magic); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 1 || !unfinishedRe.MatchString(entries[0].Name()) {
+			t.Fatalf("%v, %v", entries, err)
+		}
+		if files, err := List(dir, now); err != nil || len(files) > 0 {
+			t.Errorf("counts already: %v, %v", files, err)
+		}
+		// As if killed: a second name of it stays.
+		return os.Link(filepath.Join(dir, entries[0].Name()), filepath.Join(dir, "."+name+"-1"))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range []string{".wireguard-simpleui-notes", "." + name, "." + name + "-x", name + "-1"} {
+		if err := os.WriteFile(filepath.Join(dir, other), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := func() int { e, _ := os.ReadDir(dir); return len(e) }
+	// A second name of a whole file is not one that was interrupted.
+	if at, ok := Interrupted(dir, now); ok {
+		t.Error(at)
+	}
+	left := filepath.Join(dir, "."+name+"-2")
+	for file, mode := range map[string]os.FileMode{left: 0o600, left + "3": 0o644, filepath.Join(dir, ".wireguard-simpleui-before-restore-x.wgsbk-4"): 0o600} {
+		if err := errors.Join(os.WriteFile(file, nil, mode), os.Chmod(file, mode)); err != nil {
+			t.Fatal(err)
+		}
+		if at, ok := Interrupted(dir, now); ok != (file == left) || ok && now.Sub(at).Abs() > time.Minute {
+			t.Errorf("%s: %v %v", file, at, ok)
+		}
+		if _, ok := Interrupted(dir, now.Add(61*time.Minute)); ok {
+			t.Errorf("%s: an hour later", file)
+		}
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := RemoveUnfinished(dir, now.Add(50*time.Minute)); err != nil || count() != 6 {
+		t.Errorf("%d, %v", count(), err)
+	}
+	if err := RemoveUnfinished(dir, now.Add(61*time.Minute)); err != nil || count() != 5 {
+		t.Errorf("%d, %v", count(), err)
+	}
+	if files, err := List(dir, now); err != nil || len(files) != 1 || files[0].Name() != name {
+		t.Errorf("%v, %v", files, err)
 	}
 }
 
@@ -671,5 +737,45 @@ func TestListLinkedFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(victim); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// On a share that shows every file as one that others can read, no backup is
+// removed, and that is said.
+func TestReadableByOthers(t *testing.T) {
+	dir, now := t.TempDir(), time.Now()
+	var names []string
+	for i := range 3 {
+		names = append(names, writeAt(t, dir, now.Add(time.Duration(i-3)*time.Hour)))
+		if err := os.Chmod(filepath.Join(dir, names[i]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	slices.Sort(names)
+	ignored, err := Ignored(dir)
+	if slices.Sort(ignored); err != nil || !slices.Equal(ignored, names) {
+		t.Errorf("ignored: %v %v, want %v", ignored, err, names)
+	}
+	if removed, err := Prune(dir, 1, now); err != nil || len(removed) != 0 {
+		t.Errorf("removed: %v %v", removed, err)
+	}
+}
+
+// Backups on a share that shows every file as another user's are named.
+func TestOtherOwner(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	dir := t.TempDir()
+	name := FileName(time.Now())
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(path, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := Ignored(dir); err != nil || len(l) != 1 || l[0] != name {
+		t.Errorf("%v, %v", l, err)
 	}
 }

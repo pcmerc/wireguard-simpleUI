@@ -145,13 +145,14 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 	// disabled or loses the role.
 	var links []*importRow
 	clients := map[*importRow]*store.Client{}
+	gm, _, _ := s.nameMaps(r)
 	sender := s.senderCheck(r)
 	for _, row := range rows {
 		if !sender.ok() {
 			break
 		}
 		u := &row.User
-		if err := s.svc.Store.CreateUser(ctx, u); err != nil {
+		if err := s.svc.Store.CreateUser(ctx, u, row.GroupIDs...); err != nil {
 			u.ID = "" // CreateUser assigns the ID before inserting
 			if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrEmailInUse) {
 				row.Notes = append(row.Notes, tr("import.note_conflict"))
@@ -160,12 +161,11 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 			s.serverError(w, r, err)
 			return
 		}
-		if err := s.svc.Store.SetUserGroups(ctx, u.ID, row.GroupIDs); err != nil {
-			s.serverError(w, r, err)
-			return
-		}
 		f.Created++
-		s.audit(r, "user.created", u.Username, fmt.Sprintf("import role=%s groups=%d", u.Role, len(row.GroupIDs)))
+		d := &auditDetails{}
+		d.text("import role=" + u.Role)
+		d.list("groups", names(gm, row.GroupIDs))
+		s.auditAll(r, "user.created", u.Username, d)
 
 		if f.Access == importInvite {
 			if exp, err := s.svc.SendAccountLink(ctx, u, rc.user, lang); err != nil {
@@ -191,7 +191,7 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 			}
 			row.ClientID = c.ID
 			clients[row] = c
-			s.audit(r, "client.created", c.Name, fmt.Sprintf("id=%s managed_key=%t psk=%t import", c.ID, c.Managed(), c.HasPSK()))
+			s.auditAll(r, "client.created", c.Name, createdDetails(c, "import", gm, map[string]string{u.ID: u.Username}, ""))
 			if f.ClientLink {
 				links = append(links, row)
 			}

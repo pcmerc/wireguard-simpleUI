@@ -429,6 +429,10 @@ type Applier struct {
 	// again, and no Apply has done it since.
 	due      bool
 	routeErr atomic.Pointer[error]
+	// synced are the peers that the interface had once the last Apply was
+	// done, as peersKey has them; empty: what it has is not known, or was
+	// changed since on purpose.
+	synced string
 	// applied holds the firewall rules known to be in force: the last spec
 	// applied successfully, less what a failed apply may have changed.
 	applied *firewall.Spec
@@ -472,8 +476,11 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 	defer a.mu.Unlock()
 	spec := *p.Spec
 	spec.Interface = a.Device.Name()
-	a.planned.peers, a.planned.ids, a.planned.spec = p.Device.Peers, p.PeerIDs, &spec
 	public, err := wg.PublicKey(privateKey)
+	if err == nil {
+		p = p.without(public)
+	}
+	a.planned.peers, a.planned.ids, a.planned.spec = p.Device.Peers, p.PeerIDs, &spec
 	if err != nil {
 		return err
 	}
@@ -569,6 +576,7 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 	// client is left out because of its speed: whether the limits hold is
 	// told apart from the rest (firewall.Manager.LimitsErr).
 	_ = a.Firewall.ApplyLimits(ctx, &firewall.Limits{Interface: spec.Interface, List: p.Limits})
+	a.synced = ""
 	if err := a.Device.Sync(ctx, dev); err != nil {
 		syncErr := fmt.Errorf("apply WireGuard configuration: %w", err)
 		if err := a.prune(ctx, dev.Peers); err != nil {
@@ -583,7 +591,38 @@ func (a *Applier) Apply(ctx context.Context, p *Plan, privateKey string) error {
 		return fmt.Errorf("apply firewall (clients whose rules are not active were disconnected): %w", fwErr)
 	}
 	a.due = false
+	var given []wg.PeerStat
+	for _, peer := range dev.Peers {
+		given = append(given, wg.PeerStat{PublicKey: peer.PublicKey, AllowedIPs: peer.AllowedIPs})
+	}
+	if have, err := a.Device.Peers(ctx); err == nil && peersKey(have) == peersKey(given) {
+		a.synced = peersKey(have)
+	}
 	return nil
+}
+
+// without returns p without a peer that has the key public of the interface
+// itself, as a client can have that of a worker: WireGuard leaves it out, and
+// the interface would never have the peers that it was given.
+func (p *Plan) without(public string) *Plan {
+	i := slices.IndexFunc(p.Device.Peers, func(peer wg.ServerPeer) bool { return peer.PublicKey == public })
+	if i < 0 {
+		return p
+	}
+	q := *p
+	q.Device.Peers = slices.Delete(slices.Clone(p.Device.Peers), i, i+1)
+	q.PeerIDs = slices.Delete(slices.Clone(p.PeerIDs), i, i+1)
+	return &q
+}
+
+// peersKey identifies a set of peers and their addresses.
+func peersKey(peers []wg.PeerStat) string {
+	lines := make([]string, len(peers))
+	for i, p := range peers {
+		lines[i] = p.PublicKey + " " + prefixesKey(p.AllowedIPs)
+	}
+	slices.Sort(lines)
+	return fmt.Sprintf("%d\n%s", len(lines), strings.Join(lines, "\n"))
 }
 
 // foreignWait is for how long the name of another server's interface is left
@@ -648,7 +687,8 @@ func (a *Applier) RouteErr() error {
 }
 
 // Lost reports whether the interface is no longer the one that Apply brought
-// up, as after "wg-quick down", or whether another server no longer has it.
+// up, as after "wg-quick down", or no longer has the clients that Apply gave
+// it, or whether another server no longer has it.
 // Apply makes it again, or says that another server has it. Until it has done
 // that without an error, it stays lost: what is there may have clients that
 // no rule restricts. That it was lost is logged once.
@@ -659,7 +699,7 @@ func (a *Applier) Lost(ctx context.Context) bool {
 		return true
 	}
 	if a.due = a.lost(ctx); a.due && a.Log != nil {
-		a.Log.Warn("the WireGuard interface is not the one that this server made last: something else on this host removed it, set it down or changed it, or another server no longer has it; applying the configuration again")
+		a.Log.Warn("the WireGuard interface is not the one that this server made last: something else on this host removed it, set it down, or changed it or its clients, or another server no longer has it; applying the configuration again")
 	}
 	return a.due
 }
@@ -676,7 +716,14 @@ func (a *Applier) lost(ctx context.Context) bool {
 	if err != nil {
 		return a.foreign.Load() && !a.told
 	}
-	return a.told || at != wg.Present
+	if a.told || at != wg.Present {
+		return true
+	}
+	if a.synced == "" {
+		return false
+	}
+	have, err := a.Device.Peers(ctx)
+	return err == nil && peersKey(have) != a.synced
 }
 
 // RestoreLimits applies the speed limits again if something else on the host
@@ -905,6 +952,7 @@ func (a *Applier) prune(ctx context.Context, keep []wg.ServerPeer) error {
 	if len(drop) == 0 {
 		return nil
 	}
+	a.synced = ""
 	if err := a.Device.RemovePeers(ctx, drop); err != nil {
 		return a.clearPeers(ctx)
 	}
@@ -926,6 +974,7 @@ func (a *Applier) clearPeers(ctx context.Context) error {
 	if !a.may() {
 		return nil
 	}
+	a.synced = ""
 	if err := a.Device.ClearPeers(ctx); err != nil {
 		return err
 	}

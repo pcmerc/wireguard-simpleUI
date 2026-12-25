@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,76 @@ func TestRunningRecord(t *testing.T) {
 	if all, _ := svc.Store.Instances(ctx); len(all) != 0 {
 		t.Fatalf("records after the shutdown: %+v", all)
 	}
+}
+
+// A service that starts removes the records that killed ones of this host
+// left, not those of other hosts or of processes that run.
+func TestForgetStopped(t *testing.T) {
+	ctx := context.Background()
+	var fail atomic.Bool
+	svc := syncService(t, &fail)
+	host, space := Here()
+	if host == "" || space == "" {
+		t.Skip("no host name or no /proc")
+	}
+	now := time.Now().Unix()
+	for _, in := range []*store.Instance{
+		{ID: "a-gone", Host: host, PID: 1 << 22, Space: space, At: now},
+		{ID: "a-same-ids", Host: host, PID: os.Getpid(), Space: space, At: now},
+		{ID: "b-earlier-start", Host: host, PID: 1, Space: "earlier", At: now},
+		{ID: "c-earlier-version", Host: host, PID: 1, At: now},
+		{ID: "d-runs", Host: host, PID: os.Getppid(), Space: space, At: now},
+		{ID: "e-elsewhere", Host: "vpn2", PID: 1 << 22, Space: "other", At: now},
+		{ID: "f-clone", Host: host, PID: 1, Space: "other", At: now},
+	} {
+		if err := svc.Store.MarkRunning(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := svc.markRunning(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check := func(step string, want ...string) {
+		t.Helper()
+		all, err := svc.Store.Instances(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var left []string
+		for _, in := range all {
+			if in.ID == svc.running.id {
+				if in.Host != host || in.Space != space {
+					t.Errorf("%s: %+v", step, in)
+				}
+				continue
+			}
+			left = append(left, in.ID)
+		}
+		slices.Sort(left)
+		if !slices.Equal(left, want) {
+			t.Errorf("%s: %v", step, left)
+		}
+	}
+	check("at the start", "b-earlier-start", "c-earlier-version", "d-runs", "e-elsewhere", "f-clone")
+	// One that runs on another host of the same name records again meanwhile,
+	// and one that starts later is not looked at.
+	for _, id := range []string{"f-clone", "g-later"} {
+		if err := svc.Store.MarkRunning(ctx, &store.Instance{ID: id, Host: host, PID: 1, Space: "other", At: now + 60}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range unclearTicks - 1 {
+		if err := svc.markRunning(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("before", "b-earlier-start", "c-earlier-version", "d-runs", "e-elsewhere", "f-clone", "g-later")
+	for range 3 {
+		if err := svc.markRunning(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("after some intervals", "d-runs", "e-elsewhere", "f-clone", "g-later")
 }
 
 // RecordRunning records at once, and its stop function removes the record

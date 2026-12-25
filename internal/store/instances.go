@@ -16,6 +16,10 @@ type Instance struct {
 	ID   string `json:"-"`
 	Host string `json:"host"`
 	PID  int    `json:"pid"`
+	// Space tells apart hosts of the same name, starts of the same host, and
+	// containers: a process id means something only where it is the same.
+	// Empty from versions before 0.14.4.
+	Space string `json:"space,omitempty"`
 	// At is when it last recorded that it runs (Unix seconds).
 	At int64 `json:"at"`
 }

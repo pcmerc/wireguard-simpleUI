@@ -6,6 +6,56 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.14.4] - 2026-12-25
+
+Security and reliability fixes; upgrading is recommended. The database does not change. Read the [upgrade notes](https://github.com/pcmerc/wireguard-simpleUI#upgrading) if you use single sign-on with groups, PostgreSQL 14 or older, a second Docker Compose file, or a network that reaches the server by two interfaces.
+
+### Changed
+- **Single sign-on**: a role is applied at each sign-in only when the provider has `role_mappings`, so the role that an administrator chose stays otherwise. A group that a mapping names and that does not exist is created restricted, without access, until an administrator allows it, and the audit log records when a sign-in changes someone's groups.
+- **Groups**: giving a group another name needs a recent sign-in, because single sign-on finds groups by their names.
+- **Restricted clients** take new connections only on the interface by which the host reaches the sender (nftables `fib`, iptables `rpfilter`), and nothing from outside the VPN with an address of the VPN. When the kernel cannot check the interface, the other rules are applied and the log says so.
+- **Restore**: a server counts as stopped only when its process of the same start of the host and the same container is gone; the service removes older records of its host after some minutes. `-key-out` can be run again with the same file after a restore whose end is not known.
+- **Names** of accounts, clients and groups are saved without format characters, which are invisible or change the direction of the text.
+- Updated the PostgreSQL driver: PostgreSQL 14 and older are no longer supported, and `sslmode=verify-ca` without `sslrootcert` checks the name in the certificate too. The example configuration shows how to verify the certificate of the database.
+- `docker-compose.yml` and `docker-compose.worker.yml` have a place for the socket of the userspace implementation, for hosts whose kernel has no WireGuard, and give the service 30 seconds to stop.
+- With PostgreSQL, MySQL or a worker, the README names the Docker Compose files in `COMPOSE_FILE`, so that every command uses them. Set it before you upgrade.
+- An unknown command, such as a mistyped `restore`, is refused instead of starting the server.
+
+### Security
+- **Limits of data**: what a key moved counts for the client that had it, also when the client is deleted and made again, keys are exchanged between clients, a report of a worker arrives late or twice, or its host is set back to a snapshot. Update the workers as well.
+- **Single sign-on**: when the provider does not tell the groups of an account, for a moment or because there are too many, the sign-in is refused if its role or groups depend on them, instead of changing them.
+- An answer of a single sign-on provider is read up to 4 MiB: one without an end used up the memory.
+- **Firewall**: the backend in use stays when none can be found for a moment, instead of being taken for `none`. Clients that something else on the host removes from the interface or adds to it are put right within about 10 seconds, and the clients of an interface that was given another name are disconnected. An interface that something else sets down while the server starts comes up again without clients until its rules are applied.
+- **Keys**: files with the server's private key that a killed process left are removed, and the commands that the server runs no longer get its settings in their environment.
+- **Audit log**: entries about groups name the members who joined or left and the name that the group had, and entries about new accounts and clients say their groups, owner and settings, such as networks behind a client. Wrong confirmations before new recovery codes are recorded, and so are, within limits, confirmations that are refused because there were too many. Forwarded entries have invisible and control characters escaped.
+- The page behind a one-time or invitation link no longer puts the link into the address of another page when the language is changed.
+- The time that a sign-in with a password that is too long takes no longer depends on whether the account exists.
+
+### Fixed
+- **Backups and keys** are written whole or not at all, also when the disk is full or the process is killed. An interrupted restore never removes a key that the data in the database may still need, and the service names the file with the right key when a power failure brought back earlier data.
+- A scheduled backup during which the service was killed, as when the memory is used up, counts as failed and is tried again after an hour, not at each start.
+- **Upgrades** of a MySQL or PostgreSQL database are made by one server at a time, and a database of another program is refused.
+- With `LOG_LEVEL` set in its environment, the service no longer hangs at the start on a host whose kernel has no WireGuard.
+- A session no longer ends because the database cannot be read for a moment, and signing out then says that it failed.
+- After the host's clock was ahead for a moment, codes of the authenticator app work again, and old entries are deleted only while the clock runs evenly.
+- With a `?`, `#` or `%` in the name of the data directory, SQLite put the database outside of it. It is inside now, and the server says which file to move.
+- **Expiry of clients**: a date after the next change to or from daylight saving time is no longer saved an hour later or earlier, each time the form was saved again. The import of clients reads such dates right too.
+- The service warns at the start of roles for single sign-on that do not exist, and uses `user` for such a `default_role`, so someone who leaves the group of administrators loses that role.
+- The Backup page shows intervals such as 90 minutes right.
+- **Distributed mode**: the restore and the start of the service warn when the data has locations and `WGSUI_CLUSTER_MODE=main` is not set, since every client is then served by this server.
+- The README says which settings are not in a backup, that renewed certificate files are used after a restart, and what the order of the host's own iptables rules means for clients.
+- The form of a client no longer changes its group or owner to none when that one is no longer a choice.
+- Addresses and forms with characters that PostgreSQL cannot store are answered with an error about the request.
+- The README says what someone who was removed from the single sign-on provider can still do until their account is disabled here.
+- **Health check**: it works with certificates from Let's Encrypt and when the server listens on one address only.
+- A new account and its groups are saved together, also in an import: when several are created at the same moment on MySQL or MariaDB, none is left without its groups.
+- **MariaDB** 11.6 and later: changes of an account that is in use no longer fail with "Record has changed since last read".
+- The log names backups that are never removed because others can read them or they belong to another user, as on a share that gives every file the same permissions or owner.
+- Lists of clients that are searched for a long text in another script than the Latin one have working links again, and so have the language links on pages that answer a form.
+- Pages about groups and accounts, invitation links and the sign-in with a password, passkey, code or provider say that something failed when the database cannot be read, not that something does not exist or is wrong.
+- The README says that the web UI needs HTTPS except on `localhost`, and how Docker Compose reads passwords in `.env`.
+- The forwarding of the audit log no longer counts as failed when the log server closes a connection that worked.
+
 ## [0.14.3] - 2026-12-25
 
 Security and reliability fixes; upgrading is recommended. The database does not change. **A second installation on the same host serves no clients any more**, whatever its interface is called: see the upgrade notes in the README.

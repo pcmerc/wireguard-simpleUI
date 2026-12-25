@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,6 +34,9 @@ type Identity struct {
 	Username      string
 	Groups        []string
 	Orgs          []string
+	// GroupsErr is why the provider did not tell the groups: Groups is then
+	// empty although there may be some.
+	GroupsErr error
 	// HostedDomain is Google's "hd" claim: the Google Workspace domain that
 	// manages the account. It is empty for personal Google accounts.
 	HostedDomain string
@@ -70,7 +74,7 @@ func NewProviders(cfgs []config.ProviderConfig, baseURL string) []*Provider {
 	for _, c := range cfgs {
 		p := &Provider{
 			Cfg:    c,
-			client: &http.Client{Timeout: 15 * time.Second},
+			client: &http.Client{Timeout: 15 * time.Second, Transport: limitAnswers{http.DefaultTransport}},
 			oauth: oauth2.Config{
 				ClientID:     c.ClientID,
 				ClientSecret: c.ClientSecret,
@@ -247,7 +251,7 @@ func (p *Provider) oidcIdentity(ctx context.Context, tok *oauth2.Token, st *Logi
 	id.EmailVerified = claimBool(claims["email_verified"])
 	id.Name, _ = claims["name"].(string)
 	id.Username, _ = claims["preferred_username"].(string)
-	id.Groups = claimStrings(claims[p.Cfg.GroupsClaim])
+	unread := id.readGroups(claims, p.Cfg.GroupsClaim)
 	if hd, ok := claims["hd"].(string); ok {
 		// A domain that lower-cases to another domain's spelling stays
 		// empty, so it matches no allowed domain.
@@ -259,23 +263,48 @@ func (p *Provider) oidcIdentity(ctx context.Context, tok *oauth2.Token, st *Logi
 	// Some IdPs (e.g. Authelia, Authentik) only release email/groups from the
 	// userinfo endpoint; merge it in when the ID token lacks them.
 	if id.Email == "" || len(id.Groups) == 0 {
-		op, err := oidc.NewProvider(oidc.ClientContext(ctx, p.client), p.Cfg.IssuerURL)
-		if err == nil {
-			if ui, err := op.UserInfo(oidc.ClientContext(ctx, p.client), oauth2.StaticTokenSource(tok)); err == nil && ui.Subject == id.Subject {
-				var uc map[string]any
-				if ui.Claims(&uc) == nil {
-					if id.Email == "" {
-						id.Email = ui.Email
-						id.EmailVerified = ui.EmailVerified
-					}
-					if len(id.Groups) == 0 {
-						id.Groups = claimStrings(uc[p.Cfg.GroupsClaim])
-					}
-				}
+		ui, uc, err := p.userInfo(ctx, tok, id.Subject)
+		if err == nil && ui != nil {
+			if id.Email == "" {
+				id.Email = ui.Email
+				id.EmailVerified = ui.EmailVerified
+			}
+			if len(id.Groups) == 0 {
+				unread = cmp.Or(id.readGroups(uc, p.Cfg.GroupsClaim), unread)
+			}
+		}
+		if _, told := claims[p.Cfg.GroupsClaim]; len(id.Groups) == 0 {
+			if id.GroupsErr = unread; !told && unread == nil {
+				id.GroupsErr = err
 			}
 		}
 	}
 	return finishIdentity(id)
+}
+
+// userInfo asks the provider's userinfo endpoint about subject. All it returns
+// is nil when the provider has none.
+func (p *Provider) userInfo(ctx context.Context, tok *oauth2.Token, subject string) (*oidc.UserInfo, map[string]any, error) {
+	ctx = oidc.ClientContext(ctx, p.client)
+	op, err := oidc.NewProvider(ctx, p.Cfg.IssuerURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	if op.UserInfoEndpoint() == "" {
+		return nil, nil, nil
+	}
+	ui, err := op.UserInfo(ctx, oauth2.StaticTokenSource(tok))
+	if err != nil {
+		return nil, nil, err
+	}
+	if ui.Subject != subject {
+		return nil, nil, errors.New("userinfo is about another subject")
+	}
+	var claims map[string]any
+	if err := ui.Claims(&claims); err != nil {
+		return nil, nil, err
+	}
+	return ui, claims, nil
 }
 
 func (p *Provider) githubIdentity(ctx context.Context, tok *oauth2.Token) (*Identity, error) {
@@ -455,6 +484,22 @@ func getJSON(ctx context.Context, c *http.Client, url string, v any) error {
 	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(v)
 }
 
+// readGroups takes the groups from claims. It returns an error when these say
+// that there are some, but not which: Entra ID leaves them out when there are
+// too many, and says where to ask instead.
+func (id *Identity) readGroups(claims map[string]any, name string) error {
+	v := claims[name]
+	id.Groups = claimStrings(v)
+	elsewhere, _ := claims["_claim_names"].(map[string]any)
+	if _, ok := elsewhere[name]; ok || name == "groups" && claimBool(claims["hasgroups"]) {
+		return errors.New("the user has too many groups for the provider to list them; let it send only those that are assigned to the application")
+	}
+	if list, ok := v.([]any); len(id.Groups) == 0 && v != nil && v != "" && !(ok && len(list) == 0) {
+		return fmt.Errorf("the claim %q is not a list of names", name)
+	}
+	return nil
+}
+
 func claimBool(v any) bool {
 	switch t := v.(type) {
 	case bool:
@@ -497,4 +542,18 @@ func freshAuthTime(v any, started int64) bool {
 		return false
 	}
 	return t >= started-60
+}
+
+// maxAnswer is the most that is read of one answer of a provider.
+const maxAnswer = 4 << 20
+
+// limitAnswers ends answers after maxAnswer: they are read into memory whole.
+type limitAnswers struct{ http.RoundTripper }
+
+func (l limitAnswers) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := l.RoundTripper.RoundTrip(r)
+	if err == nil {
+		resp.Body = http.MaxBytesReader(nil, resp.Body, maxAnswer)
+	}
+	return resp, err
 }

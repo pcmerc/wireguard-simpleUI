@@ -94,11 +94,14 @@ func (s *Server) loadAccountToken(w http.ResponseWriter, r *http.Request) (*stor
 		return nil, nil, false
 	}
 	t, err := s.svc.Store.GetAccountToken(r.Context(), secure.HashToken(token), time.Now().Unix())
-	if err != nil {
-		s.errorPage(w, r, http.StatusNotFound, "account.invalid")
+	var u *store.User
+	if err == nil {
+		u, err = s.svc.Store.GetUser(r.Context(), t.UserID)
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.serverError(w, r, err) // the link may well be valid
 		return nil, nil, false
 	}
-	u, err := s.svc.Store.GetUser(r.Context(), t.UserID)
 	if err != nil || u.Disabled {
 		s.errorPage(w, r, http.StatusNotFound, "account.invalid")
 		return nil, nil, false
@@ -192,7 +195,7 @@ func (s *Server) handleSMTPSave(w http.ResponseWriter, r *http.Request) {
 	if failed, handled := s.confirmChange(w, r, "/settings", "settings.err_reauth"); handled {
 		return
 	} else if failed != "" {
-		s.audit(r, "settings.smtp_failed", "smtp", "re-authentication failed")
+		s.auditUnconfirmed(r, "settings.smtp_failed", "smtp", "re-authentication failed", failed)
 		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, st, []string{failed}, "")
 		return
 	}

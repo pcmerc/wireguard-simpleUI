@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -115,6 +116,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.loginPage(w, r, http.StatusUnauthorized, username, "login.err_invalid")
 	}
 	u, err := s.svc.Store.GetUserByUsername(ctx, username)
+	// PostgreSQL gives another error for a name that nobody can have.
+	if err != nil && !errors.Is(err, store.ErrNotFound) && plainText(username) {
+		release()
+		s.serverError(w, r, err)
+		return
+	}
 	if err != nil {
 		if auth.VerifyDummy(wait, password) != nil {
 			busy()
@@ -230,6 +237,7 @@ func (s *Server) handleMFA(w http.ResponseWriter, r *http.Request) {
 	}
 	code := strings.TrimSpace(r.PostFormValue("code"))
 	verified, method, details := false, "", ""
+	var err error // of the database: the code may be right
 	switch digits := len(strings.ReplaceAll(code, " ", "")) == 6; {
 	case digits && !s.totpAccepted(r, u):
 		// Once a role that must use passkeys has one, an app code (which
@@ -238,17 +246,20 @@ func (s *Server) handleMFA(w http.ResponseWriter, r *http.Request) {
 			details = "authenticator app code refused: passkey required"
 		}
 	case digits:
-		secret, err := s.svc.Box.OpenString(u.TOTPSecret, "user:"+u.ID+":totp")
-		if err == nil {
+		if secret, e := s.svc.Box.OpenString(u.TOTPSecret, "user:"+u.ID+":totp"); e == nil {
 			if step, ok := auth.ValidateTOTP(secret, code, time.Now()); ok {
 				// Reject replays of an already used code.
-				verified, _ = s.svc.Store.AdvanceTOTPStep(ctx, u.ID, step)
+				verified, err = s.svc.Store.AdvanceTOTPStep(ctx, u.ID, step)
 				method = "totp"
 			}
 		}
 	case code != "":
-		verified, _ = s.svc.Store.UseRecoveryCode(ctx, u.ID, auth.HashRecoveryCode(s.svc.Box, u.ID, code))
+		verified, err = s.svc.Store.UseRecoveryCode(ctx, u.ID, auth.HashRecoveryCode(s.svc.Box, u.ID, code))
 		method = "recovery code"
+	}
+	if err != nil {
+		s.serverError(w, r, err)
+		return
 	}
 	if !verified {
 		s.audit(r, "login.mfa_failed", u.Username, details)
@@ -276,6 +287,10 @@ func (s *Server) handleMFA(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
+	if rc.sessionErr != nil {
+		s.serverError(w, r, rc.sessionErr) // as below
+		return
+	}
 	if rc.session != nil {
 		// A session that could not be ended still works: say so, rather
 		// than clear the cookie and seem signed out.
@@ -292,12 +307,30 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLang(w http.ResponseWriter, r *http.Request) {
-	l := r.URL.Query().Get("l")
+	s.setLang(w, r.URL.Query().Get("l"))
+	http.Redirect(w, r, safeNext(r.URL.Query().Get("next")), http.StatusSeeOther)
+}
+
+// setLang remembers the language l in the browser, if there is one.
+func (s *Server) setLang(w http.ResponseWriter, l string) {
 	if s.i18n.Has(l) {
 		http.SetCookie(w, &http.Cookie{Name: "wgsui_lang", Value: l, Path: "/", MaxAge: 365 * 86400,
 			HttpOnly: true, Secure: s.cfg.SecureCookies(), SameSite: http.SameSiteLaxMode})
 	}
-	http.Redirect(w, r, safeNext(r.URL.Query().Get("next")), http.StatusSeeOther)
+}
+
+// inLang is h, for a page whose address has a secret: it changes the language
+// itself, so that the secret is not in the query of /lang, which proxies log
+// under another path.
+func (s *Server) inLang(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if l := r.URL.Query().Get("lang"); l != "" {
+			s.setLang(w, l)
+			http.Redirect(w, r, safeNext(r.URL.Path), http.StatusSeeOther)
+			return
+		}
+		h(w, r)
+	}
 }
 
 // ---- SSO ----
@@ -443,6 +476,11 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	decision := p.Authorize(id)
 	if !decision.Allowed {
+		if id.GroupsErr != nil && len(p.Cfg.RoleMappings)+len(p.Cfg.GroupMappings) > 0 {
+			// One of the groups may allow it, but the provider did not tell.
+			fail(s.ssoGroupsUnknown(p, id.Email, id.GroupsErr).Error(), nil)
+			return
+		}
 		fail("identity not on allowlist: "+id.Email, nil)
 		return
 	}
@@ -452,14 +490,17 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &ae) {
 			failFor(ae.user, ae.reason, nil)
 		} else {
-			fail(err.Error(), nil)
+			s.serverError(w, r, err)
 		}
 		return
 	}
 	// Read again: an administrator may have disabled the account or reset
 	// its 2FA while the sign-in was running.
-	if fresh, err := s.svc.Store.GetUser(ctx, u.ID); err != nil {
-		failFor(u, "account no longer exists: "+u.Username, err)
+	if fresh, err := s.svc.Store.GetUser(ctx, u.ID); errors.Is(err, store.ErrNotFound) {
+		failFor(u, "account no longer exists: "+u.Username, nil)
+		return
+	} else if err != nil {
+		s.serverError(w, r, err)
 		return
 	} else if u = fresh; u.Disabled {
 		failFor(u, "account disabled: "+u.Username, nil)
@@ -516,7 +557,8 @@ func ssoDisplayName(name string) string {
 	return ""
 }
 
-// ssoAccountError refuses a single sign-on for the existing account user.
+// ssoAccountError refuses a single sign-on, for the existing account user if
+// there is one.
 type ssoAccountError struct {
 	user   *store.User
 	reason string
@@ -524,13 +566,18 @@ type ssoAccountError struct {
 
 func (e *ssoAccountError) Error() string { return e.reason }
 
-// resolveSSOUser finds, links or provisions the account for an identity.
+func ssoRefused(reason string) error { return &ssoAccountError{nil, reason} }
+
+// resolveSSOUser finds, links or provisions the account for an identity. An
+// error that is no ssoAccountError refuses nobody: the database failed.
 func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Identity, d auth.Decision) (*store.User, error) {
 	ctx := r.Context()
 	var u *store.User
 	if link, err := s.svc.Store.GetSSOIdentity(ctx, p.Cfg.ID, id.Subject); err == nil {
-		if u, err = s.svc.Store.GetUser(ctx, link.UserID); err != nil {
-			return nil, errors.New("linked account no longer exists")
+		if u, err = s.svc.Store.GetUser(ctx, link.UserID); errors.Is(err, store.ErrNotFound) {
+			return nil, ssoRefused("linked account no longer exists")
+		} else if err != nil {
+			return nil, err
 		}
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return nil, err
@@ -564,15 +611,18 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 			case errors.Is(err, store.ErrUserChanged):
 				return nil, &ssoAccountError{u, "account " + u.Username + " was changed during the sign-in; try again"}
 			case errors.Is(err, store.ErrNotFound):
-				return nil, errors.New("account " + u.Username + " no longer exists")
+				return nil, ssoRefused("account " + u.Username + " no longer exists")
 			case err != nil:
 				return nil, err
 			}
 			s.audit(r, "user.sso_linked", u.Username, fmt.Sprintf("sso %s, subject %s", p.Cfg.ID, id.Subject))
 			s.svc.NotifySecurity(ctx, u, core.NoticeSSOLinked, getRC(r).ip, p.Cfg.DisplayName)
 		case len(matches) > 1:
-			return nil, errors.New("several accounts share this email address")
+			return nil, ssoRefused("several accounts share this email address")
 		case p.Cfg.AutoCreate:
+			if len(p.Cfg.RoleMappings)+len(p.Cfg.GroupMappings) > 0 && id.GroupsErr != nil {
+				return nil, s.ssoGroupsUnknown(p, id.Email, id.GroupsErr)
+			}
 			if !rbac.ValidRole(d.Role) {
 				d.Role = rbac.RoleUser
 			}
@@ -585,14 +635,16 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 			// same address finds the account already linked.
 			err = s.svc.Store.CreateSSOUser(ctx, u, &store.SSOIdentity{Provider: p.Cfg.ID, Subject: id.Subject, Email: id.Email})
 			if errors.Is(err, store.ErrEmailInUse) {
-				return nil, errors.New("an account with this email address was created meanwhile")
+				return nil, ssoRefused("an account with this email address was created meanwhile")
+			} else if errors.Is(err, store.ErrConflict) {
+				return nil, ssoRefused("an account with the name " + username + " was created meanwhile; try again")
 			} else if err != nil {
 				return nil, err
 			}
 			created = true
 			s.audit(r, "user.provisioned", username, fmt.Sprintf("sso %s, role %s", p.Cfg.ID, d.Role))
 		default:
-			return nil, errors.New("no account for " + id.Email + " and auto_create is disabled")
+			return nil, ssoRefused("no account for " + id.Email + " and auto_create is disabled")
 		}
 	} else if u.Disabled {
 		// Refused before the sign-in changes anything: re-enabling the
@@ -600,11 +652,42 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 		return nil, ssoDisabled(u)
 	}
 	if created || p.Cfg.SyncOnLogin {
+		if len(p.Cfg.RoleMappings) == 0 {
+			d.Role = "" // what an administrator chose stays
+		}
+		if id.GroupsErr != nil {
+			// Without the groups, mapped roles and groups would be taken
+			// away or, where a mapping gives less than the default, given.
+			had, err := s.svc.Store.UserGroupIDs(ctx, u.ID)
+			if err != nil {
+				return nil, err
+			}
+			if (d.Role != "" && d.Role != u.Role) || (len(p.Cfg.GroupMappings) > 0 && len(had) > 0) {
+				if u.Role == rbac.RoleAdmin {
+					// The last one would keep the role in any case, and
+					// could not get in to put this right.
+					if n, err := s.svc.Store.CountActiveAdmins(ctx); err != nil {
+						return nil, err
+					} else if n == 1 {
+						s.log.Warn("the provider did not tell the groups of the last administrator; role and groups stay as they are", "provider", p.Cfg.ID, "user", u.Username, "err", id.GroupsErr)
+						return u, nil
+					}
+				}
+				return nil, &ssoAccountError{u, s.ssoGroupsUnknown(p, u.Username, id.GroupsErr).Error()}
+			}
+		}
 		if err := s.applySSOMappings(r, u, d, created, len(p.Cfg.GroupMappings) > 0); err != nil {
 			return nil, err
 		}
 	}
 	return u, nil
+}
+
+// ssoGroupsUnknown refuses the sign-in of who, whose groups p did not tell
+// because of err.
+func (s *Server) ssoGroupsUnknown(p *auth.Provider, who string, err error) error {
+	s.log.Warn("the provider did not tell the groups of a user; the sign-in was refused, as roles and groups depend on them", "provider", p.Cfg.ID, "err", err)
+	return ssoRefused("the provider did not tell the groups of " + who + "; the log of the service says why")
 }
 
 // applySSOMappings applies the role and group claim mappings. Group
@@ -623,7 +706,7 @@ func (s *Server) applySSOMappings(r *http.Request, u *store.User, d auth.Decisio
 		case errors.Is(err, store.ErrUserChanged):
 			return &ssoAccountError{u, "account " + u.Username + " was changed during the sign-in; try again"}
 		case errors.Is(err, store.ErrNotFound):
-			return errors.New("account " + u.Username + " no longer exists")
+			return ssoRefused("account " + u.Username + " no longer exists")
 		case err != nil:
 			return err
 		default:
@@ -631,32 +714,61 @@ func (s *Server) applySSOMappings(r *http.Request, u *store.User, d auth.Decisio
 			u.Role = d.Role
 		}
 	}
+	if !hasGroupMappings {
+		return nil
+	}
 	var ids []string
-	for _, name := range d.GroupNames {
-		name, ok := core.CleanText(name, 128)
+	for _, given := range d.GroupNames {
+		name, ok := core.CleanText(given, 128)
 		if !ok || name == "" {
+			s.log.Warn("a group mapping of single sign-on is ignored: groups cannot have this name", "group", given)
 			continue
 		}
-		g, err := s.svc.Store.GetGroupByName(ctx, name)
+		// It can be from before 0.14.4, with characters that are left out now.
+		g, err := s.svc.Store.GetGroupByName(ctx, strings.TrimSpace(given))
 		if errors.Is(err, store.ErrNotFound) {
+			g, err = s.svc.Store.GetGroupByName(ctx, name)
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			// Nobody decided what its clients reach: nothing, until an
+			// administrator does. It may stand in for a restricted group
+			// that was renamed.
 			g = &store.Group{Name: name, ClientQuota: -1, Description: "Created from SSO group mapping"}
-			if err = s.svc.Store.CreateGroup(ctx, g); err != nil {
+			access := store.GroupAccess{Restricted: true}
+			switch err = s.svc.CreateGroup(ctx, g, nil, access); {
+			case errors.Is(err, store.ErrConflict): // by another sign-in meanwhile
+				if g, err = s.svc.Store.GetGroupByName(ctx, name); err != nil {
+					return err
+				}
+			case err != nil:
 				return err
+			default:
+				s.log.Warn("a group that single sign-on assigns did not exist; it was created, and its clients reach nothing until an administrator allows it", "group", name)
+				det := &auditDetails{}
+				det.text("sso mapping, for " + u.Username)
+				s.accessDetail(r, det, access)
+				s.auditAll(r, "group.created", name, det)
 			}
 		} else if err != nil {
 			return err
 		}
-		ids = append(ids, g.ID)
-	}
-	if hasGroupMappings {
-		switch err := s.svc.Store.SyncUserGroups(ctx, u.ID, ids); {
-		case errors.Is(err, store.ErrUserChanged):
-			return ssoDisabled(u)
-		case errors.Is(err, store.ErrNotFound):
-			return errors.New("account " + u.Username + " no longer exists")
-		default:
-			return err
+		if !slices.Contains(ids, g.ID) {
+			ids = append(ids, g.ID)
 		}
+	}
+	before, err := s.svc.Store.SyncUserGroups(ctx, u.ID, ids)
+	switch {
+	case errors.Is(err, store.ErrUserChanged):
+		return ssoDisabled(u)
+	case errors.Is(err, store.ErrNotFound):
+		return ssoRefused("account " + u.Username + " no longer exists")
+	case err != nil:
+		return err
+	}
+	if b, a := s.auditGroups(r, before), s.auditGroups(r, ids); !slices.Equal(b, a) {
+		det := &auditDetails{}
+		det.change("groups", b, a)
+		s.auditAll(r, "user.groups_synced", u.Username, det)
 	}
 	return nil
 }
@@ -684,11 +796,16 @@ func (s *Server) uniqueUsername(r *http.Request, id *auth.Identity) (string, err
 		if i > 0 {
 			cand = fmt.Sprintf("%s%d", base, i+1)
 		}
+		if cand == "system" {
+			continue // the audit log calls the server this
+		}
 		if _, err := s.svc.Store.GetUserByUsername(r.Context(), cand); errors.Is(err, store.ErrNotFound) {
 			return cand, nil
+		} else if err != nil {
+			return "", err
 		}
 	}
-	return "", errors.New("could not allocate a username")
+	return "", ssoRefused("could not allocate a username")
 }
 
 // truncateStr cuts s to at most n bytes, without cutting a UTF-8 sequence

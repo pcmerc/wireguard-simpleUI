@@ -87,7 +87,7 @@
   <div class="auth-foot">
     <button type="button" class="icon-btn" data-theme-toggle title="{{.T "theme.toggle"}}" aria-label="{{.T "theme.toggle"}}"><span class="ico ico-theme"></span></button>
     <nav class="lang-list" aria-label="{{.T "profile.language"}}">
-      {{range .Languages}}<a href="/lang?l={{.Code}}&amp;next={{$.Path}}" class="{{if eq .Code $.Lang}}active{{end}}" lang="{{.Code}}">{{.Name}}</a>{{end}}
+      {{range .Languages}}<a href="{{$.LangLink .Code}}" class="{{if eq .Code $.Lang}}active{{end}}" lang="{{.Code}}">{{.Name}}</a>{{end}}
     </nav>
   </div>
 </div>

@@ -29,6 +29,7 @@ type contactWorld struct {
 	asks             bool // for its configuration, before each report
 	run              string
 	n                int64
+	has              string // the hash of its configuration
 }
 
 func newContactWorld(t *testing.T) *contactWorld {
@@ -67,6 +68,8 @@ func (w *contactWorld) ask() (has bool) {
 	snap, err := w.svc.LocationSnapshot(w.Context(), w.loc)
 	w.must(err)
 	w.svc.NoteGiven(w.loc.ID, snap)
+	w.has = snap.Hash()
+	w.svc.NoteHash(w.loc.ID, w.has)
 	for _, p := range snap.Peers {
 		has = has || p.PublicKey == w.key
 	}
@@ -75,7 +78,7 @@ func (w *contactWorld) ask() (has bool) {
 
 func (w *contactWorld) report(removed ...RemovedPeer) {
 	w.Helper()
-	r := Report{Version: "1.0.0", Implementation: "wireguard", Run: w.run, Removed: removed}
+	r := Report{Version: "1.0.0", Implementation: "wireguard", Applied: w.has, Run: w.run, Removed: removed}
 	if w.there {
 		r.Peers = []wg.PeerStat{w.stat}
 	}

@@ -76,6 +76,10 @@ type Service struct {
 	unlockCheck chan struct{}
 
 	history historian
+	// purgeClock tells whether the time can be relied on to delete what is
+	// old, since purgeFrom.
+	purgeClock clock
+	purgeFrom  time.Time
 	// untold is about whose data an email could not be sent, and at which
 	// level (of noteBandwidth).
 	untold map[string]int64
@@ -366,6 +370,11 @@ func (svc *Service) sync(ctx context.Context) error {
 	svc.statusMu.Lock()
 	svc.applied, svc.appliedKey = snap, key
 	svc.statusMu.Unlock()
+	if err == nil {
+		svc.statsMu.Lock()
+		svc.noteApplied(store.MainLocation, time.Now())
+		svc.statsMu.Unlock()
+	}
 	return err
 }
 
@@ -472,7 +481,11 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	defer purge.Stop()
 	defer resync.Stop()
 	defer backups.Stop()
-	svc.purge(ctx)
+	// The clock may be set only now, when the host has just started.
+	svc.purgeFrom = time.Now()
+	svc.purgeClock.right(svc.purgeFrom.Round(0), 0)
+	first := time.NewTimer(firstPurge)
+	defer first.Stop()
 	svc.scheduledBackup(ctx, time.Now())
 	for {
 		select {
@@ -481,6 +494,8 @@ func (svc *Service) RunBackground(ctx context.Context) {
 		case <-expiry.C:
 			svc.expire(ctx)
 		case <-purge.C:
+			svc.purge(ctx)
+		case <-first.C:
 			svc.purge(ctx)
 		case <-backups.C:
 			svc.scheduledBackup(ctx, time.Now())
@@ -579,8 +594,20 @@ func (svc *Service) expire(ctx context.Context) {
 	_ = svc.Sync(ctx)
 }
 
+// firstPurge is how long after the start purge runs first.
+const firstPurge = 10 * time.Minute
+
+// purge deletes what is old, unless the clock jumped just now: with one that is
+// ahead for a moment, that would be everything.
 func (svc *Service) purge(ctx context.Context) {
 	t := time.Now()
+	if svc.purgeFrom.IsZero() {
+		svc.purgeFrom = t
+	}
+	if !svc.purgeClock.right(t.Round(0), t.Sub(svc.purgeFrom)) {
+		svc.Log.Warn("the clock of this host jumped; what is old is deleted in an hour", "now", t.UTC().Format(time.RFC3339))
+		return
+	}
 	_ = svc.Store.PurgeSessions(ctx, t.Unix(), t.Add(-svc.Cfg.Session.IdleTimeout).Unix())
 	_ = svc.Store.PurgeOneTimeLinks(ctx, t.Add(-24*time.Hour).Unix())
 	_ = svc.Store.PurgeUnlocks(ctx, t)

@@ -19,8 +19,9 @@ const nftTable = "wgsimpleui"
 // a DROP policy) drops forwarded packets, the host must allow WireGuard
 // traffic there too. Drop verdicts, which are all the guard has, are final.
 type NFTables struct {
-	run    Runner
-	marked marks
+	run      Runner
+	marked   marks
+	anywhere bool // see Spec
 }
 
 // nftMark begins the comment that is the mark, in the chain forward.
@@ -32,7 +33,19 @@ func (b *NFTables) Apply(ctx context.Context, s *Spec) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
-	script, mark := RenderNFTables(s)
+	if b.anywhere && s.NeedsFiltering() {
+		b.anywhere = b.noOrigin(ctx) // still
+	}
+	err := b.load(ctx, s)
+	if err != nil && !b.anywhere && s.NeedsFiltering() && !errors.Is(err, context.DeadlineExceeded) && b.noOrigin(ctx) {
+		b.anywhere = true
+		err = b.load(ctx, s)
+	}
+	return err
+}
+
+func (b *NFTables) load(ctx context.Context, s *Spec) error {
+	script, mark := RenderNFTables(s.AsAnywhere(b.anywhere))
 	b.marked.applying(mark)
 	if _, err := b.run(ctx, script, "nft", "-f", "-"); err != nil {
 		return fmt.Errorf("firewall: nft: %w", err)
@@ -40,6 +53,21 @@ func (b *NFTables) Apply(ctx context.Context, s *Spec) error {
 	b.marked.applied(mark)
 	return nil
 }
+
+func (b *NFTables) lacksOrigin() bool { return b.anywhere }
+
+// noOrigin reports whether the kernel, or nft, cannot tell by which interface
+// a sender is reached, but could do the rest of a rule.
+func (b *NFTables) noOrigin(ctx context.Context) bool {
+	_, err := b.run(ctx, "table inet "+nftTable+"-try {\n\tchain arrive {\n\t\t"+nftArrive+"\n\t\t"+nftAstray+" drop\n\t}\n}\n", "nft", "-c", "-f", "-")
+	return err != nil && !errors.Is(err, context.DeadlineExceeded)
+}
+
+const (
+	// After the addresses of a forwarded port were translated.
+	nftArrive = "type filter hook prerouting priority dstnat + 10; policy accept;"
+	nftAstray = "fib saddr . mark . iif oif missing"
+)
 
 // InPlace reports whether the table is there, and is the one applied last.
 func (b *NFTables) InPlace(ctx context.Context, _ *Spec) (v4, v6 bool) {
@@ -119,6 +147,13 @@ func renderNFTables(s *Spec, mark string) string {
 		}
 	}
 
+	if used[nftName(guardArrive, false)] || used[nftName(guardArrive, true)] {
+		w(1, "chain arrive {")
+		w(2, nftArrive)
+		guard(guardArrive)
+		w(1, "}")
+	}
+
 	w(1, "chain input {")
 	w(2, "type filter hook input priority filter; policy accept;")
 	guard(guardInput)
@@ -188,8 +223,13 @@ func nftRule(r gRule, iface string, v6 bool) string {
 		add("ct state new tcp flags & (syn|ack) != syn")
 	case answer:
 		add("ct state established ct direction reply")
+	case opensToo:
+		add("ct state established ct direction reply tcp flags & (syn|ack) == syn")
 	case errorOf:
 		add("ct state related meta l4proto %s", icmp)
+	}
+	if r.astray {
+		add(nftAstray)
 	}
 	if r.opener.IsValid() {
 		add("ct original %s saddr %s", fam, r.opener)

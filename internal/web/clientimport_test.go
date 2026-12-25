@@ -133,6 +133,39 @@ func TestClientImportRejectsInvalidRowsAndCreatesNothing(t *testing.T) {
 	}
 }
 
+// Dates mean the time that the clock of the sender's browser will show then,
+// also after the next change to or from daylight saving time.
+func TestImportDaylightSaving(t *testing.T) {
+	e := newEnv(t)
+	admin := e.login("admin")
+	for i, tc := range []struct{ zone, date, want string }{
+		{"Europe/Berlin", "2099-01-15", "2099-01-14T23:00:00Z"},
+		{"Europe/Berlin", "2099-07-15", "2099-07-14T22:00:00Z"},
+		{"Europe/Berlin", "2099-07-15 10:30", "2099-07-15T08:30:00Z"},
+		{"", "2099-07-15", "2099-07-14T23:00:00Z"},
+		{"No/Such", "2099-07-15", "2099-07-14T23:00:00Z"},
+		{"../../etc/passwd", "2099-07-15", "2099-07-14T23:00:00Z"},
+		{"Local", "2099-07-15", "2099-07-14T23:00:00Z"},
+	} {
+		if _, err := time.LoadLocation("Europe/Berlin"); err != nil {
+			t.Skip(err)
+		}
+		name := fmt.Sprint("c", i)
+		r := admin.postMultipart("/clients/import", map[string]string{"tz_offset": "-60", "tz_name": tc.zone}, "clients.csv", []byte("name,expires\n"+name+","+tc.date+"\n"))
+		c := e.clientsByName(t)[name]
+		if c == nil {
+			t.Fatalf("%d %s", r.StatusCode, r.Body)
+		}
+		if got := time.Unix(c.ExpiresAt, 0).UTC().Format(time.RFC3339); got != tc.want {
+			t.Errorf("%q %q: %s, want %s", tc.zone, tc.date, got, tc.want)
+		}
+	}
+	// On the form the browser says it for the date that is entered.
+	if body := admin.get("/clients/new").Body; !strings.Contains(body, `name="tz_offset" value="0" data-tz-offset="expires_at"`) {
+		t.Error("the form of a client does not name the date")
+	}
+}
+
 func TestClientImportCreatesClients(t *testing.T) {
 	e := newEnv(t)
 	rec := e.enableMail()

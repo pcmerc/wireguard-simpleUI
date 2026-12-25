@@ -8,7 +8,7 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.14.3](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.3)**:
+**Latest release: [v0.14.4](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.4)**:
 an existing WireGuard server can be
 [taken over](#taking-over-a-wireguard-server) with its clients from its
 `wg0.conf`, and the devices go on without a change. The server can also make
@@ -146,7 +146,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.14.3` in production so upgrades happen only when
+Pin a release tag such as `0.14.4` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -167,6 +167,13 @@ Change `WGSUI_IMAGE` in `.env` if you pin a version, then:
 docker compose pull
 docker compose up -d --no-build
 ```
+
+With PostgreSQL, MySQL or a worker, `COMPOSE_FILE` in `.env` must name the
+files that you started with first, for example
+`COMPOSE_FILE=docker-compose.yml:docker-compose.postgres.yml`: these commands
+do not know of files that were given with `-f`, and would start a new and
+empty server instead. `docker compose config | grep DB_` shows whether the
+database is there.
 
 Run `docker compose pull` with a floating tag such as `latest` too: without it,
 Docker keeps running the copy it already has. The version in the page footer
@@ -195,6 +202,52 @@ end in `-wal` and `-shm` in the data directory; with MySQL or PostgreSQL,
 let the earlier version use a new, empty database. Then
 [restore](#backup-and-restore) the backup made before the upgrade with the
 earlier version. What was changed since then is lost.
+
+**Upgrading to 0.14.4.** Security and reliability fixes; upgrading is
+recommended. The database does not change: 0.14.1 to 0.14.3 can use it again.
+Coming from 0.14.2 or earlier, read the notes below too.
+
+- **Single sign-on**: a role is taken from the provider at each sign-in only
+  when the provider has `role_mappings`. Without them, the role that an
+  administrator chose stays. A group that `group_mappings` names and that does
+  not exist is created as a [restricted](#access-by-group) one, whose clients
+  reach nothing until you allow it. When the provider does not tell somebody's
+  groups at that moment, and roles or groups depend on them, the sign-in is
+  refused instead of taking them away. Large providers leave the groups out for
+  members of very many of them: let yours send only the groups that the
+  application needs. When you take all `role_mappings` out of the
+  configuration, the accounts keep the roles they have: check them. See
+  [Claim mapping](#single-sign-on).
+- **Clients with restricted access**: a new connection *to* one of them, or a
+  packet that looks like one, is accepted only on the interface by which this
+  host reaches the sender, and nothing is accepted from outside the VPN with an
+  address of the VPN. Networks whose traffic arrives on one interface and
+  leaves by another, such as a second internet connection, and hosts that also
+  bridge virtual machines, may need a rule or a setting of the host: see the notes about the [firewall](#firewall). The kernel needs the modules `nft_fib_inet`
+  (nftables), or `ipt_rpfilter` and `ip6t_rpfilter` (iptables), which most distributions load on
+  demand; the log says when they are missing.
+- **PostgreSQL**: version 14 and older are no longer supported by the
+  database driver. With `sslmode=verify-ca` and no `sslrootcert`, the name in
+  the database's certificate is checked too.
+- **Restore**: the record of a server that a crash of its host left, or one
+  that a version before 0.14.4 left when it was killed, no longer counts as
+  stopped by itself. Let the service run for some minutes and stop it, or pass
+  `-force`.
+- **Names** with format characters, which are invisible or change the
+  direction of the text, stay as they are until they are saved again, and lose
+  these characters then.
+- **Data limits**: update the workers too. The main server can tell a late
+  report from a new one, and a client that was made again from its
+  predecessor, only when the worker says it. Main server and workers can be
+  upgraded in any order.
+- With `docker-compose.yml` or `docker-compose.worker.yml` on a host whose
+  kernel has no WireGuard, take over the two new lines under `tmpfs`: the
+  userspace implementation keeps its socket there.
+- When the name of the data directory has a `?`, `#` or `%`, earlier versions
+  made the SQLite database at another place, outside of it. The server does
+  not start then, and says which file to move.
+- Giving a group another name asks administrators to confirm their identity
+  when they last did so more than 10 minutes ago.
 
 **Upgrading to 0.14.3.** Security and reliability fixes. No configuration
 changes are needed, and the database does not change: 0.14.1 and 0.14.2 can
@@ -647,16 +700,21 @@ Releases*).
 ### Other deployments
 
 PostgreSQL or MySQL instead of SQLite: download the matching override file,
-set `POSTGRES_PASSWORD` or `MYSQL_PASSWORD` in `.env`, and start both files.
+set `POSTGRES_PASSWORD` or `MYSQL_PASSWORD` in `.env`, and name both files
+there in `COMPOSE_FILE`. Every `docker compose` command then uses both, also
+those for [upgrading](#upgrading) and [restoring](#backup-and-restore).
+Without the second file, a new and empty server on SQLite would start.
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/pcmerc/wireguard-simpleUI/main/docker-compose.postgres.yml
-docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --no-build
+echo COMPOSE_FILE=docker-compose.yml:docker-compose.postgres.yml >> .env
+docker compose up -d --no-build
 ```
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/pcmerc/wireguard-simpleUI/main/docker-compose.mysql.yml
-docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d --no-build
+echo COMPOSE_FILE=docker-compose.yml:docker-compose.mysql.yml >> .env
+docker compose up -d --no-build
 ```
 
 AmneziaWG (experimental): use the `-amneziawg` image and switch the
@@ -702,7 +760,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.14.3
+VERSION=0.14.4
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -780,7 +838,8 @@ configuration are shared), so systemd's and D-Bus's control sockets are out
 of reach; kernel settings and modules are off limits; and system calls are
 filtered. `systemd-analyze security wireguard-simpleui` rates it about 2.1
 ("OK"). Files the service only reads, such as TLS certificates in
-`/etc/letsencrypt`, work as they are; to keep data elsewhere, override the
+`/etc/letsencrypt`, work as they are (a renewed certificate is
+[used after a restart](#tls)); to keep data elsewhere, override the
 unit with `systemctl edit` rather than editing it.
 
 To build from source instead, run `make build` (Go 1.27.5 or later) and use
@@ -1195,10 +1254,12 @@ per-client filtering. A few things to know:
   [workers](#distributed-mode), also to connections that are already open.
 - They need a recent sign-in, and so does creating or deleting a group or a
   resource. When the last one is more than 10 minutes ago, you confirm your
-  identity first and then make the change again. A group's name, members and
-  limits can be changed without it.
-- A resource alone restricts nobody, and neither do groups that a single
-  sign-on or an import refers to: a new group starts unrestricted.
+  identity first and then make the change again. So do adding members to a
+  group and giving it another name. The limits of a group can be changed, and
+  members taken out, without it.
+- A resource alone restricts nobody, and a new group starts unrestricted. One
+  that did not exist when a [single sign-on](#single-sign-on) assigned it is
+  created restricted, without resources.
 - A restricted group with clients is deleted only when they would not reach
   more without it; move them to another group first.
 - With the firewall backend `none`, clients of restricted groups are not
@@ -1237,10 +1298,21 @@ that belongs to another account. If a leaver could see configurations of
 others, such as an operator, give those clients new key pairs.
 
 With [single sign-on](#single-sign-on), someone who is removed from the
-provider can no longer sign in, but the server is not told about it, so
-their VPN clients go on until the account is disabled here. A group that
-needs a [regular sign-in](#regular-sign-in) closes that gap: its clients stop
-when their owner cannot sign in any more.
+provider can no longer sign in through it, but the server is not told about it.
+**Disable their account here as well.** Until then:
+
+- Their VPN clients go on. In a group that needs a
+  [regular sign-in](#regular-sign-in) they stop when their owner cannot sign
+  in any more.
+- A password or a passkey that they gave their account here still signs them
+  in, with the role and groups they had, and unlocks their clients. With
+  `WGSUI_LOCAL_LOGIN=false` nobody signs in with those, only through the
+  provider; a session that is open ends after 12 hours at most
+  (`WGSUI_SESSION_ABSOLUTE_TIMEOUT`).
+
+Someone whose account you delete while the provider still lets them in gets a new
+one at their next sign-in, when `auto_create` is on. Disable the account
+instead.
 
 ### Unused clients
 
@@ -1321,7 +1393,9 @@ who is cut off or slowed down.
   away counts for the owner it had, or for nobody when a worker had no contact
   at that time: an operator who takes a client from its
   owner takes it out of that limit, and one who gives them a client puts what
-  it moves from then on into it. The audit log names the clients that moved
+  it moves from then on into it. What a deleted client moved
+  stays in the count of its owner; one that is made again, also with the same
+  key, only begins its own. The audit log names the clients that moved
   the most when a user's data is used up, and the user's page and their
   profile show them.
 - In [distributed mode](#distributed-mode) all locations count together. A
@@ -1372,14 +1446,15 @@ elsewhere is marked in the audit log.
   address through the tunnel, NAT can replace the client's address with one
   of the server or the Docker network. Then look at it without the VPN. If
   both show the same address, the limit tells nobody apart: let VPN clients
-  open the UI at its address inside the tunnel, or without NAT.
+  open the UI at its address inside the tunnel (with [HTTPS](#tls) there,
+  too), or without NAT.
 - **To get back in** when nobody can use an allowed network, set
   `WGSUI_ADMIN_NETWORKS`, or `admin_networks` in the YAML file, and restart.
   It replaces the networks of the settings page, which then shows it but
   cannot change it: `0.0.0.0/0,::/0` allows every network. Setting the
   networks there from the start has the advantage that no administrator can
-  change them in the UI. As with every setting, the variable counts more than
-  the file, also when it is set but empty: remove it to use the file's.
+  change them in the UI. The variable counts more than the file, also when it
+  is set but empty: remove it to use the file's.
 - It limits people, not programs: the metrics have their token, and workers
   their own port.
 
@@ -1656,14 +1731,16 @@ administration, where keys are made, email, AmneziaWG) live in the database and 
 | `WGSUI_TLS_MODE` | `none` | `none`, `file`, `acme` |
 | `WGSUI_TLS_CERT_FILE`, `WGSUI_TLS_KEY_FILE` | – | Certificate files for `file` mode |
 | `WGSUI_ACME_DOMAINS`, `WGSUI_ACME_EMAIL` | – | Let's Encrypt (comma-separated domains) |
+| `WGSUI_ACME_CACHE_DIR` | `<data dir>/acme` | Where the certificates of Let's Encrypt and their keys are kept |
 | `WGSUI_HTTP_REDIRECT_LISTEN` | – | e.g. `:80` for HTTP→HTTPS redirects and ACME HTTP-01 |
 | `WGSUI_DB_DRIVER` | `sqlite` | `sqlite`, `mysql`, `postgres` |
-| `WGSUI_DB_DSN` / `_FILE` | – | DSN for MySQL/PostgreSQL. MySQL and MariaDB sessions use a strict `sql_mode`: leave `sql_mode` out of the DSN, or include `STRICT_ALL_TABLES` or `STRICT_TRANS_TABLES` |
+| `WGSUI_DB_DSN` / `_FILE` | – | DSN for MySQL/PostgreSQL. Over a network, have the database's certificate checked: `sslmode=verify-full` (PostgreSQL) or `tls=true` (MySQL); `sslmode=require` accepts any server. MySQL and MariaDB sessions use a strict `sql_mode`: leave `sql_mode` out of the DSN, or include `STRICT_ALL_TABLES` or `STRICT_TRANS_TABLES` |
 | `WGSUI_SESSION_IDLE_TIMEOUT` | `30m` | Idle session timeout. A page that updates itself, such as an open dashboard, does not count as use |
 | `WGSUI_SESSION_ABSOLUTE_TIMEOUT` | `12h` | Maximum session lifetime |
 | `WGSUI_WG_INTERFACE` | `wg0` | Interface name. After a change, the interface with the old name is removed at the next start. One that belongs to another WireGuard server is left alone. Another name does not let two installations share a host: each needs a network of its own |
 | `WGSUI_WG_IMPLEMENTATION` | `wireguard` | `wireguard`, `amneziawg`, `mock` |
 | `WGSUI_WG_MANAGE_INTERFACE` | `true` | Create and address the interface |
+| `WGSUI_WG_STATS_INTERVAL` | `10s` | How often the statistics of the clients are read, 1 second or more |
 | `WGSUI_WG_ENABLE_IP_FORWARDING` | `true` | Enable forwarding sysctls at start |
 | `WGSUI_FIREWALL_BACKEND` | `auto` | Initial backend: `auto`, `nftables`, `iptables`, `none` |
 | `WGSUI_WAN_INTERFACE` | – | Restrict masquerading to this interface |
@@ -1673,6 +1750,7 @@ administration, where keys are made, email, AmneziaWG) live in the database and 
 | `WGSUI_ALERTS_ALLOW_PRIVATE_WEBHOOKS` | `false` | Let [alerts](#alerts) go to webhooks in private networks and at addresses of this server |
 | `WGSUI_METRICS_ENABLED` | `false` | Enable `/metrics` and `/api/v1/metrics` |
 | `WGSUI_METRICS_TOKEN` / `_FILE` | – | Bearer token (≥ 16 characters), for example from `openssl rand -hex 24`. The server does not start with the sample of earlier versions |
+| `WGSUI_METRICS_ALLOW_UNAUTHENTICATED` | `false` | Metrics without a token, for a network that nobody else reaches |
 | `WGSUI_ADMIN_USERNAME` | `admin` | First administrator (first start only) |
 | `WGSUI_ADMIN_PASSWORD` / `_FILE` | random | First administrator's password |
 | `WGSUI_ENDPOINT` | – | Public `host[:port]` for client configs (first start) |
@@ -1702,7 +1780,11 @@ in it, so that a restore does not start the counts anew; the history of
 connections is not. A value too long for the other database, such as a single sign-on
 address over 254 characters that SQLite kept before 0.7.9, makes the
 restore fail and leaves that database as it was. Sessions, one-time links, invitation links and join
-tokens are left out. The file is encrypted with AES-256-GCM under a key derived from a
+tokens are left out, and so are the settings outside the database (`.env`,
+`/etc/wireguard-simpleui/env` or `config.yaml`): keep a copy of them, and take
+over `WGSUI_CLUSTER_MODE=main` above all. Without it, a server restored from
+one with [locations](#distributed-mode) serves every client itself, also those
+that may use only other locations; it warns of that at the start. The file is encrypted with AES-256-GCM under a key derived from a
 passphrase with Argon2id. It holds every secret of the server (client keys,
 password hashes, 2FA secrets, passkeys), so choose a long passphrase and keep it as
 safe as the file, but not next to it: without the passphrase a backup cannot
@@ -1725,7 +1807,7 @@ These backups are on the same disk as the server, so copy them somewhere else
 too (rsync, restic, object storage). Only files named like scheduled backups
 that belong to the service's user, that nobody else may read or write and
 that were last written after the time in their name (as the service writes them) are counted and
-removed. A file with another hard link must also begin like a backup, and a file with several names
+removed. They must also begin like a backup, and a file with several names
 counts once, by its newest name, and is removed under all of them. Other files, and files dated in the future (after a clock error), are left alone and
 named in a warning. The **Backup** page shows the latest one
 and any error, which is also logged and written to the audit log. With the
@@ -1786,9 +1868,12 @@ The restore:
   shares a MySQL or PostgreSQL database, and checks again as it replaces the
   data. A server that starts during a restore waits for it to finish before
   it reads anything. Stop every server that uses the database first. The
-  record of a process of the same host that no longer runs does not count. If the data
-  directory cannot be locked, or a server was killed or its host is gone
-  and left its record, pass `-force`;
+  record of a process that was killed on this host, since the host started
+  and in the same container, does not count. Of any other record, such as one
+  from before the host crashed or from a container that is gone, the restore
+  cannot tell: let the service run on this host for some minutes, which removes
+  those under its host name that nobody renews, and stop it, or pass `-force`.
+  The same goes when the data directory cannot be locked;
 - saves the current data first as
   `wireguard-simpleui-before-restore-<time>.wgsbk` in the backup directory,
   encrypted with the configured backup passphrase, or else with the
@@ -1806,14 +1891,17 @@ The restore:
   know, and keeps the key: run it again. If a restore is killed, start the
   service. Its message says whether the data was replaced already, and then
   to move the backup's key, `secret.key.restoring`, to `secret.key`, or that
-  the restore has to be run again;
+  the restore has to be run again. No key is removed before the data that
+  needs it is replaced, and when a power failure brings back the data of
+  before, the service names the file that has its key;
 - signs everyone out; one-time links, invitations and join tokens no longer
   work.
 
 If the secret key comes from `WGSUI_SECRET_KEY(_FILE)` and differs from the
 backup's, the restore never overwrites it: run it with `-key-out FILE`, then
 point `WGSUI_SECRET_KEY_FILE` at that file before starting the service.
-The file must not exist yet, and is removed again if the restore fails. If
+The file must not exist yet, unless it has that key already, from a restore
+whose end is not known, and is removed again if the restore fails. If
 the service then says that it cannot decrypt the server key, this is the key
 to configure.
 A backup restores on the same or a newer version, not on an older one. With
@@ -1919,12 +2007,13 @@ joining.
 
 **4. Start the worker** on the other server with the token. With Docker, copy
 [`docker-compose.worker.yml`](docker-compose.worker.yml) there with a `.env`
-that sets `WGSUI_IMAGE`, and save the token in `secrets/join_token`:
+that sets `WGSUI_IMAGE` and `COMPOSE_FILE=docker-compose.worker.yml`, which
+the other `docker compose` commands then use too, and save the token in `secrets/join_token`:
 
 ```bash
 mkdir -p secrets
 sudo install -m 0600 /dev/stdin secrets/join_token   # paste the token, press Enter, then Ctrl-D
-docker compose -f docker-compose.worker.yml up -d
+docker compose up -d
 ```
 
 The file must belong to root, whom the container runs as: it has no right to
@@ -1941,7 +2030,9 @@ WGSUI_CLUSTER_JOIN_TOKEN_FILE=/etc/wireguard-simpleui/join_token
 ```
 
 The worker joins, and the location shows it as online within seconds. From
-then on it is known by its own key, and the token is spent. In Docker, keep
+then on it is known by its own key, and the token is spent. Before you delete
+the token's file, take `WGSUI_CLUSTER_JOIN_TOKEN_FILE` out, or the worker does
+not start again. In Docker, keep
 the location's listen port at 51820, the container side of the port mapping;
 if `WGSUI_WG_PORT` publishes another port, add it to the location's endpoint.
 
@@ -2057,8 +2148,20 @@ doesn't start, and `docker compose logs` says why.
   being deleted. A disabled account is refused before anything about it
   changes, and the account is read again before the session starts.
 - **Claim mapping**: `role_mappings` maps group-claim values to roles (the
-  highest match wins); `group_mappings` maps them to application groups.
-  `sync_on_login` re-applies the mappings on every sign-in. The sync writes
+  highest match wins, `default_role` without a match); `group_mappings` maps
+  them to application groups, by their names. A group that does not exist is
+  created, [restricted](#access-by-group) and without resources: its clients
+  reach nothing until an administrator allows it. Change the mapping too when
+  you rename a group.
+  `sync_on_login` re-applies the mappings on every sign-in through the
+  provider, not on one with a password or passkey of the account here. Without
+  `role_mappings` it leaves the role as it is, and without `group_mappings`
+  the groups. When the provider does not tell the groups (its userinfo
+  endpoint does not answer, or there are too many for the token, for example),
+  a sign-in that would change a role or take away groups because of it is
+  refused, and the log says why. Only the last administrator gets in, with the
+  role and groups as they were, if the allowlist has their address, domain or
+  organization: nobody does whom only a mapping allows. The sync writes
   only the role and groups: a new role only while the account still has the
   role the sign-in read and is enabled, groups only while it is enabled.
   Otherwise the sign-in is refused, so it does not undo an administrator's
@@ -2090,7 +2193,8 @@ wireguard-simpleUI can send email over SMTP for:
   download link to the client's email address. The configuration and its
   private key are never attached to the email. Users with the *user* role can
   send links only to their own confirmed address. At most 50 link emails per
-  user and 500 in total are sent per day.
+  user and 500 in total are sent per day; those of an import count for the
+  total only.
 - **Security notices**: password changed or reset, 2FA enabled, disabled or
   reset, a passkey added or removed, email address changed (sent to the
   previous address), and account lockouts. An account gets at most 30 an
@@ -2108,7 +2212,7 @@ used when it has no owner, or one whose account is disabled, and for an owner
 without an address only if they are an administrator, or an operator of the
 client's group. So give accounts with the role user or viewer an address.
 When such an account is deleted, its clients lose the addresses it gave them.
-To an address that nobody confirmed, at most 10 a day go out,
+To an account's address that nobody confirmed, at most 10 a day go out,
 and they call the client by its VPN address instead of its name. A warning
 before a client expires or is disabled that could not be sent, because of that
 limit or too many emails at once, is tried again every hour.
@@ -2150,7 +2254,8 @@ stay intact:
 - **Many clients**: a packet is compared with a few dozen rules to find its
   client, also with thousands of them, and clients with the same allowed
   destinations share one list.
-- **auto**: nftables if `nft` works, else iptables, else none.
+- **auto**: nftables if `nft` works, else iptables, else none. When neither
+  answers later, the one that is in use stays.
 - **Fail closed**: rules are applied before WireGuard peers. If they cannot be
   applied, clients whose rules are not already active are disconnected, and
   the error is shown on the dashboard. After a change that failed halfway
@@ -2182,8 +2287,10 @@ stay intact:
   one of the others comes or goes. The server's networks cannot be changed to
   ones that overlap a routed network.
 - **The interface too**: when something else on the host removes the VPN
-  interface, such as `wg-quick down`, it is made again within about 10
-  seconds.
+  interface, such as `wg-quick down`, or changes its clients, such as
+  `wg set wg0 peer … remove`, that is put right within about 10 seconds.
+  Addresses and routes of the interface that something else removes come back
+  only when the service is restarted.
 - **Put back when removed**: when something else on the host removes the
   rules or replaces them by others, such as a firewall that is loaded again
   (`nft flush ruleset`, `iptables -F`, `iptables-restore`), they are applied
@@ -2216,7 +2323,9 @@ server itself (web UI, SSH and other services on the host). DNS to a server
 tunnel address that the client uses as its resolver is not dropped; other
 services on the server need a rule (for example `10.8.0.1 tcp 443`). What
 these rules allow must still be allowed by the host's own firewall, such as
-its `INPUT` chain. A client
+its `INPUT` chain. With iptables that is only so for the server itself:
+packets from clients to other hosts are let through before the rules of the
+host's `FORWARD` chain (such as `ufw route deny`), so restrict them here. A client
 that is not restricted stays so when its address is inside a network routed to
 one that is. Rules are
 validated and rendered from typed values, so user input never reaches the
@@ -2244,6 +2353,31 @@ refused.
   cannot be told apart: when a server sends something on its own after a
   pause (30 seconds to 2 minutes, for UDP), that counts as a connection it
   opened, and the client can answer it.
+- A new connection to a restricted client is accepted only on the interface by
+  which this host reaches its sender, so that nobody beside the server can
+  pretend to be a host that the client may not reach. This is what the setting
+  `net.ipv4.conf.all.rp_filter=1` does for all traffic, here for IPv6 too.
+  When a network reaches this host by one interface and is reached by another
+  one (asymmetric routing), open connections from the client, or add a route
+  to that network by the interface it comes from. Marks that choose another
+  routing table are taken into account when they are set in the `PREROUTING`
+  chain of the `mangle` table, so mark the connections of a second internet
+  connection there; a rule for the interface (`ip rule iif`) is not enough, and
+  one for the address (`ip rule from`) not for ports that are forwarded to a
+  restricted client with nftables. With iptables, don't end the rules that mark
+  new connections with `ACCEPT`: what is accepted there is not checked. With
+  iptables, forwarded ports (DNAT) are not covered either. Hosts behind the same
+  interface cannot be told apart. The check needs the
+  kernel modules `nft_fib_inet`, or `ipt_rpfilter` and `ip6t_rpfilter`: in a container, load them on the
+  host. Without them the server logs a warning and applies all other rules; set
+  `rp_filter` to 1 then.
+- What comes from outside the VPN with an address of a client is dropped when
+  that client, or any with client isolation, is restricted: nobody gets around
+  the rules by sending beside the tunnel. On a host that also bridges virtual
+  machines, with `net.bridge.bridge-nf-call-iptables=1` (Docker sets it) and
+  without NAT for the VPN, that includes packets that only pass a bridge, for
+  example behind a virtual router: set it to 0 there, or use NAT.
+- Don't put the VPN interface into a VRF: the rules would not find its packets.
 - An SCTP association can be opened only by a restricted client, not towards
   it.
 - An ICMP error, such as *port unreachable*, passes whatever the rules are
@@ -2285,7 +2419,8 @@ sent with every request.
 | `wgsui_clients` | interface, state | Clients by state |
 | `wgsui_scrape_success` | – | 1 if collection succeeded |
 
-`GET /api/v1/metrics` returns the same data as JSON. `GET /healthz` is an
+`GET /api/v1/metrics` returns the same data as JSON, and the public address
+from which each client is connected. `GET /healthz` is an
 unauthenticated health check (it reports only `ok`/`unhealthy`).
 
 ## TLS
@@ -2305,11 +2440,18 @@ unauthenticated health check (it reports only `ok`/`unhealthy`).
   }
   ```
 - **Certificate files**: `WGSUI_TLS_MODE=file` with `WGSUI_TLS_CERT_FILE` and `WGSUI_TLS_KEY_FILE`.
+  They are read at the start only, so restart the service when they are renewed, with
+  certbot by `--deploy-hook "systemctl restart wireguard-simpleui"`.
 - **Let's Encrypt**: `WGSUI_TLS_MODE=acme`, `WGSUI_ACME_DOMAINS=vpn.example.com`,
   `WGSUI_LISTEN=:443` and `WGSUI_HTTP_REDIRECT_LISTEN=:80`.
 
 Whichever you use, set `WGSUI_BASE_URL` to the `https://` address users open
 the UI with: passkeys, secure cookies and links depend on it.
+
+Without HTTPS the UI works only at `http://localhost` and `http://127.0.0.1`,
+for example through an SSH tunnel. At any other `http://` address, also one
+inside the VPN, the server refuses to sign anyone in, as browsers do not tell
+it there which page a form was sent from.
 
 The built-in TLS server requires TLS 1.2+ and prefers the hybrid post-quantum
 X25519MLKEM768 key exchange.

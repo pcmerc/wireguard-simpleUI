@@ -229,6 +229,7 @@
   "client.allowed_ips_hint": "Netwerken die het apparaat via de tunnel routeert. Leeg gebruikt de serverstandaard.",
   "client.auto": "automatisch",
   "client.chart_empty": "Nog geen verkeer geregistreerd",
+  "client.choice_gone": "Niet meer beschikbaar, kies opnieuw",
   "client.configuration": "Configuratie",
   "client.create": "Client aanmaken",
   "client.created": "Aangemaakt",

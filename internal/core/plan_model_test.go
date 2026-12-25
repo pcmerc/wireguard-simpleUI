@@ -23,6 +23,7 @@ type modelKernel struct {
 	r     *rand.Rand
 	fail  float64
 	v6    bool                         // ip6tables works
+	blind bool                         // it cannot tell by which interface a sender is reached
 	guard map[string]*firewall.Spec    // "nft", "iptables", "ip6tables" -> whose guard is loaded
 	marks map[string]map[string]string // tool -> table -> mark
 	specs map[string]*firewall.Spec    // by mark
@@ -67,6 +68,15 @@ func (k *modelKernel) run(_ context.Context, stdin, name string, args ...string)
 		return errors.New("exit status 1")
 	}
 	line := strings.Join(args, " ")
+	if strings.Contains(stdin, "WGSUI-TRY") || strings.HasPrefix(line, "-c ") { // changes nothing
+		if k.blind {
+			return "", errors.New("no such match")
+		}
+		return "", oops()
+	}
+	if k.blind && (strings.Contains(stdin, "-m rpfilter") || strings.Contains(stdin, "fib saddr")) {
+		return "", errors.New("no such match")
+	}
 	if name == "nft" {
 		if err := oops(); err != nil {
 			if stdin != "" && k.r.IntN(2) == 0 { // killed after it was done
@@ -188,7 +198,7 @@ func TestApplierModel(t *testing.T) {
 	for seed := range rounds {
 		r := rand.New(rand.NewPCG(uint64(seed), 7))
 		dev, _ := wg.NewDevice("mock", "wg0", filepath.Join(t.TempDir(), "run"), false, log)
-		k := &modelKernel{r: r, v6: r.IntN(3) > 0, guard: map[string]*firewall.Spec{}, marks: map[string]map[string]string{}, specs: map[string]*firewall.Spec{}}
+		k := &modelKernel{r: r, v6: r.IntN(3) > 0, blind: r.IntN(4) == 0, guard: map[string]*firewall.Spec{}, marks: map[string]map[string]string{}, specs: map[string]*firewall.Spec{}}
 		a := &Applier{Device: dev, Firewall: firewall.NewManager(k.run, log)}
 		serverV6 := r.IntN(2) == 0
 		both := r.IntN(3) == 0 // backends change
@@ -282,12 +292,15 @@ func TestApplierModel(t *testing.T) {
 							s.Clients = append(s.Clients, c)
 						}
 					}
-					_, m := firewall.RenderNFTables(&s)
-					k.specs[m] = &s
-					for _, v6 := range []bool{false, true} {
-						_, m := firewall.RenderIPTables(&s, v6, nil)
-						if old := k.specs[m]; old == nil || len(old.Clients) < len(s.Clients) {
-							k.specs[m] = &s
+					for _, anywhere := range []bool{false, true} {
+						as := s.AsAnywhere(anywhere)
+						_, m := firewall.RenderNFTables(as)
+						k.specs[m] = &s
+						for _, v6 := range []bool{false, true} {
+							_, m := firewall.RenderIPTables(as, v6, nil)
+							if old := k.specs[m]; old == nil || len(old.Clients) < len(s.Clients) {
+								k.specs[m] = &s
+							}
 						}
 					}
 				}

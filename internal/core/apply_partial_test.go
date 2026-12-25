@@ -174,6 +174,7 @@ func TestRenamedInterface(t *testing.T) {
 		}
 		return "", nil
 	}, log)}
+	own, _ := wg.GenerateKeyPair()
 	kp, _ := wg.GenerateKeyPair()
 	apply := func() error {
 		p, err := PlanFromSnapshot(&Snapshot{Location: "main", Enabled: true, ListenPort: 51820, Addresses: []string{"10.8.0.1/24"},
@@ -181,7 +182,7 @@ func TestRenamedInterface(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return a.Apply(context.Background(), p, kp.Private)
+		return a.Apply(context.Background(), p, own.Private)
 	}
 	peers := func() int { ps, _ := dev.Peers(context.Background()); return len(ps) }
 	if err := apply(); err == nil || peers() != 0 {

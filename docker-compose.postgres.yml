@@ -1,6 +1,7 @@
 # Production override: store data in PostgreSQL instead of SQLite.
 #
-#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
+# Set COMPOSE_FILE=docker-compose.yml:docker-compose.postgres.yml in .env, so that
+# every docker compose command uses both files, then: docker compose up -d
 #
 # Set POSTGRES_PASSWORD in .env (generate it, e.g. `openssl rand -hex 24`).
 services:

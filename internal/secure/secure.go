@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/crypto/hkdf"
@@ -165,7 +166,14 @@ func LoadOrCreateMasterKey(path, envValue string) ([]byte, error) {
 	}
 	data, err := os.ReadFile(path)
 	if err == nil {
-		return decodeKey(strings.TrimSpace(string(data)))
+		if len(data) == 0 {
+			return nil, fmt.Errorf("secure: the secret key file %s is empty: put the key back from a backup, or remove the file if this server has no data yet", path)
+		}
+		key, err := decodeKey(strings.TrimSpace(string(data)))
+		if err != nil {
+			return nil, fmt.Errorf("%w (%s)", err, path)
+		}
+		return key, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -175,19 +183,86 @@ func LoadOrCreateMasterKey(path, envValue string) ([]byte, error) {
 	}
 	key := RandomBytes(MasterKeySize)
 	enc := base64.StdEncoding.EncodeToString(key)
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := f.WriteString(enc + "\n"); err != nil {
-		f.Close()
-		return nil, err
-	}
-	if err := f.Close(); err != nil {
+	if err := WriteNew(path, func(w io.Writer) error { _, err := io.WriteString(w, enc+"\n"); return err }); err != nil {
 		return nil, err
 	}
 	return key, nil
 }
+
+// WriteNew writes the file path, which must not exist yet, for the owner
+// alone: all of it or none, also when the disk is full or the process is
+// killed meanwhile, which can leave a file named UnfinishedName.
+func WriteNew(path string, write func(io.Writer) error) error {
+	if _, err := os.Lstat(path); err == nil { // before the work, and again below
+		return &os.PathError{Op: "create", Path: path, Err: os.ErrExist}
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), UnfinishedName(filepath.Base(path))) // mode 0600
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	err = write(f)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	// Not Rename at once, which replaces a file that is there by now; some
+	// file systems have no links.
+	if err := os.Link(f.Name(), path); errors.Is(err, os.ErrExist) {
+		return err
+	} else if err != nil {
+		if _, serr := os.Lstat(path); !errors.Is(serr, os.ErrNotExist) {
+			return err
+		}
+		if err := os.Rename(f.Name(), path); err != nil {
+			return err
+		}
+	}
+	os.Remove(f.Name()) // before the names are on the disk: it can be a key
+	// The file is complete and has its name. That some file systems cannot do
+	// this, such as network shares, is no reason to say that it failed.
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = d.Sync()
+		d.Close()
+	}
+	return nil
+}
+
+// RemoveUnfinished removes what a process that was killed in WriteNew left
+// beside path. No other may be in it meanwhile.
+func RemoveUnfinished(path string) error {
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	prefix := strings.TrimSuffix(UnfinishedName(filepath.Base(path)), "*")
+	for _, e := range entries {
+		n, ok := strings.CutPrefix(e.Name(), prefix)
+		if !ok || n == "" || strings.Trim(n, "0123456789") != "" || !e.Type().IsRegular() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(filepath.Dir(path), e.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CommandEnv returns the environment for a command that this program runs:
+// its own without its settings, some of which are secrets. A userspace
+// implementation of WireGuard keeps running with it.
+func CommandEnv() []string {
+	return slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(strings.ToUpper(v), "WGSUI_") })
+}
+
+// UnfinishedName is the pattern of the names that WriteNew gives to the file
+// base until it is complete.
+func UnfinishedName(base string) string { return "." + base + "-*" }
 
 func decodeKey(s string) ([]byte, error) {
 	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {

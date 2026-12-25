@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"errors"
+	"log/slog"
 	"math/big"
 	"net"
 	"strconv"
@@ -468,5 +469,21 @@ func TestSendStops(t *testing.T) {
 		if err == nil || time.Since(start) > 10*time.Second {
 			t.Errorf("%s: %v after %s", security, err, time.Since(start))
 		}
+	}
+}
+
+// A mail server's answer often repeats the address, which is not for the log.
+func TestAddressNotInLog(t *testing.T) {
+	var log bytes.Buffer
+	const to = "jo.doe@example.com"
+	rec := &Recorder{Err: errors.New("550 5.1.1 <" + to + ">: no such mailbox")}
+	m := NewMailer(func(context.Context) (Config, error) {
+		return Config{Host: "mail.example.com", From: "vpn@example.com"}, nil
+	}, rec, slog.New(slog.NewTextHandler(&log, nil)))
+	if err := m.deliver(t.Context(), Message{To: to, Subject: "x"}); err == nil || !strings.Contains(err.Error(), to) {
+		t.Errorf("%v", err)
+	}
+	if s := log.String(); strings.Contains(s, "jo.doe") || !strings.Contains(s, "550 5.1.1 <j***@example.com>") {
+		t.Error(s)
 	}
 }

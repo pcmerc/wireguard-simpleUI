@@ -20,6 +20,7 @@ func TestRetryTx(t *testing.T) {
 	}{
 		{&mysql.MySQLError{Number: 1213}, true},
 		{fmt.Errorf("revoke: %w", &mysql.MySQLError{Number: 1213}), true},
+		{&mysql.MySQLError{Number: 1020}, true},
 		{&mysql.MySQLError{Number: 1062}, false},
 		{&pgconn.PgError{Code: "40P01"}, true},
 		{&pgconn.PgError{Code: "40001"}, true},

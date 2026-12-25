@@ -3,7 +3,7 @@
 <form method="post" action="{{if $f.IsNew}}/clients{{else}}/clients/{{$f.ID}}{{end}}" class="form form-wide">
   {{template "csrf" .}}
   {{if $f.Version}}<input type="hidden" name="version" value="{{$f.Version}}">{{end}}
-  <input type="hidden" name="tz_offset" value="0" data-tz-offset>
+  <input type="hidden" name="tz_offset" value="0" data-tz-offset="expires_at">
   {{if and $f.IsNew (ge $f.Quota 0)}}
   <div class="alert alert-info">{{.T "client.quota_info" $f.Used $f.Quota}}</div>
   {{end}}
@@ -49,11 +49,13 @@
         <small>{{.T "client.expires_hint"}}</small></label>
       <label class="field"><span>{{.T "client.group"}}</span>
         <select name="group_id">
+          {{if $f.GroupGone}}<option value="{{$f.In.GroupID}}" selected>{{.T "client.choice_gone"}}</option>{{end}}
           {{if eq .Role "admin"}}<option value="">{{.T "client.no_group"}}</option>{{end}}
           {{range $f.Groups}}<option value="{{.ID}}" {{if eq .ID $f.In.GroupID}}selected{{end}}>{{.Name}}{{if .Restricted}} ({{$.T "access.listed"}}){{end}}</option>{{end}}
         </select></label>
       <label class="field"><span>{{.T "client.owner"}}</span>
         <select name="owner_id">
+          {{if $f.OwnerGone}}<option value="{{$f.In.OwnerID}}" selected>{{.T "client.choice_gone"}}</option>{{end}}
           <option value="">{{.T "client.no_owner"}}</option>
           {{range $f.Users}}<option value="{{.ID}}" {{if eq .ID $f.In.OwnerID}}selected{{end}}>{{.Username}}{{if .DisplayName}} ({{.DisplayName}}){{end}}{{if .Disabled}} · {{$.T "status.disabled"}}{{end}}</option>{{end}}
         </select></label>

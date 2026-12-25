@@ -1,10 +1,11 @@
 package web
 
 import (
+	"context"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
@@ -42,48 +43,130 @@ func (st *stepUps) get(session string) time.Time {
 	return st.at[session]
 }
 
-// maxAsked is how many entries say, in reauthWindow, that a session was asked
-// to confirm its user's identity.
-const maxAsked = 10
+// maxRepeats is how many entries a session gets in reauthWindow for what it
+// can bring about all the time (see repeats).
+const maxRepeats = 10
 
-// askedFor records for what a session was asked to confirm its user's
-// identity: anyone with a session can bring that about all the time, also
-// without a change, and each time would be an entry in the audit log.
-type askedFor struct {
+// repeats counts what a session can bring about all the time, without
+// changing anything: that it was asked to confirm its user's identity, or
+// that a confirmation was refused unchecked, as there were too many. Each
+// time would be an entry in the audit log.
+type repeats struct {
 	mu sync.Mutex
-	by map[string]*asked // session ID hash -> asked
+	by map[string]*repeated // session ID hash -> repeated
 }
 
-type asked struct {
+type repeated struct {
+	user  string
 	since time.Time
-	paths map[string]bool
-	left  int // out of the audit log
+	seen  map[string]bool
+	left  int    // out of the audit log
+	first string // the action of the first of them
 }
 
-// count counts that session was asked at time t for path, and reports whether
-// to record it: once for each path in reauthWindow, and at most maxAsked in
-// all. left is how many were not recorded before that, and since when.
-func (a *askedFor) count(session, path string, t time.Time) (record bool, left int, since time.Time) {
+// String is what the audit log says about those that were left out.
+func (e *repeated) String() string {
+	return fmt.Sprintf("%d more in this session were not recorded since %s", e.left, e.since.UTC().Format(time.RFC3339))
+}
+
+// count counts action on target, by the session of user at time t, and reports
+// whether to record it: once for each target in reauthWindow, and at most
+// maxRepeats in all. last, when not nil, had some left out before that, and
+// so had the ones of other sessions in over, which are forgotten now.
+func (a *repeats) count(session, user, action, target string, t time.Time) (record bool, last *repeated, over []*repeated) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.by == nil {
-		a.by = map[string]*asked{}
+		a.by = map[string]*repeated{}
 	}
 	e := a.by[session]
 	if e == nil || t.Sub(e.since) > reauthWindow {
-		if e != nil {
-			left, since = e.left, e.since
+		if e != nil && e.left > 0 {
+			last = e
 		}
-		maps.DeleteFunc(a.by, func(_ string, e *asked) bool { return t.Sub(e.since) > reauthWindow })
-		e = &asked{since: t, paths: map[string]bool{}}
+		delete(a.by, session)
+		over = a.forget(func(e *repeated) bool { return t.Sub(e.since) > reauthWindow })
+		e = &repeated{user: user, since: t, seen: map[string]bool{}}
 		a.by[session] = e
 	}
-	if e.paths[path] || len(e.paths) >= maxAsked {
-		e.left++
-		return false, 0, since
+	what := action + " " + target
+	if e.seen[what] || len(e.seen) >= maxRepeats {
+		if e.left++; e.left == 1 {
+			e.first = action
+		}
+		return false, last, over
 	}
-	e.paths[path] = true
-	return true, left, since
+	e.seen[what] = true
+	return true, last, over
+}
+
+// forget removes the sessions that old names, and returns those of them that
+// had some left out (mu held).
+func (a *repeats) forget(old func(*repeated) bool) []*repeated {
+	var over []*repeated
+	for k, e := range a.by {
+		if !old(e) {
+			continue
+		}
+		delete(a.by, k)
+		if e.left > 0 {
+			over = append(over, e)
+		}
+	}
+	slices.SortFunc(over, func(a, b *repeated) int { return a.since.Compare(b.since) })
+	return over
+}
+
+// close forgets every session and returns those that had some left out.
+func (a *repeats) close() []*repeated {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.forget(func(*repeated) bool { return true })
+}
+
+// auditRepeated records action like audit, within the limits of a.
+func (s *Server) auditRepeated(r *http.Request, a *repeats, action, target, details string) {
+	rc := getRC(r)
+	record, last, over := a.count(rc.session.IDHash, rc.user.Username, action, target, s.now())
+	s.auditLeftOut(r.Context(), over)
+	if !record {
+		s.log.Info("audit (not recorded: over the limits)", "action", action, "target", target, "ip", rc.ip)
+		return
+	}
+	if last != nil {
+		if details != "" {
+			details += "; "
+		}
+		details += last.String()
+	}
+	s.audit(r, action, target, details)
+}
+
+// auditLeftOut records how many entries were left out for sessions that did
+// nothing of the kind since.
+func (s *Server) auditLeftOut(ctx context.Context, over []*repeated) {
+	for _, e := range over {
+		s.svc.Audit(ctx, nil, "", e.first, e.user, e.String())
+	}
+}
+
+// auditAsked records that the session of r was asked to confirm its user's
+// identity.
+func (s *Server) auditAsked(r *http.Request) {
+	if getRC(r).session != nil {
+		s.auditRepeated(r, &s.asked, "reauth.required", r.URL.Path, "")
+	}
+}
+
+// auditUnconfirmed records under action that the identity of r's user was not
+// confirmed, for the reason why (an errReauth text). What was checked is
+// limited by mayConfirm, but not how often it is refused unchecked.
+func (s *Server) auditUnconfirmed(r *http.Request, action, target, details, why string) {
+	if why == errReauthLimited {
+		s.auditRepeated(r, &s.unchecked, action, target, details)
+		return
+	}
+	s.audit(r, action, target, details)
 }
 
 // recentAuth reports whether the signed-in user proved their identity within
@@ -123,17 +206,7 @@ func (s *Server) requireRecentAuth(w http.ResponseWriter, r *http.Request, page 
 	if s.recentAuth(r) {
 		return true
 	}
-	if rc := getRC(r); rc.session != nil {
-		record, left, since := s.asked.count(rc.session.IDHash, r.URL.Path, s.now())
-		switch {
-		case !record:
-			s.log.Info("audit (not recorded: over the limits)", "action", "reauth.required", "target", r.URL.Path, "ip", rc.ip)
-		case left > 0:
-			s.audit(r, "reauth.required", r.URL.Path, fmt.Sprintf("%d more in this session were not recorded since %s", left, since.UTC().Format(time.RFC3339)))
-		default:
-			s.audit(r, "reauth.required", r.URL.Path, "")
-		}
-	}
+	s.auditAsked(r)
 	redirect(w, r, "/reauth?next="+url.QueryEscape(safeNext(page)))
 	return false
 }
@@ -168,7 +241,7 @@ func (s *Server) handleReauth(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
 	d := s.reauthData(r)
 	if failed := s.reauth(r, rc.user); failed != "" {
-		s.audit(r, "reauth.failed", rc.user.Username, "")
+		s.auditUnconfirmed(r, "reauth.failed", rc.user.Username, "", failed)
 		s.render(w, r, http.StatusUnprocessableEntity, "reauth", &Page{Title: "reauth.title", Data: d, Errors: []string{failed}})
 		return
 	}

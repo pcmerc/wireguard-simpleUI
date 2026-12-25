@@ -32,6 +32,7 @@
 <form method="post" action="/clients/import" enctype="multipart/form-data" class="form form-wide" autocomplete="off">
   {{template "csrf" .}}
   <input type="hidden" name="tz_offset" value="0" data-tz-offset>
+  <input type="hidden" name="tz_name" value="" data-tz-name>
   <section class="card">
     <h2>{{.T "import.file"}}</h2>
     <p class="hint">{{.T "clientimport.intro" $f.MaxRows}}</p>

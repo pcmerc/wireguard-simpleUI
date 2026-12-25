@@ -8,6 +8,7 @@ package storetest
 import (
 	"context"
 	"database/sql"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,7 +41,7 @@ func Open(t testing.TB) *store.Store {
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw.Store(s, [2]string{"sqlite", "file:" + filepath.Join(dir, "wireguard-simpleui.db") + "?_pragma=busy_timeout(10000)"})
+		raw.Store(s, [2]string{"sqlite", "file:" + (&url.URL{Path: filepath.Join(dir, "wireguard-simpleui.db")}).EscapedPath() + "?_pragma=busy_timeout(10000)"})
 		t.Cleanup(func() { raw.Delete(s); s.Close() })
 		return s
 	}

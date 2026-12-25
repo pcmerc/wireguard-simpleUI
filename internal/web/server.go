@@ -39,6 +39,7 @@ var Version = "dev"
 // Server is the HTTP application.
 type Server struct {
 	svc       *core.Service
+	mux       *http.ServeMux // the routes, once Handler was called
 	cfg       *config.Config
 	log       *slog.Logger
 	i18n      *i18n.Bundle
@@ -85,8 +86,10 @@ type Server struct {
 	addresses   *auth.RateLimiter // changes of one's own email address, per day
 
 	stepUp stepUps // recent identity confirmations per session
-	asked  askedFor
-	now    func() time.Time // clock (replaced in tests)
+	// asked counts how often sessions were asked to confirm whose they
+	// are, unchecked how often a confirmation was refused unchecked.
+	asked, unchecked repeats
+	now              func() time.Time // clock (replaced in tests)
 
 	metricsSrc     *metrics.Source
 	metricsHandler http.Handler
@@ -168,6 +171,8 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 	reg.MustRegister(&metrics.Collector{Src: s.metricsSrc})
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	s.metricsHandler = promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
+	s.mux = http.NewServeMux()
+	s.routes(s.mux)
 	return s, nil
 }
 
@@ -257,10 +262,8 @@ func (s *Server) loadTemplates() error {
 
 // Handler returns the root HTTP handler.
 func (s *Server) Handler() http.Handler {
-	mux := http.NewServeMux()
-	s.routes(mux)
 	cop := http.NewCrossOriginProtection()
-	var h http.Handler = mux
+	var h http.Handler = s.mux
 	h = s.csrfMiddleware(h)
 	h = cop.Handler(h)
 	h = s.securityHeaders(h)
@@ -297,11 +300,11 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /lang", s.handleLang)
 	mux.HandleFunc("GET /login/forgot", s.handleForgotPage)
 	mux.HandleFunc("POST /login/forgot", s.handleForgot)
-	mux.HandleFunc("GET /account/{token}", s.handleAccountPage)
+	mux.HandleFunc("GET /account/{token}", s.inLang(s.handleAccountPage))
 	mux.HandleFunc("POST /account/{token}", s.handleAccountSet)
 
 	// One-time links (public, token protected).
-	mux.HandleFunc("GET /l/{token}", s.handleOTLPage)
+	mux.HandleFunc("GET /l/{token}", s.inLang(s.handleOTLPage))
 	mux.HandleFunc("POST /l/{token}/download", s.handleOTLDownload)
 	mux.HandleFunc("POST /l/{token}/qr", s.handleOTLQR)
 	mux.HandleFunc("POST /l/{token}/setup", s.handleOTLSetup)

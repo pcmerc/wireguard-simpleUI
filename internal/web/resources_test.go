@@ -211,7 +211,7 @@ func TestGroupFormAccess(t *testing.T) {
 	if r := a.post("/groups", url.Values{"name": {"staff"}, "restricted": {"on"}, "resources": {nas}}); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("create: %d", r.StatusCode)
 	}
-	if got := lastAudit(t, e, "group.created"); got.Details != "members=0; clients restricted; resources=[NAS]" {
+	if got := lastAudit(t, e, "group.created"); got.Details != "members=[]; clients restricted; resources=[NAS]" {
 		t.Errorf("audit %q", got.Details)
 	}
 	g, err := e.svc.Store.GetGroupByName(context.Background(), "staff")
@@ -288,7 +288,7 @@ func TestGroupFormAccess(t *testing.T) {
 	if r := a.post(p+"/delete", nil); r.StatusCode != http.StatusSeeOther {
 		t.Errorf("delete: %d", r.StatusCode)
 	}
-	if got := lastAudit(t, e, "group.deleted"); got.Details != "clients unrestricted; resources=[Git]" {
+	if got := lastAudit(t, e, "group.deleted"); got.Details != "members=[]; clients unrestricted; resources=[Git]" {
 		t.Errorf("audit %q", got.Details)
 	}
 }
@@ -456,6 +456,8 @@ func TestAccessNeedsRecentSignIn(t *testing.T) {
 	asked("a deleted resource", old.post(resourcePath+"/delete", nil), resourcePath)
 	asked("clients without a group", old.post("/resources/no-group", url.Values{"restricted": {"on"}, "shown": {old.shown("/resources")}}), "/resources")
 	asked("another member", old.post(groupPath, group(url.Values{"members": {bob.ID}})), groupPath)
+	// Single sign-on finds the groups of its mappings by their names.
+	asked("another name", old.post(groupPath, group(url.Values{"name": {"team"}})), groupPath)
 	// Each path once.
 	if n := e.auditCount("reauth.required", ""); n != 9 {
 		t.Errorf("%d entries in the audit log", n)
@@ -468,9 +470,9 @@ func TestAccessNeedsRecentSignIn(t *testing.T) {
 			t.Errorf("%s: %d %s", what, r.StatusCode, r.Header.Get("Location"))
 		}
 	}
-	saved("the group's name, quota and limits", old.post(groupPath, group(url.Values{"name": {"team"}, "client_quota": {"3"},
+	saved("the group's description, quota and limits", old.post(groupPath, group(url.Values{"description": {"all of us"}, "client_quota": {"3"},
 		"client_down": {"5"}})), "/groups")
-	if got, err := e.svc.Store.GetGroup(ctx, g.ID); err != nil || got.Name != "team" || got.ClientQuota != 3 {
+	if got, err := e.svc.Store.GetGroup(ctx, g.ID); err != nil || got.Description != "all of us" || got.ClientQuota != 3 {
 		t.Errorf("the group: %+v, %v", got, err)
 	}
 	v := resource("192.168.1.10 tcp 445\r\n")

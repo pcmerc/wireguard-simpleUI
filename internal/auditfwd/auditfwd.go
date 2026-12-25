@@ -17,6 +17,7 @@
 package auditfwd
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -31,6 +32,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -160,12 +164,37 @@ func EntryOf(e *store.AuditEntry) Entry {
 		Action: e.Action, Target: e.Target, Details: e.Details, IP: e.IP}
 }
 
+// plain escapes what json.Marshal leaves in b and a terminal would act on:
+// control characters from U+007F on, and those that are not visible or change
+// the direction of the text.
+func plain(b []byte) []byte {
+	if !bytes.ContainsFunc(b, hidden) {
+		return b
+	}
+	var out []byte
+	for _, r := range string(b) {
+		switch {
+		case !hidden(r):
+			out = utf8.AppendRune(out, r)
+		case r > 0xffff:
+			hi, lo := utf16.EncodeRune(r)
+			out = fmt.Appendf(out, `\u%04x\u%04x`, hi, lo)
+		default:
+			out = fmt.Appendf(out, `\u%04x`, r)
+		}
+	}
+	return out
+}
+
+func hidden(r rune) bool { return unicode.In(r, unicode.Cc, unicode.Cf) }
+
 // Send queues e. It never blocks.
 func (f *Forwarder) Send(e *store.AuditEntry) {
-	b, err := json.Marshal(EntryOf(e)) // escapes line breaks and control characters
+	b, err := json.Marshal(EntryOf(e))
 	if err != nil {
 		return
 	}
+	b = plain(b)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
@@ -478,7 +507,10 @@ func (c *conn) write(ctx context.Context, m *message) error {
 			if c.lost(); len(c.again) > 0 {
 				return err
 			}
-			// It was idle, as when the server restarted: nothing is lost.
+			// It was idle, as when the server restarted: nothing is lost, and
+			// it stood for long enough, also if nobody looked in time.
+			c.wait = minBackoff
+			f.result(nil)
 		default:
 		}
 	}

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"net/netip"
@@ -53,6 +54,64 @@ type connKey struct {
 	owner, address string
 }
 
+// keyAt is a public key at a location.
+type keyAt struct{ location, public string }
+
+// counted is the last reading of a key at a location, and the client that it
+// counted for: the counters are the key's, and go on when another client gets
+// it. rx is negative when the client is all that is known.
+type counted struct {
+	client *store.Client
+	rx, tx int64
+	added  int64  // when the peer was (see addition), 0: not known
+	run    string // of the worker's program that it is from
+	// before is the last reading from another run: with a worker's state on
+	// two hosts both report, each what its own interface counts.
+	before *counted
+}
+
+// addition returns what tells the peer of the reading st from another one with
+// its key that was added at another time: 0 when that is not known.
+func addition(st wg.PeerStat) int64 {
+	if st.AddedThere != 0 || st.Added.IsZero() {
+		return st.AddedThere
+	}
+	return st.Added.UnixNano()
+}
+
+func (h *historian) setLast(k keyAt, c *store.Client, st wg.PeerStat) {
+	next := counted{client: c, rx: max(st.RxBytes, 0), tx: max(st.TxBytes, 0), added: addition(st), run: st.Run}
+	if l, ok := h.last[k]; ok && l.run == st.Run {
+		next.before = l.before
+	} else if ok {
+		l.before = nil
+		next.before = &l
+	}
+	h.last[k] = next
+}
+
+// upTo returns what is known of the peer of the reading st before it, and
+// whether anything is. Another run that added the peer itself began at 0; one
+// that found it there goes on. The counters of the same peer are lower only
+// when the worker's whole machine was set back, as to a snapshot of it: what it
+// had moved then was counted.
+func (l counted) upTo(st wg.PeerStat) (rx, tx int64, ok bool) {
+	same := func() bool { return !st.Added.IsZero() && addition(st) == l.added }
+	switch {
+	case l.rx < 0:
+		return 0, 0, false
+	case l.run == st.Run:
+	case l.before != nil && l.before.run == st.Run:
+		l = *l.before
+	case !st.Added.IsZero() && !same():
+		return 0, 0, true
+	}
+	if same() {
+		return min(l.rx, st.RxBytes), min(l.tx, st.TxBytes), true
+	}
+	return l.rx, l.tx, true
+}
+
 type usageKey struct {
 	place
 	owner string
@@ -94,12 +153,14 @@ type historyState struct {
 	clients  map[string]*store.Client // by public key
 	handover string                   // store.Handovers as of clients
 	counters map[place]*store.Activity
+	last     map[keyAt]counted    // by this run
 	changed  map[place]bool       // counters to save
 	read     map[string]time.Time // when the counters of each location are from
 	began    time.Time            // when those of the others were read from the database
 	from     time.Time            // when the history in the database was saved before; zero: not known
 	handed   map[place]int64      // when a client was first seen to have another owner than when it was last connected
 	open     map[connKey]*openConn
+	latest   map[place]int64 // when any of these was seen last
 	usage    map[usageKey]*store.Usage
 	started  map[place]int // connections on startDay
 	startDay int64
@@ -111,6 +172,7 @@ type historyState struct {
 func (h *historian) reset() {
 	h.historyState = historyState{
 		counters: map[place]*store.Activity{}, changed: map[place]bool{}, handed: map[place]int64{}, open: map[connKey]*openConn{},
+		last: map[keyAt]counted{}, latest: map[place]int64{},
 		usage: map[usageKey]*store.Usage{}, read: map[string]time.Time{}, started: map[place]int{}, watched: map[string]int64{}, mark: h.mark,
 	}
 }
@@ -216,7 +278,7 @@ func (svc *Service) recordHistory(ctx context.Context, now time.Time, save bool)
 			return err
 		}
 		if saved.unsure {
-			h.began = saved.began // with the peers that came since too
+			h.began, h.last = saved.began, saved.last // with the peers that came since too
 			for at, a := range saved.counters {
 				if h.counters[at] == nil {
 					h.counters[at] = a // of a client that was deleted since
@@ -283,6 +345,7 @@ func (svc *Service) loadHistory(ctx context.Context, h *historian, now time.Time
 		k := connKey{place{c.ClientID, c.LocationID}, c.OwnerID, c.Address}
 		if h.open[k] == nil { // the first is the latest
 			h.open[k] = &openConn{Connection: *c, saved: true}
+			h.latest[k.place] = max(h.latest[k.place], c.LastSeen)
 		}
 	}
 	return nil
@@ -316,9 +379,30 @@ func (svc *Service) countAgain(ctx context.Context, h *historian, read map[strin
 	if err != nil {
 		return err
 	}
+	there := make(map[string]bool, len(h.clients))
+	for _, c := range h.clients {
+		there[c.ID] = true
+	}
+	theirs := map[place]bool{} // what another server counted since
 	for _, a := range activity {
-		if back[a.LocationID] && !h.changed[place{a.ClientID, a.LocationID}] {
-			h.count(a)
+		at := place{a.ClientID, a.LocationID}
+		if !back[a.LocationID] || h.changed[at] {
+			continue
+		}
+		ours := h.counters[at]
+		if ours != nil && !there[a.ClientID] {
+			continue // a deleted client's, for which only this server still counts
+		}
+		theirs[at] = ours == nil || ours.RxBytes != a.RxBytes || ours.TxBytes != a.TxBytes
+		h.count(a)
+	}
+	for k, l := range h.last {
+		c := h.clients[k.public] // which can be a client that was made there
+		if c == nil || !theirs[place{c.ID, k.location}] {
+			c = l.client
+		}
+		if theirs[place{c.ID, k.location}] {
+			h.last[k] = counted{client: c, rx: -1}
 		}
 	}
 	return nil
@@ -328,6 +412,9 @@ const (
 	// handoverSlack is how long the time between two readings can be in which
 	// a client got another owner, for what it moved to count for the last one.
 	handoverSlack = time.Minute
+	// appliedSlack is how long a reading can take that is from before the
+	// location applied what it says that it has.
+	appliedSlack = 10 * time.Second
 	// sessionEnds is for how long a device can move something after its last
 	// handshake, with some more for clocks that differ.
 	sessionEnds = 5 * time.Minute
@@ -426,39 +513,171 @@ func (svc *Service) observe(ctx context.Context, h *historian, now time.Time) er
 	if day != h.startDay {
 		h.started, h.startDay = map[place]int{}, day
 	}
+	there := make(map[string]*store.Client, len(h.clients))
+	for _, c := range h.clients {
+		there[c.ID] = c
+	}
 	// The removed peers first: what is there now began after them.
-	h.countRemoved(svc.servedTo, read, now)
+	h.countRemoved(svc.servedTo, there, read, now)
 	for loc, peers := range stats {
 		when, ok := read[loc]
 		if !ok {
 			when = now
 		}
-		moved := h.movedOn(loc, now)
-		for pub, st := range peers {
-			if c := h.clients[pub]; c != nil {
-				h.observe(c, loc, st, reading{when, now, moved, c.HandedAt})
-			}
-		}
+		svc.countPresent(h, loc, peers, there, reading{taken: when, now: now, day: h.movedOn(loc, now)})
 	}
+	svc.statsMu.Lock()
+	maps.DeleteFunc(h.last, func(k keyAt, _ counted) bool {
+		_, ok := svc.served[k.location][k.public]
+		return !ok // not for long, or by another worker
+	})
+	svc.statsMu.Unlock()
 	maps.Copy(h.read, read)
+	open, ended := map[place]bool{}, false
 	for k, c := range h.open {
 		if c.saved && !c.changed && now.Sub(time.Unix(c.LastSeen, 0)) > historyGap {
 			delete(h.open, k)
+			ended = true
+		} else {
+			open[k.place] = true
 		}
+	}
+	if ended {
+		maps.DeleteFunc(h.latest, func(at place, _ int64) bool { return !open[at] })
 	}
 	return nil
 }
 
-// countRemoved counts what removed peers moved after their statistics were read
-// before: servedTo returns the client that had the key at a location, read is
-// when each location was read.
-func (h *historian) countRemoved(servedTo func(loc, public string) *store.Client, read map[string]time.Time, now time.Time) {
-	there := map[string]*store.Client{}
-	if len(h.removed) > 0 {
-		for _, c := range h.clients {
-			there[c.ID] = c
-		}
+// servedTo is Service.servedTo.
+type servedTo func(loc, public string, added time.Time) (c *store.Client, sure bool)
+
+// holder completes r for the reading st of a peer at loc, and returns the
+// client that it counts for: the one that the reading before counted for or,
+// for the first one, the one that had the key when the peer was added.
+// Otherwise it is c.
+func (h *historian) holder(served servedTo, loc string, st wg.PeerStat, c *store.Client, r reading) (*store.Client, reading) {
+	if l, ok := h.last[keyAt{loc, st.PublicKey}]; ok {
+		r.known, r.last = l.rx >= 0, l
+		return l.client, r
 	}
+	r.last.rx = -1
+	if had, sure := served(loc, st.PublicKey, st.Added); had != nil {
+		c, r.known = had, sure
+	}
+	return c, r
+}
+
+// countPresent takes in the statistics peers of the location loc.
+func (svc *Service) countPresent(h *historian, loc string, peers map[string]wg.PeerStat, there map[string]*store.Client, r reading) {
+	type change struct {
+		from, to *store.Client
+		st       wg.PeerStat
+	}
+	var changes []change
+	waits := map[string]bool{}
+	for pub, st := range peers {
+		c := h.clients[pub]
+		if c == nil {
+			continue
+		}
+		had, r := h.holder(svc.servedTo, loc, st, c, r)
+		if had.ID == c.ID {
+			continue
+		}
+		// The key was another client's. What was moved since the reading before
+		// is that one's, and what follows too until the location surely has
+		// the change: then the peer was not removed for it, and is c's.
+		since, has := svc.servedSince(loc, c)
+		if is := cmp.Or(there[had.ID], had); is.OwnerID != c.OwnerID {
+			if r.other = r.taken.Unix(); !since.IsZero() {
+				r.other = since.Unix()
+			}
+		}
+		h.countFormer(had, loc, st, there, r)
+		h.setLast(keyAt{loc, pub}, had, st)
+		if (has.IsZero() || r.taken.Sub(has) < appliedSlack) && (since.IsZero() || r.taken.Sub(since) < handoverSlack) {
+			waits[pub] = true
+			continue
+		}
+		changes = append(changes, change{had, c, st})
+	}
+	// Two clients can have got each other's key.
+	for _, g := range changes {
+		h.end(place{g.from.ID, loc}, there)
+	}
+	for _, g := range changes {
+		at := place{g.to.ID, loc}
+		a := h.counters[at]
+		if a == nil {
+			a = &store.Activity{ClientID: g.to.ID, LocationID: loc}
+			h.counters[at] = a
+		}
+		if loc == store.MainLocation {
+			a.Server = h.host
+		}
+		a.RxBytes, a.TxBytes, h.changed[at] = max(g.st.RxBytes, 0), max(g.st.TxBytes, 0), true
+		h.setLast(keyAt{loc, g.st.PublicKey}, g.to, g.st)
+	}
+	for pub, st := range peers {
+		c := h.clients[pub]
+		if c == nil || waits[pub] {
+			continue
+		}
+		_, r := h.holder(svc.servedTo, loc, st, c, r)
+		r.given = c.HandedAt
+		if r.known && r.given > c.OwnedFrom {
+			r.given = c.OwnedFrom // HandedAt is of what the key was before, which counted for whoever had it
+		}
+		h.observe(c, loc, st, r)
+		h.setLast(keyAt{loc, pub}, c, st)
+	}
+}
+
+// countFormer counts what the reading st says more for c, which has the key no
+// more or was deleted.
+func (h *historian) countFormer(c *store.Client, loc string, st wg.PeerStat, there map[string]*store.Client, r reading) {
+	at := place{c.ID, loc}
+	// With the owner it has now, not when the location was given it.
+	if is := there[c.ID]; is != nil {
+		r.given = is.HandedAt
+		if is.PublicKey != st.PublicKey || r.known && r.given > is.OwnedFrom {
+			r.given = is.OwnedFrom // HandedAt is of the key it has now
+		}
+		r.given = max(r.given, r.other)
+		h.observe(is, loc, st, r)
+		return
+	}
+	if g, ok := h.gone[c.ID]; ok {
+		c = g.Client
+	}
+	// Of a client that was deleted only its owner's count is left.
+	last := h.counters[at]
+	rx, tx := h.movedSince(c, last, st, r)
+	h.use(usageKey{place{"", loc}, h.ownerOf(c, loc, last, max(c.OwnedFrom, r.other), st, r.taken), r.day}, rx, tx)
+	if last == nil {
+		last = &store.Activity{ClientID: c.ID, LocationID: loc}
+		h.counters[at] = last
+	}
+	last.RxBytes, last.TxBytes = max(st.RxBytes, 0), max(st.TxBytes, 0)
+	delete(h.changed, at)
+}
+
+// end notes that the peer which the counters at are of is gone, or another
+// client's.
+func (h *historian) end(at place, there map[string]*store.Client) {
+	a := h.counters[at]
+	if there[at.client] == nil {
+		delete(h.counters, at)
+		delete(h.changed, at)
+	} else if a != nil && (a.RxBytes != 0 || a.TxBytes != 0) {
+		a.RxBytes, a.TxBytes, h.changed[at] = 0, 0, true
+	}
+}
+
+// countRemoved counts what removed peers moved after their statistics were read
+// before: served returns the client that had the key at a location, read is
+// when each location was read.
+func (h *historian) countRemoved(served servedTo, there map[string]*store.Client, read map[string]time.Time, now time.Time) {
 	for loc, list := range h.removed {
 		day := h.movedOn(loc, now)
 		when, ok := read[loc]
@@ -466,47 +685,35 @@ func (h *historian) countRemoved(servedTo func(loc, public string) *store.Client
 			when = now
 		}
 		for _, st := range list {
-			c := servedTo(loc, st.PublicKey)
+			c, r := h.holder(served, loc, st, h.clients[st.PublicKey], reading{taken: when, now: now, day: day})
 			if c == nil {
-				if c = h.clients[st.PublicKey]; c == nil {
-					continue // it was removed long ago, or by another run
-				}
+				continue // it was removed long ago, or by another run
 			}
-			// With the owner it has now, not when the location was given it.
-			at, is := place{c.ID, loc}, there[c.ID]
-			if is == nil {
-				if g, ok := h.gone[c.ID]; ok {
-					c = g.Client
-				}
-				// Of a client that was deleted only its owner's count is left.
-				rx, tx := h.movedSince(c, h.counters[at], st)
-				h.use(usageKey{place{"", loc}, h.ownerOf(c, loc, h.counters[at], c.OwnedFrom, st, when), day}, rx, tx)
-				delete(h.counters, at)
-				delete(h.changed, at)
-				continue
-			}
-			given := is.HandedAt
-			if is.PublicKey != st.PublicKey {
-				given = is.OwnedFrom // HandedAt is of the key it has now
-			}
-			h.observe(is, loc, st, reading{when, now, day, given})
-			if a := h.counters[at]; a.RxBytes != 0 || a.TxBytes != 0 {
-				a.RxBytes, a.TxBytes, h.changed[at] = 0, 0, true
-			}
+			h.countFormer(c, loc, st, there, r)
+			h.end(place{c.ID, loc}, there)
+			delete(h.last, keyAt{loc, st.PublicKey})
 		}
 	}
 	h.removed = nil
 }
 
 // movedSince returns what the reading st of the client c says more than the one
-// before, last.
-func (h *historian) movedSince(c *store.Client, last *store.Activity, st wg.PeerStat) (rx, tx int64) {
+// before: r.last or, when this run has none of the key, the client's last.
+func (h *historian) movedSince(c *store.Client, last *store.Activity, st wg.PeerStat, r reading) (rx, tx int64) {
+	was, wasTx, ok := r.last.upTo(st)
+	switch {
+	case ok:
+		last = &store.Activity{RxBytes: was, TxBytes: wasTx}
+	case r.known && st.Added.After(h.began):
+		// The first reading of this peer, whatever was known of another one.
+		last = &store.Activity{}
+	}
 	switch {
 	case last == nil || last.RxBytes < 0:
 		// Nothing is known of what it moved until now: count from here,
 		// unless it was added since, for this client: its key can have been
 		// another one's.
-		another := st.PublicKey == c.PublicKey && c.HandedAt > c.OwnedFrom && st.Added.Unix() < c.HandedAt
+		another := !r.known && st.PublicKey == c.PublicKey && c.HandedAt > c.OwnedFrom && st.Added.Unix() < c.HandedAt
 		if another || !st.Added.After(h.began) {
 			return 0, 0
 		}
@@ -568,6 +775,13 @@ type reading struct {
 	taken, now time.Time
 	day        int64 // for which what was moved since the one before counts
 	given      int64 // see ownerOf
+	// last is the one before of the key, if this run has it, and known
+	// whether the peer is surely the client's, as when it has it.
+	last  counted
+	known bool
+	// other is when another owner's client got the key, about: what was moved
+	// in a long time in which that happened is nobody's. 0: none did.
+	other int64
 }
 
 // observe takes in the reading st of the client c at location loc.
@@ -575,7 +789,7 @@ func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, r readi
 	at, now := place{c.ID, loc}, r.now
 	st.RxBytes, st.TxBytes = max(st.RxBytes, 0), max(st.TxBytes, 0)
 	last := h.counters[at]
-	rx, tx := h.movedSince(c, last, st)
+	rx, tx := h.movedSince(c, last, st, r)
 	owner := h.ownerOf(c, loc, last, r.given, st, r.taken) // of what this reading tells
 	if last == nil {
 		last = &store.Activity{ClientID: c.ID, LocationID: loc}
@@ -646,10 +860,8 @@ func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, r readi
 		conn = h.open[k]
 	}
 	if over(conn) {
-		for o, other := range h.open {
-			if o.place == at && other.LastSeen >= begin {
-				begin = now.Unix() // it was at another address until just now
-			}
+		if h.latest[at] >= begin {
+			begin = now.Unix() // it was at another address until just now
 		}
 		h.started[at]++
 		conn = &openConn{Connection: store.Connection{ClientID: c.ID, OwnerID: c.OwnerID, LocationID: loc,
@@ -658,6 +870,7 @@ func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, r readi
 	}
 	conn.changed = conn.changed || rx > 0 || tx > 0 || seen > conn.LastSeen
 	conn.LastSeen = max(conn.LastSeen, conn.StartedAt, seen)
+	h.latest[at] = max(h.latest[at], conn.LastSeen)
 	conn.RxBytes, conn.TxBytes = wg.AddBytes(conn.RxBytes, rx), wg.AddBytes(conn.TxBytes, tx)
 }
 

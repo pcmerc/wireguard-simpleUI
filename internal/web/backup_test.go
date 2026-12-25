@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/backup"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
@@ -175,5 +176,17 @@ func TestBackupScheduledStatus(t *testing.T) {
 	}
 	if strings.Contains(r.Body, backupPass) {
 		t.Fatal("passphrase shown on the page")
+	}
+}
+
+func TestShortDuration(t *testing.T) {
+	for _, s := range []string{"24h", "1h", "1h30m", "12h30m", "10h", "20m", "1h0m30s"} {
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := shortDuration(d); got != s {
+			t.Errorf("%s: %s", s, got)
+		}
 	}
 }

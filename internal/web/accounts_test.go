@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
+	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -109,10 +110,12 @@ func TestRoleSyncEndsSessions(t *testing.T) {
 	c := e.client("laptop", staff.ID, alice.ID)
 	old := e.login("alice")
 	old.post("/unlock", unlockForm(c))
+	p := ssoProvider()
+	p.Cfg.RoleMappings = []config.ClaimMapping{{Claim: "admins", Value: rbac.RoleAdmin}}
 	signIn := func(role string) {
 		t.Helper()
 		r := httptest.NewRequest("GET", "/auth/corp/callback", nil)
-		if _, err := e.srv.resolveSSOUser(r, ssoProvider(), ssoIdentity("alice@example.test"), auth.Decision{Allowed: true, Role: role}); err != nil {
+		if _, err := e.srv.resolveSSOUser(r, p, ssoIdentity("alice@example.test"), auth.Decision{Allowed: true, Role: role}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -184,7 +187,9 @@ func TestAuditNamesChanges(t *testing.T) {
 	// something else.
 	for name, want := range map[string]string{"x], (failed); sign_in_exempt: false -> true; clients=[y": `clients=["x], (failed); sign_in_exempt: false -> true; clients=[y"]`,
 		"a\u202eb": `clients=["a\u202eb"]`, "Büro 1": "clients=[Büro 1]"} {
-		c := e.client(name, "", "")
+		c := e.client("new", "", "")
+		// One that an earlier version took.
+		storetest.Exec(t, e.svc.Store, "UPDATE clients SET name = '"+name+"' WHERE id = '"+c.ID+"'")
 		e.login("admin").post("/clients/bulk", url.Values{"action": {"disable"}, "ids": {c.ID}})
 		if got := lastAudit(t, e, "client.bulk_disable").Details; got != want {
 			t.Errorf("%s, want %s", got, want)

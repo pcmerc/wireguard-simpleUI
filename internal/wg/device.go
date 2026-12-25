@@ -13,11 +13,15 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 )
 
 // PeerStat is the runtime state of a peer.
@@ -31,6 +35,11 @@ type PeerStat struct {
 	// Added is when this program added the peer, so its counters began at 0
 	// then; zero: it was there before, or that is not known.
 	Added time.Time
+	// AddedThere is Added by the clock of a worker, which this server's can
+	// differ from: the same in every reading of the peer, 0 when not known.
+	AddedThere int64
+	// Run tells apart the runs of a worker's program that report the peer.
+	Run string
 }
 
 // AddBytes adds traffic counters, stopping at the largest int64: a worker
@@ -131,6 +140,7 @@ type cliDevice struct {
 	mu        sync.Mutex
 	absent    bool    // there was no interface when Check looked last
 	usable    bool    // the tool can read the interface that is there
+	up        bool    // it was up when Check looked last
 	unmarked  string  // the number of the interface, if marking it failed
 	served    claimed // the interface
 	host      claimed // the firewall rules of the host
@@ -144,9 +154,16 @@ func run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	// With LOG_LEVEL the userspace implementation writes to the output of the
+	// command that started it for as long as it runs, instead of closing it.
+	cmd.Env = slices.DeleteFunc(secure.CommandEnv(), func(v string) bool { return strings.HasPrefix(v, "LOG_LEVEL=") })
+	cmd.WaitDelay = 5 * time.Second
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
+	if errors.Is(err, exec.ErrWaitDelay) { // it succeeded, but not all that it started ended
+		err = nil
+	}
 	if err != nil {
 		return out, fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
@@ -310,21 +327,28 @@ func (d *cliDevice) Check(ctx context.Context, publicKey string) (Presence, erro
 	if !d.manage {
 		return Present, nil
 	}
-	d.absent = false
+	d.absent, d.up = false, false
 	out, err := run(ctx, "ip", "-d", "link", "show", "dev", d.name)
 	if noDevice(err) {
 		d.absent, d.usable = true, false
+		// The userspace implementation still answers to this name when its
+		// interface was given another one, for which there are no rules.
+		if out, err := run(ctx, d.tool, "show", d.name, "public-key"); err == nil && publicKey != "" && strings.TrimSpace(string(out)) == publicKey {
+			switch n, err := d.clearPeers(ctx); {
+			case err != nil:
+				return Absent, fmt.Errorf("wg: the interface %s was given another name; disconnecting its clients failed: %w", d.name, err)
+			case n > 0:
+				d.log.Error("the interface was given another name, for which there are no firewall rules: its clients were disconnected; give it its name back, or remove it", "interface", d.name)
+			}
+		}
 		return Absent, nil
 	} else if err != nil {
 		return Absent, fmt.Errorf("wg: looking for the interface %s: %w", d.name, err)
 	}
-	up, marked, sameType := false, false, false
-	if _, flags, ok := strings.Cut(string(out), "<"); ok {
-		flags, _, _ = strings.Cut(flags, ">")
-		up = slices.Contains(strings.Split(flags, ","), "UP")
-	}
+	marked, sameType := false, false
+	d.up = isUp(out)
 	present, stale := Present, Stale
-	if !up {
+	if !d.up {
 		present, stale = SetDown, SetDown
 	}
 	for line := range strings.Lines(string(out)) {
@@ -383,6 +407,13 @@ func (d *cliDevice) Check(ctx context.Context, publicKey string) (Presence, erro
 	return Vacant, nil
 }
 
+// isUp reports whether an interface is up, from what ip says about it.
+func isUp(link []byte) bool {
+	_, flags, _ := strings.Cut(string(link), "<")
+	flags, _, _ = strings.Cut(flags, ">")
+	return slices.Contains(strings.Split(flags, ","), "UP")
+}
+
 func (d *cliDevice) Up(ctx context.Context, addrs []netip.Prefix, mtu int) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -432,6 +463,18 @@ func (d *cliDevice) Up(ctx context.Context, addrs []netip.Prefix, mtu int) error
 		// One that is there later is this one if it has the same number.
 		if out, err := run(ctx, "ip", "link", "show", "dev", d.name); err == nil {
 			d.unmarked, _, _ = strings.Cut(string(out), ":")
+		}
+	}
+	if d.up && !absent {
+		// Setting it up does nothing, unless something else set it down
+		// since Check. It then has clients that nothing may restrict any
+		// more, as after a SetDown, and must not come up with them.
+		out, err := run(ctx, "ip", "link", "show", "dev", d.name)
+		if err != nil || isUp(out) {
+			return err
+		}
+		if _, err := d.clearPeers(ctx); err != nil {
+			return fmt.Errorf("wg: the interface %s was set down; removing its clients before it comes up again: %w", d.name, err)
 		}
 	}
 	_, err = run(ctx, "ip", "link", "set", "dev", d.name, "up")
@@ -673,15 +716,18 @@ func (d *cliDevice) Sync(ctx context.Context, cfg DeviceConfig) error {
 	if err := os.MkdirAll(d.runDir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(d.runDir, "wg-*.conf")
+	if err := d.removeKeyFiles(); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(d.runDir, keyFiles)
 	if err != nil {
 		return err
 	}
 	path := f.Name()
 	defer func() {
-		// best effort: overwrite then remove the file holding the private key
-		_ = os.WriteFile(path, make([]byte, len(data)), 0o600)
-		_ = os.Remove(path)
+		if err := removeKeyFile(path); err != nil {
+			d.log.Warn("removing a file with the server's private key failed", "file", path, "err", err)
+		}
 	}()
 	if err := f.Chmod(0o600); err != nil {
 		f.Close()
@@ -696,6 +742,44 @@ func (d *cliDevice) Sync(ctx context.Context, cfg DeviceConfig) error {
 	}
 	_, err = run(ctx, d.tool, "syncconf", d.name, path)
 	return err
+}
+
+// keyFiles is the pattern of the names of the files that Sync makes, with the
+// private key of the server and the preshared keys.
+const keyFiles = "wg-*.conf"
+
+// removeKeyFiles removes the files that a process left that was killed during
+// a Sync.
+func (d *cliDevice) removeKeyFiles() error {
+	left, err := os.ReadDir(d.runDir)
+	if err != nil {
+		return err
+	}
+	for _, f := range left {
+		if is, _ := path.Match(keyFiles, f.Name()); !is {
+			continue
+		}
+		if err := removeKeyFile(filepath.Join(d.runDir, f.Name())); err != nil {
+			return fmt.Errorf("wg: removing a file with the server's private key: %w", err)
+		}
+	}
+	return nil
+}
+
+// removeKeyFile overwrites the file, as far as that is possible, and removes
+// it.
+func removeKeyFile(path string) error {
+	if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() {
+		if f, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+			_, _ = f.Write(make([]byte, fi.Size()))
+			_ = f.Sync()
+			f.Close()
+		}
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func (d *cliDevice) Peers(ctx context.Context) ([]PeerStat, error) {

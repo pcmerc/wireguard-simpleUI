@@ -2,10 +2,12 @@ package store
 
 import (
 	"context"
+	"errors"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Upgrading from schema 2 marks only addresses of accounts nobody has signed
@@ -312,5 +314,32 @@ func TestMigrateLargeCounts(t *testing.T) {
 	}
 	if r := d.Tables["bandwidth_usage"][0]; r["day_bytes"] != int64(maxCounted) || r["week_bytes"] != int64(maxCounted) || r["month_bytes"] != int64(5) {
 		t.Errorf("%v", r)
+	}
+}
+
+// With a schema that is current, a start does not wait for a server that holds
+// the lock, such as one whose host was cut off.
+func TestCurrentSchemaNeedsNoLock(t *testing.T) {
+	ctx := context.Background()
+	s := openRaw(t)
+	if s.d == dialectSQLite {
+		t.Skip("has no such lock")
+	}
+	if err := s.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := s.lockMigrations(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	short, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := s.migrate(short); err != nil {
+		t.Error(err)
+	}
+	// It is held.
+	if _, err := s.lockMigrations(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Error(err)
 	}
 }

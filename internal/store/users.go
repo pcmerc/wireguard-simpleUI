@@ -74,25 +74,26 @@ func (s *Store) CountActiveAdmins(ctx context.Context) (int, error) {
 	return n, err
 }
 
-// CreateUser inserts u, assigning an ID when empty. It returns ErrConflict
+// CreateUser inserts u, assigning an ID when empty, as a member of the groups
+// groupIDs. It returns ErrConflict
 // for a username that exists, and ErrEmailInUse for another account's email
 // address.
-func (s *Store) CreateUser(ctx context.Context, u *User) error {
-	return s.createUser(ctx, u, nil)
+func (s *Store) CreateUser(ctx context.Context, u *User, groupIDs ...string) error {
+	return s.createUser(ctx, u, nil, groupIDs)
 }
 
 // CreateSSOUser creates u, as CreateUser does, and links the identity i to
 // it in the same transaction, so no other sign-in can link to the new
 // account first.
 func (s *Store) CreateSSOUser(ctx context.Context, u *User, i *SSOIdentity) error {
-	return s.createUser(ctx, u, i)
+	return s.createUser(ctx, u, i, nil)
 }
 
 // createUser inserts u, and links the identity link to it if one is given.
 // An email address must not be another account's (ErrEmailInUse): the
 // check and the insert run alone (lockedTx), so two concurrent creations
 // cannot both take one address.
-func (s *Store) createUser(ctx context.Context, u *User, link *SSOIdentity) error {
+func (s *Store) createUser(ctx context.Context, u *User, link *SSOIdentity, groupIDs []string) error {
 	if u.ID == "" {
 		u.ID = secure.RandomID()
 	}
@@ -107,6 +108,9 @@ func (s *Store) createUser(ctx context.Context, u *User, link *SSOIdentity) erro
 			u.TOTPSecret, u.TOTPEnabled, u.TOTPLastStep, u.Language, u.ClientQuota, u.FailedLogins, u.LockedUntil,
 			u.LastLoginAt, u.CreatedAt, u.UpdatedAt, u.EmailVerified, u.Bandwidth.encode()); err != nil {
 			return wrapErr(err)
+		}
+		if err := s.setUserGroups(ctx, tx, u.ID, groupIDs); err != nil {
+			return err
 		}
 		if link == nil {
 			return nil
@@ -502,11 +506,16 @@ func (s *Store) UnlockUser(ctx context.Context, userID string) error {
 	return err
 }
 
+// maxStepAhead is how many time steps (30 seconds each) the last code used can
+// be ahead of the present one. Codes are accepted one step early or late.
+const maxStepAhead = 10
+
 // AdvanceTOTPStep atomically records that the TOTP time step was consumed.
 // It returns false if the step (or a later one) was already used, which
-// prevents replay of a code within its validity window.
+// prevents replay of a code within its validity window. A step far ahead was
+// recorded with a clock that was: it would refuse every code until then.
 func (s *Store) AdvanceTOTPStep(ctx context.Context, userID string, step int64) (bool, error) {
-	res, err := s.exec(ctx, s.db, `UPDATE app_users SET totp_last_step = ? WHERE id = ? AND totp_last_step < ?`, step, userID, step)
+	res, err := s.exec(ctx, s.db, `UPDATE app_users SET totp_last_step = ? WHERE id = ? AND (totp_last_step < ? OR totp_last_step > ?)`, step, userID, step, step+maxStepAhead)
 	if err != nil {
 		return false, err
 	}
@@ -647,9 +656,9 @@ func (s *Store) SetUserGroups(ctx context.Context, userID string, groupIDs []str
 // but only while the account is enabled: it returns ErrUserChanged for an
 // account disabled meanwhile and ErrNotFound for a deleted one. Single
 // sign-on uses it, so that a sign-in an administrator disabled the account
-// during changes nothing.
-func (s *Store) SyncUserGroups(ctx context.Context, userID string, groupIDs []string) error {
-	return s.lockedTx(ctx, func(tx *sql.Tx) error {
+// during changes nothing. before are the groups that it had.
+func (s *Store) SyncUserGroups(ctx context.Context, userID string, groupIDs []string) (before []string, err error) {
+	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
 		var disabled bool
 		if err := s.queryRow(ctx, tx, `SELECT disabled FROM app_users WHERE id = ?`+s.forUpdate(), userID).Scan(&disabled); err != nil {
 			return wrapErr(err)
@@ -657,8 +666,16 @@ func (s *Store) SyncUserGroups(ctx context.Context, userID string, groupIDs []st
 		if disabled {
 			return ErrUserChanged
 		}
+		rows, err := s.query(ctx, tx, `SELECT group_id FROM group_members WHERE user_id = ? ORDER BY group_id`, userID)
+		if err != nil {
+			return err
+		}
+		if before, err = scanStrings(rows); err != nil {
+			return err
+		}
 		return s.setUserGroups(ctx, tx, userID, groupIDs)
 	})
+	return before, err
 }
 
 func (s *Store) setUserGroups(ctx context.Context, q querier, userID string, groupIDs []string) error {

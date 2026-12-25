@@ -26,6 +26,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 )
 
 // Backend names.
@@ -155,6 +157,16 @@ type Spec struct {
 	ClientIsolation bool   // block client-to-client traffic
 	OpenListenPort  bool   // accept the WireGuard UDP port on INPUT
 	Clients         []Client
+	// anywhere: the kernel cannot tell by which interface a sender is reached.
+	anywhere bool
+}
+
+// AsAnywhere returns s for a kernel that cannot tell by which interface a
+// sender is reached, if that is so.
+func (s *Spec) AsAnywhere(is bool) *Spec {
+	out := *s
+	out.anywhere = is
+	return &out
 }
 
 var (
@@ -322,6 +334,7 @@ func runFor(ctx context.Context, limit time.Duration, stdin, name string, args .
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = secure.CommandEnv()
 	cmd.WaitDelay = time.Second // what it started may keep the output open
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
@@ -396,6 +409,9 @@ type Manager struct {
 	alone  bool
 	tidyAt time.Time
 	limits limitState
+	// toldOrigin is whether it was logged that the backend cannot tell where
+	// packets come from.
+	toldOrigin bool
 	// shown is what Status returns, without waiting for a command, and
 	// shownLimits what LimitsErr does.
 	shown       atomic.Pointer[status]
@@ -442,6 +458,9 @@ func (m *Manager) Apply(ctx context.Context, setting string, s *Spec) error {
 	name := setting
 	if name == BackendAuto || name == "" {
 		name = Detect(ctx, m.run)
+		if name == BackendNone && m.backend != nil {
+			name = m.backend.Name() // it worked before, and says itself what is wrong
+		}
 	}
 	b := m.backend
 	if b == nil || b.Name() != name {
@@ -484,6 +503,12 @@ func (m *Manager) apply(ctx context.Context, b Backend, setting string, s *Spec)
 		return m.result(err)
 	}
 	m.noIPv6 = false
+	if l, ok := b.(interface{ lacksOrigin() bool }); !ok || !l.lacksOrigin() {
+		m.toldOrigin = false
+	} else if !m.toldOrigin {
+		m.toldOrigin = true
+		m.log.Warn("the firewall of this kernel cannot tell by which interface the sender of a packet is reached (nftables: fib, iptables: rpfilter): who can send packets to this server from a network next to it with a forged sender could make connections for clients that their rules do not allow; load the modules nft_fib_inet, or ipt_rpfilter and ip6t_rpfilter, or set net.ipv4.conf.all.rp_filter to 1", "backend", b.Name())
+	}
 	if !m.alone && !time.Now().Before(m.tidyAt) {
 		m.alone = m.removeOthers(ctx, b.Name())
 	}

@@ -85,6 +85,8 @@ type statusRequest struct {
 	// counts them from 1 then.
 	Removed []removedStat `json:"removed,omitempty"`
 	Run     string        `json:"run,omitempty"`
+	// Seq counts the reports of a run, from 1; 0 from versions before 0.14.4.
+	Seq int64 `json:"seq,omitempty"`
 }
 
 // clockSlack is how many seconds a worker's clock can differ from this
@@ -520,7 +522,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request, l *store.L
 		if !r.URL.Query().Has(paramLimits) {
 			snap = snap.WithoutLimits()
 		}
-		if h := snap.Hash(); h != have {
+		h := snap.Hash()
+		s.Svc.NoteHash(l.ID, h)
+		if h != have {
 			if len(cut) > 0 {
 				s.Log.Warn("an earlier version runs on a worker and does not take all firewall rules of some clients: they reach less than they may there; update the worker", "location", l.ID, "clients", len(cut), "such_as", cut[:min(len(cut), 5)])
 			}
@@ -569,7 +573,7 @@ func (req *statusRequest) report(now time.Time) core.Report {
 		return time.Unix(max(min(t, now.Unix()), 1), 0)
 	}
 	stat := func(p peerStat) wg.PeerStat {
-		st := wg.PeerStat{PublicKey: p.PublicKey, RxBytes: p.Rx, TxBytes: p.Tx, LatestHandshake: at(p.Handshake), Added: at(p.Added)}
+		st := wg.PeerStat{PublicKey: p.PublicKey, RxBytes: p.Rx, TxBytes: p.Tx, LatestHandshake: at(p.Handshake), Added: at(p.Added), AddedThere: max(p.Added, 0)}
 		// A client's address as the worker sees it: no zone, which only
 		// a link-local address on the worker's own network would have.
 		if ap, err := netip.ParseAddrPort(p.Endpoint); err == nil && ap.Addr().Zone() == "" && ap.Port() != 0 {
@@ -580,7 +584,7 @@ func (req *statusRequest) report(now time.Time) core.Report {
 	for _, p := range req.Peers {
 		rep.Peers = append(rep.Peers, stat(p))
 	}
-	rep.Run = req.Run
+	rep.Run, rep.Seq = req.Run, req.Seq
 	for _, p := range req.Removed {
 		rep.Removed = append(rep.Removed, core.RemovedPeer{PeerStat: stat(p.peerStat), N: p.N})
 	}
@@ -603,6 +607,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, l *store.L
 	if errors.Is(err, core.ErrWorkerReplaced) {
 		closeConn(w)
 		writeJSON(w, http.StatusUnauthorized, errNotPart)
+		return
+	}
+	if errors.Is(err, core.ErrReportLate) {
+		writeJSON(w, http.StatusConflict, errorResponse{"there was a later report"})
 		return
 	}
 	if err != nil {

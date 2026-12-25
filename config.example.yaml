@@ -1,9 +1,11 @@
 # wireguard-simpleUI example configuration.
 #
 # Copy to config.yaml and start with `wireguard-simpleui -config config.yaml`
-# (or WGSUI_CONFIG=/path/config.yaml). Every value can also be set with a
-# WGSUI_* environment variable, which takes precedence. Unknown keys are
-# rejected so typos do not go unnoticed.
+# (or WGSUI_CONFIG=/path/config.yaml). Most values can also be set with a
+# WGSUI_* environment variable (README, "Configuration"), which takes
+# precedence; a secret read from a file (a *_file key here) goes before the
+# variable without _FILE. Unknown keys are rejected so typos do not go
+# unnoticed.
 #
 # Settings that administrators change at runtime (WireGuard addresses, port,
 # DNS, firewall backend, 2FA policy, quotas, ...) live in the database and are
@@ -16,7 +18,7 @@ base_url: "https://vpn.example.com"
 data_dir: /data
 log_level: info            # debug, info, warn, error
 
-# Reverse proxies whose X-Forwarded-For / X-Real-IP headers are trusted.
+# Reverse proxies whose X-Forwarded-For header is trusted.
 trusted_proxies: ["127.0.0.1/32", "::1/128"]
 
 # Networks from which administrators can use their role. Replaces the ones of
@@ -65,7 +67,9 @@ tls:
 
 database:
   driver: sqlite           # sqlite, mysql, postgres
-  # dsn: postgres://wgsui:secret@db:5432/wgsui?sslmode=require
+  # Over a network, verify the certificate of the database: sslmode=require
+  # (PostgreSQL) and tls=skip-verify (MySQL) encrypt, but accept any server.
+  # dsn: postgres://wgsui:secret@db:5432/wgsui?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.crt
   # dsn: wgsui:secret@tcp(db:3306)/wgsui?tls=true
   # dsn_file: /run/secrets/wgsui_dsn
 

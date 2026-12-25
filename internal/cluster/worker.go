@@ -105,6 +105,7 @@ type Worker struct {
 	// has not confirmed yet, numbered by removals since the start, run.
 	removed  []removedStat
 	removals int64
+	reports  int64 // sent since the start
 	run      string
 }
 
@@ -1102,7 +1103,8 @@ func (w *Worker) report(ctx context.Context) {
 	}
 	w.removed = w.removed[max(len(w.removed)-core.MaxReportRemoved, 0):]
 	last := w.removals
-	sr := statusRequest{Version: w.Version, Implementation: w.Implementation, Applied: w.applied, Peers: peers, Time: at, Removed: w.removed, Run: w.run}
+	w.reports++
+	sr := statusRequest{Version: w.Version, Implementation: w.Implementation, Applied: w.applied, Peers: peers, Time: at, Removed: w.removed, Run: w.run, Seq: w.reports}
 	short := func(err error) string {
 		if s := errText(err); len(s) > maxReportError {
 			return strings.ToValidUTF8(s[:maxReportError], "")
@@ -1141,6 +1143,11 @@ func (w *Worker) report(ctx context.Context) {
 		w.contact(ctx, false, stamp{})
 	case http.StatusUnauthorized:
 		w.revoke(ctx)
+	case http.StatusConflict:
+		if w.run == sr.Run {
+			w.run, w.reports = secure.RandomID(), 0
+			w.Log.Warn("the main server had later reports of this worker already, as when its host is set back to a snapshot; going on as if it was started again")
+		}
 	default:
 		w.failed(errors.New(a.errorText()))
 	}

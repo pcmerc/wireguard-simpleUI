@@ -229,6 +229,7 @@
   "client.allowed_ips_hint": "Networks the device routes through the tunnel. Empty uses the server default.",
   "client.auto": "automatic",
   "client.chart_empty": "No traffic recorded yet",
+  "client.choice_gone": "No longer available, choose again",
   "client.configuration": "Configuration",
   "client.create": "Create client",
   "client.created": "Created",

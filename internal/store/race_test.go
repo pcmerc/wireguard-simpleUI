@@ -7,8 +7,10 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	. "github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 // The checks that keep clients from using more locations read rows that
@@ -399,5 +401,76 @@ func TestRaceCreateWithinQuota(t *testing.T) {
 	}
 	if err := s.CreateClientWithin(ctx, &Client{Name: "z", PublicKey: "z0", OwnerID: u.ID}, 0); !errors.Is(err, ErrQuota) {
 		t.Fatalf("limit 0: %v, want ErrQuota", err)
+	}
+}
+
+// An account that is in use can be disabled: its sessions are written all the
+// time.
+func TestDisableWhileInUse(t *testing.T) {
+	ctx := t.Context()
+	s := open(t)
+	newUser(t, s, &User{Username: "root", Role: "admin", PasswordHash: "pw"})
+	for i := range 15 {
+		u := &User{Username: fmt.Sprint("u", i), Role: "user", PasswordHash: "pw"}
+		newUser(t, s, u)
+		at := time.Now().Unix()
+		id := func(k int) string { return fmt.Sprintf("%064d", i*100+k) }
+		for k := range 20 {
+			if err := s.CreateSession(ctx, &Session{IDHash: id(k), UserID: u.ID, CreatedAt: at, LastSeen: at, ExpiresAt: at + 3600}, SessionFor{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		shown := FormFields(u, nil)
+		want := shown
+		want.Disabled = true
+		errs := together(func() error {
+			for k := range 20 {
+				_ = s.TouchSession(ctx, id(k), at+1)
+			}
+			return nil
+		}, func() error { _, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want); return err })
+		if errs[1] != nil {
+			t.Fatal(errs[1])
+		}
+	}
+}
+
+// A new account and its groups are saved together or not at all, also when
+// several are created at the same moment.
+func TestCreateUserWithGroups(t *testing.T) {
+	ctx := t.Context()
+	s := open(t)
+	var groups []string
+	for i := range 4 {
+		g := &Group{Name: fmt.Sprint("g", i), ClientQuota: -1}
+		if err := s.CreateGroup(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+		groups = append(groups, g.ID)
+	}
+	storetest.Exec(t, s, `ALTER TABLE group_members RENAME TO gone`)
+	if err := s.CreateUser(ctx, &User{Username: "alice", Role: "user", ClientQuota: -1}, groups...); err == nil || errors.Is(err, ErrConflict) {
+		t.Errorf("when groups cannot be written: %v", err)
+	}
+	storetest.Exec(t, s, `ALTER TABLE gone RENAME TO group_members`)
+	if _, err := s.GetUserByUsername(ctx, "alice"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("an account without its groups: %v", err)
+	}
+	for i := range 25 {
+		create := func(k int) func() error {
+			return func() error {
+				u := &User{Username: fmt.Sprintf("u%d-%d", i, k), Role: "user", ClientQuota: -1}
+				if err := s.CreateUser(ctx, u, groups...); err != nil {
+					return err
+				}
+				if ids, err := s.UserGroupIDs(ctx, u.ID); err != nil || len(ids) != len(groups) {
+					return fmt.Errorf("%d groups, %v", len(ids), err)
+				}
+				return nil
+			}
+		}
+		if err := errors.Join(together(create(0), create(1), create(2))...); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

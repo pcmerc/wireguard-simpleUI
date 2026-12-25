@@ -202,9 +202,9 @@ func (s *Server) handleTakeOverPost(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	group := s.groupNames(r)[f.GroupID]
+	gm, um, _ := s.nameMaps(r)
 	for _, c := range clients {
-		s.audit(r, "client.created", c.Name, fmt.Sprintf("id=%s managed_key=false psk=%t takeover group=%s", c.ID, c.HasPSK(), auditText(group)))
+		s.auditAll(r, "client.created", c.Name, createdDetails(c, "takeover", gm, um, ""))
 	}
 	if p.NewKey {
 		d := &auditDetails{}

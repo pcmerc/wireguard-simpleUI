@@ -15,11 +15,16 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/backup"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
 // ErrNoServerKey is returned for data without the private key of the server,
 // which is made before anything else.
 var ErrNoServerKey = errors.New("core: the server's private key is missing in the data")
+
+// ErrBadServerKey is returned for data whose private key of the server can be
+// decrypted, but is not a key: a server with it would not start.
+var ErrBadServerKey = errors.New("core: the server's private key in the data is not a key")
 
 // MakeBackup returns the contents of a backup of st, once it is sure that
 // master decrypts the secrets in it.
@@ -56,8 +61,12 @@ func checkServerKey(sealed string, master []byte) error {
 	if err != nil {
 		return err
 	}
-	if _, err := box.OpenString(sealed, "server:private_key"); err != nil {
+	key, err := box.OpenString(sealed, "server:private_key")
+	if err != nil {
 		return errors.New("core: the secret key does not decrypt the server key")
+	}
+	if _, err := wg.PublicKey(key); err != nil {
+		return ErrBadServerKey
 	}
 	return nil
 }
@@ -97,6 +106,9 @@ type backupState struct {
 	mu    sync.Mutex
 	err   error
 	errAt time.Time
+	// looked is set once this service looked whether a backup is due: only
+	// before that can one it began have been interrupted.
+	looked bool
 	// warnedLoose is set once the loose permissions of the backup
 	// directory were logged.
 	warnedLoose atomic.Bool
@@ -110,6 +122,8 @@ type backupState struct {
 // backupRetry is how long a failed scheduled backup waits before the next
 // attempt.
 const backupRetry = time.Hour
+
+var errBackupInterrupted = errors.New("the service was stopped or killed while it wrote the last backup, which can be for want of memory; the next one is tried an hour after that")
 
 // BackupStatus returns the state of the scheduled backups.
 func (svc *Service) BackupStatus() BackupStatus {
@@ -140,6 +154,8 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 	}
 	svc.backups.mu.Lock()
 	failed, errAt, last := svc.backups.err != nil, svc.backups.errAt, svc.backups.last
+	first := !svc.backups.looked
+	svc.backups.looked = true
 	svc.backups.mu.Unlock()
 	if failed && now.Sub(errAt) < backupRetry {
 		return
@@ -157,7 +173,19 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 	if !last.IsZero() && now.Sub(last) < b.Interval-5*time.Minute {
 		return
 	}
-	name, size, note, err := svc.writeBackup(ctx, now)
+	var name, note string
+	var size int64
+	var err error
+	if at, ok := backup.Interrupted(b.Dir, now); first && ok {
+		// Not again at once: when a backup needs more memory than there is,
+		// the service would never get further than this.
+		now, err = at, errBackupInterrupted
+	} else {
+		if err := backup.RemoveUnfinished(b.Dir, now); err != nil && !errors.Is(err, os.ErrNotExist) {
+			svc.Log.Warn("removing unfinished backups failed", "dir", b.Dir, "err", err)
+		}
+		name, size, note, err = svc.writeBackup(ctx, now)
+	}
 	svc.backups.mu.Lock()
 	wasFailing := svc.backups.err != nil
 	if err != nil {
@@ -182,10 +210,10 @@ func (svc *Service) scheduledBackup(ctx context.Context, now time.Time) {
 	}
 	svc.Audit(ctx, nil, "", "backup.created", name, details)
 	if future, _ := backup.Future(b.Dir, now); len(future) > 0 {
-		svc.Log.Warn("ignoring backups dated in the future; check the clock, or move them away", "dir", b.Dir, "files", strings.Join(future, ", "))
+		svc.Log.Warn("ignoring backups dated in the future; check the clock, or move them away", "dir", b.Dir, "count", len(future), "files", strings.Join(future[:min(len(future), 10)], ", "))
 	}
 	if ignored, _ := backup.Ignored(b.Dir); len(ignored) > 0 {
-		svc.Log.Warn("ignoring files named like backups that do not look like the backup their name says (last written before that time, or further hard links to another file); they are not counted or removed, check who made them", "dir", b.Dir, "files", strings.Join(ignored, ", "))
+		svc.Log.Warn("ignoring files named like backups that belong to another user, that others can read or write, or that do not look like the backup their name says (last written before that time, or empty or another kind of file); they are not counted or removed, so they fill up the directory: check who made them, or the owner and permissions that a share gives them", "dir", b.Dir, "count", len(ignored), "files", strings.Join(ignored[:min(len(ignored), 10)], ", "))
 	}
 	removed, err := backup.Prune(b.Dir, b.Keep, now)
 	if err != nil {

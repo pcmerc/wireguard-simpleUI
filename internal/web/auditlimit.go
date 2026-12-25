@@ -262,7 +262,7 @@ func (s *Server) auditSummary(ctx context.Context, sum *failureSummary) {
 const summaryMinTime = time.Second
 
 // Close writes the summary of the failed sign-ins left out of the audit log
-// in the current window, which would otherwise be lost when the server
+// in the current window, and how many confirmations were, which would otherwise be lost when the server
 // stops. Call it after the HTTP server stopped and before the store closes.
 // It first waits for a summary the window's timer is writing, until ctx's
 // deadline or for summaryMinTime when that is later, then gives its own
@@ -279,12 +279,16 @@ func (s *Server) Close(ctx context.Context) {
 		defer stop()
 	}
 	sum := s.failures.close()
-	if sum == nil {
+	left := append(s.asked.close(), s.unchecked.close()...)
+	if sum == nil && len(left) == 0 {
 		return
 	}
 	own, cancelOwn := atLeast(ctx, summaryMinTime)
 	defer cancelOwn()
-	s.auditSummary(own, sum)
+	if sum != nil {
+		s.auditSummary(own, sum)
+	}
+	s.auditLeftOut(own, left)
 }
 
 // atLeast returns ctx, or, when it has less than d left or has ended, a

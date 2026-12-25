@@ -3,11 +3,16 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
@@ -28,6 +33,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/firewall"
 	"github.com/pcmerc/wireguard-simpleui/internal/i18n"
 	"github.com/pcmerc/wireguard-simpleui/internal/mail"
+	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/web"
@@ -54,6 +60,11 @@ func main() {
 	if *showVersion {
 		fmt.Println("wireguard-simpleui", version)
 		return
+	}
+	// Not a server, when another command was meant.
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "error: unknown command %q; the commands are backup, restore and healthcheck, before any option\n", flag.Arg(0))
+		os.Exit(2)
 	}
 	if err := run(*configPath); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -118,6 +129,13 @@ func run(configPath string) error {
 	if err != nil {
 		return fmt.Errorf("secret key: %w", err)
 	}
+	if lock != nil {
+		// Second names of a key, or a part of one, from a process that was killed.
+		own := filepath.Join(cfg.DataDir, "secret.key")
+		if err := errors.Join(secure.RemoveUnfinished(own), secure.RemoveUnfinished(own+restoringExt)); err != nil {
+			log.Warn("removing unfinished files of the secret key failed", "err", err)
+		}
+	}
 	restrictDataPermissions(log, cfg.DataDir, cfg.SecretKeyFile)
 	box, err := secure.NewBox(master)
 	if err != nil {
@@ -131,6 +149,7 @@ func run(configPath string) error {
 		return runWorker(ctx, cfg, log, box)
 	}
 	warnTrustedProxies(log, cfg, hasInterface)
+	checkRoles(log, cfg)
 	if cfg.Backup.PassphraseFile != "" && cfg.Backup.Passphrase == "" {
 		log.Warn("the file with the backup passphrase is empty: no scheduled backups are made", "setting", "WGSUI_BACKUP_PASSPHRASE_FILE")
 	}
@@ -197,7 +216,11 @@ func run(configPath string) error {
 		return err
 	}
 	left := filepath.Join(cfg.DataDir, "secret.key") + restoringExt
-	if _, err := os.Lstat(left); err == nil {
+	if _, err := os.Lstat(left); err != nil {
+		// No restore was interrupted.
+	} else if key, err := secure.LoadOrCreateMasterKey(left, ""); err == nil && secure.Equal(string(key), string(master)) {
+		log.Warn("an interrupted restore left a copy of the secret key in use, which can be removed", "file", left)
+	} else {
 		log.Warn("a restore was interrupted before it replaced any data; restore again if you still want to, and remove the key that it left", "file", left)
 	}
 	var clusterID *cluster.Identity
@@ -206,6 +229,11 @@ func run(configPath string) error {
 			return err
 		}
 		svc.ClusterCert = clusterID.Cert
+	}
+	if msg, err := locationsIgnored(ctx, cfg, st); err != nil {
+		return err
+	} else if msg != "" {
+		log.Warn(msg)
 	}
 	if err := svc.Sync(ctx); err != nil {
 		log.Warn("initial synchronisation failed; the UI is still available to fix the configuration", "err", err)
@@ -248,7 +276,9 @@ func run(configPath string) error {
 			Cache:      autocert.DirCache(cfg.TLS.ACMECache),
 			Email:      cfg.TLS.ACMEEmail,
 		}
-		httpSrv.TLSConfig.GetCertificate = m.GetCertificate
+		if httpSrv.TLSConfig.GetCertificate, err = withLocalCertificate(m.GetCertificate); err != nil {
+			return fmt.Errorf("certificate for the health check: %w", err)
+		}
 		httpSrv.TLSConfig.NextProtos = append([]string{"h2", "http/1.1"}, httpSrv.TLSConfig.NextProtos...)
 		httpSrv.TLSConfig.NextProtos = append(httpSrv.TLSConfig.NextProtos, "acme-tls/1")
 		redirectSrv = newRedirectServer(cfg.TLS.HTTPRedirectListen, m.HTTPHandler(redirectHTTPS(cfg.BaseURL)))
@@ -402,7 +432,7 @@ func warnUpgrade(ctx context.Context, cfg *config.Config, log *slog.Logger) {
 		log.Warn("cannot tell whether another server uses the database that is upgraded", "err", err)
 	}
 	for _, in := range all {
-		if !stoppedHere(in) {
+		if !core.Stopped(in) {
 			log.Warn("the database is upgraded, and another server recorded that it uses it: stop every server of an earlier version, which may not apply all rules",
 				"host", hostName(in), "pid", in.PID, "last_seen", time.Unix(in.At, 0).UTC().Format(time.RFC3339))
 		}
@@ -426,6 +456,37 @@ func warnTrustedProxies(log *slog.Logger, cfg *config.Config, hasInterface func(
 	for _, a := range cfg.TrustedProxyZoned() {
 		if !hasInterface(a.Zone()) {
 			log.Warn("trusted proxy on an interface this host does not have: it is never trusted; name the interface as the host does, such as fe80::1%eth0", "proxy", a, "interface", a.Zone())
+		}
+	}
+}
+
+// locationsIgnored says that the database is one of a distributed main server
+// and cfg not that of one: without WGSUI_CLUSTER_MODE=main, which is not in a
+// backup, clients are served here whatever locations they may use.
+func locationsIgnored(ctx context.Context, cfg *config.Config, st *store.Store) (string, error) {
+	if cfg.Main() {
+		return "", nil
+	}
+	ls, err := st.ListLocations(ctx)
+	if err != nil || len(ls) == 0 {
+		return "", err
+	}
+	return fmt.Sprintf("the data has %d location(s) with a worker, but distributed mode is off: this server serves every client, also those that may use only other locations; set WGSUI_CLUSTER_MODE=main", len(ls)), nil
+}
+
+// checkRoles warns of roles for single sign-on that do not exist. Instead of
+// such a default role it is user, which new accounts got before too.
+func checkRoles(log *slog.Logger, cfg *config.Config) {
+	for i := range cfg.Auth.Providers {
+		p := &cfg.Auth.Providers[i]
+		if !rbac.ValidRole(p.DefaultRole) {
+			log.Warn("the default_role of a single sign-on provider is none of admin, operator, user and viewer; user is used", "provider", p.ID, "role", p.DefaultRole)
+			p.DefaultRole = rbac.RoleUser
+		}
+		for _, m := range p.RoleMappings {
+			if !rbac.ValidRole(m.Value) {
+				log.Warn("a role mapping of a single sign-on provider names none of the roles admin, operator, user and viewer: it lets people sign in, but gives them no role", "provider", p.ID, "claim", m.Claim, "role", m.Value)
+			}
 		}
 	}
 }
@@ -473,6 +534,30 @@ func healthAddr(cfg *config.Config) string {
 	return net.JoinHostPort("127.0.0.1", port)
 }
 
+// withLocalCertificate answers a connection from this host that names no
+// server, as the health check makes, with a certificate made for it, which
+// nobody trusts: autocert has none for it.
+func withLocalCertificate(next func(*tls.ClientHelloInfo) (*tls.Certificate, error)) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	of := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Unix(0, 0), NotAfter: time.Now().AddDate(100, 0, 0)}
+	der, err := x509.CreateCertificate(rand.Reader, of, of, key.Public(), key)
+	if err != nil {
+		return nil, err
+	}
+	local := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	return func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		from, _ := h.Conn.RemoteAddr().(*net.TCPAddr)
+		to, _ := h.Conn.LocalAddr().(*net.TCPAddr)
+		if h.ServerName == "" && from != nil && to != nil && (from.IP.IsLoopback() || from.IP.Equal(to.IP)) {
+			return local, nil
+		}
+		return next(h)
+	}, nil
+}
+
 func workerHealth(w *cluster.Worker) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -512,6 +597,11 @@ func redirectHTTPS(baseURL string) http.Handler {
 		target = "https://" + u.Host
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uri := r.URL.RequestURI()
+		if !strings.HasPrefix(uri, "/") { // it would become part of the host name
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
 		to := target
 		if to == "" {
 			host, _, err := net.SplitHostPort(r.Host)
@@ -520,7 +610,7 @@ func redirectHTTPS(baseURL string) http.Handler {
 			}
 			to = "https://" + host
 		}
-		http.Redirect(w, r, to+r.URL.RequestURI(), http.StatusMovedPermanently)
+		http.Redirect(w, r, to+uri, http.StatusMovedPermanently)
 	})
 }
 
@@ -532,29 +622,42 @@ func healthcheck() int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	_, port, err := net.SplitHostPort(cfg.Listen)
-	if err != nil {
-		port = "5000"
-	}
-	scheme := "http"
-	client := &http.Client{Timeout: 5 * time.Second}
-	// A worker's health endpoint is plain HTTP on the loopback interface.
-	if cfg.TLS.Mode != "none" && !cfg.Worker() {
-		scheme = "https"
-		// Loopback probe of our own listener; the certificate is issued for
-		// the public name, so verification is skipped for 127.0.0.1 only.
-		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec
-	}
-	resp, err := client.Get(scheme + "://127.0.0.1:" + port + "/healthz")
-	if err != nil {
+	if err := probe(cfg); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	return 0
+}
+
+func probe(cfg *config.Config) error {
+	addr := healthAddr(cfg)
+	// Anywhere but on every address, only that one answers.
+	if host, _, err := net.SplitHostPort(cfg.Listen); err == nil && host != "" && !cfg.Worker() {
+		if ip, err := netip.ParseAddr(host); err != nil || !ip.IsUnspecified() {
+			addr = cfg.Listen
+		}
+	}
+	scheme := "http"
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{}}
+	// A worker's health endpoint is plain HTTP on the loopback interface.
+	if cfg.TLS.Mode != "none" && !cfg.Worker() {
+		scheme = "https"
+		// A probe of our own listener; the certificate is issued for the
+		// public name, or made for this connection.
+		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec
+	}
+	client.Transport.(*http.Transport).DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, "tcp", addr)
+	}
+	resp, err := client.Get(scheme + "://127.0.0.1/healthz")
+	if err != nil {
+		return err
+	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 1
+		return fmt.Errorf("the server at %s answers %s", addr, resp.Status)
 	}
-	return 0
+	return nil
 }
 
 // restrictDataPermissions removes group and other access from the data
@@ -564,8 +667,8 @@ func healthcheck() int {
 // file to fix, wherever it is.
 func restrictDataPermissions(log *slog.Logger, dataDir, keyFile string) {
 	paths := []string{dataDir, filepath.Join(dataDir, "secret.key")}
-	if db, _ := filepath.Glob(filepath.Join(dataDir, "wireguard-simpleui.db*")); len(db) > 0 {
-		paths = append(paths, db...)
+	for _, end := range []string{"", "-wal", "-shm", "-journal"} {
+		paths = append(paths, filepath.Join(dataDir, "wireguard-simpleui.db"+end))
 	}
 	for _, p := range paths {
 		if loose, err := secure.RestrictPermissions(p, true); err != nil {

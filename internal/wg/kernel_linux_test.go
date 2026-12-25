@@ -56,6 +56,13 @@ func TestDeviceOnKernelChild(t *testing.T) {
 		}
 		return string(out)
 	}
+	must := func(out []byte, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
 	pfx := netip.MustParsePrefix
 	d, err := NewDevice("wireguard", name, t.TempDir(), true, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
@@ -116,6 +123,18 @@ func TestDeviceOnKernelChild(t *testing.T) {
 	}
 	if at, err := d.Check(ctx, other.Public); at != Present || err != nil {
 		t.Errorf("up again: %d %v", at, err)
+	}
+	// Up does not bring it up with clients if it was set down since Check.
+	peers := func() int { return len(strings.Fields(must(run(ctx, "wg", "show", name, "peers")))) }
+	if err := d.Up(ctx, []netip.Prefix{pfx("10.7.0.1/24")}, 1400); err != nil || peers() != 1 {
+		t.Errorf("still up: %v, %d clients", err, peers())
+	}
+	ip("link", "set", "dev", name, "down")
+	if err := d.Up(ctx, []netip.Prefix{pfx("10.7.0.1/24")}, 1400); err != nil || peers() != 0 || !isUp([]byte(ip("link", "show", "dev", name))) {
+		t.Errorf("set down since: %v, %d clients", err, peers())
+	}
+	if err := d.Sync(ctx, DeviceConfig{PrivateKey: other.Private, Peers: []ServerPeer{{PublicKey: own.Public, AllowedIPs: []netip.Prefix{pfx("10.7.0.2/32")}}}}); err != nil {
+		t.Fatal(err)
 	}
 	// Another installation sees it by its mark, as long as it has clients.
 	second, err := NewDevice("wireguard", name+"b", t.TempDir(), true, slog.New(slog.DiscardHandler))

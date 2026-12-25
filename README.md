@@ -8,7 +8,7 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.14.3](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.3)**:
+**Latest release: [v0.14.4](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.4)**:
 an existing WireGuard server can be
 [taken over](#taking-over-a-wireguard-server) with its clients from its
 `wg0.conf`, and the devices go on without a change. The server can also make
@@ -146,7 +146,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.14.3` in production so upgrades happen only when
+Pin a release tag such as `0.14.4` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -195,6 +195,43 @@ end in `-wal` and `-shm` in the data directory; with MySQL or PostgreSQL,
 let the earlier version use a new, empty database. Then
 [restore](#backup-and-restore) the backup made before the upgrade with the
 earlier version. What was changed since then is lost.
+
+**Upgrading to 0.14.4.** Security and reliability fixes; upgrading is
+recommended. The database does not change: 0.14.1 to 0.14.3 can use it again.
+Coming from 0.14.2 or earlier, read the notes below too.
+
+- **Single sign-on**: a role is taken from the provider at each sign-in only
+  when the provider has `role_mappings`. Without them, the role that an
+  administrator chose stays. A group that `group_mappings` names and that does
+  not exist is created as a [restricted](#access-by-group) one, whose clients
+  reach nothing until you allow it. When the provider does not tell somebody's
+  groups at that moment, and roles or groups depend on them, the sign-in is
+  refused instead of taking them away. See [Claim mapping](#single-sign-on).
+- **Clients with restricted access**: a new connection *to* one of them, or a
+  packet that looks like one, is accepted only on the interface by which this
+  host reaches the sender. Networks whose traffic arrives on one interface and
+  leaves by another need a rule or a setting of the host: see the notes about
+  the [firewall](#firewall). The kernel needs the modules `nft_fib_inet`
+  (nftables), or `ipt_rpfilter` and `ip6t_rpfilter` (iptables), which most distributions load on
+  demand; the log says when they are missing.
+- **PostgreSQL**: version 14 and older are no longer supported by the
+  database driver. With `sslmode=verify-ca` and no `sslrootcert`, the name in
+  the database's certificate is checked too.
+- **Restore**: the record of a server that a crash of its host left, or one
+  that a version before 0.14.4 left when it was killed, no longer counts as
+  stopped by itself. Start and stop the service once, or pass `-force`.
+- **Data limits**: update the workers too. The main server can tell a late
+  report from a new one, and a client that was made again from its
+  predecessor, only when the worker says it. Main server and workers can be
+  upgraded in any order.
+- With `docker-compose.yml` or `docker-compose.worker.yml` on a host whose
+  kernel has no WireGuard, take over the two new lines under `tmpfs`: the
+  userspace implementation keeps its socket there.
+- When the name of the data directory has a `?`, `#` or `%`, earlier versions
+  made the SQLite database at another place, outside of it. The server does
+  not start then, and says which file to move.
+- Giving a group another name asks administrators to confirm their identity
+  when they last did so more than 10 minutes ago.
 
 **Upgrading to 0.14.3.** Security and reliability fixes. No configuration
 changes are needed, and the database does not change: 0.14.1 and 0.14.2 can
@@ -702,7 +739,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.14.3
+VERSION=0.14.4
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -1195,10 +1232,12 @@ per-client filtering. A few things to know:
   [workers](#distributed-mode), also to connections that are already open.
 - They need a recent sign-in, and so does creating or deleting a group or a
   resource. When the last one is more than 10 minutes ago, you confirm your
-  identity first and then make the change again. A group's name, members and
-  limits can be changed without it.
-- A resource alone restricts nobody, and neither do groups that a single
-  sign-on or an import refers to: a new group starts unrestricted.
+  identity first and then make the change again. So do adding members to a
+  group and giving it another name. The limits of a group can be changed, and
+  members taken out, without it.
+- A resource alone restricts nobody, and a new group starts unrestricted. One
+  that did not exist when a [single sign-on](#single-sign-on) assigned it is
+  created restricted, without resources.
 - A restricted group with clients is deleted only when they would not reach
   more without it; move them to another group first.
 - With the firewall backend `none`, clients of restricted groups are not
@@ -1321,7 +1360,9 @@ who is cut off or slowed down.
   away counts for the owner it had, or for nobody when a worker had no contact
   at that time: an operator who takes a client from its
   owner takes it out of that limit, and one who gives them a client puts what
-  it moves from then on into it. The audit log names the clients that moved
+  it moves from then on into it. What a deleted client moved
+  stays in the count of its owner; one that is made again, also with the same
+  key, only begins its own. The audit log names the clients that moved
   the most when a user's data is used up, and the user's page and their
   profile show them.
 - In [distributed mode](#distributed-mode) all locations count together. A
@@ -1658,7 +1699,7 @@ administration, where keys are made, email, AmneziaWG) live in the database and 
 | `WGSUI_ACME_DOMAINS`, `WGSUI_ACME_EMAIL` | – | Let's Encrypt (comma-separated domains) |
 | `WGSUI_HTTP_REDIRECT_LISTEN` | – | e.g. `:80` for HTTP→HTTPS redirects and ACME HTTP-01 |
 | `WGSUI_DB_DRIVER` | `sqlite` | `sqlite`, `mysql`, `postgres` |
-| `WGSUI_DB_DSN` / `_FILE` | – | DSN for MySQL/PostgreSQL. MySQL and MariaDB sessions use a strict `sql_mode`: leave `sql_mode` out of the DSN, or include `STRICT_ALL_TABLES` or `STRICT_TRANS_TABLES` |
+| `WGSUI_DB_DSN` / `_FILE` | – | DSN for MySQL/PostgreSQL. Over a network, have the database's certificate checked: `sslmode=verify-full` (PostgreSQL) or `tls=true` (MySQL); `sslmode=require` accepts any server. MySQL and MariaDB sessions use a strict `sql_mode`: leave `sql_mode` out of the DSN, or include `STRICT_ALL_TABLES` or `STRICT_TRANS_TABLES` |
 | `WGSUI_SESSION_IDLE_TIMEOUT` | `30m` | Idle session timeout. A page that updates itself, such as an open dashboard, does not count as use |
 | `WGSUI_SESSION_ABSOLUTE_TIMEOUT` | `12h` | Maximum session lifetime |
 | `WGSUI_WG_INTERFACE` | `wg0` | Interface name. After a change, the interface with the old name is removed at the next start. One that belongs to another WireGuard server is left alone. Another name does not let two installations share a host: each needs a network of its own |
@@ -1786,9 +1827,12 @@ The restore:
   shares a MySQL or PostgreSQL database, and checks again as it replaces the
   data. A server that starts during a restore waits for it to finish before
   it reads anything. Stop every server that uses the database first. The
-  record of a process of the same host that no longer runs does not count. If the data
-  directory cannot be locked, or a server was killed or its host is gone
-  and left its record, pass `-force`;
+  record of a process that was killed on this host, since the host started
+  and in the same container, does not count. Of any other record, such as one
+  from before the host crashed or from a container that is gone, the restore
+  cannot tell: start and stop the service once, which removes those that this
+  host left, or pass `-force`. The same goes when the data directory cannot be
+  locked;
 - saves the current data first as
   `wireguard-simpleui-before-restore-<time>.wgsbk` in the backup directory,
   encrypted with the configured backup passphrase, or else with the
@@ -1806,14 +1850,17 @@ The restore:
   know, and keeps the key: run it again. If a restore is killed, start the
   service. Its message says whether the data was replaced already, and then
   to move the backup's key, `secret.key.restoring`, to `secret.key`, or that
-  the restore has to be run again;
+  the restore has to be run again. No key is removed before the data that
+  needs it is replaced, and when a power failure brings back the data of
+  before, the service names the file that has its key;
 - signs everyone out; one-time links, invitations and join tokens no longer
   work.
 
 If the secret key comes from `WGSUI_SECRET_KEY(_FILE)` and differs from the
 backup's, the restore never overwrites it: run it with `-key-out FILE`, then
 point `WGSUI_SECRET_KEY_FILE` at that file before starting the service.
-The file must not exist yet, and is removed again if the restore fails. If
+The file must not exist yet, unless it has that key already, from a restore
+whose end is not known, and is removed again if the restore fails. If
 the service then says that it cannot decrypt the server key, this is the key
 to configure.
 A backup restores on the same or a newer version, not on an older one. With
@@ -2057,8 +2104,16 @@ doesn't start, and `docker compose logs` says why.
   being deleted. A disabled account is refused before anything about it
   changes, and the account is read again before the session starts.
 - **Claim mapping**: `role_mappings` maps group-claim values to roles (the
-  highest match wins); `group_mappings` maps them to application groups.
-  `sync_on_login` re-applies the mappings on every sign-in. The sync writes
+  highest match wins, `default_role` without a match); `group_mappings` maps
+  them to application groups, by their names. A group that does not exist is
+  created, [restricted](#access-by-group) and without resources: its clients
+  reach nothing until an administrator allows it. Change the mapping too when
+  you rename a group.
+  `sync_on_login` re-applies the mappings on every sign-in. Without
+  `role_mappings` it leaves the role as it is, and without `group_mappings`
+  the groups. When the provider does not tell the groups (its userinfo
+  endpoint does not answer, for example), a sign-in that would change a role
+  or take away groups because of it is refused; try again later. The sync writes
   only the role and groups: a new role only while the account still has the
   role the sign-in read and is enabled, groups only while it is enabled.
   Otherwise the sign-in is refused, so it does not undo an administrator's
@@ -2150,7 +2205,8 @@ stay intact:
 - **Many clients**: a packet is compared with a few dozen rules to find its
   client, also with thousands of them, and clients with the same allowed
   destinations share one list.
-- **auto**: nftables if `nft` works, else iptables, else none.
+- **auto**: nftables if `nft` works, else iptables, else none. When neither
+  answers later, the one that is in use stays.
 - **Fail closed**: rules are applied before WireGuard peers. If they cannot be
   applied, clients whose rules are not already active are disconnected, and
   the error is shown on the dashboard. After a change that failed halfway
@@ -2182,8 +2238,8 @@ stay intact:
   one of the others comes or goes. The server's networks cannot be changed to
   ones that overlap a routed network.
 - **The interface too**: when something else on the host removes the VPN
-  interface, such as `wg-quick down`, it is made again within about 10
-  seconds.
+  interface, such as `wg-quick down`, or changes its clients, such as
+  `wg set wg0 peer … remove`, that is put right within about 10 seconds.
 - **Put back when removed**: when something else on the host removes the
   rules or replaces them by others, such as a firewall that is loaded again
   (`nft flush ruleset`, `iptables -F`, `iptables-restore`), they are applied
@@ -2244,6 +2300,18 @@ refused.
   cannot be told apart: when a server sends something on its own after a
   pause (30 seconds to 2 minutes, for UDP), that counts as a connection it
   opened, and the client can answer it.
+- A new connection to a restricted client is accepted only on the interface by
+  which this host reaches its sender, so that nobody beside the server can
+  pretend to be a host that the client may not reach. This is what the setting
+  `net.ipv4.conf.all.rp_filter=1` does for all traffic, here for IPv6 too.
+  When a network reaches this host by one interface and is reached by another
+  one (asymmetric routing), open connections from the client, or add a route
+  to that network by the interface it comes from. Rules that mark packets for
+  another routing table are taken into account. With iptables, ports that are
+  forwarded to a restricted client (DNAT) are not covered. The check needs the
+  kernel modules `nft_fib_inet`, or `ipt_rpfilter` and `ip6t_rpfilter`: in a container, load them on the
+  host. Without them the server logs a warning and applies all other rules; set
+  `rp_filter` to 1 then.
 - An SCTP association can be opened only by a restricted client, not towards
   it.
 - An ICMP error, such as *port unreachable*, passes whatever the rules are

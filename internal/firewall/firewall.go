@@ -507,7 +507,7 @@ func (m *Manager) apply(ctx context.Context, b Backend, setting string, s *Spec)
 		m.toldOrigin = false
 	} else if !m.toldOrigin {
 		m.toldOrigin = true
-		m.log.Warn("the firewall of this kernel cannot tell by which interface the sender of a packet is reached (nftables: fib, iptables: rpfilter): who can send packets to this server from a network next to it with a forged sender could make connections for clients that their rules do not allow; load the module nft_fib_inet or xt_rpfilter, or set net.ipv4.conf.all.rp_filter to 1", "backend", b.Name())
+		m.log.Warn("the firewall of this kernel cannot tell by which interface the sender of a packet is reached (nftables: fib, iptables: rpfilter): who can send packets to this server from a network next to it with a forged sender could make connections for clients that their rules do not allow; load the modules nft_fib_inet, or ipt_rpfilter and ip6t_rpfilter, or set net.ipv4.conf.all.rp_filter to 1", "backend", b.Name())
 	}
 	if !m.alone && !time.Now().Before(m.tidyAt) {
 		m.alone = m.removeOthers(ctx, b.Name())

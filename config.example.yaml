@@ -65,7 +65,9 @@ tls:
 
 database:
   driver: sqlite           # sqlite, mysql, postgres
-  # dsn: postgres://wgsui:secret@db:5432/wgsui?sslmode=require
+  # Over a network, verify the certificate of the database: sslmode=require
+  # (PostgreSQL) and tls=skip-verify (MySQL) encrypt, but accept any server.
+  # dsn: postgres://wgsui:secret@db:5432/wgsui?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.crt
   # dsn: wgsui:secret@tcp(db:3306)/wgsui?tls=true
   # dsn_file: /run/secrets/wgsui_dsn
 

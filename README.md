@@ -2153,7 +2153,8 @@ doesn't start, and `docker compose logs` says why.
   endpoint does not answer, or there are too many for the token, for example),
   a sign-in that would change a role or take away groups because of it is
   refused, and the log says why. Only the last administrator gets in, with the
-  role and groups as they were. The sync writes
+  role and groups as they were, if the allowlist has their address, domain or
+  organization: nobody does whom only a mapping allows. The sync writes
   only the role and groups: a new role only while the account still has the
   role the sign-in read and is enabled, groups only while it is enabled.
   Otherwise the sign-in is refused, so it does not undo an administrator's

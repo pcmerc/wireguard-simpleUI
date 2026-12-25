@@ -74,7 +74,7 @@ func NewProviders(cfgs []config.ProviderConfig, baseURL string) []*Provider {
 	for _, c := range cfgs {
 		p := &Provider{
 			Cfg:    c,
-			client: &http.Client{Timeout: 15 * time.Second},
+			client: &http.Client{Timeout: 15 * time.Second, Transport: limitAnswers{http.DefaultTransport}},
 			oauth: oauth2.Config{
 				ClientID:     c.ClientID,
 				ClientSecret: c.ClientSecret,
@@ -542,4 +542,18 @@ func freshAuthTime(v any, started int64) bool {
 		return false
 	}
 	return t >= started-60
+}
+
+// maxAnswer is the most that is read of one answer of a provider.
+const maxAnswer = 4 << 20
+
+// limitAnswers ends answers after maxAnswer: they are read into memory whole.
+type limitAnswers struct{ http.RoundTripper }
+
+func (l limitAnswers) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := l.RoundTripper.RoundTrip(r)
+	if err == nil {
+		resp.Body = http.MaxBytesReader(nil, resp.Body, maxAnswer)
+	}
+	return resp, err
 }

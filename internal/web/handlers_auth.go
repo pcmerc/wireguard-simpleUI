@@ -472,6 +472,11 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	decision := p.Authorize(id)
 	if !decision.Allowed {
+		if id.GroupsErr != nil && len(p.Cfg.RoleMappings)+len(p.Cfg.GroupMappings) > 0 {
+			// One of the groups may allow it, but the provider did not tell.
+			fail(s.ssoGroupsUnknown(p, id.Email, id.GroupsErr).Error(), nil)
+			return
+		}
 		fail("identity not on allowlist: "+id.Email, nil)
 		return
 	}

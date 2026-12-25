@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ type oidcProvider struct {
 	claims   map[string]any // more claims of the ID token
 	userinfo map[string]any // nil: the request fails
 	nonce    string
+	endless  int // how much of a userinfo without an end was sent
 }
 
 func newOIDCProvider(t *testing.T, e *env, cfg config.ProviderConfig) *oidcProvider {
@@ -52,6 +54,14 @@ func newOIDCProvider(t *testing.T, e *env, cfg config.ProviderConfig) *oidcProvi
 	keys.SetIssuer(ts.URL)
 	mux.Handle("GET /keys", keys)
 	mux.HandleFunc("GET /userinfo", func(w http.ResponseWriter, _ *http.Request) {
+		if p.endless > 0 {
+			w.Header().Set("Content-Type", "application/json")
+			for block := []byte(strings.Repeat(" ", 1<<20)); p.endless < 100<<20; p.endless += len(block) {
+				if _, err := w.Write(block); err != nil {
+					return
+				}
+			}
+		}
 		if p.userinfo == nil {
 			http.Error(w, "try again", http.StatusServiceUnavailable)
 			return
@@ -68,7 +78,10 @@ func newOIDCProvider(t *testing.T, e *env, cfg config.ProviderConfig) *oidcProvi
 		answer(w, map[string]any{"access_token": "at", "token_type": "Bearer", "expires_in": 60, "id_token": oidctest.SignIDToken(key, "k1", oidc.RS256, string(b))})
 	})
 	cfg.ID, cfg.Type, cfg.IssuerURL, cfg.ClientID, cfg.ClientSecret, cfg.GroupsClaim = "corp", "oidc", ts.URL, "wgsui", "secret", "groups"
-	cfg.AllowedDomains, cfg.DefaultRole, cfg.AutoCreate, cfg.SyncOnLogin = []string{"corp.example"}, rbac.RoleUser, true, true
+	if cfg.AllowedDomains == nil {
+		cfg.AllowedDomains = []string{"corp.example"}
+	}
+	cfg.DefaultRole, cfg.AutoCreate, cfg.SyncOnLogin = rbac.RoleUser, true, true
 	e.srv.providers["corp"] = auth.NewProviders([]config.ProviderConfig{cfg}, e.ts.URL)[0]
 	return p
 }
@@ -173,6 +186,35 @@ func TestSSOGroupsUnknown(t *testing.T) {
 		t.Error("not signed in with nothing mapped")
 	}
 	check("nothing mapped", rbac.RoleUser, 0)
+}
+
+// Whom only a mapping allows is not let in without the groups either, and the
+// audit log says that they are missing, not that nobody allowed the person.
+func TestSSOAllowedByGroupsUnknown(t *testing.T) {
+	e := newEnv(t)
+	p := newOIDCProvider(t, e, config.ProviderConfig{AllowedDomains: []string{}, RoleMappings: []config.ClaimMapping{{Claim: "guests", Value: rbac.RoleViewer}}})
+	refused := func(step, why string) {
+		t.Helper()
+		if p.signIn() {
+			t.Fatalf("%s: signed in", step)
+		}
+		entries, _, err := e.svc.Store.ListAudit(t.Context(), store.AuditFilter{Actions: []string{"login.sso_failed"}}, 1, 0)
+		if err != nil || len(entries) != 1 || !strings.Contains(entries[0].Details, why) {
+			t.Errorf("%s: %v %+v", step, err, entries)
+		}
+	}
+	refused("no answer", "did not tell the groups of jo@corp.example")
+	p.endless = 1
+	refused("an answer without an end", "did not tell the groups of jo@corp.example")
+	if p.endless > 32<<20 {
+		t.Errorf("%d MiB of it were read", p.endless>>20)
+	}
+	p.endless, p.userinfo = 0, map[string]any{"sub": "s1", "groups": []string{"others"}}
+	refused("no such group", "not on allowlist")
+	p.userinfo = map[string]any{"sub": "s1", "groups": []string{"guests"}}
+	if !p.signIn() {
+		t.Error("not signed in")
+	}
 }
 
 // A provider can say that there are groups without telling them: that is not

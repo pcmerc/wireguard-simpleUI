@@ -638,7 +638,7 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		u.PasswordHash, u.MustChangePassword = h, true
 		s.audit(r, "user.password_reset", u.Username, "")
 		if !self {
-			s.svc.NotifySecurity(ctx, u, core.NoticePasswordResetAdmin, getRC(r).ip)
+			s.svc.NotifySecurity(ctx, u, core.NoticePasswordResetAdmin, "")
 		}
 		// Reloaded, so the form shows (and saves over) the account as it is.
 		if cur, err := s.svc.Store.GetUser(ctx, u.ID); err == nil {
@@ -656,7 +656,7 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		}
 		s.audit(r, "user.2fa_reset", u.Username, "")
 		if !self {
-			s.svc.NotifySecurity(ctx, u, core.Notice2FAReset, getRC(r).ip)
+			s.svc.NotifySecurity(ctx, u, core.Notice2FAReset, "")
 		}
 		redirect(w, r, "/users/"+u.ID+"?flash=flash.2fa_reset")
 	case "send_link":

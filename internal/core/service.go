@@ -75,7 +75,8 @@ type Service struct {
 	unlockOnce  sync.Once
 	unlockCheck chan struct{}
 
-	history historian
+	history  historian
+	counting countClock
 	// purgeClock tells whether the time can be relied on to delete what is
 	// old, since purgeFrom.
 	purgeClock clock
@@ -619,6 +620,10 @@ func (svc *Service) purge(ctx context.Context) {
 		svc.Log.Warn("the clock of this host jumped; what is old is deleted in an hour", "now", t.UTC().Format(time.RFC3339))
 		return
 	}
+	if unset, err := svc.unset(ctx, t, t.Sub(svc.purgeFrom)); err != nil || unset {
+		svc.Log.Warn("the clock of this host is behind what was saved last, or that cannot be read; what is old is deleted in an hour", "now", t.UTC().Format(time.RFC3339), "err", err)
+		return
+	}
 	did := func(what string, err error) {
 		if err != nil && ctx.Err() == nil {
 			svc.Log.Warn("deleting what is old failed", "what", what, "err", err)
@@ -650,7 +655,12 @@ func (svc *Service) purge(ctx context.Context) {
 // the next start.
 func (svc *Service) Shutdown(ctx context.Context) {
 	hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	if err := svc.recordHistory(hctx, time.Now(), true); err != nil {
+	now := time.Now()
+	why, err := svc.countsAt(hctx, now)
+	if err == nil && why == "" { // otherwise it is counted after the next start
+		err = svc.recordHistory(hctx, now, true)
+	}
+	if err != nil {
 		svc.Log.Warn("saving the history of connections failed", "err", err)
 	}
 	cancel()

@@ -228,13 +228,17 @@ func (s *Server) notifyEmailChange(r *http.Request, before, after *store.User) {
 	}
 	u := *after
 	u.Email, u.EmailVerified = before.Email, before.EmailVerified
+	ip := getRC(r).ip
+	if getRC(r).user.ID != after.ID {
+		ip = "" // an administrator's, which is not for others to know
+	}
 	if after.Email == "" || !before.EmailVerified {
 		// The new address is text of the user's own, and not for one that
 		// may be someone else's.
-		s.svc.NotifySecurity(r.Context(), &u, core.NoticeEmailReplaced, getRC(r).ip)
+		s.svc.NotifySecurity(r.Context(), &u, core.NoticeEmailReplaced, ip)
 		return
 	}
-	s.svc.NotifySecurity(r.Context(), &u, core.NoticeEmailChanged, getRC(r).ip, core.MaskEmail(after.Email))
+	s.svc.NotifySecurity(r.Context(), &u, core.NoticeEmailChanged, ip, core.MaskEmail(after.Email))
 }
 
 // ---- 2FA ----

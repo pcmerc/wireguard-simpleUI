@@ -455,7 +455,9 @@ func greetingName(u *store.User) string {
 }
 
 // NotifySecurity tells u, at u.Email, about a security relevant change of
-// their account. It is best effort and never blocks.
+// their account, made from ip ("" when someone else made it: where
+// administrators work is not for others to know). It is best effort and never
+// blocks.
 func (svc *Service) NotifySecurity(ctx context.Context, u *store.User, event, ip string, args ...any) {
 	if u.Email == "" || !svc.MailConfigured(ctx) {
 		return

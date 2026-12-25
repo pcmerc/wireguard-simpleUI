@@ -14,6 +14,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/mail"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 const testBaseURL = "http://vpn.example.test"
@@ -513,5 +514,44 @@ func TestUserCanOnlyEmailLinksToOwnConfirmedAddress(t *testing.T) {
 	}
 	if m := waitMail(t, rec, 1)[0]; m.To != "victim@example.test" {
 		t.Fatalf("sent to %s", m.To)
+	}
+}
+
+// Where administrators work from is not told to the users whose accounts they
+// change; where a change of one's own was made is.
+func TestNoticesNameOnlyTheOwnAddress(t *testing.T) {
+	e := newEnv(t)
+	rec := e.enableMail()
+	bob := e.user("bob", rbac.RoleUser)
+	e.setEmail(bob, "bob@example.test")
+	storetest.Exec(t, e.svc.Store, "UPDATE app_users SET email_verified = TRUE WHERE username = 'bob'")
+	last := func(n int, subject string) string {
+		t.Helper()
+		m := waitMail(t, rec, n)[n-1]
+		if m.To != "bob@example.test" || !strings.Contains(m.Body, subject) {
+			t.Fatalf("%s: %+v", subject, m)
+		}
+		return m.Body
+	}
+	const own, none = "IP address: 127.0.0.1", "IP address: -"
+	b := e.login("bob")
+	const next = "Another-Passw0rd-1"
+	b.post("/profile/password", url.Values{"current_password": {testPassword}, "new_password": {next}, "confirm_password": {next}})
+	if text := last(1, "password of your account was changed"); !strings.Contains(text, own) {
+		t.Errorf("one's own change: %s", text)
+	}
+	a := e.login("admin")
+	for i, x := range []struct {
+		subject string
+		do      func()
+	}{
+		{"An administrator reset the password", func() { a.post("/users/"+bob.ID+"/action", url.Values{"action": {"reset_password"}}) }},
+		{"An administrator reset the two-factor", func() { a.post("/users/"+bob.ID+"/action", url.Values{"action": {"reset_2fa"}}) }},
+		{"email address of your account was changed", func() { a.saveUser(bob.ID, url.Values{"username": {"bob"}, "role": {rbac.RoleUser}, "display_name": {""}, "email": {"robert@example.test"}}) }},
+	} {
+		x.do()
+		if text := last(i+2, x.subject); !strings.Contains(text, none) || strings.Contains(text, "127.0.0.1") {
+			t.Errorf("%s: %s", x.subject, text)
+		}
 	}
 }

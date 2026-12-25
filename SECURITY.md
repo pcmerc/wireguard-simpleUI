@@ -342,10 +342,12 @@ private keys, so the web UI is treated as a high-value target.
   data of the clients it serves, but not make a count too large for the
   database, which would keep the limits from being applied. A clock that jumps
   by more than 10 minutes is waited out for 5 before anything is counted, so
-  that the counts survive a wrong date. While the date is wrong, and up to a
+  that the counts survive a wrong date. A clock that is behind when the server
+  starts, as on a board without a clock of its own, is given an hour to pass
+  the time of what was saved last; one that is ahead then is taken as right.
+  While the date is wrong, and up to a
   minute after, a limit that
-  is used up may not hold. A date that is wrong when the server starts is taken
-  as right. The counts are in
+  is used up may not hold. The counts are in
   backups. When speed limits cannot be applied, the
   clients stay connected without them and the server reports it, unlike the
   rules that restrict clients, which fail closed.

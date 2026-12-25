@@ -1,13 +1,17 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"maps"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
@@ -196,5 +200,122 @@ func TestStopWhileBackupHangs(t *testing.T) {
 	conns, _, err := svc.Store.ListConnections(t.Context(), store.HistoryFilter{Scope: store.ClientScope{All: true}}, 10, 0)
 	if err != nil || len(conns) != 1 || conns[0].RxBytes < 5000 || conns[0].TxBytes < 7000 {
 		t.Errorf("%+v %v", conns, err)
+	}
+}
+
+// A host without a clock of its own starts years back, until it has the time
+// from the network: what is saved meanwhile would replace what was counted.
+func TestClockNotSetAtStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		svc := mainService(t)
+		var log bytes.Buffer
+		svc.Log = slog.New(slog.NewTextHandler(&log, nil))
+		if why, err := svc.countsAt(ctx, time.Now()); err != nil || why != "" {
+			t.Errorf("before anything was saved: %q %v", why, err)
+		}
+		// Before the start it was a year later.
+		c := mkClient(t, svc, "laptop", "")
+		tr := newTracker(t, svc)
+		tr.now = time.Now().AddDate(1, 2, 3)
+		tr.restart(true)
+		tr.at(c, "192.0.2.1:1000", 1000, 1000)
+		tr.step(20 * time.Second)
+		tr.at(c, "192.0.2.1:1000", 5000, 5000)
+		tr.step(20 * time.Second)
+		tr.restart(true)
+		saved := func() int64 {
+			t.Helper()
+			at, err := svc.Store.HistorySaved(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return at
+		}
+		before := saved()
+		if before < tr.now.Add(-time.Minute).UnixNano() {
+			t.Fatal("nothing was saved")
+		}
+		storetest.Exec(t, svc.Store, "INSERT INTO audit_log (id, at, actor_id, actor, action, target, details, ip) VALUES ('old', 1, '', '', 'old', '', '', '')")
+		old := func() int {
+			t.Helper()
+			_, n, err := svc.Store.ListAudit(ctx, store.AuditFilter{Query: "old"}, 1, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+
+		start := time.Now()
+		svc.counting, svc.purgeFrom = countClock{start: start}, start
+		go svc.watchHistory(ctx)
+		reads := func() {
+			tr.now = time.Now()
+			tr.at(c, "192.0.2.1:1000", 9000, 9000)
+			svc.Collector.Ingest([]wg.PeerStat{tr.peers[c.PublicKey]}, tr.now)
+		}
+		time.Sleep(15 * time.Minute)
+		reads()
+		svc.purge(ctx)
+		time.Sleep(15 * time.Minute)
+		reads()
+		svc.Shutdown(ctx)
+		time.Sleep(20 * time.Minute)
+		if saved() != before {
+			t.Error("saved with a clock that is not set")
+		}
+		if old() != 1 {
+			t.Error("old entries were deleted with a clock that is not set")
+		}
+		if n := strings.Count(log.String(), "what clients move is counted when it is set"); n != 1 {
+			t.Errorf("said %d times: %s", n, log.String())
+		}
+		// It is set.
+		if why, err := svc.countsAt(ctx, tr.now.AddDate(1, 3, 0)); err != nil || why != "" {
+			t.Errorf("when it is set: %q %v", why, err)
+		}
+		svc.counting.mu.Lock()
+		svc.counting.clock = clock{}
+		svc.counting.mu.Unlock()
+		// It never is: what was saved can be from a time when it was ahead.
+		time.Sleep(10 * time.Minute)
+		reads()
+		time.Sleep(5 * time.Minute)
+		if at := saved(); at < start.UnixNano() || at > time.Now().UnixNano() {
+			t.Errorf("after an hour: saved at %v", time.Unix(0, at))
+		}
+		if svc.purge(ctx); old() != 0 {
+			t.Error("old entries are not deleted any more")
+		}
+		stop()
+		synctest.Wait()
+	})
+}
+
+// When the service stops while the clock is wrong for a moment, what clients
+// moved is not saved for that time.
+func TestStopWhileTheClockIsWrong(t *testing.T) {
+	svc := mainService(t)
+	tr := newTracker(t, svc)
+	tr.now = time.Now().Add(-30 * time.Second)
+	tr.restart(true)
+	c := mkClient(t, svc, "laptop", "")
+	tr.at(c, "192.0.2.1:1000", 1000, 1000)
+	tr.step(20 * time.Second)
+	before, err := svc.Store.HistorySaved(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	svc.counting = countClock{start: now.Add(-time.Hour), clock: clock{wall: now.AddDate(0, 0, -40), up: time.Hour - time.Minute}}
+	svc.Shutdown(t.Context())
+	if at, err := svc.Store.HistorySaved(t.Context()); err != nil || at != before {
+		t.Errorf("saved at %v, before at %v (%v)", at, before, err)
+	}
+	svc.counting = countClock{start: now.Add(-time.Hour), clock: clock{wall: now, up: time.Hour}}
+	svc.Shutdown(t.Context())
+	if at, err := svc.Store.HistorySaved(t.Context()); err != nil || at == before {
+		t.Errorf("not saved with the right clock (%v)", err)
 	}
 }

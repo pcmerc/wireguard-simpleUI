@@ -547,7 +547,9 @@ func TestNoticesNameOnlyTheOwnAddress(t *testing.T) {
 	}{
 		{"An administrator reset the password", func() { a.post("/users/"+bob.ID+"/action", url.Values{"action": {"reset_password"}}) }},
 		{"An administrator reset the two-factor", func() { a.post("/users/"+bob.ID+"/action", url.Values{"action": {"reset_2fa"}}) }},
-		{"email address of your account was changed", func() { a.saveUser(bob.ID, url.Values{"username": {"bob"}, "role": {rbac.RoleUser}, "display_name": {""}, "email": {"robert@example.test"}}) }},
+		{"email address of your account was changed", func() {
+			a.saveUser(bob.ID, url.Values{"username": {"bob"}, "role": {rbac.RoleUser}, "display_name": {""}, "email": {"robert@example.test"}})
+		}},
 	} {
 		x.do()
 		if text := last(i+2, x.subject); !strings.Contains(text, none) || strings.Contains(text, "127.0.0.1") {

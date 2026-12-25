@@ -760,3 +760,22 @@ func TestReadableByOthers(t *testing.T) {
 		t.Errorf("removed: %v %v", removed, err)
 	}
 }
+
+// Backups on a share that shows every file as another user's are named.
+func TestOtherOwner(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	dir := t.TempDir()
+	name := FileName(time.Now())
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(path, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := Ignored(dir); err != nil || len(l) != 1 || l[0] != name {
+		t.Errorf("%v, %v", l, err)
+	}
+}

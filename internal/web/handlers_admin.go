@@ -868,7 +868,7 @@ func (s *Server) handleGroupCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := &auditDetails{}
-	d.list("members", s.userLabels(r, members))
+	d.list("members", s.userLabels(r)(members))
 	s.accessDetail(r, d, access)
 	s.auditAll(r, "group.created", g.Name, d)
 	redirect(w, r, "/groups?flash=flash.group_saved")
@@ -968,7 +968,8 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 	if saved.NameWas != saved.Name {
 		d.text("name: " + auditText(saved.NameWas) + " -> " + auditText(saved.Name))
 	}
-	d.change("members", s.userLabels(r, saved.MembersWere), s.userLabels(r, saved.Members))
+	label := s.userLabels(r)
+	d.change("members", label(saved.MembersWere), label(saved.Members))
 	s.accessDiff(r, d, saved.Before, saved.After)
 	s.auditAll(r, "group.updated", saved.Name, d)
 	redirect(w, r, "/groups?flash=flash.group_saved")
@@ -1006,7 +1007,7 @@ func (s *Server) handleGroupDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := &auditDetails{}
-	d.list("members", s.userLabels(r, members))
+	d.list("members", s.userLabels(r)(members))
 	s.accessDetail(r, d, access)
 	s.auditAll(r, "group.deleted", g.Name, d)
 	redirect(w, r, "/groups?flash=flash.group_deleted")

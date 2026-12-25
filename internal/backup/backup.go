@@ -544,11 +544,11 @@ func Future(dir string, now time.Time) ([]string, error) {
 	return out, nil
 }
 
-// Ignored returns the names of files in dir that are named like backups
-// and belong to this process's user, but that List leaves out because they
-// do not look like the backup their name says: they were last written
-// before that time, or do not begin like a backup. Prune removes them only
-// as further names of a backup it removes.
+// Ignored returns the names of files in dir that are named like backups, but
+// that List leaves out: they belong to another user, others may read or write
+// them, or they do not look like the backup their name says, as they were last
+// written before that time, or do not begin like a backup. Prune removes them
+// only as further names of a backup it removes.
 func Ignored(dir string) ([]string, error) {
 	l, err := list(dir)
 	if err != nil {
@@ -638,11 +638,10 @@ func list(dir string) (*listing, error) {
 			continue
 		}
 		if !own(fi) {
-			// One of this user that others may read or write, as all are on a
-			// share that shows every file with the same permissions.
-			if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) == os.Geteuid() {
-				l.ignored = append(l.ignored, e.Name())
-			}
+			// One of another user or that others may read or write, as all
+			// are on a share that shows every file with the same owner or
+			// permissions.
+			l.ignored = append(l.ignored, e.Name())
 			continue
 		}
 		// A backup is last written after the time in its name; no one else

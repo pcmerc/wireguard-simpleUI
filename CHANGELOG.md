@@ -47,9 +47,9 @@ Security and reliability fixes; upgrading is recommended. The database does not 
 - The README says what someone who was removed from the single sign-on provider can still do until their account is disabled here.
 - **Health check**: it works with certificates from Let's Encrypt and when the server listens on one address only.
 - **MariaDB** 11.6 and later: changes of an account that is in use no longer fail with "Record has changed since last read".
-- The log names backups that are never removed because others can read them, as on a share that gives every file the same permissions.
+- The log names backups that are never removed because others can read them or they belong to another user, as on a share that gives every file the same permissions or owner.
 - Lists of clients that are searched for a long text in another script than the Latin one have working links again, and so have the language links on pages that answer a form.
-- Pages about groups and accounts, invitation links and the sign-in say that something failed when the database cannot be read, not that something does not exist or is wrong.
+- Pages about groups and accounts, invitation links and the sign-in with a password, passkey, code or provider say that something failed when the database cannot be read, not that something does not exist or is wrong.
 - The README says that the web UI needs HTTPS except on `localhost`, and how Docker Compose reads passwords in `.env`.
 - The forwarding of the audit log no longer counts as failed when the log server closes a connection that worked.
 

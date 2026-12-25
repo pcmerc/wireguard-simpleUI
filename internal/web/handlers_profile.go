@@ -455,8 +455,11 @@ func (s *Server) proven(r *http.Request, u *store.User) (bool, error) {
 			return false, nil
 		}
 		if step, ok := auth.ValidateTOTP(secret, code, time.Now()); ok {
-			ok, _ := s.svc.Store.AdvanceTOTPStep(ctx, u.ID, step)
-			return ok, nil
+			ok, err := s.svc.Store.AdvanceTOTPStep(ctx, u.ID, step)
+			if err != nil {
+				s.log.Error("the app code of a confirmation was not checked", "err", err)
+			}
+			return ok, err
 		}
 	}
 	return false, nil

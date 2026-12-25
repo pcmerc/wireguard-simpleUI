@@ -132,16 +132,23 @@ func (s *Server) handlePasskeySignIn(w http.ResponseWriter, r *http.Request) {
 	// The account of the passkey the browser answered with: the one whose
 	// passkey has its credential ID, which the user handle must name.
 	var found *store.User
+	var unread error // the database failed: the passkey may be right
+	read := func(err error) error {
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			unread = err
+		}
+		return err
+	}
 	lookup := func(credID, userHandle []byte) (*auth.PasskeyUser, error) {
 		k, err := s.svc.Store.GetPasskeyByCredential(ctx, credID)
-		if err != nil {
+		if read(err) != nil {
 			return nil, err
 		}
 		if k.UserID != string(userHandle) {
 			return nil, errors.New("the user handle names another account")
 		}
 		u, err := s.svc.Store.GetUser(ctx, k.UserID)
-		if err != nil {
+		if read(err) != nil {
 			return nil, err
 		}
 		found = u
@@ -150,9 +157,14 @@ func (s *Server) handlePasskeySignIn(w http.ResponseWriter, r *http.Request) {
 		if u.Disabled {
 			return nil, errAccountDisabled
 		}
-		return s.passkeyUser(ctx, u)
+		pu, err := s.passkeyUser(ctx, u)
+		return pu, read(err)
 	}
 	_, use, err := s.passkeys.FinishLogin(auth.CeremonySignIn, auth.SignInBinding(rc.csrf), nil, lookup, credentialField(r))
+	if unread != nil {
+		s.serverError(w, r, unread)
+		return
+	}
 	if err != nil {
 		s.log.Info("passkey sign-in refused", "ip", rc.ip, "reason", err.Error())
 		// A failed passkey never counts towards the lockout: whoever

@@ -889,6 +889,7 @@
   "settings.err_reauth": "Riautenticazione non riuscita. Inserisci la password attuale o un codice di autenticazione.",
   "settings.err_routed_cut": "La rete %s contiene %s: l'indirizzo da cui sei connesso, o quello del database. Questo server non lo raggiungerebbe più.",
   "settings.err_routed_database": "Non è stato possibile determinare l'indirizzo del database, quindi non si sa se con queste reti il server lo raggiungerebbe ancora. Riprova quando il nome può essere risolto.",
+  "settings.err_smtp_password_again": "La password salvata vale solo per il server SMTP per cui è stata inserita. Inserisci la password del nuovo server oppure rimuovi quella salvata.",
   "settings.err_test_no_email": "Aggiungi un indirizzo e-mail al tuo profilo per ricevere l'e-mail di prova.",
   "settings.experimental": "sperimentale",
   "settings.expiry_warning_days": "Avviso di scadenza (giorni prima)",

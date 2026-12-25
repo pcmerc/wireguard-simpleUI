@@ -889,6 +889,7 @@
   "settings.err_reauth": "La réauthentification a échoué. Saisissez votre mot de passe actuel ou un code d'authentification.",
   "settings.err_routed_cut": "Le réseau %s contient %s : l'adresse depuis laquelle vous êtes connecté, ou celle de la base de données. Ce serveur ne pourrait plus la joindre.",
   "settings.err_routed_database": "L'adresse de la base de données n'a pas pu être déterminée : on ne sait donc pas si ce serveur pourrait encore la joindre avec ces réseaux. Réessayez lorsque le nom pourra être résolu.",
+  "settings.err_smtp_password_again": "Le mot de passe enregistré ne vaut que pour le serveur SMTP pour lequel il a été saisi. Saisissez le mot de passe du nouveau serveur ou supprimez celui qui est enregistré.",
   "settings.err_test_no_email": "Ajoutez une adresse e-mail à votre profil pour recevoir l'e-mail de test.",
   "settings.experimental": "expérimental",
   "settings.expiry_warning_days": "Avertissement d'expiration (jours avant)",

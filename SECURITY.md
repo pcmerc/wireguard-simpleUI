@@ -688,7 +688,10 @@ private keys, so the web UI is treated as a high-value target.
   TLS is also supported. Unencrypted delivery is allowed only to a server on
   localhost. Certificates are always verified (TLS 1.2+), and credentials are
   only sent over TLS or to localhost. The SMTP password is encrypted at rest
-  when set in the UI and never shown again.
+  when set in the UI and never shown again, and goes only to the server that
+  it was entered for: with another one, it has to be entered again. One from
+  the environment or the configuration file goes to the server that is set
+  there, or else to the one that an administrator enters.
 - Changing the email settings requires re-authentication, because they decide
   where password reset links go. Changing your own email address also requires
   re-authentication, and the previous address is notified. It is possible five

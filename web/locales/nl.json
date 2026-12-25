@@ -889,6 +889,7 @@
   "settings.err_reauth": "Opnieuw aanmelden mislukt. Voer uw huidige wachtwoord of een verificatiecode in.",
   "settings.err_routed_cut": "Het netwerk %s bevat %s: het adres waarvandaan u verbonden bent, of dat van de database. Deze server zou het niet meer kunnen bereiken.",
   "settings.err_routed_database": "Het adres van de database kon niet worden opgezocht. Daarom is niet bekend of deze server haar met deze netwerken nog zou bereiken. Probeer het opnieuw wanneer de naam kan worden omgezet.",
+  "settings.err_smtp_password_again": "Het opgeslagen wachtwoord geldt alleen voor de SMTP-server waarvoor het is ingevoerd. Voer het wachtwoord voor de nieuwe server in of verwijder het opgeslagen wachtwoord.",
   "settings.err_test_no_email": "Voeg een e-mailadres toe aan uw profiel om de test-e-mail te ontvangen.",
   "settings.experimental": "experimenteel",
   "settings.expiry_warning_days": "Verloopwaarschuwing (dagen vooraf)",

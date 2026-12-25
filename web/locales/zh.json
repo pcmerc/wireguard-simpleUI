@@ -889,6 +889,7 @@
   "settings.err_reauth": "重新验证失败。请输入您当前的密码或验证码。",
   "settings.err_routed_cut": "网络 %s 包含 %s:这是您当前连接所用的地址,或数据库的地址。此服务器将无法再访问它。",
   "settings.err_routed_database": "无法查询数据库的地址,因此不知道使用这些网络后此服务器是否仍能访问它。请在该名称可以解析后重试。",
+  "settings.err_smtp_password_again": "已保存的密码仅用于输入该密码时的 SMTP 服务器。请输入新服务器的密码，或移除已保存的密码。",
   "settings.err_test_no_email": "请在个人资料中添加邮箱地址以接收测试邮件。",
   "settings.experimental": "实验性",
   "settings.expiry_warning_days": "到期提醒（提前天数）",

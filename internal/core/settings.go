@@ -320,6 +320,7 @@ func (s *Settings) Validate() error {
 	if s.AuditRetentionDays < 1 {
 		s.AuditRetentionDays = 365
 	}
+	s.AuditRetentionDays = min(s.AuditRetentionDays, maxAuditRetention)
 	if s.HistoryDays < 0 || s.HistoryDays > store.MaxHistoryDays {
 		add("the history of connections must be kept between 0 (off) and %d days", store.MaxHistoryDays)
 	}

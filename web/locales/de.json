@@ -889,6 +889,7 @@
   "settings.err_reauth": "Erneute Anmeldung fehlgeschlagen. Geben Sie Ihr aktuelles Passwort oder einen Authentifizierungscode ein.",
   "settings.err_routed_cut": "Das Netz %s enthält %s: die Adresse, von der aus Sie verbunden sind, oder die der Datenbank. Dieser Server würde sie nicht mehr erreichen.",
   "settings.err_routed_database": "Die Adresse der Datenbank konnte nicht ermittelt werden. Daher ist nicht bekannt, ob dieser Server sie mit diesen Netzen noch erreichen würde. Versuchen Sie es erneut, wenn der Name aufgelöst werden kann.",
+  "settings.err_smtp_password_again": "Das gespeicherte Passwort gilt nur für den SMTP-Server, für den es eingegeben wurde. Geben Sie das Passwort für den neuen Server ein oder entfernen Sie das gespeicherte.",
   "settings.err_test_no_email": "Hinterlegen Sie in Ihrem Profil eine E-Mail-Adresse, um die Test-E-Mail zu erhalten.",
   "settings.experimental": "experimentell",
   "settings.expiry_warning_days": "Ablaufwarnung (Tage vorher)",

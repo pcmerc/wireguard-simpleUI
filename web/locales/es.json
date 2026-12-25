@@ -889,6 +889,7 @@
   "settings.err_reauth": "La reautenticación ha fallado. Introduzca su contraseña actual o un código de autenticación.",
   "settings.err_routed_cut": "La red %s contiene %s: la dirección desde la que está conectado, o la de la base de datos. Este servidor ya no podría llegar a ella.",
   "settings.err_routed_database": "No se pudo averiguar la dirección de la base de datos, así que no se sabe si este servidor aún llegaría a ella con estas redes. Inténtelo de nuevo cuando el nombre se pueda resolver.",
+  "settings.err_smtp_password_again": "La contraseña guardada es solo para el servidor SMTP para el que se introdujo. Introduzca la contraseña del nuevo servidor o elimine la guardada.",
   "settings.err_test_no_email": "Añada una dirección de correo a su perfil para recibir el correo de prueba.",
   "settings.experimental": "experimental",
   "settings.expiry_warning_days": "Aviso de caducidad (días antes)",

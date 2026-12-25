@@ -82,3 +82,27 @@ func TestPurgeFails(t *testing.T) {
 		t.Errorf("log %q", s)
 	}
 }
+
+// Kept for some centuries is not deleted at once.
+func TestPurgeLongRetention(t *testing.T) {
+	ctx := t.Context()
+	svc := mainService(t)
+	st, err := svc.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, days := range []int{maxAuditRetention, 130000, 200000, 999999, 1 << 40} {
+		st.AuditRetentionDays = days // stored by an earlier version
+		if err := svc.SaveSettingsRaw(ctx, st); err != nil {
+			t.Fatal(err)
+		}
+		svc.Audit(ctx, nil, "", "test", "", "")
+		svc.purge(ctx)
+		if _, n, err := svc.Store.ListAudit(ctx, store.AuditFilter{}, 1, 0); err != nil || n == 0 {
+			t.Errorf("%d days: %d entries (%v)", days, n, err)
+		}
+	}
+	if _, after, err := svc.UpdateSettings(ctx, func(s *Settings) error { s.AuditRetentionDays = 999999; return nil }); err != nil || after.AuditRetentionDays != maxAuditRetention {
+		t.Errorf("saved %d days (%v)", after.AuditRetentionDays, err)
+	}
+}

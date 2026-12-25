@@ -8,12 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **Import of users**: when the database fails in the middle, the page shows which accounts were made, their clients work at once and the import is in the audit log.
+- **Email settings**: when the SMTP server is changed, the password has to be entered again. The saved one is no longer sent to another server than the one that it was entered for.
+- An audit log retention of more than 100 years counts as 100 years. With some centuries, every entry was deleted.
 - The server cannot be given an address that a client has: that client could not reach anything any more.
 - The log says when old entries, such as those of the audit log, cannot be deleted.
 - A server that has data but no secret key says that the key is missing, and no longer makes a new one, which cannot be the right one, before it stops. So does a worker that joined.
 - **Workers**: a worker whose secret key is missing or damaged disconnects its clients before it stops, as with a state that it cannot read.
 - The file with the first administrator's password (`WGSUI_ADMIN_PASSWORD_FILE`) can be deleted once there is an account.
-- While the database fails, a group, an owner or a location of a client is no longer said not to exist, and the address of the main server not to be set.
+- While the database fails, a group, an owner or a location of a client is no longer said not to exist, also when clients are imported, and the address of the main server not to be set.
 
 ## [0.14.5] - 2026-12-25
 

@@ -596,6 +596,10 @@ func (svc *Service) expire(ctx context.Context) {
 // firstPurge is how long after the start purge runs first.
 const firstPurge = 10 * time.Minute
 
+// maxAuditRetention is for how many days audit entries can be kept: with some
+// centuries, the date before which they are old has no number any more.
+const maxAuditRetention = 36500
+
 // purge deletes what is old, unless the clock jumped just now: with one that is
 // ahead for a moment, that would be everything.
 func (svc *Service) purge(ctx context.Context) {
@@ -621,7 +625,7 @@ func (svc *Service) purge(ctx context.Context) {
 	if s, err := svc.Settings(ctx); err != nil {
 		did("audit log and history", err)
 	} else {
-		did("audit log", svc.Store.PurgeAudit(ctx, t.AddDate(0, 0, -s.AuditRetentionDays).UnixNano()))
+		did("audit log", svc.Store.PurgeAudit(ctx, t.AddDate(0, 0, -min(s.AuditRetentionDays, maxAuditRetention)).UnixNano()))
 		svc.purgeHistory(ctx, &s, t)
 	}
 	svc.expiryWarnings(ctx)

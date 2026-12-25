@@ -268,6 +268,13 @@ func TestAssignmentWhileTheDatabaseFails(t *testing.T) {
 	if strings.Join(errs, ",") != "error.internal,error.internal" {
 		t.Errorf("both exist: %q", errs)
 	}
+	// The same for the owner of a client that is imported.
+	a := e.login("admin")
+	e.unreadable("app_users", bob.ID, "username", func() {
+		if r := a.post("/clients/import", url.Values{"csv": {"name,owner\nphone,bob\n"}}); r.StatusCode == http.StatusOK || strings.Contains(r.Body, e.svc.I18n.T("en", "clientimport.err_owner", "bob")) {
+			t.Errorf("import: %d", r.StatusCode)
+		}
+	})
 	errs = append(check(core.ClientInput{GroupID: "00"}), check(core.ClientInput{OwnerID: "00"})...)
 	if strings.Join(errs, ",") != "group does not exist,owner does not exist" {
 		t.Errorf("neither exists: %q", errs)

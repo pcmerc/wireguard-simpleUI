@@ -299,6 +299,13 @@ func TestSMTPSettingsRequireReauth(t *testing.T) {
 	if r := admin.get("/settings"); strings.Contains(r.Body, "smtp-secret") {
 		t.Fatal("SMTP password shown on the settings page")
 	}
+
+	// The saved password goes to no other server.
+	form.Del("smtp_password")
+	form.Set("smtp_host", "127.0.0.1")
+	if r := admin.saveSettings("/settings/mail", form); r.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(r.Body, e.svc.I18n.T("en", "settings.err_smtp_password_again")) {
+		t.Fatalf("another server gets the saved password: %d", r.StatusCode)
+	}
 }
 
 func TestSMTPConfigLocksFields(t *testing.T) {

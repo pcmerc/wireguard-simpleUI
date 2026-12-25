@@ -889,6 +889,7 @@
   "settings.err_reauth": "A reautenticação falhou. Informe sua senha atual ou um código de autenticação.",
   "settings.err_routed_cut": "A rede %s contém %s: o endereço a partir do qual você está conectado, ou o do banco de dados. Este servidor não o alcançaria mais.",
   "settings.err_routed_database": "Não foi possível descobrir o endereço do banco de dados, por isso não se sabe se este servidor ainda o alcançaria com estas redes. Tente novamente quando o nome puder ser resolvido.",
+  "settings.err_smtp_password_again": "A senha salva vale somente para o servidor SMTP para o qual foi informada. Informe a senha do novo servidor ou remova a senha salva.",
   "settings.err_test_no_email": "Adicione um endereço de e-mail ao seu perfil para receber o e-mail de teste.",
   "settings.experimental": "experimental",
   "settings.expiry_warning_days": "Aviso de expiração (dias antes)",

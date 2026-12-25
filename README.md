@@ -1602,6 +1602,9 @@ stays the complete record:
   the entries of the last 15 seconds are sent again on the next one, with
   the same `id`, so an entry can arrive twice. Let the log server keep idle
   connections open for longer than that.
+- An entry about many things at once can have up to about 27 KB. Raise the
+  limit of a log server that takes less, such as rsyslog, which takes 8 KB
+  unless `maxMessageSize` says otherwise.
 - The Audit log page shows the target and the last error. An
   [alert](#alerts) about it stays open until an entry was sent, also when the
   service is restarted meanwhile.
@@ -1803,7 +1806,7 @@ administration, where keys are made, email, AmneziaWG) live in the database and 
 | `WGSUI_SMTP_HOST` | – | SMTP server; enables email (see [Email](#email)) |
 | `WGSUI_SMTP_PORT` | by security | 587 (`starttls`), 465 (`tls`), 25 (`none`) |
 | `WGSUI_SMTP_SECURITY` | `starttls` | `starttls`, `tls`, or `none` (localhost only) |
-| `WGSUI_SMTP_USERNAME`, `WGSUI_SMTP_PASSWORD` / `_FILE` | – | SMTP credentials |
+| `WGSUI_SMTP_USERNAME`, `WGSUI_SMTP_PASSWORD` / `_FILE` | – | SMTP credentials. Set `WGSUI_SMTP_HOST` with them: otherwise they go to the server that an administrator enters |
 | `WGSUI_SMTP_FROM`, `WGSUI_SMTP_FROM_NAME` | – | Sender address and name |
 | `WGSUI_SMTP_CA_FILE` | – | PEM CA bundle for a server with a private certificate |
 | `WGSUI_BACKUP_PASSPHRASE` / `_FILE`, `WGSUI_BACKUP_*` | – | Scheduled backups (see [Backup and restore](#backup-and-restore)) |

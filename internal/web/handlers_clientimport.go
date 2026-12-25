@@ -187,13 +187,17 @@ func (s *Server) parseClientImport(r *http.Request, data []byte, link bool, tz *
 	if len(errs) > 0 {
 		return nil, errs
 	}
+	failed := func(err error) ([]*clientImportRow, []string) {
+		s.log.Error("checking the clients to import failed", "err", err)
+		return nil, []string{"error.internal"}
+	}
 	groups, err := s.svc.Store.ListGroups(ctx)
 	if err != nil {
-		return nil, []string{"error.internal"}
+		return failed(err)
 	}
 	existing, err := s.svc.Store.ListClients(ctx, store.ClientScope{All: true})
 	if err != nil {
-		return nil, []string{"error.internal"}
+		return failed(err)
 	}
 	// Client names need not be unique, but a name that is already taken
 	// most likely means the file was imported before.
@@ -245,8 +249,10 @@ func (s *Server) parseClientImport(r *http.Request, data []byte, link bool, tz *
 		if name := core.NormalizeUsername(get(rec, "owner")); name != "" {
 			u, seen := owners[name]
 			if !seen {
-				if u, err = s.svc.Store.GetUserByUsername(ctx, name); err != nil {
+				if u, err = s.svc.Store.GetUserByUsername(ctx, name); errors.Is(err, store.ErrNotFound) {
 					u = nil
+				} else if err != nil {
+					return failed(err)
 				}
 				owners[name] = u
 			}

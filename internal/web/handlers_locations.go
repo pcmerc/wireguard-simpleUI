@@ -117,9 +117,13 @@ func (s *Server) handleLocations(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	addr, addrErr := s.svc.ClusterAddress(r.Context())
+	addr, err := s.svc.ClusterAddress(r.Context())
+	if err != nil && !errors.Is(err, core.ErrNoClusterAddress) {
+		s.serverError(w, r, err)
+		return
+	}
 	s.render(w, r, http.StatusOK, "locations", &Page{Title: "locations.title", Active: "locations", Wide: true,
-		Data: map[string]any{"Rows": rows, "Address": addr, "AddressMissing": addrErr != nil}})
+		Data: map[string]any{"Rows": rows, "Address": addr, "AddressMissing": err != nil}})
 }
 
 // locationForm is the form of a worker location or of the main server.
@@ -387,8 +391,11 @@ func (s *Server) handleLocationToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	addr, err := s.svc.ClusterAddress(r.Context())
-	if err != nil {
+	if errors.Is(err, core.ErrNoClusterAddress) {
 		s.locationFormPage(w, r, http.StatusUnprocessableEntity, f, []string{"location.err_no_address"})
+		return
+	} else if err != nil {
+		s.serverError(w, r, err)
 		return
 	}
 	secret, exp, err := s.svc.CreateJoinToken(r.Context(), f.Location)

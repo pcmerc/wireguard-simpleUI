@@ -1,12 +1,16 @@
 package core
 
 import (
+	"bytes"
+	"log/slog"
+	"os"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 // With a clock that is ahead for a moment, everything would be old.
@@ -54,5 +58,27 @@ func TestCleanTextHidden(t *testing.T) {
 		if got != want {
 			t.Errorf("%q: %q, want %q", text, got, want)
 		}
+	}
+}
+
+// What cannot be deleted, such as an audit log that may only grow, is named.
+func TestPurgeFails(t *testing.T) {
+	svc := mainService(t)
+	if d := os.Getenv("WGSUI_TEST_DB_DRIVER"); d != "" && d != "sqlite" {
+		t.Skip("breaks the database in a way of SQLite")
+	}
+	var log bytes.Buffer
+	svc.Log = slog.New(slog.NewTextHandler(&log, nil))
+	svc.purge(t.Context())
+	if s := log.String(); strings.Contains(s, "deleting what is old failed") {
+		t.Errorf("nothing failed: %s", s)
+	}
+	if err := svc.Store.AddAudit(t.Context(), &store.AuditEntry{Action: "old", At: time.Now().AddDate(-5, 0, 0).UnixNano()}); err != nil {
+		t.Fatal(err)
+	}
+	storetest.Exec(t, svc.Store, "CREATE TRIGGER no_delete BEFORE DELETE ON audit_log BEGIN SELECT RAISE(ABORT, 'append only'); END")
+	svc.purge(t.Context())
+	if s := log.String(); !strings.Contains(s, `what="audit log"`) || !strings.Contains(s, "append only") {
+		t.Errorf("log %q", s)
 	}
 }

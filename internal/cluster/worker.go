@@ -37,8 +37,11 @@ const aadState = "worker:state"
 // Worker runs a worker server: it joins its location once, then keeps
 // applying the snapshots the main server sends and reports back.
 type Worker struct {
-	DataDir        string
-	Box            *secure.Box
+	DataDir string
+	Box     *secure.Box
+	// KeyErr says why there is no Box: the worker disconnects its clients
+	// and stops, as with a state that it cannot read.
+	KeyErr         error
 	Device         wg.Device
 	Applier        *core.Applier
 	Implementation string
@@ -427,6 +430,9 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 	}
 	w.kick = make(chan struct{}, 1)
 	w.run = secure.RandomID()
+	if w.KeyErr != nil {
+		return w.KeyErr
+	}
 	st, err := w.load()
 	if err != nil {
 		return err

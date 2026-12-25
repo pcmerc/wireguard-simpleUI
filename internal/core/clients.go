@@ -358,7 +358,10 @@ func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, crea
 			return nil, err
 		}
 	}
-	locs := svc.checkClientLocations(ctx, &in, v)
+	locs, err := svc.checkClientLocations(ctx, &in, v)
+	if err != nil {
+		return nil, err
+	}
 	c.CreatedBy = createdBy
 	place := svc.place(c, in, v, func(s *Settings) {
 		if c.PrivateKey != "" && s.DeviceKeysOnly { // turned on meanwhile
@@ -398,15 +401,16 @@ func saveErr(err error) error {
 }
 
 // checkClientLocations validates the locations of in, when it sets them.
-func (svc *Service) checkClientLocations(ctx context.Context, in *ClientInput, v *ValidationError) []string {
+func (svc *Service) checkClientLocations(ctx context.Context, in *ClientInput, v *ValidationError) ([]string, error) {
 	if !in.SetLocations {
-		return nil
+		return nil, nil
 	}
 	ids, err := svc.checkLocationIDs(ctx, in.Locations)
-	if err != nil {
-		v.add("%s", "unknown location")
+	if ve := new(ValidationError); errors.As(err, &ve) {
+		v.Errs = append(v.Errs, ve.Errs...)
+		return nil, nil
 	}
-	return ids
+	return ids, err
 }
 
 func mustServerPub(ctx context.Context, svc *Service) string {
@@ -439,7 +443,10 @@ func InputFromClient(c *store.Client) ClientInput {
 func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in ClientInput) error {
 	v := &ValidationError{}
 	in.normalize(v)
-	locs := svc.checkClientLocations(ctx, &in, v)
+	locs, err := svc.checkClientLocations(ctx, &in, v)
+	if err != nil {
+		return err
+	}
 	prev := *c
 	place := svc.place(c, in, v, func(*Settings) {
 		// Re-enabling an expired client requires moving the expiry forward.
@@ -450,7 +457,7 @@ func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in Client
 	// The fields the input leaves as they were are written back too, so
 	// the store refuses the update when the client changed since the form
 	// showed it, rather than undo that change.
-	err := store.ErrChanged
+	err = store.ErrChanged
 	if in.Version != "" {
 		svc.syncMu.Lock()
 		err = svc.Store.UpdatePlacedClient(ctx, c, in.Version, place, in.SetLocations, locs)

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"errors"
+	"io/fs"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -481,6 +483,28 @@ func TestJoinTokenFileGone(t *testing.T) {
 	t.Setenv("WGSUI_SECRET_KEY_FILE", file+"3")
 	if _, err := Load(""); err == nil {
 		t.Error("a worker does without its secret key")
+	}
+}
+
+// The file of the first administrator's password is spent once there is an
+// account: whether it is needed is known only then.
+func TestAdminPasswordFileGone(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WGSUI_DATA_DIR", dir)
+	file := filepath.Join(dir, "password")
+	t.Setenv("WGSUI_ADMIN_PASSWORD_FILE", file)
+	if c, err := Load(""); err != nil || !errors.Is(c.Bootstrap.PasswordMissing, fs.ErrNotExist) || !strings.Contains(c.Bootstrap.PasswordMissing.Error(), file) {
+		t.Fatalf("without the file: %v", err)
+	}
+	if err := os.WriteFile(file, []byte("Some-Password-1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := Load(""); err != nil || c.Bootstrap.PasswordMissing != nil || c.Bootstrap.AdminPassword != "Some-Password-1" {
+		t.Fatalf("with the file: %v", err)
+	}
+	t.Setenv("WGSUI_ADMIN_PASSWORD_FILE", dir)
+	if _, err := Load(""); err == nil {
+		t.Error("a directory was taken for a missing file")
 	}
 }
 

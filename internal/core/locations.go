@@ -927,6 +927,9 @@ func (svc *Service) WorkerByPin(ctx context.Context, pin string) (*store.Locatio
 	return svc.Store.GetLocationByPin(ctx, pin)
 }
 
+// ErrNoClusterAddress is returned while no address for workers is known.
+var ErrNoClusterAddress = errors.New("core: set the server's endpoint, or WGSUI_CLUSTER_ADDRESS, so workers can reach it")
+
 // ClusterAddress returns the host:port at which workers reach this server:
 // the configured address, or the WireGuard endpoint's host with the port
 // the main server listens on for workers.
@@ -945,7 +948,7 @@ func (svc *Service) ClusterAddress(ctx context.Context) (string, error) {
 	host = strings.Trim(host, "[]")
 	_, port, err := net.SplitHostPort(svc.Cfg.Cluster.Listen)
 	if host == "" || err != nil {
-		return "", errors.New("core: set the server's endpoint, or WGSUI_CLUSTER_ADDRESS, so workers can reach it")
+		return "", ErrNoClusterAddress
 	}
 	return net.JoinHostPort(host, port), nil
 }

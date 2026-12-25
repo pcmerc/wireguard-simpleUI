@@ -308,6 +308,9 @@ type BootstrapConfig struct {
 	AdminUsername     string `yaml:"admin_username"`
 	AdminPassword     string `yaml:"admin_password"`
 	AdminPasswordFile string `yaml:"admin_password_file"`
+	// PasswordMissing says that this file does not exist: only a server
+	// without an account needs it.
+	PasswordMissing error `yaml:"-"`
 	// Endpoint seeds the public endpoint (host[:port]) on first start.
 	Endpoint string `yaml:"endpoint"`
 }
@@ -552,7 +555,9 @@ func (c *Config) resolveFiles() error {
 	if err := read(c.Metrics.TokenFile, &c.Metrics.Token); err != nil {
 		return err
 	}
-	if err := read(c.Bootstrap.AdminPasswordFile, &c.Bootstrap.AdminPassword); err != nil {
+	if err := read(c.Bootstrap.AdminPasswordFile, &c.Bootstrap.AdminPassword); errors.Is(err, fs.ErrNotExist) {
+		c.Bootstrap.PasswordMissing = err // it is spent once there is an account
+	} else if err != nil {
 		return err
 	}
 	if err := read(c.SMTP.PasswordFile, &c.SMTP.Password); err != nil {

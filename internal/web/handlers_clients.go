@@ -871,10 +871,17 @@ func (s *Server) applyLocations(r *http.Request, in *core.ClientInput, errs *[]s
 func (s *Server) authorizeAssignment(r *http.Request, in *core.ClientInput, old *store.Client, errs *[]string) {
 	rc := getRC(r)
 	ctx := r.Context()
+	failed := func(err error) {
+		s.log.Error("checking who a client is assigned to failed", "err", err)
+		*errs = append(*errs, "error.internal")
+	}
 	if old == nil || in.GroupID != old.GroupID {
 		if in.GroupID != "" {
-			if _, err := s.svc.Store.GetGroup(ctx, in.GroupID); err != nil {
+			if _, err := s.svc.Store.GetGroup(ctx, in.GroupID); errors.Is(err, store.ErrNotFound) {
 				*errs = append(*errs, "group does not exist")
+				return
+			} else if err != nil {
+				failed(err)
 				return
 			}
 		}
@@ -884,12 +891,19 @@ func (s *Server) authorizeAssignment(r *http.Request, in *core.ClientInput, old 
 	}
 	if old == nil || in.OwnerID != old.OwnerID {
 		if in.OwnerID != "" {
-			if _, err := s.svc.Store.GetUser(ctx, in.OwnerID); err != nil {
+			if _, err := s.svc.Store.GetUser(ctx, in.OwnerID); errors.Is(err, store.ErrNotFound) {
 				*errs = append(*errs, "owner does not exist")
+				return
+			} else if err != nil {
+				failed(err)
 				return
 			}
 		}
-		og, _ := s.svc.Store.UserGroupIDs(ctx, in.OwnerID)
+		og, err := s.svc.Store.UserGroupIDs(ctx, in.OwnerID)
+		if err != nil {
+			failed(err)
+			return
+		}
 		if !rc.subject.CanAssignOwner(in.OwnerID, og) {
 			*errs = append(*errs, "you may not assign this owner")
 		}

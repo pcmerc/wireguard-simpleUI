@@ -109,7 +109,7 @@ func (s *Server) handleClientsImportPost(w http.ResponseWriter, r *http.Request)
 			continue
 		} else if err != nil {
 			s.log.Error("import: creating client failed", "line", row.Line, "err", err)
-			row.Notes = append(row.Notes, tr("import.note_client_failed", "internal error"))
+			row.Notes = append(row.Notes, tr("import.note_client_failed", tr("error.internal")))
 			continue
 		}
 		row.ClientID = c.ID

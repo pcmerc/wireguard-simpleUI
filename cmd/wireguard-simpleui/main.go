@@ -122,17 +122,32 @@ func run(configPath string) error {
 	if cfg.SecretKeyFile != "" {
 		keyPath = cfg.SecretKeyFile
 	}
+	var keyErr error // of a worker, which disconnects its clients before it stops
 	if _, err := os.Lstat(keyPath); cfg.SecretKey == "" && errors.Is(err, os.ErrNotExist) {
 		// Not a first start: a new key would be the wrong one.
-		if hint, err := afterRestore(context.Background(), cfg, keyPath); err != nil {
+		if state := filepath.Join(cfg.DataDir, cluster.StateFile); cfg.Worker() {
+			if _, err := os.Lstat(state); !errors.Is(err, os.ErrNotExist) {
+				keyErr = fmt.Errorf("secret key: there is no %s, which this worker needs to read %s: configure it with WGSUI_SECRET_KEY or WGSUI_SECRET_KEY_FILE as before, or put the file back; without the key, remove %s and join again with a new token", keyPath, state, state)
+			}
+		} else if hint, err := afterRestore(context.Background(), cfg, keyPath); err != nil {
 			return fmt.Errorf("secret key: there is no %s: %w", keyPath, err)
 		} else if hint != "" {
 			return fmt.Errorf("secret key: there is no %s: %s", keyPath, hint)
+		} else if has, err := hasData(context.Background(), cfg); err != nil {
+			return err
+		} else if has {
+			return fmt.Errorf("secret key: there is no %s, and the database has the data of a server, which needs its key: configure it with WGSUI_SECRET_KEY or WGSUI_SECRET_KEY_FILE as before, or put the file back from a backup", keyPath)
 		}
 	}
-	master, err := secure.LoadOrCreateMasterKey(keyPath, cfg.SecretKey)
-	if err != nil {
-		return fmt.Errorf("secret key: %w", err)
+	var master []byte
+	if keyErr == nil {
+		if master, err = secure.LoadOrCreateMasterKey(keyPath, cfg.SecretKey); err != nil {
+			err = fmt.Errorf("secret key: %w", err)
+			if !cfg.Worker() {
+				return err
+			}
+			keyErr = err
+		}
 	}
 	if lock != nil {
 		// Second names of a key, or a part of one, from a process that was killed.
@@ -142,16 +157,18 @@ func run(configPath string) error {
 		}
 	}
 	restrictDataPermissions(log, cfg.DataDir, cfg.SecretKeyFile)
-	box, err := secure.NewBox(master)
-	if err != nil {
-		return err
+	var box *secure.Box
+	if keyErr == nil {
+		if box, err = secure.NewBox(master); err != nil {
+			return err
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if cfg.Worker() {
-		return runWorker(ctx, cfg, log, box)
+		return runWorker(ctx, cfg, log, box, keyErr)
 	}
 	warnTrustedProxies(log, cfg, hasInterface)
 	checkRoles(log, cfg)
@@ -369,7 +386,7 @@ func newRunner(cfg *config.Config, log *slog.Logger) firewall.Runner {
 // runWorker serves the location this instance joined, with the
 // configuration the main server sends. It has no database and no web UI:
 // only a health endpoint on the loopback interface.
-func runWorker(ctx context.Context, cfg *config.Config, log *slog.Logger, box *secure.Box) error {
+func runWorker(ctx context.Context, cfg *config.Config, log *slog.Logger, box *secure.Box, keyErr error) error {
 	dev, err := wg.NewDevice(cfg.WireGuard.Implementation, cfg.WireGuard.Interface, filepath.Join(cfg.DataDir, "run"), cfg.WireGuard.ManageInterface, log)
 	if err != nil {
 		return err
@@ -380,6 +397,7 @@ func runWorker(ctx context.Context, cfg *config.Config, log *slog.Logger, box *s
 	w := &cluster.Worker{
 		DataDir:        cfg.DataDir,
 		Box:            box,
+		KeyErr:         keyErr,
 		Device:         dev,
 		Applier:        &core.Applier{Device: dev, Firewall: firewall.NewManager(newRunner(cfg, log), log), Log: log},
 		Implementation: cfg.WireGuard.Implementation,
@@ -423,6 +441,19 @@ func runWorker(ctx context.Context, cfg *config.Config, log *slog.Logger, box *s
 // linkLocal is the IPv6 link-local range, whose addresses name a host
 // only together with an interface.
 var linkLocal = netip.MustParsePrefix("fe80::/10")
+
+// hasData reports whether the database has the data of a server, which needs
+// the secret key that it had: a file with another one would look like it.
+func hasData(ctx context.Context, cfg *config.Config) (bool, error) {
+	st, _, err := store.OpenAsIs(ctx, cfg.Database.Driver, cfg.Database.DSN, cfg.DataDir)
+	if errors.Is(err, store.ErrNoDatabase) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	defer st.Close()
+	return core.HasServerKey(ctx, st)
+}
 
 // warnUpgrade logs which other servers recorded that they use a database that
 // this version is about to upgrade: they may not know what it adds, and do

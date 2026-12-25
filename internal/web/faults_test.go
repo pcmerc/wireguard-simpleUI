@@ -14,6 +14,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/auth/webauthntest"
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
+	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
@@ -246,5 +247,61 @@ func TestSSOAccountWithItsGroups(t *testing.T) {
 	}
 	if d := lastAudit(t, e, "user.groups_synced"); d.Target != u.Username || d.Details != "groups added=[staff]" {
 		t.Errorf("%s %q", d.Target, d.Details)
+	}
+}
+
+// A group or an owner that cannot be read exists all the same.
+func TestAssignmentWhileTheDatabaseFails(t *testing.T) {
+	e := newEnv(t)
+	e.sqliteOnly()
+	g := e.group("sales")
+	bob := e.user("bob", rbac.RoleUser, "sales")
+	r := httptest.NewRequest("POST", "/clients", nil)
+	r = r.WithContext(context.WithValue(r.Context(), ctxKey{}, &reqCtx{user: e.users["admin"], subject: rbac.Subject{Role: rbac.RoleAdmin}}))
+	check := func(in core.ClientInput) (errs []string) {
+		e.srv.authorizeAssignment(r, &in, nil, &errs)
+		return errs
+	}
+	var errs []string
+	e.unreadable("app_groups", g.ID, "name", func() { errs = check(core.ClientInput{GroupID: g.ID}) })
+	e.unreadable("app_users", bob.ID, "username", func() { errs = append(errs, check(core.ClientInput{OwnerID: bob.ID})...) })
+	if strings.Join(errs, ",") != "error.internal,error.internal" {
+		t.Errorf("both exist: %q", errs)
+	}
+	errs = append(check(core.ClientInput{GroupID: "00"}), check(core.ClientInput{OwnerID: "00"})...)
+	if strings.Join(errs, ",") != "group does not exist,owner does not exist" {
+		t.Errorf("neither exists: %q", errs)
+	}
+}
+
+// An import in which an account cannot be saved shows what was done before.
+func TestImportStopsInTheMiddle(t *testing.T) {
+	e := newEnv(t)
+	e.sqliteOnly()
+	e.enableMail()
+	a := e.login("admin")
+	storetest.Exec(t, e.svc.Store, "CREATE TRIGGER no_carl BEFORE INSERT ON app_users WHEN NEW.username = 'carl' BEGIN SELECT RAISE(ABORT, 'refused'); END")
+	before := e.userCount(t)
+	r := a.post("/users/import", url.Values{"access": {"invite"}, "email_verified": {"on"}, "create_client": {"on"}, "client_link": {"on"},
+		"csv": {"username,email\nann,ann@example.com\nbob,bob@example.com\ncarl,carl@example.com\ndora,dora@example.com\n"}})
+	done := e.svc.I18n.T("en", "import.done", 2, 4)
+	if r.StatusCode != http.StatusInternalServerError || !strings.Contains(r.Body, done) || !strings.Contains(r.Body, e.svc.I18n.T("en", "error.internal")) ||
+		strings.Count(r.Body, e.svc.I18n.T("en", "import.link_emailed")) != 2 {
+		t.Errorf("answer %d without what was done", r.StatusCode)
+	}
+	if n := e.userCount(t); n != before+2 {
+		t.Errorf("%d new users", n-before)
+	}
+	clients, err := e.svc.Store.ListClients(t.Context(), store.ClientScope{All: true})
+	if err != nil || len(clients) != 2 {
+		t.Fatalf("%d clients (%v)", len(clients), err)
+	}
+	for _, c := range clients {
+		if !e.served(c) {
+			t.Errorf("client %s is not applied", c.Name)
+		}
+	}
+	if e.auditCount("users.imported", "2 users") != 1 {
+		t.Error("the import is not in the audit log")
 	}
 }

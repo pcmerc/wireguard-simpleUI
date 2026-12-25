@@ -225,6 +225,9 @@ the notes for 0.14.4 below too.
   from networks that this host reaches through the tunnel.
 - The log names settings that have no effect, such as misspelt `WGSUI_`
   variables: look at it after the first start.
+- **Workers**: the file with the spent join token is no longer needed. Before
+  you go back to an earlier version, take `WGSUI_CLUSTER_JOIN_TOKEN_FILE` out
+  too if you removed the file.
 
 **Upgrading to 0.14.4.** Security and reliability fixes; upgrading is
 recommended. The database does not change: 0.14.1 to 0.14.3 can use it again.
@@ -1794,7 +1797,7 @@ administration, where keys are made, email, AmneziaWG) live in the database and 
 | `WGSUI_METRICS_TOKEN` / `_FILE` | – | Bearer token (≥ 16 characters), for example from `openssl rand -hex 24`. The server does not start with the sample of earlier versions |
 | `WGSUI_METRICS_ALLOW_UNAUTHENTICATED` | `false` | Metrics without a token, for a network that nobody else reaches |
 | `WGSUI_ADMIN_USERNAME` | `admin` | First administrator (first start only) |
-| `WGSUI_ADMIN_PASSWORD` / `_FILE` | random | First administrator's password |
+| `WGSUI_ADMIN_PASSWORD` / `_FILE` | random | First administrator's password; not needed any more once there is an account |
 | `WGSUI_ENDPOINT` | – | Public `host[:port]` for client configs (first start) |
 | `WGSUI_OAUTH_<ID>_CLIENT_ID` / `_CLIENT_SECRET` / `_CLIENT_SECRET_FILE` | – | SSO provider credentials |
 | `WGSUI_SMTP_HOST` | – | SMTP server; enables email (see [Email](#email)) |

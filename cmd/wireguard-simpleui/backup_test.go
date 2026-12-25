@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/backup"
+	"github.com/pcmerc/wireguard-simpleui/internal/cluster"
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
@@ -852,6 +853,122 @@ func TestStartAfterInterruptedRestore(t *testing.T) {
 	t.Setenv("WGSUI_SECRET_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 32)))
 	if err := run(""); !errors.Is(err, core.ErrWrongKey) || !strings.Contains(err.Error(), "-key-out") {
 		t.Errorf("a configured key: %v", err)
+	}
+}
+
+// A server that has data is not given a new key, which would look like the one
+// that it needs.
+func TestKeyMissing(t *testing.T) {
+	dir := t.TempDir()
+	startServer(t, dir, "laptop")
+	cli(t, dir)
+	key := filepath.Join(dir, "secret.key")
+	if err := os.Rename(key, key+".elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(""); err == nil || errors.Is(err, core.ErrWrongKey) || !strings.Contains(err.Error(), "needs its key") || !strings.Contains(err.Error(), key) {
+		t.Errorf("no key: %v", err)
+	}
+	if _, err := os.Lstat(key); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a key was made: %v", err)
+	}
+
+	// Nor while the database cannot be asked.
+	t.Setenv("WGSUI_DB_DRIVER", "postgres")
+	t.Setenv("WGSUI_DB_DSN", "postgres://wgsui:wgsui@127.0.0.1:1/wgsui?sslmode=disable&connect_timeout=2")
+	if err := run(""); err == nil || strings.Contains(err.Error(), "secret key") {
+		t.Errorf("without a database: %v", err)
+	}
+	if _, err := os.Lstat(key); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a key was made while the database did not answer: %v", err)
+	}
+
+	// A first start makes one, also when the database is there but empty.
+	for name, prepare := range map[string]bool{"no database": false, "empty database": true} {
+		dir := t.TempDir()
+		cli(t, dir)
+		if prepare {
+			st, err := store.Open(context.Background(), "sqlite", "", dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st.Close()
+		}
+		cfg, err := config.Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if has, err := hasData(context.Background(), cfg); has || err != nil {
+			t.Errorf("%s: %v, %v", name, has, err)
+		}
+	}
+}
+
+// A worker that joined is not given a new key either, and stops by itself also
+// with a damaged one: it disconnects its clients.
+func TestWorkerKeyMissing(t *testing.T) {
+	dir := t.TempDir()
+	cli(t, dir)
+	t.Setenv("WGSUI_CLUSTER_MODE", "worker")
+	t.Setenv("WGSUI_LISTEN", "127.0.0.1:0")
+	log := func(f func()) string {
+		t.Helper()
+		old := os.Stdout
+		defer func() { os.Stdout = old }()
+		out, err := os.Create(filepath.Join(t.TempDir(), "log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout = out
+		f()
+		b, _ := os.ReadFile(out.Name())
+		return string(b)
+	}
+	state, key := filepath.Join(dir, cluster.StateFile), filepath.Join(dir, "secret.key")
+	if err := os.WriteFile(state, []byte("sealed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, damaged := range []bool{false, true} {
+		if damaged {
+			if err := os.WriteFile(key, []byte("not a key\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var err error
+		s := log(func() { err = run("") })
+		if err == nil || !strings.Contains(err.Error(), "secret key") || !strings.Contains(err.Error(), key) || strings.Contains(err.Error(), "there is no") == damaged {
+			t.Errorf("damaged %v: %v", damaged, err)
+		}
+		if !strings.Contains(s, "the worker stops; its clients were disconnected") {
+			t.Errorf("damaged %v: the clients stay connected: %s", damaged, s)
+		}
+		if _, err := os.Lstat(key); !damaged && !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("a key was made: %v", err)
+		}
+	}
+}
+
+// The file of the first administrator's password can be deleted once there is
+// an account, and is asked for before.
+func TestAdminPasswordFileGone(t *testing.T) {
+	dir := t.TempDir()
+	cli(t, dir)
+	os.Unsetenv("WGSUI_ADMIN_PASSWORD")
+	file := filepath.Join(dir, "admin")
+	t.Setenv("WGSUI_ADMIN_PASSWORD_FILE", file)
+	t.Setenv("WGSUI_FIREWALL_BACKEND", "none")
+	t.Setenv("WGSUI_LISTEN", "127.0.0.1:1:1") // refused last, so that run returns
+	if err := run(""); err == nil || !strings.Contains(err.Error(), "first administrator") || !strings.Contains(err.Error(), file) {
+		t.Fatalf("a first start without the password: %v", err)
+	}
+	if err := os.WriteFile(file, []byte("Shot-Test-Pass-2026!\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"first start", "without the file"} {
+		if err := run(""); err == nil || strings.Contains(err.Error(), "administrator") || strings.Contains(err.Error(), file) {
+			t.Errorf("%s: %v", name, err)
+		}
+		os.Remove(file)
 	}
 }
 

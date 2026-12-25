@@ -393,6 +393,30 @@ func TestWorkerFutureContactServesNone(t *testing.T) {
 	eventually(t, "serves again with its configuration", func() bool { return slices.Equal(peersOf(t, dev), []string{f.peer}) })
 }
 
+// Nor does one that has no secret key to read it with.
+func TestWorkerWithoutKeyDropsClients(t *testing.T) {
+	f := newFakeMain(t)
+	dir := t.TempDir()
+	dev := mockDevice(t, "wgr")
+	mk := sharedDev(t, dir, newBox(t), dev)
+	runUntilServing(t, mk(f.token(t)), dev, f.peer)
+	before, err := os.ReadFile(filepath.Join(dir, StateFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := mk(f.token(t))
+	w.Box, w.KeyErr = nil, errors.New("no key")
+	if err := w.Run(context.Background()); !errors.Is(err, w.KeyErr) {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := peersOf(t, dev); len(got) != 0 {
+		t.Errorf("left the interface serving %v", got)
+	}
+	if after, err := os.ReadFile(filepath.Join(dir, StateFile)); err != nil || !slices.Equal(after, before) {
+		t.Errorf("the state changed (%v)", err)
+	}
+}
+
 // A worker whose state cannot be read stops without clients.
 func TestWorkerUnreadableStateDropsClients(t *testing.T) {
 	f := newFakeMain(t)

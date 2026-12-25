@@ -152,6 +152,7 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 	clients := map[*importRow]*store.Client{}
 	gm, _, _ := s.nameMaps(r)
 	sender := s.senderCheck(r)
+	failed := false
 	for _, row := range rows {
 		if !sender.ok() {
 			break
@@ -163,8 +164,10 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 				row.Notes = append(row.Notes, tr("import.note_conflict"))
 				continue
 			}
-			s.serverError(w, r, err)
-			return
+			// The rows before it are done, and are shown as such.
+			s.log.Error("import: creating a user failed; the rows from here on were left out", "line", row.Line, "err", err)
+			failed = true
+			break
 		}
 		f.Created++
 		d := &auditDetails{}
@@ -191,7 +194,7 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 				continue
 			} else if err != nil {
 				s.log.Error("import: creating client failed", "user", u.Username, "err", err)
-				row.Notes = append(row.Notes, tr("import.note_client_failed", "internal error"))
+				row.Notes = append(row.Notes, tr("import.note_client_failed", tr("error.internal")))
 				continue
 			}
 			row.ClientID = c.ID
@@ -225,14 +228,22 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 		}
 		row.LinkEmailed = true
 	}
+	note := stoppedNote(sender)
+	if failed {
+		note += " (stopped: a user could not be saved)"
+	}
 	s.audit(r, "users.imported", fmt.Sprintf("%d users", f.Created),
-		fmt.Sprintf("rows=%d access=%s clients=%t links=%t", len(rows), f.Access, f.CreateClient, f.ClientLink)+stoppedNote(sender))
+		fmt.Sprintf("rows=%d access=%s clients=%t links=%t", len(rows), f.Access, f.CreateClient, f.ClientLink)+note)
 	if sender.stopped {
 		redirect(w, r, "/login")
 		return
 	}
 	f.Results = rows
 	f.CSV = ""
+	if failed {
+		s.importPage(w, r, http.StatusInternalServerError, f, []string{"error.internal"})
+		return
+	}
 	s.importPage(w, r, http.StatusOK, f, nil)
 }
 

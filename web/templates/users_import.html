@@ -1,7 +1,7 @@
 {{define "content"}}
 {{$f := .Data}}
 {{if $f.Results}}
-<div class="alert alert-success" role="status">{{.T "import.done" $f.Created (len $f.Results)}}</div>
+<div class="alert alert-{{if .Errors}}error{{else}}success{{end}}" role="status">{{.T "import.done" $f.Created (len $f.Results)}}</div>
 <div class="card card-flush">
 <div class="table-wrap">
 <table class="table">

@@ -200,6 +200,9 @@ func (svc *Service) bootstrapAdmin(ctx context.Context) error {
 	if err != nil || n > 0 {
 		return err
 	}
+	if err := svc.Cfg.Bootstrap.PasswordMissing; err != nil {
+		return fmt.Errorf("the password of the first administrator: %w", err)
+	}
 	username := NormalizeUsername(svc.Cfg.Bootstrap.AdminUsername)
 	if !ValidUsername(username) {
 		return fmt.Errorf("core: invalid bootstrap admin username %q", svc.Cfg.Bootstrap.AdminUsername)
@@ -604,14 +607,21 @@ func (svc *Service) purge(ctx context.Context) {
 		svc.Log.Warn("the clock of this host jumped; what is old is deleted in an hour", "now", t.UTC().Format(time.RFC3339))
 		return
 	}
-	_ = svc.Store.PurgeSessions(ctx, t.Unix(), t.Add(-svc.Cfg.Session.IdleTimeout).Unix())
-	_ = svc.Store.PurgeOneTimeLinks(ctx, t.Add(-24*time.Hour).Unix())
-	_ = svc.Store.PurgeUnlocks(ctx, t)
-	_ = svc.Store.PurgeAlerts(ctx, t.Add(-alertKeep).Unix())
-	_ = svc.Store.PurgeAccountTokens(ctx, t.Add(-24*time.Hour).Unix())
-	_ = svc.Store.PurgeNotifications(ctx, t.AddDate(0, 0, -180).Unix())
-	if s, err := svc.Settings(ctx); err == nil {
-		_ = svc.Store.PurgeAudit(ctx, t.AddDate(0, 0, -s.AuditRetentionDays).UnixNano())
+	did := func(what string, err error) {
+		if err != nil && ctx.Err() == nil {
+			svc.Log.Warn("deleting what is old failed", "what", what, "err", err)
+		}
+	}
+	did("sessions", svc.Store.PurgeSessions(ctx, t.Unix(), t.Add(-svc.Cfg.Session.IdleTimeout).Unix()))
+	did("one-time links", svc.Store.PurgeOneTimeLinks(ctx, t.Add(-24*time.Hour).Unix()))
+	did("VPN sign-ins", svc.Store.PurgeUnlocks(ctx, t))
+	did("alerts", svc.Store.PurgeAlerts(ctx, t.Add(-alertKeep).Unix()))
+	did("links of accounts", svc.Store.PurgeAccountTokens(ctx, t.Add(-24*time.Hour).Unix()))
+	did("records of emails", svc.Store.PurgeNotifications(ctx, t.AddDate(0, 0, -180).Unix()))
+	if s, err := svc.Settings(ctx); err != nil {
+		did("audit log and history", err)
+	} else {
+		did("audit log", svc.Store.PurgeAudit(ctx, t.AddDate(0, 0, -s.AuditRetentionDays).UnixNano()))
 		svc.purgeHistory(ctx, &s, t)
 	}
 	svc.expiryWarnings(ctx)

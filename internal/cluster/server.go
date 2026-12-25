@@ -85,6 +85,8 @@ type statusRequest struct {
 	// counts them from 1 then.
 	Removed []removedStat `json:"removed,omitempty"`
 	Run     string        `json:"run,omitempty"`
+	// Seq counts the reports of a run, from 1; 0 from versions before 0.14.4.
+	Seq int64 `json:"seq,omitempty"`
 }
 
 // clockSlack is how many seconds a worker's clock can differ from this
@@ -520,7 +522,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request, l *store.L
 		if !r.URL.Query().Has(paramLimits) {
 			snap = snap.WithoutLimits()
 		}
-		if h := snap.Hash(); h != have {
+		h := snap.Hash()
+		s.Svc.NoteHash(l.ID, h)
+		if h != have {
 			if len(cut) > 0 {
 				s.Log.Warn("an earlier version runs on a worker and does not take all firewall rules of some clients: they reach less than they may there; update the worker", "location", l.ID, "clients", len(cut), "such_as", cut[:min(len(cut), 5)])
 			}
@@ -580,7 +584,7 @@ func (req *statusRequest) report(now time.Time) core.Report {
 	for _, p := range req.Peers {
 		rep.Peers = append(rep.Peers, stat(p))
 	}
-	rep.Run = req.Run
+	rep.Run, rep.Seq = req.Run, req.Seq
 	for _, p := range req.Removed {
 		rep.Removed = append(rep.Removed, core.RemovedPeer{PeerStat: stat(p.peerStat), N: p.N})
 	}

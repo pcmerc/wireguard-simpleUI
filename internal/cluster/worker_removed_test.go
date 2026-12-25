@@ -75,11 +75,11 @@ func TestReadRemoved(t *testing.T) {
 func TestStatusReport(t *testing.T) {
 	now := time.Unix(2_000_000_000, 0)
 	p := peerStat{PublicKey: statusKey, Rx: 3, Tx: 7, Handshake: 1000, Added: 900, Endpoint: "[::ffff:192.0.2.1]:7"}
-	req := &statusRequest{Run: "r", Time: 1100, Version: "1.2.3", Peers: []peerStat{{PublicKey: statusKey, Rx: 1}}, Removed: []removedStat{{p, 5}}}
+	req := &statusRequest{Run: "r", Seq: 9, Time: 1100, Version: "1.2.3", Peers: []peerStat{{PublicKey: statusKey, Rx: 1}}, Removed: []removedStat{{p, 5}}}
 	rep := req.report(now)
 	want := core.RemovedPeer{N: 5, PeerStat: wg.PeerStat{PublicKey: statusKey, RxBytes: 3, TxBytes: 7, Endpoint: "192.0.2.1:7",
 		LatestHandshake: now.Add(-100 * time.Second), Added: now.Add(-200 * time.Second)}}
-	if rep.Run != "r" || rep.Version != "1.2.3" || len(rep.Peers) != 1 || rep.Peers[0].RxBytes != 1 || !rep.Peers[0].Added.IsZero() || len(rep.Removed) != 1 || !reflect.DeepEqual(rep.Removed[0], want) {
+	if rep.Run != "r" || rep.Seq != 9 || rep.Version != "1.2.3" || len(rep.Peers) != 1 || rep.Peers[0].RxBytes != 1 || !rep.Peers[0].Added.IsZero() || len(rep.Removed) != 1 || !reflect.DeepEqual(rep.Removed[0], want) {
 		t.Errorf("%+v", rep)
 	}
 }

@@ -841,6 +841,7 @@ func (svc *Service) resetLocationStats(id string) {
 	delete(svc.remote, id)
 	delete(svc.locStatus, id)
 	delete(svc.removals, id)
+	delete(svc.givenHash, id)
 	delete(svc.served, id)
 	if svc.givenFrom == nil {
 		svc.givenFrom = map[string]time.Time{}
@@ -900,6 +901,8 @@ type Report struct {
 	// since the worker's start Run: one that comes again is known by that.
 	Removed []RemovedPeer
 	Run     string
+	// Seq is higher with each report of a run; 0: not known.
+	Seq int64
 }
 
 // RemovedPeer is a peer that a worker removed.
@@ -920,16 +923,58 @@ const maxLastReadings = 4
 type removals struct {
 	run string
 	n   int64
+	seq int64 // of the last report
+	// before are the runs that this one replaced, the last ones: a report of
+	// one can come late, or two run at the same time.
+	before []removals
+	back   int // how often it was one of them again
 }
+
+// of returns s for a report of run.
+func (s removals) of(run string) removals {
+	if s.run == run {
+		return s
+	}
+	next, before := removals{run: run, back: s.back}, s.before
+	if i := slices.IndexFunc(before, func(b removals) bool { return b.run == run }); i >= 0 {
+		next.n, next.seq, next.back = before[i].n, before[i].seq, s.back+1
+		before = slices.Delete(slices.Clone(before), i, i+1)
+	}
+	if s.run != "" {
+		before = append(slices.Clone(before), removals{run: s.run, n: s.n, seq: s.seq})
+	}
+	next.before = before[max(len(before)-maxRuns, 0):]
+	return next
+}
+
+// maxRuns is how many of them are kept.
+const maxRuns = 16
 
 // servedKey is a key that a location was given, and the client that had it.
 type servedKey struct {
 	client *store.Client
+	since  time.Time // when the location was given it with this client first
+	has    time.Time // when it had applied that; zero: that is not known
 	until  time.Time // when it was no longer given; zero: it still is
 	heard  time.Time // when the worker reported first since then
 	told   bool      // the worker said since then what it moved last
 	before bool      // or, once, what it moved before it was added again
+	former []formerKey
 }
+
+// formerKey is a client that had a key before another one got it: a peer that
+// was added when it had it is its, though its statistics come later.
+type formerKey struct {
+	servedKey
+	left int // how many readings still count for it
+}
+
+// maxFormer is how many of them are kept for a key, the last ones.
+const maxFormer = 16
+
+// addedSlack is by how much a worker's word of when it added a peer can
+// differ from this server's clock (see cluster.clockSlack), in whole seconds.
+const addedSlack = 6 * time.Second
 
 const (
 	// servedAfter is for how long after the worker's first report since then
@@ -960,9 +1005,10 @@ func (svc *Service) NoteGiven(id string, snap *Snapshot) {
 	if svc.givenFrom[id].IsZero() {
 		svc.givenFrom[id] = now
 	}
+	delete(svc.givenHash, id) // until NoteHash
 	next := make(map[string]servedKey, len(clients))
 	for _, c := range clients {
-		next[c.PublicKey] = servedKey{client: c}
+		next[c.PublicKey] = servedKey{client: c, since: now}
 	}
 	for k, s := range svc.served[id] {
 		if s.until.IsZero() {
@@ -971,19 +1017,90 @@ func (svc *Service) NoteGiven(id string, snap *Snapshot) {
 				s.heard = now
 			}
 		}
-		if _, ok := next[k]; !ok && !s.over(now) {
+		n, ok := next[k]
+		switch {
+		case !ok && !s.over(now):
 			next[k] = s
+		case ok:
+			former := s.former
+			if s.client == nil || s.client.ID == n.client.ID {
+				n.since, n.has = s.since, s.has
+			} else {
+				s.former = nil
+				former = append(slices.Clone(former), formerKey{s, maxLastReadings})
+			}
+			n.former = slices.DeleteFunc(slices.Clone(former), func(f formerKey) bool { return f.over(now) })
+			n.former = n.former[max(len(n.former)-maxFormer, 0):]
+			next[k] = n
 		}
 	}
 	svc.served[id] = next
 }
 
-// servedTo returns the client that had the key public when the location id was
-// given it, not long ago.
-func (svc *Service) servedTo(id, public string) *store.Client {
+// servedTo returns the client that had the key public at the location id when
+// a peer with it was added there, and whether that is sure; nil when nothing
+// is known of the key. That it was another one than the last is said only so
+// often: a worker cannot go on counting for a client it had.
+func (svc *Service) servedTo(id, public string, added time.Time) (*store.Client, bool) {
 	svc.statsMu.Lock()
 	defer svc.statsMu.Unlock()
-	return svc.served[id][public].client
+	s := svc.served[id][public]
+	if id != store.MainLocation && !added.IsZero() {
+		added = added.Add(addedSlack)
+	}
+	if !added.Before(s.since) && !added.IsZero() {
+		return s.client, s.client != nil
+	}
+	now := time.Now()
+	oldest := -1
+	for i := len(s.former) - 1; i >= 0; i-- {
+		f := &s.former[i]
+		if f.left <= 0 || f.over(now) {
+			continue
+		}
+		if oldest = i; !added.IsZero() && !added.Before(f.since) {
+			f.left--
+			return f.client, true
+		}
+	}
+	if oldest >= 0 {
+		s.former[oldest].left--
+		return s.former[oldest].client, false
+	}
+	return s.client, false
+}
+
+// servedSince returns since when the location id is given the client c with the
+// key it has, and since when it has applied that; zero: not yet.
+func (svc *Service) servedSince(id string, c *store.Client) (since, has time.Time) {
+	svc.statsMu.Lock()
+	defer svc.statsMu.Unlock()
+	if s := svc.served[id][c.PublicKey]; s.until.IsZero() && s.client != nil && s.client.ID == c.ID {
+		return s.since, s.has
+	}
+	return time.Time{}, time.Time{}
+}
+
+// NoteHash records the hash that the worker of the location id will know the
+// snapshot by which NoteGiven was told last.
+func (svc *Service) NoteHash(id, hash string) {
+	svc.statsMu.Lock()
+	defer svc.statsMu.Unlock()
+	if svc.givenHash == nil {
+		svc.givenHash = map[string]string{}
+	}
+	svc.givenHash[id] = hash
+}
+
+// noteApplied records that the location id has applied what it was given last.
+// The caller holds statsMu.
+func (svc *Service) noteApplied(id string, now time.Time) {
+	for k, s := range svc.served[id] {
+		if s.until.IsZero() && s.has.IsZero() {
+			s.has = now
+			svc.served[id][k] = s
+		}
+	}
 }
 
 // LocationStatus is the last report of a worker.
@@ -1068,6 +1185,7 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 	peers := make([]wg.PeerStat, 0, len(r.Peers))
 	listed := make(map[string]bool, len(r.Peers))
 	for _, p := range r.Peers {
+		p.Run = r.Run
 		listed[p.PublicKey] = true
 		if keys[p.PublicKey] {
 			peers = append(peers, p)
@@ -1095,6 +1213,17 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 		svc.statsMu.Unlock()
 		return ErrWorkerReplaced
 	}
+	was := svc.removals[l.ID]
+	seen := was.of(r.Run)
+	if r.Seq > 0 && r.Seq <= seen.seq {
+		// It was on its way for long: its counters are lower than those of a
+		// later one, and would seem to have begun anew.
+		svc.statsMu.Unlock()
+		return nil
+	}
+	if seen.back > was.back && seen.back%360 == 3 {
+		svc.Log.Warn("two workers report as the same one: was its state directory copied to another host? Each worker needs its own; remove one of the two", "location", l.ID, "name", l.Name)
+	}
 	if svc.locStatus == nil {
 		svc.locStatus = map[string]*LocationStatus{}
 		svc.remote = map[string]*wg.Collector{}
@@ -1109,10 +1238,7 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 	if svc.removals == nil {
 		svc.removals = map[string]removals{}
 	}
-	seen := svc.removals[l.ID]
-	if seen.run != r.Run {
-		seen = removals{run: r.Run}
-	}
+	seen.seq = max(seen.seq, r.Seq)
 	// What a client moved last counts also when the location does not serve
 	// it any more, as after its access ended, but only once and not long
 	// after that: a worker cannot go on counting for it. Nothing is known of
@@ -1136,8 +1262,13 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 		if keys == nil {
 			break
 		}
+		for i := range s.former {
+			if s.former[i].heard.IsZero() {
+				s.former[i].heard = now
+			}
+		}
 		if keys[k] {
-			s = servedKey{client: s.client}
+			s = servedKey{client: s.client, since: s.since, has: s.has, former: s.former}
 		} else {
 			if s.until.IsZero() {
 				s.until = now
@@ -1147,6 +1278,9 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 			}
 		}
 		given[k] = s
+	}
+	if r.Applied != "" && r.Applied == svc.givenHash[l.ID] {
+		svc.noteApplied(l.ID, now)
 	}
 	var removed []wg.PeerStat
 	last := map[string]int{} // how often a key's still counts, though it is not served
@@ -1175,6 +1309,7 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 			}
 		}
 		if left > 0 || keys[p.PublicKey] {
+			p.Run = r.Run
 			removed = append(removed, p.PeerStat)
 		}
 		last[p.PublicKey] = left - 1
@@ -1341,6 +1476,7 @@ type statsState struct {
 	served    map[string]map[string]servedKey // per location, by public key
 	givenFrom map[string]time.Time            // per location: when it was given something first, as far as known here
 	removals  map[string]removals
+	givenHash map[string]string // see NoteHash
 
 	changeMu sync.Mutex
 	changed  chan struct{}

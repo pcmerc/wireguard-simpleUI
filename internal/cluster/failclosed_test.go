@@ -56,6 +56,8 @@ type fakeMain struct {
 	backend string
 	// reported is the last report that was taken.
 	reported atomic.Pointer[statusRequest]
+	// seq holds the highest Seq of the reports of each run: they rise.
+	seq sync.Map
 }
 
 // heldConfig is a configuration request held on the way: taken is closed
@@ -117,6 +119,9 @@ func newFakeMain(t *testing.T) *fakeMain {
 		if req, err := readStatus(r.Body, 10); err != nil {
 			t.Errorf("a report that cannot be read: %v", err)
 		} else {
+			if last, _ := f.seq.Swap(req.Run, req.Seq); req.Run == "" || req.Seq < 1 || last != nil && last.(int64) >= req.Seq {
+				t.Errorf("run %q: report %d after %v", req.Run, req.Seq, last)
+			}
 			f.reported.Store(req)
 		}
 		switch f.phase.Load() {

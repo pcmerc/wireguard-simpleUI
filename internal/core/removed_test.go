@@ -211,7 +211,9 @@ func TestDataOfRemovedPeersAtWorker(t *testing.T) {
 	counted("the same report", 157)
 	report("r1", 8, append(was, RemovedPeer{PeerStat: stat(kp.Public, 9), N: 3})...)
 	counted("removed and there again", 167)
-	// Another start of the worker counts from 1.
+	// Another start of the worker counts from 1, and does not know when the
+	// peers that it finds there were added.
+	added = time.Time{}
 	report("r2", 1, RemovedPeer{PeerStat: stat(kp.Public, 10), N: 1})
 	counted("another start", 170)
 

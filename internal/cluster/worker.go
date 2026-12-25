@@ -105,6 +105,7 @@ type Worker struct {
 	// has not confirmed yet, numbered by removals since the start, run.
 	removed  []removedStat
 	removals int64
+	reports  int64 // sent since the start
 	run      string
 }
 
@@ -1102,7 +1103,8 @@ func (w *Worker) report(ctx context.Context) {
 	}
 	w.removed = w.removed[max(len(w.removed)-core.MaxReportRemoved, 0):]
 	last := w.removals
-	sr := statusRequest{Version: w.Version, Implementation: w.Implementation, Applied: w.applied, Peers: peers, Time: at, Removed: w.removed, Run: w.run}
+	w.reports++
+	sr := statusRequest{Version: w.Version, Implementation: w.Implementation, Applied: w.applied, Peers: peers, Time: at, Removed: w.removed, Run: w.run, Seq: w.reports}
 	short := func(err error) string {
 		if s := errText(err); len(s) > maxReportError {
 			return strings.ToValidUTF8(s[:maxReportError], "")

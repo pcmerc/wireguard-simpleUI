@@ -370,6 +370,11 @@ func (svc *Service) sync(ctx context.Context) error {
 	svc.statusMu.Lock()
 	svc.applied, svc.appliedKey = snap, key
 	svc.statusMu.Unlock()
+	if err == nil {
+		svc.statsMu.Lock()
+		svc.noteApplied(store.MainLocation, time.Now())
+		svc.statsMu.Unlock()
+	}
 	return err
 }
 

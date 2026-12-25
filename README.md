@@ -9,14 +9,18 @@ access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
 **Latest release: [v0.14.4](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.4)**:
-an existing WireGuard server can be
+security and reliability fixes for single sign-on, the firewall, data limits,
+backups and the audit log. Upgrading is recommended. Read the
+[notes](#upgrading) first, above all with single sign-on that gives roles or
+groups, PostgreSQL, a second Docker Compose file, workers, or a network that
+reaches the server by two interfaces. Coming from 0.11.2 or earlier, **clients
+of disabled accounts stop working** (since 0.12.0).
+
+New since 0.14.0: an existing WireGuard server can be
 [taken over](#taking-over-a-wireguard-server) with its clients from its
 `wg0.conf`, and the devices go on without a change. The server can also make
 the routes to [networks behind clients](#networks-behind-clients), and it
-leaves the interfaces of other WireGuard servers on the host alone. No
-configuration changes are needed to upgrade. Coming from 0.11.2 or earlier,
-read the [notes](#upgrading) first: since 0.12.0, **clients of disabled
-accounts stop working**.
+leaves the interfaces of other WireGuard servers on the host alone.
 
 ![Dashboard](docs/screenshots/dashboard.png)
 
@@ -216,16 +220,25 @@ Coming from 0.14.2 or earlier, read the notes below too.
   refused instead of taking them away. Large providers leave the groups out for
   members of very many of them: let yours send only the groups that the
   application needs. When you take all `role_mappings` out of the
-  configuration, the accounts keep the roles they have: check them. See
+  configuration, the accounts keep the roles they have: check them. A
+  `default_role` that is none, such as a mistyped one, is now `user`, and the
+  log names it at the start, as it does a mapping to a role that is none. See
   [Claim mapping](#single-sign-on).
+- **Docker Compose with PostgreSQL, MySQL or a worker**: name the files in
+  `COMPOSE_FILE` in `.env` before you upgrade, as described above.
 - **Clients with restricted access**: a new connection *to* one of them, or a
   packet that looks like one, is accepted only on the interface by which this
   host reaches the sender, and nothing is accepted from outside the VPN with an
   address of the VPN. Networks whose traffic arrives on one interface and
   leaves by another, such as a second internet connection, and hosts that also
-  bridge virtual machines, may need a rule or a setting of the host: see the notes about the [firewall](#firewall). The kernel needs the modules `nft_fib_inet`
-  (nftables), or `ipt_rpfilter` and `ip6t_rpfilter` (iptables), which most distributions load on
-  demand; the log says when they are missing.
+  bridge virtual machines, may need a rule or a setting of the host: see the
+  notes about the [firewall](#firewall). The kernel needs the modules
+  `nft_fib_inet` (nftables), or `ipt_rpfilter` and `ip6t_rpfilter` (iptables),
+  which most distributions load on demand; the log says when they are missing.
+- **Expiry dates**: earlier versions moved the expiry of a client by an hour
+  each time its form was saved, when the clocks change between that day and the
+  expiry. The form shows the time that is stored: check the clients whose
+  access ends at a certain time.
 - **PostgreSQL**: version 14 and older are no longer supported by the
   database driver. With `sslmode=verify-ca` and no `sslrootcert`, the name in
   the database's certificate is checked too.
@@ -240,6 +253,10 @@ Coming from 0.14.2 or earlier, read the notes below too.
   report from a new one, and a client that was made again from its
   predecessor, only when the worker says it. Main server and workers can be
   upgraded in any order.
+- **Distributed mode**: when the log says at the start that distributed mode is
+  off although the data has [locations](#distributed-mode), set
+  `WGSUI_CLUSTER_MODE=main`. Until then this server serves every client, also
+  those that may use only other locations.
 - With `docker-compose.yml` or `docker-compose.worker.yml` on a host whose
   kernel has no WireGuard, take over the two new lines under `tmpfs`: the
   userspace implementation keeps its socket there.
@@ -248,6 +265,8 @@ Coming from 0.14.2 or earlier, read the notes below too.
   not start then, and says which file to move.
 - Giving a group another name asks administrators to confirm their identity
   when they last did so more than 10 minutes ago.
+- The program does not start with a command that it does not know. Earlier
+  versions ignored it and started the server: check a unit of your own.
 
 **Upgrading to 0.14.3.** Security and reliability fixes. No configuration
 changes are needed, and the database does not change: 0.14.1 and 0.14.2 can

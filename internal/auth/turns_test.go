@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -57,6 +58,42 @@ func TestTurns(t *testing.T) {
 	}
 }
 
+// A sender who goes on sending does not hold up those who come later, and
+// they do not hold up what it sent before.
+func TestTurnsGoOn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := turns{free: 1}
+		if err := q.take(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		var served []string
+		send := func(name string) {
+			go func() {
+				if err := q.take(From(context.Background(), name[:1], false)); err != nil {
+					t.Error(err)
+				}
+				served = append(served, name)
+			}()
+			synctest.Wait()
+		}
+		for i := range 10 {
+			send(fmt.Sprint("a", i))
+		}
+		for i := range 6 {
+			q.give()
+			synctest.Wait()
+			send(fmt.Sprint(string(rune('p'+i)), 0)) // someone else each time
+		}
+		for range 10 {
+			q.give()
+			synctest.Wait()
+		}
+		if want := []string{"a0", "a1", "p0", "a2", "q0", "r0", "a3", "s0", "t0", "u0", "a4", "a5", "a6", "a7", "a8", "a9"}; !slices.Equal(served, want) {
+			t.Errorf("order %v, want %v", served, want)
+		}
+	})
+}
+
 // With too many waiting, the last of whoever sent the most is refused: not
 // who comes last.
 func TestTurnsRefuse(t *testing.T) {
@@ -98,8 +135,10 @@ func TestTurnsGone(t *testing.T) {
 			t.Fatal("no place is free")
 		}
 	})
-	// Called at the moment it stops waiting.
-	for range 2000 {
+	// Called at the moment it stops waiting: with one processor, before it
+	// runs again after cancel.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	for range 100 {
 		q := turns{free: 1}
 		_ = q.take(context.Background())
 		ctx, cancel := context.WithCancel(context.Background())
@@ -111,7 +150,12 @@ func TestTurnsGone(t *testing.T) {
 			}
 			done <- err
 		}()
-		go cancel()
+		for waits := 0; waits == 0; runtime.Gosched() {
+			q.mu.Lock()
+			waits = len(q.waiting)
+			q.mu.Unlock()
+		}
+		cancel()
 		q.give()
 		<-done
 		if q.free != 1 || len(q.waiting) != 0 {

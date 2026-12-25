@@ -44,11 +44,24 @@ type turns struct {
 	mu      sync.Mutex
 	free    int
 	waiting []*turn // oldest first; none while a place is free
+	// round is the one of whoever was let in last, of those who are signed
+	// in (1) and those who are not (0). Who comes later is in the next one,
+	// so that nobody waits for more than one round of the others.
+	round [2]uint64
 }
 
 type turn struct {
 	sender
+	round  uint64     // each sender has one turn in every round
 	called chan error // what became of it, once
+}
+
+// group is the index of the sender's group in turns.round.
+func (s sender) group() int {
+	if s.signedIn {
+		return 1
+	}
+	return 0
 }
 
 // take waits for a place, which give must return. It fails with ErrBusy when
@@ -64,9 +77,14 @@ func (t *turns) take(ctx context.Context) error {
 		t.mu.Unlock()
 		return nil
 	}
-	w := &turn{from, make(chan error, 1)}
+	w := &turn{sender: from, round: t.round[from.group()] + 1, called: make(chan error, 1)}
+	for _, o := range t.waiting {
+		if o.sender == from {
+			w.round = o.round + 1 // the last one of theirs counts
+		}
+	}
 	t.waiting = append(t.waiting, w)
-	if n, last := t.places(w.signedIn, true); n > maxWaiting {
+	if n, last := t.pick(from.group(), true); n > maxWaiting {
 		t.call(last, ErrBusy)
 	}
 	t.mu.Unlock()
@@ -94,8 +112,9 @@ func (t *turns) give() {
 
 // next gives a place that is no longer used to who waits for one.
 func (t *turns) next() {
-	for _, signedIn := range []bool{true, false} {
-		if _, w := t.places(signedIn, false); w != nil {
+	for _, group := range []int{1, 0} {
+		if _, w := t.pick(group, false); w != nil {
+			t.round[group] = w.round
 			t.call(w, nil)
 			return
 		}
@@ -110,20 +129,16 @@ func (t *turns) call(w *turn, err error) {
 	w.called <- err
 }
 
-// places returns how many wait of those who are signed in, or are not, and
-// which of them is the first or the last: the first request of every sender
-// comes before the second of any, and in that order the oldest.
-func (t *turns) places(signedIn, last bool) (n int, found *turn) {
-	of, at := map[string]int{}, 0
+// pick returns how many of group wait, and which of them is the first or the
+// last: earlier rounds come first, and in a round those who came first.
+func (t *turns) pick(group int, last bool) (n int, found *turn) {
 	for _, w := range t.waiting {
-		if w.signedIn != signedIn {
+		if w.group() != group {
 			continue
 		}
 		n++
-		place := of[w.key]
-		of[w.key]++
-		if found == nil || last && place >= at || !last && place < at {
-			found, at = w, place
+		if found == nil || last && w.round >= found.round || !last && w.round < found.round {
+			found = w
 		}
 	}
 	return n, found

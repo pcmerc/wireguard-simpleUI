@@ -39,7 +39,7 @@ func setDisabled(t *testing.T, svc *Service, u *store.User, off bool) {
 func TestDisabledAccountsClients(t *testing.T) {
 	ctx := context.Background()
 	svc := mainService(t)
-	alice, _, laptop := handedClient(t, svc)
+	alice, bob, laptop := handedClient(t, svc)
 	shared, err := svc.CreateClient(ctx, ClientInput{Name: "printer", Enabled: true, Keepalive: -1, OwnerID: alice.ID, KeepWithoutOwner: true}, "")
 	if err != nil {
 		t.Fatal(err)
@@ -73,11 +73,19 @@ func TestDisabledAccountsClients(t *testing.T) {
 	setDisabled(t, svc, alice, false)
 	check("enabled again", true)
 
-	// Another owner makes a cut-off client work at once.
+	// Another owner makes a cut-off client work at once; without any, it is
+	// disabled, as when the account is deleted.
 	setDisabled(t, svc, alice, true)
 	check("disabled again", false)
+	give(t, svc, laptop, bob.ID)
+	check("another owner", true)
+	give(t, svc, laptop, alice.ID)
+	check("back", false)
 	give(t, svc, laptop, "")
-	check("without an owner", true)
+	check("without an owner", false)
+	if c, err := svc.Store.GetClient(ctx, laptop.ID); err != nil || c.Enabled {
+		t.Errorf("enabled without an owner: %+v, %v", c, err)
+	}
 }
 
 // watch records that the history of loc was kept on the last n days before

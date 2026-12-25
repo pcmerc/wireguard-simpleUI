@@ -42,6 +42,34 @@ func TestPasswordHashVerify(t *testing.T) {
 	}
 }
 
+// A password that is too long is wrong, also when its beginning is right, and
+// takes as long as any other.
+func TestLongPassword(t *testing.T) {
+	ctx := context.Background()
+	most := strings.Repeat("aB3-", MaxPasswordLength/4)
+	h, err := HashPassword(ctx, most)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := VerifyPassword(ctx, h, most); err != nil || !ok {
+		t.Fatalf("%v, %v", ok, err)
+	}
+	fastest := func(pw string) time.Duration {
+		best := time.Hour
+		for range 5 {
+			start := time.Now()
+			if ok, err := VerifyPassword(ctx, h, pw); err != nil || ok {
+				t.Fatalf("%d bytes: %v, %v", len(pw), ok, err)
+			}
+			best = min(best, time.Since(start))
+		}
+		return best
+	}
+	if long, wrong := fastest(most+"x"), fastest("wrong"); long < wrong/2 {
+		t.Errorf("too long: %v, wrong: %v", long, wrong)
+	}
+}
+
 func TestPasswordPolicy(t *testing.T) {
 	cases := []struct {
 		pw, user string

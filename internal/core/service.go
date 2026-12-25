@@ -76,6 +76,10 @@ type Service struct {
 	unlockCheck chan struct{}
 
 	history historian
+	// purgeClock tells whether the time can be relied on to delete what is
+	// old, since purgeFrom.
+	purgeClock clock
+	purgeFrom  time.Time
 	// untold is about whose data an email could not be sent, and at which
 	// level (of noteBandwidth).
 	untold map[string]int64
@@ -579,8 +583,17 @@ func (svc *Service) expire(ctx context.Context) {
 	_ = svc.Sync(ctx)
 }
 
+// purge deletes what is old, unless the clock jumped just now: with one that is
+// ahead for a moment, that would be everything.
 func (svc *Service) purge(ctx context.Context) {
 	t := time.Now()
+	if svc.purgeFrom.IsZero() {
+		svc.purgeFrom = t
+	}
+	if !svc.purgeClock.right(t.Round(0), t.Sub(svc.purgeFrom)) {
+		svc.Log.Warn("the clock of this host jumped; what is old is deleted in an hour", "now", t.UTC().Format(time.RFC3339))
+		return
+	}
 	_ = svc.Store.PurgeSessions(ctx, t.Unix(), t.Add(-svc.Cfg.Session.IdleTimeout).Unix())
 	_ = svc.Store.PurgeOneTimeLinks(ctx, t.Add(-24*time.Hour).Unix())
 	_ = svc.Store.PurgeUnlocks(ctx, t)

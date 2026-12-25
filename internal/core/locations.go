@@ -967,6 +967,9 @@ func (svc *Service) NoteGiven(id string, snap *Snapshot) {
 	for k, s := range svc.served[id] {
 		if s.until.IsZero() {
 			s.until = now
+			if id == store.MainLocation { // read all the time, without a report
+				s.heard = now
+			}
 		}
 		if _, ok := next[k]; !ok && !s.over(now) {
 			next[k] = s

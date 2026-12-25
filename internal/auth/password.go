@@ -81,8 +81,11 @@ func VerifyDummy(ctx context.Context, password string) error {
 }
 
 func verify(ctx context.Context, encoded, password string) (bool, error) {
-	if len(password) > MaxPasswordLength {
-		return false, nil
+	// One that is too long is wrong, but takes as long as any other: without
+	// that, the time would tell whether the account exists.
+	tooLong := len(password) > MaxPasswordLength
+	if tooLong {
+		password = password[:MaxPasswordLength]
 	}
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
@@ -114,7 +117,7 @@ func verify(ctx context.Context, encoded, password string) (bool, error) {
 	}
 	defer hashes.give()
 	got := argon2.IDKey([]byte(password), salt, t, m, p, uint32(len(want)))
-	return subtle.ConstantTimeCompare(got, want) == 1, nil
+	return subtle.ConstantTimeCompare(got, want) == 1 && !tooLong, nil
 }
 
 // Password policy errors (message keys are translated by the UI).

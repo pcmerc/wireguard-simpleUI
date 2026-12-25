@@ -131,3 +131,33 @@ func TestRestrictPermissions(t *testing.T) {
 		t.Fatal("missing path")
 	}
 }
+
+func TestMasterKeyFileIsWhole(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data", "secret.key")
+	key, err := LoadOrCreateMasterKey(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := LoadOrCreateMasterKey(path, ""); err != nil || string(again) != string(key) {
+		t.Errorf("read again: %v", err)
+	}
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("%v, %v", fi.Mode(), err)
+	}
+	if list, _ := os.ReadDir(filepath.Dir(path)); len(list) != 1 {
+		t.Errorf("%d files", len(list))
+	}
+	// One that is there is never replaced.
+	if err := writeNew(path, []byte("x")); !os.IsExist(err) {
+		t.Errorf("written over: %v", err)
+	}
+	// An error says which file it is about.
+	for _, content := range []string{"", "\n", "short"} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadOrCreateMasterKey(path, ""); err == nil || !strings.Contains(err.Error(), path) {
+			t.Errorf("%q: %v", content, err)
+		}
+	}
+}

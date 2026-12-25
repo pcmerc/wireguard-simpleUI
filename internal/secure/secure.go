@@ -165,7 +165,14 @@ func LoadOrCreateMasterKey(path, envValue string) ([]byte, error) {
 	}
 	data, err := os.ReadFile(path)
 	if err == nil {
-		return decodeKey(strings.TrimSpace(string(data)))
+		if len(data) == 0 {
+			return nil, fmt.Errorf("secure: the secret key file %s is empty: put the key back from a backup, or remove the file if this server has no data yet", path)
+		}
+		key, err := decodeKey(strings.TrimSpace(string(data)))
+		if err != nil {
+			return nil, fmt.Errorf("%w (%s)", err, path)
+		}
+		return key, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -175,18 +182,49 @@ func LoadOrCreateMasterKey(path, envValue string) ([]byte, error) {
 	}
 	key := RandomBytes(MasterKeySize)
 	enc := base64.StdEncoding.EncodeToString(key)
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := f.WriteString(enc + "\n"); err != nil {
-		f.Close()
-		return nil, err
-	}
-	if err := f.Close(); err != nil {
+	if err := writeNew(path, []byte(enc+"\n")); err != nil {
 		return nil, err
 	}
 	return key, nil
+}
+
+// writeNew writes the file path, which must not exist yet, for the owner
+// alone: all of it or none, also when the disk is full or the process is
+// killed meanwhile.
+func writeNew(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*") // mode 0600
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	// Not Rename at once, which replaces a file that is there by now; some
+	// file systems have no links.
+	if err := os.Link(f.Name(), path); errors.Is(err, os.ErrExist) {
+		return err
+	} else if err != nil {
+		if _, serr := os.Lstat(path); !errors.Is(serr, os.ErrNotExist) {
+			return err
+		}
+		if err := os.Rename(f.Name(), path); err != nil {
+			return err
+		}
+	}
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 func decodeKey(s string) ([]byte, error) {

@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -144,9 +145,16 @@ func run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	// With LOG_LEVEL the userspace implementation writes to the output of the
+	// command that started it for as long as it runs, instead of closing it.
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "LOG_LEVEL=") })
+	cmd.WaitDelay = 5 * time.Second
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
+	if errors.Is(err, exec.ErrWaitDelay) { // it succeeded, but not all that it started ended
+		err = nil
+	}
 	if err != nil {
 		return out, fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
@@ -314,6 +322,16 @@ func (d *cliDevice) Check(ctx context.Context, publicKey string) (Presence, erro
 	out, err := run(ctx, "ip", "-d", "link", "show", "dev", d.name)
 	if noDevice(err) {
 		d.absent, d.usable = true, false
+		// The userspace implementation still answers to this name when its
+		// interface was given another one, for which there are no rules.
+		if out, err := run(ctx, d.tool, "show", d.name, "public-key"); err == nil && publicKey != "" && strings.TrimSpace(string(out)) == publicKey {
+			switch n, err := d.clearPeers(ctx); {
+			case err != nil:
+				return Absent, fmt.Errorf("wg: the interface %s was given another name; disconnecting its clients failed: %w", d.name, err)
+			case n > 0:
+				d.log.Error("the interface was given another name, for which there are no firewall rules: its clients were disconnected; give it its name back, or remove it", "interface", d.name)
+			}
+		}
 		return Absent, nil
 	} else if err != nil {
 		return Absent, fmt.Errorf("wg: looking for the interface %s: %w", d.name, err)
@@ -673,15 +691,18 @@ func (d *cliDevice) Sync(ctx context.Context, cfg DeviceConfig) error {
 	if err := os.MkdirAll(d.runDir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(d.runDir, "wg-*.conf")
+	if err := d.removeKeyFiles(); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(d.runDir, keyFiles)
 	if err != nil {
 		return err
 	}
 	path := f.Name()
 	defer func() {
-		// best effort: overwrite then remove the file holding the private key
-		_ = os.WriteFile(path, make([]byte, len(data)), 0o600)
-		_ = os.Remove(path)
+		if err := removeKeyFile(path); err != nil {
+			d.log.Warn("removing a file with the server's private key failed", "file", path, "err", err)
+		}
 	}()
 	if err := f.Chmod(0o600); err != nil {
 		f.Close()
@@ -696,6 +717,41 @@ func (d *cliDevice) Sync(ctx context.Context, cfg DeviceConfig) error {
 	}
 	_, err = run(ctx, d.tool, "syncconf", d.name, path)
 	return err
+}
+
+// keyFiles is the pattern of the names of the files that Sync makes, with the
+// private key of the server and the preshared keys.
+const keyFiles = "wg-*.conf"
+
+// removeKeyFiles removes the files that a process left that was killed during
+// a Sync.
+func (d *cliDevice) removeKeyFiles() error {
+	left, err := filepath.Glob(filepath.Join(d.runDir, keyFiles))
+	if err != nil {
+		return err
+	}
+	for _, path := range left {
+		if err := removeKeyFile(path); err != nil {
+			return fmt.Errorf("wg: removing a file with the server's private key: %w", err)
+		}
+	}
+	return nil
+}
+
+// removeKeyFile overwrites the file, as far as that is possible, and removes
+// it.
+func removeKeyFile(path string) error {
+	if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() {
+		if f, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+			_, _ = f.Write(make([]byte, fi.Size()))
+			_ = f.Sync()
+			f.Close()
+		}
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func (d *cliDevice) Peers(ctx context.Context) ([]PeerStat, error) {

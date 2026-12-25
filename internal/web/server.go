@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"html/template"
 	"io/fs"
@@ -488,6 +489,10 @@ func logPath(r *http.Request) string {
 }
 
 func (s *Server) serverError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, auth.ErrBusy) {
+		s.errorPage(w, r, http.StatusServiceUnavailable, "login.err_rate_limited")
+		return
+	}
 	s.log.Error("request failed", "path", logPath(r), "err", err)
 	s.errorPage(w, r, http.StatusInternalServerError, "error.internal")
 }

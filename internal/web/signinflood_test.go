@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/auth"
@@ -82,6 +83,54 @@ func TestManySignInsAtOnce(t *testing.T) {
 		t.Errorf("refused: %v", busy)
 	}
 	t.Logf("refused: %v", busy)
+}
+
+// Sign-ins that send a session along do not go before those that have none.
+func TestSignInsWithASession(t *testing.T) {
+	e := newEnv(t)
+	e.srv.loginNet = auth.NewRateLimiter(10000)
+	e.user("bob", rbac.RoleUser)
+	e.user("eve", rbac.RoleUser)
+	at, err := url.Parse(e.ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var session *http.Cookie
+	for _, c := range e.login("eve").c.Jar.Cookies(at) {
+		if c.Name == "wgsui_session" {
+			session = c
+		}
+	}
+	if session == nil {
+		t.Fatal("no session")
+	}
+	var checked atomic.Int64
+	full := make(chan struct{})
+	var once sync.Once
+	var wg sync.WaitGroup
+	for i := range 80 {
+		wg.Go(func() {
+			req, w := e.rawRequest(fmt.Sprintf("[2001:db8:77:%x::1]:4000", i), "/login", url.Values{"username": {fmt.Sprint("nobody", i)}, "password": {"wrong"}})
+			req.AddCookie(session)
+			e.srv.Handler().ServeHTTP(w, req)
+			switch w.Code {
+			case http.StatusUnauthorized:
+				checked.Add(1)
+			case http.StatusServiceUnavailable: // as many wait as can
+				once.Do(func() { close(full) })
+			default:
+				t.Errorf("%d: %d", i, w.Code)
+			}
+		})
+	}
+	<-full
+	before := checked.Load()
+	req, w := e.rawRequest("203.0.113.9:4000", "/login", url.Values{"username": {"bob"}, "password": {testPassword}})
+	e.srv.Handler().ServeHTTP(w, req)
+	if n := checked.Load() - before; w.Code != http.StatusSeeOther || n > 20 {
+		t.Errorf("%d, after %d others", w.Code, n)
+	}
+	wg.Wait()
 }
 
 // Addresses of one IPv6 network are limited together too, others are not.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"html"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -471,5 +472,57 @@ func TestAskedToConfirmOnce(t *testing.T) {
 	}
 	if n := len(e.srv.asked.by); n != 1 {
 		t.Errorf("%d sessions are kept", n)
+	}
+}
+
+// onLog calls f when msg is logged.
+type onLog struct {
+	msg string
+	f   func()
+}
+
+func (h onLog) Enabled(context.Context, slog.Level) bool { return true }
+func (h onLog) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == h.msg {
+		h.f()
+	}
+	return nil
+}
+func (h onLog) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h onLog) WithGroup(string) slog.Handler      { return h }
+
+// A form that was not saved, as a list could not be read, is shown again with
+// what was ticked: saving it as it is then removes nobody.
+func TestFormShownAgainKeepsMembers(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	st := e.svc.Store
+	g := e.group("staff")
+	olga := e.user("olga", rbac.RoleOperator, "staff")
+	e.user("zoe", rbac.RoleUser)
+	a := e.login("admin")
+	save := func(path, field, broken, whole, says string) {
+		t.Helper()
+		form := sentAsShown(t, a.get(path).Body, path)
+		if !slices.Equal(form["groups"], []string{g.ID}) && !slices.Equal(form["members"], []string{olga.ID}) {
+			t.Fatalf("%s: %v", path, form)
+		}
+		form.Set(field, "changed")
+		storetest.Exec(t, st, broken)
+		e.srv.log = slog.New(onLog{says, func() { storetest.Exec(t, st, whole) }})
+		r := a.post(path, form)
+		if r.StatusCode != http.StatusUnprocessableEntity {
+			t.Fatalf("%s: %d", path, r.StatusCode)
+		}
+		if r = a.post(path, sentAsShown(t, r.Body, path)); r.StatusCode != http.StatusSeeOther {
+			t.Errorf("%s, saved again: %d", path, r.StatusCode)
+		}
+		if ids, err := st.UserGroupIDs(ctx, olga.ID); err != nil || !slices.Equal(ids, []string{g.ID}) {
+			t.Errorf("%s: groups %v, %v", path, ids, err)
+		}
+	}
+	save("/users/"+olga.ID, "display_name", "ALTER TABLE app_groups RENAME TO app_groups_away", "ALTER TABLE app_groups_away RENAME TO app_groups", "listing the groups failed")
+	if os.Getenv("WGSUI_TEST_DB_DRIVER") == "" { // no way to make only the list unreadable elsewhere
+		save("/groups/"+g.ID, "description", "UPDATE app_users SET client_quota = 'x' WHERE username = 'zoe'", "UPDATE app_users SET client_quota = -1 WHERE username = 'zoe'", "listing the users failed")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -118,6 +119,47 @@ func TestTurnsRefuse(t *testing.T) {
 	if !slices.Equal(served[:3], []string{"user11", "user21", "user12"}) || served[len(served)-1] != "a1" || len(refused) != 6 {
 		t.Errorf("served %v, refused %v", served, refused)
 	}
+}
+
+// While each of many networks has several waiting, whoever comes from another
+// is let in: one of theirs is refused.
+func TestTurnsNewcomer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := turns{free: 1}
+		if err := q.take(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		end, cancel := context.WithCancel(context.Background())
+		const networks = maxWaiting - 4
+		var waits [networks]atomic.Int32
+		for round := range 3 * networks {
+			for range 2 {
+				for k := range waits {
+					if waits[k].Load() < 2 {
+						waits[k].Add(1)
+						go func() {
+							_ = q.take(From(end, fmt.Sprint("n", k), false))
+							waits[k].Add(-1)
+						}()
+						synctest.Wait()
+					}
+				}
+			}
+			ctx, leave := context.WithCancel(From(context.Background(), "new", false))
+			var err error
+			go func() { err = q.take(ctx) }()
+			synctest.Wait()
+			if err != nil {
+				t.Errorf("round %d: %v", round, err)
+			}
+			leave()
+			synctest.Wait()
+			q.give()
+			synctest.Wait()
+		}
+		cancel()
+		synctest.Wait()
+	})
 }
 
 // Whoever no longer waits is not called, and leaves no place taken.

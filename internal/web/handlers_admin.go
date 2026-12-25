@@ -294,7 +294,7 @@ func (s *Server) parseUserForm(r *http.Request, u *store.User) (groups []string,
 		known[g.ID] = true
 	}
 	for _, id := range r.PostForm["groups"] {
-		if known[id] {
+		if err != nil || known[id] { // not saved without the list, but shown again
 			groups = append(groups, id)
 		}
 	}
@@ -824,7 +824,7 @@ func (s *Server) parseGroupForm(r *http.Request, g *store.Group) (members []stri
 		known[u.ID] = true
 	}
 	for _, id := range r.PostForm["members"] {
-		if known[id] {
+		if err != nil || known[id] { // not saved without the list, but shown again
 			members = append(members, id)
 		}
 	}

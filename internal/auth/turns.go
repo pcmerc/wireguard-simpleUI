@@ -84,7 +84,7 @@ func (t *turns) take(ctx context.Context) error {
 		}
 	}
 	t.waiting = append(t.waiting, w)
-	if n, last := t.pick(from.group(), true); n > maxWaiting {
+	if n, last := t.most(from.group()); n > maxWaiting {
 		t.call(last, ErrBusy)
 	}
 	t.mu.Unlock()
@@ -113,7 +113,7 @@ func (t *turns) give() {
 // next gives a place that is no longer used to who waits for one.
 func (t *turns) next() {
 	for _, group := range []int{1, 0} {
-		if _, w := t.pick(group, false); w != nil {
+		if w := t.first(group); w != nil {
 			t.round[group] = w.round
 			t.call(w, nil)
 			return
@@ -129,16 +129,28 @@ func (t *turns) call(w *turn, err error) {
 	w.called <- err
 }
 
-// pick returns how many of group wait, and which of them is the first or the
-// last: earlier rounds come first, and in a round those who came first.
-func (t *turns) pick(group int, last bool) (n int, found *turn) {
+// first returns whose turn it is of group: earlier rounds come first, and in a
+// round those who came first.
+func (t *turns) first(group int) (found *turn) {
+	for _, w := range t.waiting {
+		if w.group() == group && (found == nil || w.round < found.round) {
+			found = w
+		}
+	}
+	return found
+}
+
+// most returns how many of group wait, and the last one of the sender that has
+// the most of them; of several such senders, the newest.
+func (t *turns) most(group int) (n int, found *turn) {
+	of, at := map[sender]int{}, 0
 	for _, w := range t.waiting {
 		if w.group() != group {
 			continue
 		}
 		n++
-		if found == nil || last && w.round >= found.round || !last && w.round < found.round {
-			found = w
+		if of[w.sender]++; of[w.sender] >= at {
+			found, at = w, of[w.sender]
 		}
 	}
 	return n, found

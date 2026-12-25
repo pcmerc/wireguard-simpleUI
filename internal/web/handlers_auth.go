@@ -61,8 +61,9 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 const signInWait = 20 * time.Second
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
 	rc := getRC(r)
+	// A session that is sent along does not make a sign-in go first.
+	ctx := auth.From(r.Context(), networkKey(rc.ip), false)
 	if !s.cfg.Auth.LocalLogin {
 		s.forbidden(w, r)
 		return

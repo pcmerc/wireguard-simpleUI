@@ -20,8 +20,9 @@ private keys, so the web UI is treated as a high-value target.
   networks (an IPv4 /24, an IPv6 /48) take turns. When too many wait, the
   last one of the network that sent the most is refused with an error that
   says to try again (`503`); it is not counted as a wrong password. A flood
-  from thousands of networks still keeps many sign-ins from getting a turn:
-  limit requests to `/login` at the reverse proxy if you expect one.
+  from more than about 30 networks at once still keeps many sign-ins from
+  getting a turn: limit requests to `/login` at the reverse proxy if you
+  expect one.
 - Policy: at least 12 characters from three character classes, or a passphrase
   of 20+ characters; common passwords and passwords containing the username are
   rejected.
@@ -32,7 +33,9 @@ private keys, so the web UI is treated as a high-value target.
   only the password nor someone who has one of the sessions can use up what
   the owner needs to change the password.
   Per-address limits treat an IPv6 /64 as one client. Sign-ins from an IPv6
-  /48 are limited together too, to ten times as many as from one address.
+  /48 are limited together too, to ten times as many as from one address: where
+  a provider gives its customers less than a /48 each, one of them can use up
+  what others of the same /48 have.
 - Failed logins are rate-limited per IP and per username, and accounts lock
   with exponential backoff (1 minute up to 1 hour). The passwords for one
   name are checked one after the other, so guesses sent at the same moment do
@@ -215,7 +218,7 @@ private keys, so the web UI is treated as a high-value target.
   along, so keep sessions short and sign out on shared devices. The audit log
   says once for each page and session that a confirmation was asked for, up to ten
   in 10 minutes; how many more there were follows when the same session is
-  asked again later. Proof is a password, an authenticator code (not
+  asked again later, and the service's log has each of them. Proof is a password, an authenticator code (not
   for a user who must use their passkey), a
   passkey (also a passwordless sign-in with one), or an OIDC
   sign-in that the provider was asked to repeat (`prompt=login`, `max_age=0`;

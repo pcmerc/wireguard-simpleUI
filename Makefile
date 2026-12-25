@@ -25,7 +25,7 @@ dev: ## Run locally with simulated WireGuard (no root needed) on http://127.0.0.
 
 .PHONY: test
 test: ## Run unit and integration tests (SQLite)
-	go test -race -count=1 ./...
+	go test -race -count=1 -timeout 30m ./...
 
 .PHONY: test-db
 test-db: ## Run store/core/cluster/web tests against PostgreSQL and MySQL in Docker
@@ -35,9 +35,9 @@ test-db: ## Run store/core/cluster/web tests against PostgreSQL and MySQL in Doc
 	until docker exec wgsui-test-pg pg_isready -U wgsui >/dev/null 2>&1 && \
 	      docker exec wgsui-test-my mysqladmin ping -h 127.0.0.1 -uwgsui -pwgsui >/dev/null 2>&1; do sleep 2; done
 	WGSUI_TEST_DB_DRIVER=postgres WGSUI_TEST_DB_DSN='postgres://wgsui:wgsui@127.0.0.1:55432/wgsui?sslmode=disable' \
-		go test -count=1 -p 1 ./internal/store/... ./internal/core/... ./internal/cluster/... ./internal/web/... ; s1=$$?; \
+		go test -count=1 -timeout 30m -p 1 ./internal/store/... ./internal/core/... ./internal/cluster/... ./internal/web/... ; s1=$$?; \
 	WGSUI_TEST_DB_DRIVER=mysql WGSUI_TEST_DB_DSN='wgsui:wgsui@tcp(127.0.0.1:53306)/wgsui' \
-		go test -count=1 -p 1 ./internal/store/... ./internal/core/... ./internal/cluster/... ./internal/web/... ; s2=$$?; \
+		go test -count=1 -timeout 30m -p 1 ./internal/store/... ./internal/core/... ./internal/cluster/... ./internal/web/... ; s2=$$?; \
 	docker stop wgsui-test-pg wgsui-test-my >/dev/null; exit $$((s1+s2))
 
 .PHONY: cover

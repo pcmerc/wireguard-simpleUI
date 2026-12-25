@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Turning two-factor authentication off when it is off already does nothing, instead of recording it again.
 - **Preshared keys**: removing the preshared key of a client removes it from the running interface too. With wireguard-tools 1.0.20210914, as in Ubuntu, the server went on to ask for it, and the client could not connect with its new configuration.
 - An MTU set back to automatic is used at once, not only when the interface is made again.
+- **Restricted clients**: the check that a new connection arrives on the interface by which the host reaches the sender also holds for what arrives through the tunnel from the routed networks of another client.
 - **AmneziaWG** (experimental): turning the obfuscation off takes effect at once, and H1 to H4 that are not set are written as 1 to 4, the values of WireGuard, as AmneziaWG refuses a configuration in which they are all 0.
 - **Scheduled backups**: a backup directory that does not answer, such as a network share whose server is gone, no longer stops the other regular work: disabling expired and unused clients, emails about them, deleting old entries and synchronising again after a failure. After an hour it counts as a failed backup.
 - **Single sign-on**: a new account is created together with its groups. When the database failed in between, it stayed without them, unless they are applied at each sign-in.

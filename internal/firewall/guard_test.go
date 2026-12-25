@@ -127,7 +127,7 @@ func (s *Spec) want(f flow) bool {
 	if f.hook == guardArrive {
 		// Nobody can seem to be who is elsewhere, towards a client that is
 		// restricted, nor a client, but for answers.
-		return f.in || !f.astray || f.conn == answer || !(f.conn == newConn && s.clientAt(f.dst) != nil) && !(s.filters(f.src.Is6()) &&
+		return !f.astray || f.conn == answer || !(f.conn == newConn && s.clientAt(f.dst) != nil) && !(!f.in && s.filters(f.src.Is6()) &&
 			(slices.ContainsFunc(s.Networks, func(p netip.Prefix) bool { return p.Contains(f.src) }) || s.within(f.src)))
 	}
 	if f.hook != guardInput && f.out && f.conn == newConn && (f.midStart && f.proto == "tcp" || f.proto == "sctp") && s.clientAt(f.dst) != nil {

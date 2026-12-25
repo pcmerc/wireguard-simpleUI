@@ -2395,8 +2395,9 @@ refused.
   pause (30 seconds to 2 minutes, for UDP), that counts as a connection it
   opened, and the client can answer it.
 - A new connection to a restricted client is accepted only on the interface by
-  which this host reaches its sender, so that nobody beside the server can
-  pretend to be a host that the client may not reach. This is what the setting
+  which this host reaches its sender, so that nobody beside the server, and no other
+  client whose routed networks include it, can pretend to be a host that the
+  client may not reach. This is what the setting
   `net.ipv4.conf.all.rp_filter=1` does for all traffic, here for IPv6 too.
   When a network reaches this host by one interface and is reached by another
   one (asymmetric routing), open connections from the client, or add a route

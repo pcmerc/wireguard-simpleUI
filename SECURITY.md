@@ -764,8 +764,9 @@ private keys, so the web UI is treated as a high-value target.
   to no known TCP connection are dropped, so a connection that was cut
   cannot come back as one opened by the other side; for the same reason SCTP
   associations cannot be opened towards one. A new connection towards one is
-  accepted only on the interface by which the host reaches its sender, so a
-  machine beside the server cannot forge the address of one that the client
+  accepted only on the interface by which the host reaches its sender, so
+  neither a machine beside the server nor another client, whose routed
+  networks include it, can forge the address of one that the client
   may not reach, to have the client's packets to it pass as answers. This
   needs a module of the kernel; without it the log has a warning, and
   `rp_filter` should be set. With iptables it does not cover ports that are

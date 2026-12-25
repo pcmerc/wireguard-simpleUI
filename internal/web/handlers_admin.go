@@ -632,7 +632,9 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		}
 		u.PasswordHash, u.MustChangePassword = h, true
 		s.audit(r, "user.password_reset", u.Username, "")
-		if !self {
+		if self {
+			s.renewSession(w, r)
+		} else {
 			s.svc.NotifySecurity(ctx, u, core.NoticePasswordResetAdmin, getRC(r).ip)
 		}
 		// Reloaded, so the form shows (and saves over) the account as it is.

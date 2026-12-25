@@ -986,7 +986,8 @@ To try passkeys locally, start the dev server with
   after wrong passwords (**Unlock** on its user page) needs a recent sign-in.
   Attempts at sign-in and those of someone who is signed in count apart, so
   a stranger cannot use up yours, and neither can whoever has one of your
-  sessions: in another one you still change the password, which ends theirs. Passwords for one name are checked one
+  sessions: you still change the password, which ends theirs, also when it is
+  a copy of the cookie of your own. Passwords for one name are checked one
   after the other.
 - **Limits**: users, viewers and operators can make up to 300 changes an hour
   and see or download client configurations up to 300 times an hour. Changes
@@ -1337,7 +1338,9 @@ not an administrator gives the client another group or owner.
 
 Two things that go on: a client with no owner, and a copy of a configuration
 that belongs to another account. If a leaver could see configurations of
-others, such as an operator, give those clients new key pairs.
+others, such as an operator, give those clients new key pairs. An administrator
+could also download a [backup](#backup-and-restore), which has every secret of
+the server: the audit log says who did (`backup.downloaded`).
 
 With [single sign-on](#single-sign-on), someone who is removed from the
 provider can no longer sign in through it, but the server is not told about it.
@@ -1354,7 +1357,10 @@ provider can no longer sign in through it, but the server is not told about it.
 
 Someone whose account you delete while the provider still lets them in gets a new
 one at their next sign-in, when `auto_create` is on. Disable the account
-instead.
+instead. If it never signed in through the provider, and has another email
+address here than there or none, that does not keep them out either: they get
+a second account, with nothing of the first. Take them off the provider, or
+out of what it allows here.
 
 ### Unused clients
 
@@ -1944,7 +1950,12 @@ The restore:
   needs it is replaced, and when a power failure brings back the data of
   before, the service names the file that has its key;
 - signs everyone out; one-time links, invitations and join tokens no longer
-  work.
+  work;
+- brings back the accounts, passwords, second factors, client keys and access as
+  they were when the backup was made. Whoever was disabled or deleted since,
+  or lost a role, a group or a device, has it again, and the audit log is the old
+  one too. Export the audit log before the restore, and disable, delete and
+  change again what it says.
 
 If the secret key comes from `WGSUI_SECRET_KEY(_FILE)` and differs from the
 backup's, the restore never overwrites it: run it with `-key-out FILE`, then

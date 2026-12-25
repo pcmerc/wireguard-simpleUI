@@ -12,6 +12,7 @@ import (
 
 	"github.com/pcmerc/wireguard-simpleui/internal/i18n"
 	"github.com/pcmerc/wireguard-simpleui/internal/mail"
+	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
 	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
@@ -499,5 +500,39 @@ func TestUnusedAtWorkersNotHeard(t *testing.T) {
 		if err != nil || u[at.ID].Days != 0 || u[both.ID].Days != 0 || u[here.ID].Days < 30 {
 			t.Errorf("mode %q: %+v, %+v, %+v, %v", mode, u[at.ID], u[both.ID], u[here.ID], err)
 		}
+	}
+}
+
+// A client is not saved for an account that is gone, and one that an earlier
+// version left enabled is disabled at the start.
+func TestClientsOfAccountsThatAreGone(t *testing.T) {
+	ctx := t.Context()
+	svc := mainService(t)
+	u := &store.User{Username: "leaver", Role: rbac.RoleUser, ClientQuota: -1}
+	if err := svc.Store.CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	c := mkClient(t, svc, "laptop", "")
+	in := InputFromClient(c)
+	in.OwnerID, in.Version = u.ID, store.ClientVersion(c, nil)
+	if err := svc.UpdateClient(ctx, c, in); err != nil {
+		t.Fatal(err)
+	}
+	storetest.Exec(t, svc.Store, "DELETE FROM app_users WHERE id = '"+u.ID+"'")
+	_, err := svc.CreateClient(ctx, ClientInput{Name: "phone", Enabled: true, Keepalive: -1, OwnerID: u.ID}, "")
+	if ve := new(ValidationError); !errors.As(err, &ve) || !slices.Equal(ve.Errs, []string{"owner does not exist"}) {
+		t.Errorf("a new client: %v", err)
+	}
+	for range 2 {
+		if err := svc.Init(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := svc.Store.GetClient(ctx, c.ID); err != nil || got.Enabled || got.OwnerID != "" {
+		t.Errorf("after the start: %+v %v", got, err)
+	}
+	list, _, err := svc.Store.ListAudit(ctx, store.AuditFilter{Query: "client.disabled"}, 5, 0)
+	if err != nil || len(list) != 1 || list[0].Target != "laptop" {
+		t.Errorf("audit log: %d entries %v", len(list), err)
 	}
 }

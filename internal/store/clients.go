@@ -59,7 +59,8 @@ var ErrQuota = errors.New("store: the owner has as many clients as allowed")
 
 // CreateClient inserts c, narrowed to locations when there are any (none:
 // all of its group's), in one transaction. It returns ErrNoGroup when c's
-// group does not exist and ErrNoLocation for an unknown location.
+// group does not exist, ErrNoOwner when its owner does not, and
+// ErrNoLocation for an unknown location.
 func (s *Store) CreateClient(ctx context.Context, c *Client, locations ...string) error {
 	return s.CreateClientWithin(ctx, c, -1, locations...)
 }
@@ -103,6 +104,9 @@ func (s *Store) PlaceClient(ctx context.Context, c *Client, maxOwned int64, plac
 		t := now()
 		c.CreatedAt, c.UpdatedAt = t, t
 		if err := s.checkGroup(ctx, tx, c.GroupID); err != nil {
+			return err
+		}
+		if err := s.checkOwner(ctx, tx, c.OwnerID); err != nil {
 			return err
 		}
 		if maxOwned >= 0 {
@@ -156,8 +160,8 @@ func ClientVersion(c *Client, narrowed []string) string {
 // ClientVersion of the client as the form showed it. Keys are left alone
 // (SetClientKeys and SetClientPresharedKey write them). It returns
 // ErrChanged when the stored client and its narrowing no longer have that
-// version, ErrNotFound when it does not exist and ErrNoGroup when c's group
-// does not exist.
+// version, ErrNotFound when it does not exist, and ErrNoGroup and ErrNoOwner
+// when c's group or owner does not exist.
 func (s *Store) UpdateClient(ctx context.Context, c *Client, version string) error {
 	return s.UpdatePlacedClient(ctx, c, version, nil, false, nil)
 }
@@ -197,6 +201,9 @@ func (s *Store) UpdatePlacedClient(ctx context.Context, c *Client, version strin
 			return ErrChanged
 		}
 		if err := s.checkGroup(ctx, tx, c.GroupID); err != nil {
+			return err
+		}
+		if err := s.checkOwner(ctx, tx, c.OwnerID); err != nil {
 			return err
 		}
 		if c.OwnerID != cur.OwnerID && cur.OwnerID != "" {
@@ -458,6 +465,61 @@ func (s *Store) checkGroup(ctx context.Context, tx *sql.Tx, id string) error {
 		return ErrNoGroup
 	}
 	return err
+}
+
+// ErrNoOwner is returned for a client of an account that does not exist.
+var ErrNoOwner = errors.New("store: the owner does not exist")
+
+// checkOwner returns ErrNoOwner when the account id ("" for none) does not
+// exist: one that is deleted at the same moment must not leave a client that
+// works (see DeleteUser).
+func (s *Store) checkOwner(ctx context.Context, tx *sql.Tx, id string) error {
+	if id == "" {
+		return nil
+	}
+	var one int
+	err := s.queryRow(ctx, tx, `SELECT 1 FROM app_users WHERE id = ?`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNoOwner
+	}
+	return err
+}
+
+// ReleaseOrphans does what DeleteUser does for clients of accounts that do
+// not exist, which versions before 0.14.6 could leave (see checkOwner), and
+// returns the names of those it disabled.
+func (s *Store) ReleaseOrphans(ctx context.Context) (disabled []string, err error) {
+	const orphan = `owner_id <> '' AND owner_id NOT IN (SELECT id FROM app_users)`
+	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
+		disabled = nil
+		var n int
+		if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM clients WHERE `+orphan).Scan(&n); err != nil || n == 0 {
+			return err
+		}
+		if err := s.revokeLinksOf(ctx, tx, orphan); err != nil {
+			return err
+		}
+		rows, err := s.query(ctx, tx, `SELECT name FROM clients WHERE `+orphan+` AND enabled = ? AND keep_without_owner = ? ORDER BY name, id`, true, false)
+		if err != nil {
+			return err
+		}
+		if disabled, err = scanStrings(rows); err != nil {
+			return err
+		}
+		if _, err := s.exec(ctx, tx, `UPDATE clients SET enabled = ?, updated_at = ? WHERE `+orphan+` AND keep_without_owner = ?`, false, now(), false); err != nil {
+			return err
+		}
+		// An address that the owner chose.
+		if _, err := s.exec(ctx, tx, `UPDATE clients SET email = '' WHERE `+orphan+` AND created_by = owner_id`); err != nil {
+			return err
+		}
+		_, err = s.exec(ctx, tx, `UPDATE clients SET owner_id = '' WHERE `+orphan)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return disabled, nil
 }
 
 // GetClient returns a client by ID.

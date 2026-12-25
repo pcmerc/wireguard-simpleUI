@@ -194,6 +194,9 @@ process of this host that no longer runs does not count. If the data
 directory cannot be locked, or a service that was killed or whose host is
 gone left its record, -force restores anyway. Everyone has to sign in
 again afterwards; one-time links, invitations and join tokens are void.
+Accounts, passwords, second factors, client keys and access are again as in
+the backup: disable, delete or change again what was since, such as the
+account of somebody who left or the key of a lost device.
 
 The current data is saved first as wireguard-simpleui-before-restore-
 <time>.wgsbk in the backup directory, encrypted with the configured backup
@@ -401,6 +404,7 @@ func runRestore(o restoreOptions) error {
 		}
 	}
 	fmt.Fprintln(stderr, "Everyone will have to sign in again; one-time links, invitations and join tokens become void.")
+	fmt.Fprintln(stderr, "Accounts, passwords, second factors, client keys and access will be as in the backup: disable, delete or\nchange again what was since. The audit log of now is replaced too; export it before if you need it for that.")
 	if workers > 0 && o.rejoinWorkers {
 		fmt.Fprintf(stderr, "Every worker (%d) will have to join again with a new token from its location's page.\n", workers)
 	} else if workers > 0 {

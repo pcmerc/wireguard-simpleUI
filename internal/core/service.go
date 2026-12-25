@@ -153,6 +153,14 @@ func (svc *Service) Init(ctx context.Context) error {
 			return err
 		}
 	}
+	names, err := svc.Store.ReleaseOrphans(ctx)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		svc.Log.Warn("client disabled: the account that it belonged to does not exist", "client", name)
+		svc.Audit(ctx, nil, "", "client.disabled", name, "the account that it belonged to does not exist")
+	}
 	return svc.bootstrapAdmin(ctx)
 }
 

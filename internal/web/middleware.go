@@ -204,7 +204,11 @@ func (s *Server) loadSession(w http.ResponseWriter, r *http.Request, rc *reqCtx)
 	hash := secure.HashToken(token)
 	sess, err := s.svc.Store.GetSession(ctx, hash)
 	if errors.Is(err, store.ErrNotFound) {
-		s.clearSessionCookie(w)
+		// An open page can have asked just before the session got another
+		// token, whose cookie must stay (renewSession).
+		if !polls(r) {
+			s.clearSessionCookie(w)
+		}
 		return nil
 	} else if err != nil {
 		return err
@@ -521,12 +525,39 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u *store.U
 		}
 		return err
 	}
+	s.setSessionCookie(w, token)
+	rc.session, rc.rawToken, rc.user = sess, token, u
+	return nil
+}
+
+// renewSession gives the session of r, which stays when its user sets a new
+// password, another token: whoever has a copy of its cookie is signed out
+// like the other sessions. If that fails, the session ends.
+func (s *Server) renewSession(w http.ResponseWriter, r *http.Request) {
+	rc := getRC(r)
+	token := secure.RandomToken(32)
+	renewed := *rc.session
+	renewed.IDHash = secure.HashToken(token)
+	if err := s.svc.Store.RenewSession(r.Context(), rc.session.IDHash, renewed.IDHash); err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			s.log.Error("giving a session a new token failed; it ends", "user", rc.user.Username, "err", err)
+		}
+		if err := s.svc.Store.DeleteSession(r.Context(), rc.session.IDHash); err != nil {
+			s.log.Error("ending a session failed", "user", rc.user.Username, "err", err)
+		}
+		s.clearSessionCookie(w)
+		return
+	}
+	s.stepUp.move(rc.session.IDHash, renewed.IDHash)
+	s.setSessionCookie(w, token)
+	rc.session, rc.rawToken = &renewed, token
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, token string) {
 	http.SetCookie(w, &http.Cookie{
 		Name: s.cookieName("wgsui_session"), Value: token, Path: "/",
 		HttpOnly: true, Secure: s.cfg.SecureCookies(), SameSite: http.SameSiteLaxMode,
 	})
-	rc.session, rc.rawToken, rc.user = sess, token, u
-	return nil
 }
 
 // mfaAttemptsPerHour bounds second-factor guesses per account: with a

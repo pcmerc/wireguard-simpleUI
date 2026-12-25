@@ -213,6 +213,7 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 	}
 	u.PasswordHash, u.MustChangePassword = h, false
 	s.audit(r, "password.changed", u.Username, "")
+	s.renewSession(w, r)
 	s.svc.NotifySecurity(ctx, &u, core.NoticePasswordChanged, rc.ip)
 	redirect(w, r, "/profile?flash=flash.password_changed")
 }

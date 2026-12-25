@@ -180,13 +180,15 @@ private keys, so the web UI is treated as a high-value target.
   prefix when served over HTTPS.
 - Idle (30 min) and absolute (12 h) timeouts. The requests of a page that
   updates itself are not use. The session ID is rotated at
-  login and after 2FA.
+  login, after 2FA and when the user sets a new password.
 - Every new password (a change, an administrator's reset, also of their
   own account, or a link), every 2FA change (enabling, turning off, adding
   or removing a passkey, new recovery codes, an administrator's reset), a role change, also by single sign-on, a disable and
   unlinking the account's SSO identities end the account's sessions in the
   same transaction as the change. The session of the account's own user
-  making the change stays; all others end. A sign-out whose session cannot
+  making the change stays; all others end. After a new password it has a new
+  ID, so a copy of its cookie is worthless too; after the other changes, and
+  when you end your other sessions, such a copy works until you sign out. A sign-out whose session cannot
   be ended answers with an error, and so does a sign-in over a session
   that cannot be ended: neither seems to succeed while the old session
   still works.

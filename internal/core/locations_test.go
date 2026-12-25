@@ -800,7 +800,7 @@ func TestClientLocationsWhileTheDatabaseFails(t *testing.T) {
 	c := mkClient(t, svc, "laptop", "")
 	storetest.Exec(t, svc.Store, "ALTER TABLE locations RENAME TO gone")
 	in := InputFromClient(c)
-	in.SetLocations, in.Locations = true, []string{"main"}
+	in.SetLocations, in.Locations, in.Version = true, []string{"main"}, store.ClientVersion(c, nil)
 	_, err := svc.CreateClient(t.Context(), ClientInput{Name: "phone", Enabled: true, Keepalive: -1, SetLocations: true, Locations: in.Locations}, "")
 	for _, err := range []error{err, svc.UpdateClient(t.Context(), c, in)} {
 		if ve := new(ValidationError); err == nil || errors.As(err, &ve) {

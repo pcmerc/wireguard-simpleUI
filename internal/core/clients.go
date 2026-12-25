@@ -392,6 +392,8 @@ func saveErr(err error) error {
 		return &ValidationError{Errs: []string{"this public key is already registered"}}
 	case errors.Is(err, store.ErrNoGroup):
 		return &ValidationError{Errs: []string{"group does not exist"}}
+	case errors.Is(err, store.ErrNoOwner):
+		return &ValidationError{Errs: []string{"owner does not exist"}}
 	case errors.Is(err, store.ErrNoLocation):
 		return &ValidationError{Errs: []string{"unknown location"}}
 	case errors.Is(err, store.ErrChanged):

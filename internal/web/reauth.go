@@ -37,6 +37,16 @@ func (st *stepUps) mark(session string, t time.Time) {
 	st.at[session] = t
 }
 
+// move takes the time of a session over to its new token.
+func (st *stepUps) move(session, to string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if t, ok := st.at[session]; ok {
+		delete(st.at, session)
+		st.at[to] = t
+	}
+}
+
 func (st *stepUps) get(session string) time.Time {
 	st.mu.Lock()
 	defer st.mu.Unlock()

@@ -42,6 +42,9 @@ func TestClientScope(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := s.CreateUser(ctx, &User{ID: "u1", Username: "u1", Role: "user"}); err != nil {
+		t.Fatal(err)
+	}
 	mk := func(name, group, owner string) {
 		if err := s.CreateClient(ctx, &Client{Name: name, PublicKey: name, GroupID: group, OwnerID: owner, Addresses: []string{"10.0.0." + name}}); err != nil {
 			t.Fatal(err)

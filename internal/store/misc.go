@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -116,6 +117,20 @@ func (s *Store) GetSession(ctx context.Context, idHash string) (*Session, error)
 func (s *Store) TouchSession(ctx context.Context, idHash string, at int64) error {
 	_, err := s.exec(ctx, s.db, `UPDATE sessions SET last_seen = ? WHERE id_hash = ?`, at, idHash)
 	return err
+}
+
+// RenewSession gives the session with the token hash idHash the token with
+// the hash to, and changes nothing else. It returns ErrNotFound when there
+// is no such session (any more).
+func (s *Store) RenewSession(ctx context.Context, idHash, to string) error {
+	res, err := s.exec(ctx, s.db, `UPDATE sessions SET id_hash = ? WHERE id_hash = ?`, to, idHash)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return cmp.Or(err, ErrNotFound)
+	}
+	return nil
 }
 
 // DeleteSession removes a session.

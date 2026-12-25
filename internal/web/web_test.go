@@ -242,6 +242,12 @@ func (e *env) save(c *store.Client) error {
 	return e.svc.Store.UpdateClient(ctx, c, store.ClientVersion(prev, n))
 }
 
+// hasPassword reports whether hash is one of password.
+func hasPassword(hash, password string) bool {
+	ok, err := auth.VerifyPassword(context.Background(), hash, password)
+	return ok && err == nil
+}
+
 // ---- tests ----
 
 func TestSecurityHeaders(t *testing.T) {

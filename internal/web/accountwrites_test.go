@@ -173,7 +173,7 @@ func TestPasswordChangeKeepsAdministratorReset(t *testing.T) {
 		"new_password": {"Mine-Passw0rd-123456"}, "confirm_password": {"Mine-Passw0rd-123456"}}); r.StatusCode != http.StatusSeeOther {
 		t.Fatalf("password change: %d", r.StatusCode)
 	}
-	if got, _ := e.svc.Store.GetUser(context.Background(), jo.ID); got.MustChangePassword || !auth.VerifyPassword(context.Background(), got.PasswordHash, "Mine-Passw0rd-123456") {
+	if got, _ := e.svc.Store.GetUser(context.Background(), jo.ID); got.MustChangePassword || !hasPassword(got.PasswordHash, "Mine-Passw0rd-123456") {
 		t.Fatal("password not changed")
 	}
 }
@@ -298,7 +298,7 @@ func TestAdminPasswordResetKeepsForm(t *testing.T) {
 		t.Fatal("no shown fields after the reset")
 	}
 	got, _ := e.svc.Store.GetUser(context.Background(), bob.ID)
-	if !got.MustChangePassword || auth.VerifyPassword(context.Background(), got.PasswordHash, testPassword) {
+	if !got.MustChangePassword || hasPassword(got.PasswordHash, testPassword) {
 		t.Fatal("password not reset")
 	}
 	// The form shows "must change" checked: saved as shown, it stays.
@@ -336,7 +336,7 @@ func TestAccountLinkKeepsAdministratorChange(t *testing.T) {
 		t.Fatalf("set via link: %d", w.Code)
 	}
 	got, _ := e.svc.Store.GetUser(context.Background(), bob.ID)
-	if set := auth.VerifyPassword(context.Background(), got.PasswordHash, "Link-Passw0rd-12345"); got.Role != rbac.RoleViewer || !set {
+	if set := hasPassword(got.PasswordHash, "Link-Passw0rd-12345"); got.Role != rbac.RoleViewer || !set {
 		t.Fatalf("role %s, password set %t", got.Role, set)
 	}
 }

@@ -182,10 +182,15 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 	if u.PasswordHash == "" && !s.requireRecentAuth(w, r, "/profile/password") {
 		return
 	}
-	if u.PasswordHash != "" && !auth.VerifyPassword(ctx, u.PasswordHash, current) {
-		s.audit(r, "password.change_failed", u.Username, "wrong current password")
-		fail("password.err_current")
-		return
+	if u.PasswordHash != "" {
+		if ok, err := auth.VerifyPassword(ctx, u.PasswordHash, current); err != nil {
+			fail(errReauthLimited)
+			return
+		} else if !ok {
+			s.audit(r, "password.change_failed", u.Username, "wrong current password")
+			fail("password.err_current")
+			return
+		}
 	}
 	h, err := auth.HashPassword(ctx, next)
 	if err != nil {
@@ -428,13 +433,17 @@ func (s *Server) reauth(r *http.Request, u *store.User) (failed string) {
 	if !s.mayConfirm(getRC(r)) {
 		return errReauthLimited
 	}
-	if !s.proven(r, u) {
+	if ok, err := s.proven(r, u); err != nil {
+		return errReauthLimited
+	} else if !ok {
 		return errReauth
 	}
 	return ""
 }
 
-func (s *Server) proven(r *http.Request, u *store.User) bool {
+// proven reports whether the password or code of r is that of u; with an error
+// it was not checked.
+func (s *Server) proven(r *http.Request, u *store.User) (bool, error) {
 	ctx := r.Context()
 	if pw := r.PostFormValue("password"); pw != "" && u.PasswordHash != "" {
 		return auth.VerifyPassword(ctx, u.PasswordHash, pw)
@@ -442,14 +451,14 @@ func (s *Server) proven(r *http.Request, u *store.User) bool {
 	if code := r.PostFormValue("code"); code != "" && s.totpAccepted(r, u) {
 		secret, err := s.svc.Box.OpenString(u.TOTPSecret, totpAAD(u.ID))
 		if err != nil {
-			return false
+			return false, nil
 		}
 		if step, ok := auth.ValidateTOTP(secret, code, time.Now()); ok {
 			ok, _ := s.svc.Store.AdvanceTOTPStep(ctx, u.ID, step)
-			return ok
+			return ok, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {

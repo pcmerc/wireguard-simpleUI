@@ -72,7 +72,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// Trimmed again after the cut: MySQL compares names ignoring trailing
 	// spaces, which would give one account many rate-limit keys.
 	username = core.NormalizeUsername(truncateStr(username, 128))
-	if !s.loginIP.Allow(ipKey(rc.ip)) || !s.loginUser.Allow(username) {
+	refused := func(status int) {
 		// Counted in the summary, by account, whether the account
 		// exists or not: the same work either way.
 		account := ""
@@ -80,7 +80,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			account = u.Username
 		}
 		s.countRateLimited(r, account)
-		s.loginPage(w, r, http.StatusTooManyRequests, username, "login.err_rate_limited")
+		s.loginPage(w, r, status, username, "login.err_rate_limited")
+	}
+	if !s.maySignIn(rc.ip) || !s.loginUser.Allow(username) {
+		refused(http.StatusTooManyRequests)
 		return
 	}
 	// One password at a time for a name: of guesses sent at the same moment,
@@ -91,10 +94,17 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	release, ok := s.signIns.Lock(wait, username)
 	if !ok {
-		s.loginPage(w, r, http.StatusServiceUnavailable, username, "login.err_rate_limited")
+		refused(http.StatusServiceUnavailable)
 		return
 	}
 	defer release()
+	// A password that was not checked, because too many others wait, is not a
+	// wrong one: it neither counts towards a lockout nor says whether there
+	// is such an account.
+	busy := func() {
+		release()
+		refused(http.StatusServiceUnavailable)
+	}
 	// Not held while the answer is sent, which can take as long as the
 	// client likes.
 	invalid := func() {
@@ -105,12 +115,19 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := s.svc.Store.GetUserByUsername(ctx, username)
 	if err != nil {
-		auth.VerifyDummy(ctx, password)
+		if auth.VerifyDummy(wait, password) != nil {
+			busy()
+			return
+		}
 		s.auditFailure(r, "login.failed", username, "unknown user")
 		invalid()
 		return
 	}
-	ok = auth.VerifyPassword(ctx, u.PasswordHash, password)
+	ok, err = auth.VerifyPassword(wait, u.PasswordHash, password)
+	if err != nil {
+		busy()
+		return
+	}
 	locked := u.Locked(time.Now())
 	if !ok || locked || u.Disabled {
 		reason := "bad password"
@@ -340,7 +357,7 @@ func (s *Server) handleSSOStart(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
-	if !s.loginIP.Allow(ipKey(getRC(r).ip)) {
+	if !s.maySignIn(getRC(r).ip) {
 		http.Redirect(w, r, "/login?error=login.err_rate_limited", http.StatusSeeOther)
 		return
 	}

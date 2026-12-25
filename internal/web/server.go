@@ -51,6 +51,7 @@ type Server struct {
 	passkeys *auth.Passkeys
 
 	loginIP   *auth.RateLimiter
+	loginNet  *auth.RateLimiter // sign-ins of a whole IPv6 network (maySignIn)
 	loginUser *auth.RateLimiter
 	failures  failureLimit
 	// reports bounds the summaries the failure window's timer writes; Close
@@ -112,6 +113,7 @@ func New(svc *core.Service, log *slog.Logger) (*Server, error) {
 		static:     static,
 		providers:  map[string]*auth.Provider{},
 		loginIP:    auth.NewRateLimiter(svc.Cfg.Auth.LoginRateLimit),
+		loginNet:   auth.NewRateLimiter(networkSignIns * svc.Cfg.Auth.LoginRateLimit),
 		loginUser:  auth.NewRateLimiter(svc.Cfg.Auth.LoginRateLimit),
 		mfa:        auth.NewRateLimiter(6),
 		mfaSignIn:  auth.NewRateLimiterPer(mfaAttemptsPerHour, time.Hour),

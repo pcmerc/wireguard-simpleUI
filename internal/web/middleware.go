@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pcmerc/wireguard-simpleui/internal/auth"
 	"github.com/pcmerc/wireguard-simpleui/internal/core"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
@@ -139,7 +140,11 @@ func (s *Server) requestContext(next http.Handler) http.Handler {
 		if rc.bodyErr == nil {
 			s.loadSession(w, r, rc)
 		}
-		ctx := context.WithValue(r.Context(), ctxKey{}, rc)
+		ctx := auth.From(r.Context(), networkKey(rc.ip), false)
+		if rc.user != nil && !rc.session.MFAPending {
+			ctx = auth.From(ctx, rc.user.ID, true)
+		}
+		ctx = context.WithValue(ctx, ctxKey{}, rc)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -510,6 +515,34 @@ func ipKey(ip string) string {
 		return ip
 	}
 	p, _ := a.WithZone("").Prefix(64)
+	return p.String()
+}
+
+// networkSignIns is how many times as many sign-ins as from one address come
+// from a whole IPv6 /48: whoever has one has 65,536 networks to send from.
+const networkSignIns = 10
+
+// maySignIn counts a sign-in from ip and reports whether it may go on.
+func (s *Server) maySignIn(ip string) bool {
+	if !s.loginIP.Allow(ipKey(ip)) {
+		return false
+	}
+	a, err := netip.ParseAddr(ip)
+	return err != nil || a.Unmap().Is4() || s.loginNet.Allow(networkKey(ip))
+}
+
+// networkKey is the network that ip is of, as one organization or provider has
+// it: those of one network take turns when many sign in at the same time.
+func networkKey(ip string) string {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	a, bits := a.Unmap().WithZone(""), 48
+	if a.Is4() {
+		bits = 24
+	}
+	p, _ := a.Prefix(bits)
 	return p.String()
 }
 

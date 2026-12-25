@@ -30,9 +30,9 @@ const (
 	MaxPasswordLength = 256
 )
 
-// hashSem bounds concurrent Argon2 computations so a flood of login attempts
-// cannot exhaust memory.
-var hashSem = make(chan struct{}, 4)
+// hashes bounds concurrent Argon2 computations, and what waits for them, so a
+// flood of login attempts cannot exhaust memory or keep everyone out.
+var hashes = turns{free: hashing}
 
 // dummyHash is verified against when a user does not exist, to keep login
 // timing uniform and avoid user enumeration.
@@ -46,17 +46,16 @@ func mustHash(p string) string {
 	return h
 }
 
-// HashPassword returns an encoded Argon2id hash of password.
+// HashPassword returns an encoded Argon2id hash of password, or ErrBusy (see
+// From).
 func HashPassword(ctx context.Context, password string) (string, error) {
 	if len(password) > MaxPasswordLength {
 		return "", errors.New("auth: password too long")
 	}
-	select {
-	case hashSem <- struct{}{}:
-	case <-ctx.Done():
-		return "", ctx.Err()
+	if err := hashes.take(ctx); err != nil {
+		return "", err
 	}
-	defer func() { <-hashSem }()
+	defer hashes.give()
 	salt := secure.RandomBytes(saltLen)
 	key := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s", argon2.Version, argonMemory, argonTime, argonThreads,
@@ -65,55 +64,57 @@ func HashPassword(ctx context.Context, password string) (string, error) {
 
 // VerifyPassword checks password against an encoded hash in constant time.
 // An empty hash (SSO-only account) never verifies, but still costs the same.
-func VerifyPassword(ctx context.Context, encoded, password string) bool {
+// With an error (ErrBusy, or that of ctx) the password was not checked: that is
+// no wrong password. See From.
+func VerifyPassword(ctx context.Context, encoded, password string) (bool, error) {
 	if encoded == "" {
-		_ = verify(ctx, dummyHash, password)
-		return false
+		return false, VerifyDummy(ctx, password)
 	}
 	return verify(ctx, encoded, password)
 }
 
-// VerifyDummy burns the same CPU as a real verification. Use it when the
-// user does not exist.
-func VerifyDummy(ctx context.Context, password string) { _ = verify(ctx, dummyHash, password) }
+// VerifyDummy burns the same CPU as a real verification, waits for it like one
+// and fails like one. Use it when the user does not exist.
+func VerifyDummy(ctx context.Context, password string) error {
+	_, err := verify(ctx, dummyHash, password)
+	return err
+}
 
-func verify(ctx context.Context, encoded, password string) bool {
+func verify(ctx context.Context, encoded, password string) (bool, error) {
 	if len(password) > MaxPasswordLength {
-		return false
+		return false, nil
 	}
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
-		return false
+		return false, nil
 	}
 	var version int
 	if _, err := fmt.Sscanf(parts[2], "v=%d", &version); err != nil || version != argon2.Version {
-		return false
+		return false, nil
 	}
 	var m uint32
 	var t uint32
 	var p uint8
 	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &m, &t, &p); err != nil {
-		return false
+		return false, nil
 	}
 	if m == 0 || m > 1024*1024 || t == 0 || t > 20 || p == 0 {
-		return false
+		return false, nil
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
 	if err != nil {
-		return false
+		return false, nil
 	}
 	want, err := base64.RawStdEncoding.DecodeString(parts[5])
 	if err != nil || len(want) == 0 {
-		return false
+		return false, nil
 	}
-	select {
-	case hashSem <- struct{}{}:
-	case <-ctx.Done():
-		return false
+	if err := hashes.take(ctx); err != nil {
+		return false, err
 	}
-	defer func() { <-hashSem }()
+	defer hashes.give()
 	got := argon2.IDKey([]byte(password), salt, t, m, p, uint32(len(want)))
-	return subtle.ConstantTimeCompare(got, want) == 1
+	return subtle.ConstantTimeCompare(got, want) == 1, nil
 }
 
 // Password policy errors (message keys are translated by the UI).

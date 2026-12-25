@@ -344,10 +344,13 @@ private keys, so the web UI is treated as a high-value target.
   by more than 10 minutes is waited out for 5 before anything is counted, so
   that the counts survive a wrong date. A clock that is behind when the server
   starts, as on a board without a clock of its own, is given an hour to pass
-  the time of what was saved last; one that is ahead then is taken as right.
-  While the date is wrong, and up to a
+  the time of what was saved last, and so is one that is right when the server
+  was stopped while its clock was ahead; one that is ahead at the start is
+  taken as right.
+  While the server waits for the date, and up to a
   minute after, a limit that
-  is used up may not hold. The counts are in
+  is used up may not hold, and what a client that is made meanwhile moved by
+  then does not count. The counts are in
   backups. When speed limits cannot be applied, the
   clients stay connected without them and the server reports it, unlike the
   rules that restrict clients, which fail closed.

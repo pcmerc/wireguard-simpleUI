@@ -319,3 +319,62 @@ func TestStopWhileTheClockIsWrong(t *testing.T) {
 		t.Errorf("not saved with the right clock (%v)", err)
 	}
 }
+
+// What was saved while the clock was ahead does not keep the server from
+// counting for long when it is right again, now and after the next start.
+func TestClockThatWasAhead(t *testing.T) {
+	const ahead = 2 * time.Hour
+	now := time.Now()
+	for name, stopped := range map[string]bool{"set": false, "stopped and set": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			svc := mainService(t)
+			counts := func(at time.Time) bool {
+				t.Helper()
+				why, err := svc.countsAt(ctx, at)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return why == ""
+			}
+			c := mkClient(t, svc, "laptop", "")
+			tr := newTracker(t, svc)
+			tr.now = now.Add(ahead - 2*time.Minute)
+			tr.at(c, "192.0.2.1:1000", 1000, 1000)
+			tr.step(70 * time.Second)
+			tr.at(c, "192.0.2.1:1000", 2000, 2000)
+			tr.step(50 * time.Second)
+			tr.peers = map[string]wg.PeerStat{} // nothing moves from here on
+			start, wait := now.Add(-2*time.Minute), clockSettle
+			svc.counting = countClock{start: start, clock: clock{wall: now.Add(ahead).Round(0), up: 2 * time.Minute}}
+			if stopped {
+				tr.restart(true)
+				start, wait = now, clockUnset
+				svc.counting = countClock{}
+			}
+			if counts(now) || counts(now.Add(wait-time.Second)) {
+				t.Error("counts at once")
+			}
+			now := now.Add(wait)
+			if !counts(now) {
+				t.Fatalf("does not count %v after the clock is right", wait)
+			}
+			tr.now = now
+			tr.step(historySave + time.Second)
+			tr.step(20 * time.Second)
+			if at, err := svc.Store.HistorySaved(ctx); err != nil || at < now.UnixNano() || at > tr.now.UnixNano() {
+				t.Errorf("saved at %v, not after %v: %v", time.Unix(0, at), now, err)
+			}
+			tr.at(c, "192.0.2.1:1000", 5000, 5000)
+			tr.step(20 * time.Second)
+			tr.restart(true)
+			svc.counting = countClock{}
+			if !counts(tr.now) {
+				t.Error("does not count after the next start")
+			}
+			if rx, _ := tr.used(c); rx != 4000 { // since the first reading
+				t.Errorf("counted %d", rx)
+			}
+		})
+	}
+}

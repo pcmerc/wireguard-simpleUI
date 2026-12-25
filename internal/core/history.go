@@ -233,10 +233,12 @@ func (svc *Service) countsAt(ctx context.Context, now time.Time) (string, error)
 		c.start = now
 	}
 	up := now.Sub(c.start)
-	if unset, err := svc.unset(ctx, now, up); err != nil {
-		return "", err
-	} else if unset {
-		return "the clock of this host is behind what was saved last; what clients move is counted when it is set, or in an hour", nil
+	if c.wall.IsZero() { // what is saved after it was right once is by this clock, also when that was ahead
+		if unset, err := svc.unset(ctx, now, up); err != nil {
+			return "", err
+		} else if unset {
+			return "the clock of this host is behind what was saved last; what clients move is counted when it is set, or in an hour", nil
+		}
 	}
 	if !c.right(now.Round(0), up) {
 		return "the clock of this host jumped; what clients move is counted again when it is back, or in some minutes", nil
@@ -378,6 +380,9 @@ func (svc *Service) loadHistory(ctx context.Context, h *historian, now time.Time
 	h.loaded, h.began, h.saved, h.startDay = true, now, now, day
 	if mark > 0 {
 		h.from = time.Unix(0, mark)
+	}
+	if h.mark == 0 {
+		h.mark = mark
 	}
 	for at, n := range started {
 		h.started[place{at[0], at[1]}] = n
@@ -936,7 +941,13 @@ func endpointAddress(endpoint string) (address, network string) {
 // saveHistory writes what happened since the last time. When that fails it
 // is kept for the next.
 func (svc *Service) saveHistory(ctx context.Context, h *historian, now time.Time) error {
-	h.mark = max(h.mark+1, now.UnixNano())
+	at := now.UnixNano()
+	ahead := h.mark-at > int64(clockJump) // of a clock that is right again: see unset
+	if ahead || at > h.mark {
+		h.mark = at
+	} else {
+		h.mark++ // another one than the last
+	}
 	b := &store.HistoryBatch{Mark: h.mark, Server: h.host}
 	var conns []*openConn
 	for _, c := range h.open {
@@ -956,7 +967,7 @@ func (svc *Service) saveHistory(ctx context.Context, h *historian, now time.Time
 	for at := range h.changed {
 		b.Activity = append(b.Activity, *h.counters[at])
 	}
-	if len(conns)+len(b.Usage)+len(b.Activity) > 0 {
+	if ahead || len(conns)+len(b.Usage)+len(b.Activity) > 0 {
 		if err := svc.Store.SaveHistory(ctx, b); err != nil {
 			h.unsure = true
 			return err

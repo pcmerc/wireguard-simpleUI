@@ -556,4 +556,11 @@ func TestNoticesNameOnlyTheOwnAddress(t *testing.T) {
 			t.Errorf("%s: %s", x.subject, text)
 		}
 	}
+	carl := e.user("carl", rbac.RoleUser)
+	e.setEmail(carl, "carl@example.test")
+	storetest.Exec(t, e.svc.Store, "UPDATE app_users SET email_verified = TRUE WHERE username = 'carl'")
+	e.login("carl").post("/profile", url.Values{"email": {"karl@example.test"}, "password": {testPassword}})
+	if m := waitMail(t, rec, 5)[4]; m.To != "carl@example.test" || !strings.Contains(m.Body, own) {
+		t.Errorf("a change of one's own address: %+v", m)
+	}
 }

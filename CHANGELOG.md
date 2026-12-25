@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.14.5] - 2026-12-25
+
 ### Changed
 - **Distributed mode**: which clients may use the main server no longer depends on `WGSUI_CLUSTER_MODE`. A server that runs without `main` on the data of a main server serves only the clients that may use it, and the log, the dashboard and the pages of the other clients say so. The README describes how to go [back to one server](https://github.com/pcmerc/wireguard-simpleUI#distributed-mode).
 - **Certificate files**: with `WGSUI_TLS_MODE=file`, a renewed certificate is used without a restart.

@@ -206,12 +206,17 @@ Coming from 0.14.2 or earlier, read the notes below too.
   not exist is created as a [restricted](#access-by-group) one, whose clients
   reach nothing until you allow it. When the provider does not tell somebody's
   groups at that moment, and roles or groups depend on them, the sign-in is
-  refused instead of taking them away. See [Claim mapping](#single-sign-on).
+  refused instead of taking them away. Large providers leave the groups out for
+  members of very many of them: let yours send only the groups that the
+  application needs. When you take all `role_mappings` out of the
+  configuration, the accounts keep the roles they have: check them. See
+  [Claim mapping](#single-sign-on).
 - **Clients with restricted access**: a new connection *to* one of them, or a
   packet that looks like one, is accepted only on the interface by which this
-  host reaches the sender. Networks whose traffic arrives on one interface and
-  leaves by another need a rule or a setting of the host: see the notes about
-  the [firewall](#firewall). The kernel needs the modules `nft_fib_inet`
+  host reaches the sender, and nothing is accepted from outside the VPN with an
+  address of the VPN. Networks whose traffic arrives on one interface and
+  leaves by another, such as a second internet connection, need a rule or a
+  setting of the host: see the notes about the [firewall](#firewall). The kernel needs the modules `nft_fib_inet`
   (nftables), or `ipt_rpfilter` and `ip6t_rpfilter` (iptables), which most distributions load on
   demand; the log says when they are missing.
 - **PostgreSQL**: version 14 and older are no longer supported by the
@@ -219,7 +224,11 @@ Coming from 0.14.2 or earlier, read the notes below too.
   the database's certificate is checked too.
 - **Restore**: the record of a server that a crash of its host left, or one
   that a version before 0.14.4 left when it was killed, no longer counts as
-  stopped by itself. Start and stop the service once, or pass `-force`.
+  stopped by itself. Let the service run for some minutes and stop it, or pass
+  `-force`.
+- **Names** with invisible characters, or such that change the direction of
+  the text, stay as they are until they are saved again, and lose these
+  characters then.
 - **Data limits**: update the workers too. The main server can tell a late
   report from a new one, and a client that was made again from its
   predecessor, only when the worker says it. Main server and workers can be
@@ -1830,9 +1839,9 @@ The restore:
   record of a process that was killed on this host, since the host started
   and in the same container, does not count. Of any other record, such as one
   from before the host crashed or from a container that is gone, the restore
-  cannot tell: start and stop the service once, which removes those that this
-  host left, or pass `-force`. The same goes when the data directory cannot be
-  locked;
+  cannot tell: let the service run on this host for some minutes, which removes
+  those under its host name that nobody renews, and stop it, or pass `-force`.
+  The same goes when the data directory cannot be locked;
 - saves the current data first as
   `wireguard-simpleui-before-restore-<time>.wgsbk` in the backup directory,
   encrypted with the configured backup passphrase, or else with the
@@ -2112,8 +2121,10 @@ doesn't start, and `docker compose logs` says why.
   `sync_on_login` re-applies the mappings on every sign-in. Without
   `role_mappings` it leaves the role as it is, and without `group_mappings`
   the groups. When the provider does not tell the groups (its userinfo
-  endpoint does not answer, for example), a sign-in that would change a role
-  or take away groups because of it is refused; try again later. The sync writes
+  endpoint does not answer, or there are too many for the token, for example),
+  a sign-in that would change a role or take away groups because of it is
+  refused, and the log says why. Only the last administrator gets in, with the
+  role and groups as they were. The sync writes
   only the role and groups: a new role only while the account still has the
   role the sign-in read and is enabled, groups only while it is enabled.
   Otherwise the sign-in is refused, so it does not undo an administrator's
@@ -2306,12 +2317,19 @@ refused.
   `net.ipv4.conf.all.rp_filter=1` does for all traffic, here for IPv6 too.
   When a network reaches this host by one interface and is reached by another
   one (asymmetric routing), open connections from the client, or add a route
-  to that network by the interface it comes from. Rules that mark packets for
-  another routing table are taken into account. With iptables, ports that are
-  forwarded to a restricted client (DNAT) are not covered. The check needs the
+  to that network by the interface it comes from. Marks that choose another
+  routing table are taken into account when they are set in the `PREROUTING`
+  chain of the `mangle` table, so mark the connections of a second internet
+  connection there; a rule for the address (`ip rule from`) alone is not enough
+  for ports that are forwarded to a restricted client with nftables. With
+  iptables, forwarded ports (DNAT) are not covered. Hosts behind the same
+  interface cannot be told apart. The check needs the
   kernel modules `nft_fib_inet`, or `ipt_rpfilter` and `ip6t_rpfilter`: in a container, load them on the
   host. Without them the server logs a warning and applies all other rules; set
   `rp_filter` to 1 then.
+- What comes from outside the VPN with an address of a client is dropped when
+  that client, or any with client isolation, is restricted: nobody gets around
+  the rules by sending beside the tunnel.
 - An SCTP association can be opened only by a restricted client, not towards
   it.
 - An ICMP error, such as *port unreachable*, passes whatever the rules are

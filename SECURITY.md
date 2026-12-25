@@ -127,8 +127,9 @@ private keys, so the web UI is treated as a high-value target.
   the session is created only if it is still enabled then, the check and
   the write in one step; an identity cannot be linked to an account that
   is being deleted. When the provider does not tell the groups of an account
-  whose role or groups depend on them, the sign-in is refused: nothing is
-  given or taken away on a guess. A group that a mapping names and that does
+  whose role or groups depend on them, or says that there are more than it
+  tells, the sign-in is refused: nothing is given or taken away on a guess.
+  Only the last administrator is let in then, unchanged. A group that a mapping names and that does
   not exist, such as one that was renamed, is created without access for its
   clients, and each change of an account's groups by a sign-in is in the
   audit log. Each sign-in started is answered once, whatever the
@@ -489,9 +490,8 @@ private keys, so the web UI is treated as a high-value target.
   starts meanwhile waits for it, also past the database's lock wait timeout
   (it reads nothing before its record is written), so the server either
   stops the restore or reads the restored data. A server that starts removes
-  the records that earlier ones under its host name left; one of those that
-  still runs, on another host of that name, records that again within a
-  minute, so give servers that share a database different host names. It saves the current data and key first, before asking, and refuses
+  the records of processes that surely no longer run, and after some minutes
+  those under its host name that nobody renewed. A restore saves the current data and key first, before asking, and refuses
   if it cannot (`-no-safety-copy` skips this). It replaces the database in
   one transaction and never overwrites a key set with
   `WGSUI_SECRET_KEY(_FILE)`; `-key-out` writes only a new file. A key that
@@ -768,8 +768,9 @@ private keys, so the web UI is treated as a high-value target.
   needs a module of the kernel; without it the log has a warning, and
   `rp_filter` should be set. With iptables it does not cover ports that are
   forwarded (DNAT) to a restricted client. Whoever has the address that the
-  client may not reach, or is in the same network as it, can still open
-  connections to the client. UDP does not tell the two apart:
+  client may not reach, or is behind the same interface as it, can still open
+  connections to the client. What arrives outside the tunnel with an address of
+  the VPN is dropped, so a client cannot send past its rules either. UDP does not tell the two apart:
   a server that sends something on its own after the connection was forgotten
   (30 seconds to 2 minutes without a packet) opens a new one, which the client
   can answer. Stop or restrict such a service itself when access to it is
@@ -965,9 +966,11 @@ off rather than ended as if it were complete.
 - The service's log names a request to a one-time, invitation or reset link
   without its token, since a link that failed may still work.
 - Names of accounts, clients, groups and the like cannot have control
-  characters, nor invisible ones or such that change the direction of the
-  text, which would make one look like another. Where text comes from
-  elsewhere, forwarded audit log entries have those characters escaped.
+  characters. Invisible ones and such that change the direction of the text,
+  which would make one look like another, are taken out when a name is saved,
+  except those that join or separate letters, which some languages need.
+  Where text comes from elsewhere, forwarded audit log entries have all these
+  characters escaped.
 
 ### Several servers with one database
 - Each server applies the changes of the others within about 10 seconds: every

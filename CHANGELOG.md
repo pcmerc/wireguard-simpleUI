@@ -13,15 +13,15 @@ Security and reliability fixes; upgrading is recommended. The database does not 
 ### Changed
 - **Single sign-on**: a role is applied at each sign-in only when the provider has `role_mappings`, so the role that an administrator chose stays otherwise. A group that a mapping names and that does not exist is created restricted, without access, until an administrator allows it, and the audit log records when a sign-in changes someone's groups.
 - **Groups**: giving a group another name needs a recent sign-in, because single sign-on finds groups by their names.
-- **Restricted clients** take new connections only on the interface by which the host reaches the sender (nftables `fib`, iptables `rpfilter`). When the kernel cannot check this, the other rules are applied and the log says so.
-- **Restore**: a server counts as stopped only when its process of the same start of the host and the same container is gone; the service removes older records when it starts. `-key-out` can be run again with the same file after a restore whose end is not known.
-- **Names** of accounts, clients and groups can no longer have invisible characters or such that change the direction of the text.
+- **Restricted clients** take new connections only on the interface by which the host reaches the sender (nftables `fib`, iptables `rpfilter`), and nothing from outside the VPN with an address of the VPN. When the kernel cannot check the interface, the other rules are applied and the log says so.
+- **Restore**: a server counts as stopped only when its process of the same start of the host and the same container is gone; the service removes older records of its host after some minutes. `-key-out` can be run again with the same file after a restore whose end is not known.
+- **Names** of accounts, clients and groups are saved without invisible characters and such that change the direction of the text.
 - Updated the PostgreSQL driver: PostgreSQL 14 and older are no longer supported, and `sslmode=verify-ca` without `sslrootcert` checks the name in the certificate too. The example configuration shows how to verify the certificate of the database.
 - `docker-compose.yml` and `docker-compose.worker.yml` have a place for the socket of the userspace implementation, for hosts whose kernel has no WireGuard.
 
 ### Security
 - **Limits of data**: what a key moved counts for the client that had it, also when the client is deleted and made again, keys are exchanged between clients, or a report of a worker arrives late or twice. Update the workers as well.
-- **Single sign-on**: when the provider does not tell the groups of an account for a moment, the sign-in is refused if its role or groups depend on them, instead of changing them.
+- **Single sign-on**: when the provider does not tell the groups of an account, for a moment or because there are too many, the sign-in is refused if its role or groups depend on them, instead of changing them.
 - **Firewall**: the backend in use stays when none can be found for a moment, instead of being taken for `none`. Clients that something else on the host removes from the interface or adds to it are put right within about 10 seconds, and the clients of an interface that was given another name are disconnected.
 - **Keys**: files with the server's private key that a killed process left are removed, and the commands that the server runs no longer get its settings in their environment.
 - **Audit log**: confirmations that are refused because there were too many are recorded within limits, and forwarded entries have invisible and control characters escaped.
@@ -30,10 +30,11 @@ Security and reliability fixes; upgrading is recommended. The database does not 
 
 ### Fixed
 - **Backups and keys** are written whole or not at all, also when the disk is full or the process is killed. An interrupted restore never removes a key that the data in the database may still need, and the service names the file with the right key when a power failure brought back earlier data.
+- A scheduled backup during which the service was killed, as when the memory is used up, counts as failed and is tried again after an hour, not at each start.
 - **Upgrades** of a MySQL or PostgreSQL database are made by one server at a time, and a database of another program is refused.
 - With `LOG_LEVEL` set in its environment, the service no longer hangs at the start on a host whose kernel has no WireGuard.
-- A session no longer ends because the database cannot be read for a moment.
-- After the host's clock was ahead for a moment, codes of the authenticator app work again, and old entries are not deleted until the clock is right for an hour.
+- A session no longer ends because the database cannot be read for a moment, and signing out then says that it failed.
+- After the host's clock was ahead for a moment, codes of the authenticator app work again, and old entries are deleted only while the clock runs evenly.
 - With a `?`, `#` or `%` in the name of the data directory, SQLite put the database outside of it. It is inside now, and the server says which file to move.
 - The form of a client no longer changes its group or owner to none when that one is no longer a choice.
 - Addresses with characters that PostgreSQL cannot store are answered with an error about the request.

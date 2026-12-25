@@ -21,6 +21,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A server that has data but no secret key says that the key is missing, and no longer makes a new one, which cannot be the right one, before it stops. So does a worker that joined.
 - **Workers**: a worker whose secret key, or its file (`WGSUI_SECRET_KEY_FILE`), is missing or damaged disconnects its clients before it stops, as with a state that it cannot read.
 - **Data limits**: a server that starts with its clock far behind, such as a board without a clock of its own, no longer loses how much data was used. Nothing is counted until the clock is set, or for an hour.
+- What clients moved no longer counts twice when the connection to a MySQL or PostgreSQL database breaks while the database is still saving it.
+- **Alerts**: when several main servers share a database, a worker that reports to one of them is no longer reported as lost by the others.
+- Without sign-in by password (`WGSUI_LOCAL_LOGIN=false`), an account whose password has to be changed can be used after single sign-on.
+- A cache in front of the server gets no cookies with the style sheets and scripts, and keeps none of another version.
 - The email about a change of an account by an administrator no longer names the address that the administrator works from.
 - The commands `backup` and `restore` name an empty `WGSUI_SECRET_KEY_FILE` as the reason, not the key in the data directory.
 - The file with the first administrator's password (`WGSUI_ADMIN_PASSWORD_FILE`) can be deleted once there is an account.

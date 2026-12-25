@@ -207,7 +207,8 @@ private keys, so the web UI is treated as a high-value target.
   password, second factors or recovery codes is saved only while the
   session that asked for it exists. A sign-in through SSO gets a session only
   while its identity is still linked to the account, checked in the same
-  step, so one that runs while an administrator unlinks it starts none.
+  step. One that has not come back from the provider yet when an administrator
+  unlinks it is a new one, which can link the account again.
 - The body of a request that changes something is read in full before its
   session is checked (up to 1 MiB, and up to 64 KiB without a session, so that
   nobody can fill the memory from outside), so the change is made with the account and session
@@ -999,6 +1000,10 @@ off rather than ended as if it were complete.
 - Give each server a host name of its own: which of them counted what a client
   moved is told by it. With the same name on two of them, data counts twice
   when one was down for a minute, and a data limit is used up too early.
+- Behind one name, send all requests of a browser to the same server: only the
+  server that asked somebody to confirm who they are, or for a passkey, knows
+  the answer. The page **Locations** shows the workers that report to the
+  server that shows it as online, and the others as offline.
 - Whoever can write to the database can make themselves an administrator:
   protect its password like an administrator's.
 

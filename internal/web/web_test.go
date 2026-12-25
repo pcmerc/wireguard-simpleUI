@@ -201,6 +201,23 @@ func (b *browser) do(req *http.Request) result {
 	return result{resp, string(body)}
 }
 
+// What caches may keep is the same for everyone and of this version.
+func TestStaticFilesForCaches(t *testing.T) {
+	e := newEnv(t)
+	page := e.anon().get("/login").Body
+	now := regexp.MustCompile(`/static/css/[^"?]+\?v=[^"]+`).FindString(page)
+	path, _, ok := strings.Cut(now, "?v=")
+	if !ok {
+		t.Fatal(page)
+	}
+	for q, want := range map[string]string{now: "public, max-age=31536000, immutable", path: "public, max-age=3600", path + "?v=other": "no-store"} {
+		r := e.anon().get(q) // with no cookie yet
+		if r.StatusCode != http.StatusOK || r.Header.Get("Cache-Control") != want || r.Header.Get("Set-Cookie") != "" {
+			t.Errorf("%s: %d, %q, cookie %q", q, r.StatusCode, r.Header.Get("Cache-Control"), r.Header.Get("Set-Cookie"))
+		}
+	}
+}
+
 func (b *browser) get(path string) result {
 	req, _ := http.NewRequest(http.MethodGet, b.e.ts.URL+path, nil)
 	return b.do(req)

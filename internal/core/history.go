@@ -316,7 +316,7 @@ func (svc *Service) recordHistory(ctx context.Context, now time.Time, save bool)
 			// It was saved after all: go on from there.
 			saved, h.loaded = h.historyState, false
 		} else {
-			h.unsure = false
+			h.unsure, h.mark = false, max(h.mark, last) // so that one that is ahead is put right
 		}
 	}
 	if !h.loaded {
@@ -356,6 +356,14 @@ func (svc *Service) loadHistory(ctx context.Context, h *historian, now time.Time
 	if err := svc.Store.BeginHistory(ctx, now.Unix()); err != nil {
 		return err
 	}
+	if h.host == "" {
+		h.host, _ = os.Hostname()
+	}
+	// First, as it waits for what the run before is still saving.
+	own, err := svc.Store.HistoryMark(ctx, h.host)
+	if err != nil {
+		return err
+	}
 	activity, err := svc.Store.ClientActivity(ctx)
 	if err != nil {
 		return err
@@ -373,16 +381,13 @@ func (svc *Service) loadHistory(ctx context.Context, h *historian, now time.Time
 	if err != nil {
 		return err
 	}
-	if h.host == "" {
-		h.host, _ = os.Hostname()
-	}
 	h.reset()
 	h.loaded, h.began, h.saved, h.startDay = true, now, now, day
 	if mark > 0 {
 		h.from = time.Unix(0, mark)
 	}
 	if h.mark == 0 {
-		h.mark = mark
+		h.mark = max(mark, own) // the next one has to be another
 	}
 	for at, n := range started {
 		h.started[place{at[0], at[1]}] = n

@@ -849,7 +849,8 @@ func (s *Server) authed(h http.HandlerFunc) http.Handler {
 			return
 		}
 		if !containsStr(gatePaths, r.URL.Path) {
-			if rc.user.MustChangePassword && rc.user.PasswordHash != "" {
+			// Without sign-in by password, nobody needs to know it.
+			if rc.user.MustChangePassword && rc.user.PasswordHash != "" && s.cfg.Auth.LocalLogin {
 				http.Redirect(w, r, "/profile/password", http.StatusSeeOther)
 				return
 			}

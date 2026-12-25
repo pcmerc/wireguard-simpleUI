@@ -84,6 +84,9 @@ type problem struct {
 	// unknown says that whether it is still wrong cannot be told, such as
 	// the state of a worker without contact: an alert stays as it is.
 	unknown bool
+	// elsewhere says that a worker without contact to this server had some
+	// since, by the database: with another main server, if there is one.
+	elsewhere bool
 }
 
 // alertState is what checkAlerts remembers between its runs.
@@ -132,6 +135,8 @@ func (svc *Service) problems(ctx context.Context, now time.Time) (wrong map[aler
 		st, ok := svc.LocationStatusOf(li.ID)
 		if !ok || !st.Online(now) {
 			p.since = st.LastSeen
+			seen := time.Unix(li.Location.LastSeen, 0)
+			p.elsewhere = seen.After(st.LastSeen) && now.Sub(seen).Abs() < 5*time.Minute
 			wrong[offline] = p
 			wrong[notApplied] = problem{unknown: true}
 		} else if p.detail = cmp.Or(st.Error, st.LimitsError); p.detail != "" {
@@ -241,6 +246,10 @@ func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
 		return err
 	}
 	for k, p := range found {
+		if len(others) > 0 && p.elsewhere {
+			delete(found, k)
+			continue
+		}
 		if len(others) > 0 && p.detail != "" {
 			p.detail = host + ": " + p.detail
 		}

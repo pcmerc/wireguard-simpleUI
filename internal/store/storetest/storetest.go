@@ -136,6 +136,38 @@ func StallAudit(t testing.TB, s *store.Store) (release func()) {
 	return release
 }
 
+// Uncommitted runs queries in a transaction on the database of s, a store
+// opened by Open, over a connection of its own, as somebody else who changes
+// it, and returns the function that commits it.
+func Uncommitted(t testing.TB, s *store.Store, queries ...string) (commit func()) {
+	t.Helper()
+	v, ok := raw.Load(s)
+	if !ok {
+		t.Fatal("storetest.Uncommitted: the store was not opened by storetest.Open")
+	}
+	d := v.([2]string)
+	db, err := sql.Open(d[0], d[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback() })
+	for _, q := range queries {
+		if _, err := tx.ExecContext(context.Background(), q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	return func() {
+		if err := tx.Commit(); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
 // refuseTable holds, on MySQL, the keys of the rows RefuseDeletes keeps.
 const refuseTable = "wgsui_test_nodel"
 

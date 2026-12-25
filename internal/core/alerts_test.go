@@ -723,6 +723,40 @@ func TestAlertsOfTwoServers(t *testing.T) {
 	}
 }
 
+// Of several main servers, a worker reports to one: the others do not take it
+// for lost, unless it is.
+func TestAlertsOfWorkerElsewhere(t *testing.T) {
+	ctx := t.Context()
+	a, b, hook, at := twoServers(t, 0)
+	a.Cfg.Cluster.Mode = "main"
+	l := join(t, a, mkLocation(t, a, "Berlin"), strings.Repeat("a", 64))
+	start := time.Now()
+	a.locStatus = map[string]*LocationStatus{}
+	at2 := func(contact bool) func(time.Duration, ...*Service) []string {
+		return func(d time.Duration, running ...*Service) []string {
+			if now := start.Add(d); contact {
+				a.locStatus[l.ID] = &LocationStatus{LastSeen: now, Complete: true}
+				if err := a.Store.TouchLocation(ctx, l.ID, l.TLSPin, now.Unix(), "wireguard", "0.14.6"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return at(d, running...)
+		}
+	}
+	minutes(t, at2(true), 0, 30, nil, a, b)
+	minutes(t, at2(false), 30, 36, nil, a, b)
+	minutes(t, at2(false), 38, 60, []string{""}, a, b)
+	minutes(t, at2(true), 60, 65, []string{""}, a, b)
+	at2(true)(65*time.Minute, a, b)
+	minutes(t, at2(true), 66, 70, nil, a, b)
+	if err := a.deliverAlerts(ctx); err != nil || len(hook.got()) != 2 {
+		t.Errorf("messages %v (%v)", hook.got(), err)
+	}
+	// The server that it reports to is gone, and it with it.
+	minutes(t, at2(false), 70, 76, nil, b)
+	minutes(t, at2(false), 79, 90, []string{""}, b)
+}
+
 // The problem of a server that stops goes on with the one that is started
 // in its place. Another one does not say that it is solved.
 func TestAlertsOfStoppedServer(t *testing.T) {

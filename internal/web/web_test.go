@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -224,10 +225,11 @@ func (b *browser) get(path string) result {
 }
 
 func (b *browser) post(path string, form url.Values) result {
-	if form == nil {
-		form = url.Values{}
-	}
 	if !form.Has("csrf_token") {
+		// A copy, as tests post the same form from several goroutines.
+		if form = maps.Clone(form); form == nil {
+			form = url.Values{}
+		}
 		form.Set("csrf_token", b.csrf())
 	}
 	req, _ := http.NewRequest(http.MethodPost, b.e.ts.URL+path, strings.NewReader(form.Encode()))

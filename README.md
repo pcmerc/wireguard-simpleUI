@@ -250,6 +250,9 @@ below too.
   once after the upgrade if the clock was ahead before.
 - **Several main servers with one database** need host names that differ and
   clocks that agree: see [SECURITY.md](SECURITY.md#several-servers-with-one-database).
+- **Audit log forwarding**: when the service stops, its log can say that the log
+  server did not close the connection in time. Some of the last entries may be
+  missing there; the audit log has them.
 
 **Upgrading to 0.14.5.** Security and reliability fixes. The database does not
 change: 0.14.1 to 0.14.4 can use it again. Coming from 0.14.3 or earlier, read
@@ -1648,7 +1651,9 @@ stays the complete record:
 
 - While the log server cannot be reached, up to 4096 entries wait. Then the
   oldest are left out, and an entry says how many. Entries still waiting
-  when the service stops are not sent; the service's log says how many.
+  when the service stops are not sent; the service's log says how many. It
+  also says when the log server did not close the connection within a second
+  after the last entries: it may still read them, or not have them.
 - Syslog has no acknowledgements. When the log server closes a connection,
   the entries of the last 15 seconds are sent again on the next one, with
   the same `id`, so an entry can arrive twice. Let the log server keep idle

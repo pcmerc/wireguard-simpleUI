@@ -21,6 +21,7 @@ type unsteady struct {
 	t    *testing.T
 	fail []string
 
+	conns   sync.WaitGroup // what serve and its connections do
 	mu      sync.Mutex
 	have    map[string]bool
 	counted int
@@ -87,15 +88,16 @@ func (u *unsteady) serve(l net.Listener) {
 		case "slow":
 			u.read(c, some/4, 2*time.Millisecond)
 			reset()
-		case "never answers":
-			go func() { time.Sleep(30 * time.Second); reset() }()
 		default:
-			go func() { u.read(c, 1<<40, 0); c.Close() }()
+			u.conns.Go(func() { u.read(c, 1<<40, 0); c.Close() })
 		}
 	}
 }
 
-var leftRe = regexp.MustCompile(`before the stop.* entries=(\d+)`)
+var (
+	leftRe   = regexp.MustCompile(`before the stop.* entries=(\d+)`)
+	unsureRe = regexp.MustCompile(`did not close the connection in time.* entries=(\d+)`)
+)
 
 // Whatever a log server does while it gets entries: each arrives in the end, or
 // is counted, in what the log server gets or in the log of a stop.
@@ -112,7 +114,7 @@ func TestUnsteadyLogServer(t *testing.T) {
 			}
 			down := i%4 == 3 // gone when the forwarding stops
 			l := listen(t)
-			go u.serve(l)
+			u.conns.Go(func() { u.serve(l) })
 			var log records
 			f := quick(t, "tcp://"+l.Addr().String(), "", slog.New(slog.NewTextHandler(&log, nil)), time.Minute)
 			sent := 0
@@ -138,20 +140,61 @@ func TestUnsteadyLogServer(t *testing.T) {
 				}
 			}
 			closeNow(t, f)
-			time.Sleep(200 * time.Millisecond)
-			u.mu.Lock()
-			defer u.mu.Unlock()
-			left := 0
-			if m := leftRe.FindStringSubmatch(log.String()); m != nil {
-				left, _ = strconv.Atoi(m[1])
+			// It reads what is still on its way.
+			l.Close()
+			u.conns.Wait()
+			said := func(re *regexp.Regexp) int {
+				n := 0
+				if m := re.FindStringSubmatch(log.String()); m != nil {
+					n, _ = strconv.Atoi(m[1])
+				}
+				return n
 			}
+			left, unsure := said(leftRe), said(unsureRe)
 			missing := sent - len(u.have)
-			t.Logf("%v, down %t: %d sent, %d missing, %d counted, %d left at the stop", u.fail, down, sent, missing, u.counted, left)
-			if missing > u.counted+left {
-				t.Errorf("seed %d: %d entries are missing, %d counted and %d left\n%s", seed, missing, u.counted, left, log.String())
+			t.Logf("%v, down %t: %d sent, %d missing, %d counted, %d left at the stop, %d unsure", u.fail, down, sent, missing, u.counted, left, unsure)
+			if missing > u.counted+left+unsure {
+				t.Errorf("seed %d: %d entries are missing, %d counted, %d left and %d unsure\n%s", seed, missing, u.counted, left, unsure, log.String())
 			}
 			if !down && left > 0 {
 				t.Errorf("seed %d: %d left though the log server works", seed, left)
+			}
+		})
+	}
+}
+
+// The log of a stop says of how many entries it is not known whether a log
+// server has them, as it did not close the connection, and only then.
+func TestStopWithoutAnAnswer(t *testing.T) {
+	for how, want := range map[string]int{"closes": 0, "stays": 3} {
+		t.Run(how, func(t *testing.T) {
+			t.Parallel()
+			l := listen(t)
+			got := make(chan net.Conn, 1)
+			go func() {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				if how == "closes" {
+					_, _ = io.Copy(io.Discard, c)
+					c.Close()
+				}
+				got <- c
+			}()
+			var log records
+			f := quick(t, "tcp://"+l.Addr().String(), "", slog.New(slog.NewTextHandler(&log, nil)), time.Minute)
+			for i := range 3 {
+				f.Send(entry(i))
+			}
+			closeNow(t, f)
+			defer func() { (<-got).Close() }()
+			n := 0
+			if m := unsureRe.FindStringSubmatch(log.String()); m != nil {
+				n, _ = strconv.Atoi(m[1])
+			}
+			if n != want || leftRe.MatchString(log.String()) {
+				t.Errorf("%d entries, want %d: %s", n, want, log.String())
 			}
 		})
 	}

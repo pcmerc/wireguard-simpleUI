@@ -913,7 +913,8 @@ copied to a log server as they are written (`WGSUI_AUDIT_FORWARD`). Over
 `tcp://` and `udp://` are not encrypted, which is logged as a warning.
 Forwarding is best effort: the database stays the record. Entries that had to
 be left out are counted in an entry sent in their place, or in the service's
-log when it stops, and the page shows the last error. Syslog has no
+log when it stops, which also counts those that a log server may not have, as
+it did not close the connection. The page shows the last error. Syslog has no
 acknowledgements, so the entries of the last 15 seconds before the log
 server closed a connection are sent again, with the same ID. The `backup`
 and `restore` commands forward what they record as well: replacing the audit

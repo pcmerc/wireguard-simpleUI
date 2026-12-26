@@ -45,6 +45,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The messages about a database of a newer version and about a damaged state of a worker say what helps.
 - The commands `backup` and `restore` name an empty `WGSUI_SECRET_KEY_FILE` as the reason, not the key in the data directory.
 - The file with the first administrator's password (`WGSUI_ADMIN_PASSWORD_FILE`) can be deleted once there is an account, together with its setting.
+- **Audit log forwarding**: when the service stops and the log server does not close the connection in time, the service log says how many of the last entries it may not have.
 - While the database fails, no page says any more that the group, the owner or a location of a client does not exist, or that the address of the main server is not set. The audit log no longer says that a request to reset a password was for an account that does not exist.
 
 ## [0.14.5] - 2026-12-25

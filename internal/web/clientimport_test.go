@@ -294,3 +294,29 @@ func TestClientImportImpossibleOwner(t *testing.T) {
 		}
 	}
 }
+
+// A date that the browser takes but that cannot be meant, such as the year
+// 0027 for 27, does not make a client that never expires.
+func TestExpiryOfLongAgo(t *testing.T) {
+	e := newEnv(t)
+	admin := e.login("admin")
+	c := e.client("laptop", "", "")
+	c.ExpiresAt = 1999999980
+	if err := e.save(c); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"0027-01-15T10:00", "1969-12-31T23:59", "1970-01-01T00:00"} {
+		form := url.Values{"name": {"laptop"}, "enabled": {"on"}, "expires_at": {d}, "tz_offset": {"0"}, "keepalive": {""}}
+		r := admin.saveClient(c.ID, form)
+		if r.StatusCode == http.StatusSeeOther || !strings.Contains(r.Body, `name="expires_at" value="2033-05-18T03:33"`) {
+			t.Errorf("%s: %d, without the date there was", d, r.StatusCode)
+		}
+		if e.reload(c).ExpiresAt != 1999999980 {
+			t.Errorf("%s: expires at %d now", d, e.reload(c).ExpiresAt)
+		}
+		form.Set("name", "new")
+		if r := admin.post("/clients", form); r.StatusCode == http.StatusSeeOther {
+			t.Errorf("%s: made", d)
+		}
+	}
+}

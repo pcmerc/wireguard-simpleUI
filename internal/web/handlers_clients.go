@@ -788,10 +788,11 @@ func parseExpiry(r *http.Request) (int64, error) {
 		return 0, nil
 	}
 	t, err := time.Parse("2006-01-02T15:04", v)
-	if err != nil {
+	at := t.Add(time.Duration(browserOffset(r)) * time.Minute).Unix()
+	if err != nil || at <= 0 { // 0 is never, and a year typed as 27 is 0027
 		return 0, errors.New("expiry date is invalid")
 	}
-	return t.Add(time.Duration(browserOffset(r)) * time.Minute).Unix(), nil
+	return at, nil
 }
 
 // applyForm overlays permitted form fields onto in.
@@ -804,11 +805,11 @@ func (s *Server) applyForm(r *http.Request, in *core.ClientInput, can func(rbac.
 	group, owner := in.GroupID, in.OwnerID
 	if can(rbac.ClientsState) {
 		in.Enabled = r.PostFormValue("enabled") == "on"
-		exp, err := parseExpiry(r)
-		if err != nil {
-			*errs = append(*errs, err.Error())
+		if exp, err := parseExpiry(r); err != nil {
+			*errs = append(*errs, err.Error()) // the form shows the date there was
+		} else {
+			in.ExpiresAt = exp
 		}
-		in.ExpiresAt = exp
 		in.GroupID = r.PostFormValue("group_id")
 		in.OwnerID = r.PostFormValue("owner_id")
 	}

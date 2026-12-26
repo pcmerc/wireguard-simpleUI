@@ -201,8 +201,8 @@ func (in *ClientInput) normalize(v *ValidationError) {
 		rules = append(rules, rule.String())
 	}
 	in.FilterRules = rules
-	if in.ExpiresAt < 0 {
-		in.ExpiresAt = 0
+	if in.ExpiresAt < 0 { // not never
+		v.add("expiry date is invalid")
 	}
 }
 

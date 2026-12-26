@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -20,7 +21,7 @@ import (
 	"github.com/go-sql-driver/mysql"   // MySQL driver
 	"github.com/jackc/pgx/v5/pgconn"   // PostgreSQL errors
 	_ "github.com/jackc/pgx/v5/stdlib" // PostgreSQL driver
-	_ "modernc.org/sqlite"             // pure Go SQLite driver
+	"modernc.org/sqlite"               // pure Go SQLite driver
 )
 
 // ErrNotFound is returned when a record does not exist.
@@ -36,6 +37,18 @@ var ErrEmailInUse = errors.New("store: email address in use")
 // ErrProviderLinked is returned when an identity would be linked to an
 // account that already has one from the same provider.
 var ErrProviderLinked = errors.New("store: account already linked to this provider")
+
+// SQLite's own LOWER leaves every letter but A to Z as it is, so that a
+// search for a name in lower case, as the other databases have it, would not
+// find "Österreich".
+func init() {
+	sqlite.MustRegisterDeterministicScalarFunction("lower", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		if s, ok := args[0].(string); ok {
+			return strings.ToLower(s), nil
+		}
+		return args[0], nil
+	})
+}
 
 type dialect int
 

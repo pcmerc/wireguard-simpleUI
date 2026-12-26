@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.14.8] - 2026-12-26
+
 ### Changed
 - What is sent after the session ended is answered with a message on the sign-in page: it was not saved. Signing in leads back to the page.
 - What is sent from a page after somebody else signed in with the same browser is refused.

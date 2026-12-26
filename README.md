@@ -8,10 +8,11 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.14.7](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.7)**:
-fixes for data limits when a client gets a key that another one had, and
-corrected texts in all languages. Coming from 0.14.5 or earlier, it also brings
-security and reliability fixes, and upgrading is recommended. Read the
+**Latest release: [v0.14.8](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.8)**:
+fixes for forms after *Back*, a double click or the end of a session, for the
+keyboard and screen readers, for emails that wait while the service stops, and
+less memory for many sign-ins at once. Coming from 0.14.5 or earlier, it also
+brings security and reliability fixes, and upgrading is recommended. Read the
 [notes](#upgrading) first, above all if you make backups with `backup -` in a
 terminal, with distributed mode and, coming from 0.14.3 or earlier, with single
 sign-on that gives roles or groups, PostgreSQL, a second Docker Compose file,
@@ -153,7 +154,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.14.7` in production so upgrades happen only when
+Pin a release tag such as `0.14.8` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -209,6 +210,13 @@ end in `-wal` and `-shm` in the data directory; with MySQL or PostgreSQL,
 let the earlier version use a new, empty database. Then
 [restore](#backup-and-restore) the backup made before the upgrade with the
 earlier version. What was changed since then is lost.
+
+**Upgrading to 0.14.8.** Fixes for the web interface, emails and memory. The
+database does not change: 0.14.1 to 0.14.7 can use it again. Update the main
+server and the workers in any order; there is nothing to do. Pages that are
+open during the upgrade go on working. Stopping the service can take up to 8
+seconds longer while emails wait. Coming from 0.14.6 or earlier, read the notes
+for 0.14.7 below too.
 
 **Upgrading to 0.14.7.** Fixes and corrected translations. The database does
 not change: 0.14.1 to 0.14.6 can use it again. Update the main server and the
@@ -856,7 +864,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.14.7
+VERSION=0.14.8
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"

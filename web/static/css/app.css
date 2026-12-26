@@ -430,7 +430,7 @@ input[type=checkbox], input[type=radio] { width: 16px; height: 16px; accent-colo
   .detail-grid { grid-template-columns: minmax(0, 1fr); }
   .kv { grid-template-columns: 1fr; gap: 2px; }
   .kv dd { margin-bottom: 8px; }
-  .search { max-width: none; }
+  .search { max-width: none; flex-basis: 260px; }
   .codes { columns: 1; }
 }
 @media print { .sidebar, .topbar, .footer, .btn, form { display: none !important; } }

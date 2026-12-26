@@ -518,7 +518,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		return fmt.Errorf("store: read schema version: %w", err)
 	}
 	if current > int64(len(migrations)) {
-		return fmt.Errorf("store: database schema version %d is newer than this binary supports (%d)", current, len(migrations))
+		return errNewerSchema(current)
 	}
 	// MySQL commits each change of the schema at once: what is left of an
 	// upgrade that was interrupted, or of the first start, is there already.

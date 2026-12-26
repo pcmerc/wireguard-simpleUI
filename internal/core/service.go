@@ -601,19 +601,19 @@ func (svc *Service) restoreRules(ctx context.Context) {
 func (svc *Service) expire(ctx context.Context) {
 	// They are disconnected without it (see watchApplied).
 	dctx, cancel := context.WithTimeout(ctx, readTimeout)
-	expired, err := svc.Store.DisableExpiredClients(dctx, time.Now().Unix())
-	cancel()
-	if err != nil {
-		svc.Log.Error("expiring clients failed", "disabled", len(expired), "err", err)
-	}
-	if len(expired) == 0 {
-		return
-	}
-	for _, c := range expired {
+	defer cancel()
+	n := 0
+	err := svc.Store.DisableExpiredClients(dctx, time.Now().Unix(), func(c *store.Client) {
+		n++
 		svc.Audit(ctx, nil, "", "client.expired", c.Name, "client disabled at expiry")
 		svc.Log.Info("client expired and was disabled", "client", c.ID)
+	})
+	if err != nil && ctx.Err() == nil {
+		svc.Log.Error("expiring clients failed", "disabled", n, "err", err)
 	}
-	_ = svc.Sync(ctx)
+	if n > 0 && ctx.Err() == nil {
+		_ = svc.Sync(ctx)
+	}
 }
 
 // firstPurge is how long after the start purge runs first.

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 )
@@ -623,49 +624,59 @@ func (s *Store) DeleteClient(ctx context.Context, c *Client) error {
 	})
 }
 
-// DisableExpiredClients disables enabled clients whose expiry has passed and
-// returns them. Each is on its own, so that many of them, or one that somebody
-// else changes just now, do not hold up the others: with an error, it returns
-// those that it disabled all the same.
-func (s *Store) DisableExpiredClients(ctx context.Context, at int64) ([]*Client, error) {
+// expireWait bounds disabling one client that expired.
+const expireWait = 5 * time.Second
+
+// DisableExpiredClients disables enabled clients whose expiry has passed, and
+// calls did with each as soon as it is. Each is on its own, so that many of
+// them, or one that somebody else changes just now, do not hold up the others:
+// with an error, others may be disabled all the same.
+func (s *Store) DisableExpiredClients(ctx context.Context, at int64, did func(*Client)) error {
 	rows, err := s.query(ctx, s.db, `SELECT `+clientColumns+` FROM clients WHERE enabled = ? AND expires_at > 0 AND expires_at <= ?`, true, at)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-	var out, found []*Client
+	var found []*Client
 	for rows.Next() {
 		c, err := scanClient(rows)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		found = append(found, c)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return nil, err
+		return err
 	}
 	var failed error
 	for _, c := range found {
-		var n int64
-		// In a transaction: one that waits for longer than ctx is not done after it.
-		err := s.tx(ctx, func(tx *sql.Tx) error {
-			// Not one that was given more time since it was read.
-			res, err := s.exec(ctx, tx, `UPDATE clients SET enabled = ?, updated_at = ? WHERE id = ? AND enabled = ? AND expires_at > 0 AND expires_at <= ?`, false, at, c.ID, true, at)
-			if err == nil {
-				n, err = res.RowsAffected()
-			}
+		if err := ctx.Err(); err != nil {
 			return err
-		})
-		if err != nil {
+		}
+		if done, err := s.disableExpired(ctx, c.ID, at); err != nil {
 			failed = err
-			if ctx.Err() != nil {
-				break
-			}
-		} else if n > 0 {
-			out = append(out, c)
+		} else if done {
+			did(c)
 		}
 	}
-	return out, failed
+	return failed
+}
+
+// disableExpired disables a client unless it was given more time since it was
+// read. The end of ctx does not cut it off, or nobody would know whether it
+// did; and what waits for longer is not done later, as it is in a transaction.
+func (s *Store) disableExpired(ctx context.Context, id string, at int64) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), expireWait)
+	defer cancel()
+	var n int64
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		res, err := s.exec(ctx, tx, `UPDATE clients SET enabled = ?, updated_at = ? WHERE id = ? AND enabled = ? AND expires_at > 0 AND expires_at <= ?`, false, at, id, true, at)
+		if err == nil {
+			n, err = res.RowsAffected()
+		}
+		return err
+	})
+	return err == nil && n > 0, err
 }
 
 // DisableUnusedClient disables the client c, which was last used at since

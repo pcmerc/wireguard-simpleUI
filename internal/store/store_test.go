@@ -141,40 +141,41 @@ func TestDisableExpired(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, err := s.DisableExpiredClients(ctx, now)
+	var got []*Client
+	err := s.DisableExpiredClients(ctx, now, func(c *Client) { got = append(got, c) })
 	if err != nil || len(got) != 1 {
 		t.Fatalf("expired: %d %v", len(got), err)
 	}
 }
 
-// Those that expired do not wait for one that somebody else changes, or for
-// one another when there is no time for all.
+// Those that expired do not wait for one that somebody else changes, and when
+// there is no more time, what was done is known.
 func TestExpireWhatCan(t *testing.T) {
 	d := os.Getenv("WGSUI_TEST_DB_DRIVER")
 	s := open(t)
 	now := time.Now().Unix()
-	for _, id := range []string{"a", "b", "c"} {
+	for _, id := range []string{"a", "b", "c", "d"} {
 		if err := s.CreateClient(t.Context(), &Client{ID: id, Name: id, PublicKey: id, Enabled: true, ExpiresAt: now - 10}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	want, free := "a", func() {}
+	free := func() {}
 	if d == "" || d == "sqlite" {
 		storetest.Exec(t, s, "CREATE TRIGGER held BEFORE UPDATE ON clients WHEN NEW.id = 'b' BEGIN SELECT RAISE(ABORT, 'held'); END")
-		want = "a c"
 	} else {
 		free = storetest.Uncommitted(t, s, "UPDATE clients SET notes = 'x' WHERE id = 'b'")
 	}
-	got, err := s.DisableExpiredClients(ctx, now)
-	free()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	var done []string
-	for _, c := range got {
-		done = append(done, c.ID)
-	}
-	if err == nil || strings.Join(done, " ") != want {
-		t.Errorf("disabled %q (%v), want %q", done, err, want)
+	err := s.DisableExpiredClients(ctx, now, func(c *Client) {
+		if done = append(done, c.ID); c.ID == "c" {
+			cancel()
+		}
+	})
+	free()
+	if err == nil || strings.Join(done, " ") != "a c" {
+		t.Errorf("disabled %q (%v)", done, err)
 	}
 	all, err := s.ListClients(t.Context(), ClientScope{All: true})
 	if err != nil {
@@ -203,7 +204,8 @@ func TestExtendedWhileExpiring(t *testing.T) {
 	}
 	// As if somebody saved the other client in this moment.
 	storetest.Exec(t, s, "CREATE TRIGGER more AFTER UPDATE OF enabled ON clients BEGIN UPDATE clients SET expires_at = expires_at + 1000 WHERE id <> NEW.id; END")
-	got, err := s.DisableExpiredClients(ctx, now)
+	var got []*Client
+	err := s.DisableExpiredClients(ctx, now, func(c *Client) { got = append(got, c) })
 	if err != nil || len(got) != 1 {
 		t.Fatalf("%d disabled, %v", len(got), err)
 	}

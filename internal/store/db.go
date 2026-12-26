@@ -87,11 +87,15 @@ func OpenExisting(ctx context.Context, driver, dsn, dataDir string) (*Store, err
 	if v != SchemaVersion() {
 		s.Close()
 		if v > SchemaVersion() {
-			return nil, fmt.Errorf("store: the database was used by a newer version (its schema is version %d, this version uses %d): use that version or a newer one", v, SchemaVersion())
+			return nil, errNewerSchema(v)
 		}
 		return nil, fmt.Errorf("store: the database schema is version %d, this version uses %d: run the service of this version once to upgrade it", v, SchemaVersion())
 	}
 	return s, nil
+}
+
+func errNewerSchema(v int64) error {
+	return fmt.Errorf("store: the database was used by a newer version (its schema is version %d, this version uses %d): use that version or a newer one", v, SchemaVersion())
 }
 
 // OpenAsIs connects to an existing database without creating or changing

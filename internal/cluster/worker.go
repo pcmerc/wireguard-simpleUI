@@ -216,8 +216,12 @@ func (w *Worker) load() (*workerState, error) {
 }
 
 // anew says what helps when the state is lost.
-func (w *Worker) anew() string {
-	return "remove " + w.statePath() + " and join again with a new token"
+func (w *Worker) anew() string { return Anew(w.statePath()) }
+
+// Anew says how a worker goes on without its state, the file path. That is not
+// deleted: with it goes the WireGuard key, and it may turn out to be good.
+func Anew(path string) string {
+	return "move " + path + " away and join again with a new token; the server then has a new WireGuard key, and its clients need new configurations"
 }
 
 // futureContact is how far in the future a saved last contact may lie

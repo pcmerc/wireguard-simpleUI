@@ -23,17 +23,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Data limits**: a server that starts with its clock far behind, such as a board without a clock of its own, no longer loses how much data was used. Nothing is counted until the clock is set, or for an hour.
 - What clients moved no longer counts twice when the connection to a MySQL or PostgreSQL database breaks while the database is still saving it.
 - **Alerts**: when several main servers share a database, a worker that reports to one of them is no longer reported as lost by the others, and the alert about settings that it could not apply ends when it reports to another one.
-- A server that waits for the database to delete what is old still disables clients that expire. They were disconnected, but stayed enabled and were missing in the audit log.
-- **Clients**: an expiry date before 1970, such as a year typed as 27, which is the year 0027 to a browser, is refused. The client was saved without an expiry date.
+- A server that waits for the database to delete what is old still disables clients that expire. They were disconnected, but stayed enabled and were missing in the audit log. A stop in the middle leaves none out of the audit log any more.
+- **Clients**: an expiry date before 1970, such as a year typed as 27, which is the year 0027 to a browser, is refused. The client was saved without an expiry date: look for clients without one that should have one.
 - **Audit log** and **Activity**: with SQLite, the search finds names with capital letters such as Ö, É or Д.
 - Without sign-in by password (`WGSUI_LOCAL_LOGIN=false`), an account whose password has to be changed can be used after single sign-on.
 - A cache in front of the server gets no cookies with the style sheets and scripts, and keeps none of another version.
 - The email about a change of an account by an administrator no longer names the address that the administrator works from.
-- **Backups**: the command `backup -` refuses to write to a terminal, as with `docker exec -it … backup - > file`. The terminal changed the bytes, so that the file could not be restored, and the command said that it worked. **If you make backups this way, make a new one** without `-t`.
+- **Backups**: the command `backup -` refuses to write to a terminal, as with `docker exec -it … backup - > file`. The terminal changed the bytes, so that the file cannot be restored as it is, and the command said that it worked. **If you make backups this way, make a new one** without `-t`. The README, under *Upgrading to 0.14.6*, says how to repair an old one.
 - The README and the compose file say to make `.env` readable by its owner only, also when the image is built from source.
 - The messages about a database of a newer version and about a damaged state of a worker say what helps.
 - The commands `backup` and `restore` name an empty `WGSUI_SECRET_KEY_FILE` as the reason, not the key in the data directory.
-- The file with the first administrator's password (`WGSUI_ADMIN_PASSWORD_FILE`) can be deleted once there is an account.
+- The file with the first administrator's password (`WGSUI_ADMIN_PASSWORD_FILE`) can be deleted once there is an account, together with its setting.
 - While the database fails, no page says any more that the group, the owner or a location of a client does not exist, or that the address of the main server is not set. The audit log no longer says that a request to reset a password was for an account that does not exist.
 
 ## [0.14.5] - 2026-12-25

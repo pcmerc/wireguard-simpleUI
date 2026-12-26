@@ -129,7 +129,7 @@ func run(configPath string) error {
 		// Not a first start: a new key would be the wrong one.
 		if state := filepath.Join(cfg.DataDir, cluster.StateFile); cfg.Worker() {
 			if _, err := os.Lstat(state); !errors.Is(err, os.ErrNotExist) {
-				keyErr = fmt.Errorf("secret key: there is no %s, which this worker needs to read %s: configure it with WGSUI_SECRET_KEY or WGSUI_SECRET_KEY_FILE as before, or put the file back; without the key, remove %s and join again with a new token", keyPath, state, state)
+				keyErr = fmt.Errorf("secret key: there is no %s, which this worker needs to read %s: configure it with WGSUI_SECRET_KEY or WGSUI_SECRET_KEY_FILE as before, or put the file back; without the key, %s", keyPath, state, cluster.Anew(state))
 			}
 		} else if hint, err := afterRestore(context.Background(), cfg, keyPath); err != nil {
 			return fmt.Errorf("secret key: there is no %s: %w", keyPath, err)

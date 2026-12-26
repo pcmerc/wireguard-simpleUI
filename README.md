@@ -208,6 +208,43 @@ let the earlier version use a new, empty database. Then
 [restore](#backup-and-restore) the backup made before the upgrade with the
 earlier version. What was changed since then is lost.
 
+**Upgrading to 0.14.6.** Security and reliability fixes. The database does not
+change: 0.14.1 to 0.14.5 can use it again. Update the main server and the
+workers in any order. Coming from 0.14.4 or earlier, read the notes for 0.14.5
+below too.
+
+- **Backups made on a terminal** with `backup -`, such as with
+  `docker exec -it … backup - > wgsui.wgsbk`, cannot be restored as they are:
+  the terminal changed them. Make a new one, without `-t` or with the name of a
+  file. A file that has the text `Backup written to` at its end is such a one.
+  If you need it, this repairs it:
+
+  ```bash
+  perl -0777 -pe 's/\r\n/\n/g; s/^.*?(?=WGSUIBK1)//s; s/(?:Note: [^\n]*\n)?Backup written to .*\z//s' wgsui.wgsbk > repaired.wgsbk
+  ```
+- **Expiry dates**: a year typed with two digits, such as 27, was saved as no
+  expiry date. Look for clients without one that should have one.
+- **Clients of accounts that no longer exist** are disabled at the first start;
+  the log and the audit log name them. Give those that are still needed an
+  owner, or none, and enable them.
+- `WGSUI_ADMIN_PASSWORD_FILE` is not needed once there is an account. Take the
+  setting out together with the file, and with its volume or secret: Docker
+  makes a directory in place of a file that is missing, and the server does not
+  start with that. An empty file can stay.
+- **Workers**: one whose secret key is missing or damaged disconnects its
+  clients before it stops. If the key comes from a file on a volume that is
+  mounted late, start the worker after it.
+- **Email**: a new SMTP server needs the password to be entered again. If you
+  changed the server before without entering it, that server got the password of
+  the one before: change it there.
+- An `.env` file that you copied from the repository can be read by every user
+  of the host: `chmod 600 .env`.
+- **Clocks**: a server whose clock is more than 10 minutes behind what it saved
+  last counts no data until the clock is set, or for an hour. That can happen
+  once after the upgrade if the clock was ahead before.
+- **Several main servers with one database** need host names that differ and
+  clocks that agree: see [SECURITY.md](SECURITY.md#several-servers-with-one-database).
+
 **Upgrading to 0.14.5.** Security and reliability fixes. The database does not
 change: 0.14.1 to 0.14.4 can use it again. Coming from 0.14.3 or earlier, read
 the notes for 0.14.4 below too.
@@ -1808,7 +1845,7 @@ administration, where keys are made, email, AmneziaWG) live in the database and 
 | `WGSUI_METRICS_TOKEN` / `_FILE` | – | Bearer token (≥ 16 characters), for example from `openssl rand -hex 24`. The server does not start with the sample of earlier versions |
 | `WGSUI_METRICS_ALLOW_UNAUTHENTICATED` | `false` | Metrics without a token, for a network that nobody else reaches |
 | `WGSUI_ADMIN_USERNAME` | `admin` | First administrator (first start only) |
-| `WGSUI_ADMIN_PASSWORD` / `_FILE` | random | First administrator's password; not needed any more once there is an account |
+| `WGSUI_ADMIN_PASSWORD` / `_FILE` | random | First administrator's password; not needed any more once there is an account: take the setting out together with the file (an empty file can stay) |
 | `WGSUI_ENDPOINT` | – | Public `host[:port]` for client configs (first start) |
 | `WGSUI_OAUTH_<ID>_CLIENT_ID` / `_CLIENT_SECRET` / `_CLIENT_SECRET_FILE` | – | SSO provider credentials |
 | `WGSUI_SMTP_HOST` | – | SMTP server; enables email (see [Email](#email)) |
@@ -2121,8 +2158,9 @@ uses. To replace a worker, create a new join token for its location and start
 the new worker with it: once it joins, the old one is refused. A worker that
 rejoins with a new token keeps its WireGuard key, so client configurations
 stay valid, but serves no clients until it has received the configuration of
-its new token; a worker on a new server has a new key, and its clients need the
-location's configuration again. A worker serves one location: a join with a
+its new token; a worker on a new server, or one whose `worker.state` was lost
+or moved away, has a new key, and its clients need the location's
+configuration again. A worker serves one location: a join with a
 key that another location uses is refused. Deleting a location refuses its
 worker, which then disconnects all its clients and keeps them disconnected,
 also after a restart. A worker that is stopped at the time has no clients

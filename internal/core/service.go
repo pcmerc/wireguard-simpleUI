@@ -603,10 +603,13 @@ func (svc *Service) expire(ctx context.Context) {
 	dctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 	n := 0
-	err := svc.Store.DisableExpiredClients(dctx, time.Now().Unix(), func(c *store.Client) {
+	entry := func(c *store.Client) *store.AuditEntry {
+		return auditEntry(nil, "", "client.expired", c.Name, "client disabled at expiry")
+	}
+	err := svc.Store.DisableExpiredClients(dctx, time.Now().Unix(), entry, func(c *store.Client, e *store.AuditEntry) {
 		n++
-		svc.Audit(ctx, nil, "", "client.expired", c.Name, "client disabled at expiry")
 		svc.Log.Info("client expired and was disabled", "client", c.ID)
+		svc.logAudit(e)
 	})
 	if err != nil && ctx.Err() == nil {
 		svc.Log.Error("expiring clients failed", "disabled", n, "err", err)

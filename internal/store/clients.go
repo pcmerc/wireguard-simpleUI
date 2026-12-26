@@ -627,11 +627,12 @@ func (s *Store) DeleteClient(ctx context.Context, c *Client) error {
 // expireWait bounds disabling one client that expired.
 const expireWait = 5 * time.Second
 
-// DisableExpiredClients disables enabled clients whose expiry has passed, and
-// calls did with each as soon as it is. Each is on its own, so that many of
+// DisableExpiredClients disables enabled clients whose expiry has passed, each
+// together with writing the audit entry that entry returns for it, and calls
+// did with that as soon as it is done. Each is on its own, so that many of
 // them, or one that somebody else changes just now, do not hold up the others:
 // with an error, others may be disabled all the same.
-func (s *Store) DisableExpiredClients(ctx context.Context, at int64, did func(*Client)) error {
+func (s *Store) DisableExpiredClients(ctx context.Context, at int64, entry func(*Client) *AuditEntry, did func(*Client, *AuditEntry)) error {
 	rows, err := s.query(ctx, s.db, `SELECT `+clientColumns+` FROM clients WHERE enabled = ? AND expires_at > 0 AND expires_at <= ?`, true, at)
 	if err != nil {
 		return err
@@ -653,10 +654,11 @@ func (s *Store) DisableExpiredClients(ctx context.Context, at int64, did func(*C
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if done, err := s.disableExpired(ctx, c.ID, at); err != nil {
+		e := entry(c)
+		if done, err := s.disableExpired(ctx, c.ID, at, e); err != nil {
 			failed = err
 		} else if done {
-			did(c)
+			did(c, e)
 		}
 	}
 	return failed
@@ -665,24 +667,29 @@ func (s *Store) DisableExpiredClients(ctx context.Context, at int64, did func(*C
 // disableExpired disables a client unless it was given more time since it was
 // read. The end of ctx does not cut it off, or nobody would know whether it
 // did; and what waits for longer is not done later, as it is in a transaction.
-func (s *Store) disableExpired(ctx context.Context, id string, at int64) (bool, error) {
+func (s *Store) disableExpired(ctx context.Context, id string, at int64, e *AuditEntry) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), expireWait)
 	defer cancel()
-	var n int64
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	done := false
+	err := s.retryTx(ctx, func(tx *sql.Tx) error {
+		done = false
 		res, err := s.exec(ctx, tx, `UPDATE clients SET enabled = ?, updated_at = ? WHERE id = ? AND enabled = ? AND expires_at > 0 AND expires_at <= ?`, false, at, id, true, at)
-		if err == nil {
-			n, err = res.RowsAffected()
+		if err != nil {
+			return err
 		}
-		return err
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return err
+		}
+		done = true
+		return s.addAudit(ctx, tx, e)
 	})
-	return err == nil && n > 0, err
+	return done && err == nil, err
 }
 
 // DisableUnusedClient disables the client c, which was last used at since
-// at the latest, and returns whether it did: not when it was used, changed
-// or exempted since c was read.
-func (s *Store) DisableUnusedClient(ctx context.Context, c *Client, since int64) (bool, error) {
+// at the latest, together with writing the audit entry e, and returns whether
+// it did: not when it was used, changed or exempted since c was read.
+func (s *Store) DisableUnusedClient(ctx context.Context, c *Client, since int64, e *AuditEntry) (bool, error) {
 	done := false
 	err := s.retryTx(ctx, func(tx *sql.Tx) error {
 		done = false
@@ -703,7 +710,7 @@ func (s *Store) DisableUnusedClient(ctx context.Context, c *Client, since int64)
 			return err
 		}
 		done = true
-		return nil
+		return s.addAudit(ctx, tx, e)
 	})
 	return done && err == nil, err
 }

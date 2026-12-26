@@ -148,9 +148,12 @@ func TestDisableUnusedClient(t *testing.T) {
 	_, plain, shared, off := owned(t, s)
 	try := func(what string, c *Client, since int64, want bool) {
 		t.Helper()
-		done, err := s.DisableUnusedClient(ctx, c, since)
+		done, err := s.DisableUnusedClient(ctx, c, since, &AuditEntry{Action: "client.unused", Target: what})
 		if err != nil || done != want {
 			t.Errorf("%s: %t %v", what, done, err)
+		}
+		if _, n, err := s.ListAudit(ctx, AuditFilter{Actions: []string{"client.unused"}}, 1, 0); err != nil || n == 1 != want && what != "deleted" {
+			t.Errorf("%s: %d audit entries (%v)", what, n, err)
 		}
 	}
 	try("one that is kept", shared, 100, false)

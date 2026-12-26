@@ -220,7 +220,7 @@ below too.
   If you need it, this repairs it:
 
   ```bash
-  perl -0777 -pe 's/\r\n/\n/g; s/^.*?(?=WGSUIBK1)//s; s/(?:Note: [^\n]*\n)?Backup written to .*\z//s' wgsui.wgsbk > repaired.wgsbk
+  perl -0777 -pe 's/\r\n/\n/g; s/^.*?(?=WGSUIBK1)//s; s/(?:(?:Note: |warning: |time=)[^\n]*\n)*Backup written to .*\z//s' wgsui.wgsbk > repaired.wgsbk
   ```
 - **Expiry dates**: a year typed with two digits, such as 27, was saved as no
   expiry date. Look for clients without one that should have one.
@@ -236,7 +236,7 @@ below too.
   mounted late, start the worker after it.
 - **Email**: a new SMTP server needs the password to be entered again. If you
   changed the server before without entering it, that server got the password of
-  the one before: change it there.
+  the one before: change this password.
 - An `.env` file that you copied from the repository can be read by every user
   of the host: `chmod 600 .env`.
 - **Clocks**: a server whose clock is more than 10 minutes behind what it saved

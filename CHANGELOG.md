@@ -24,7 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - An unexpected error inside the server while a client is saved no longer holds up all later changes to clients until a restart.
 - What clients moved no longer counts twice when the connection to a MySQL or PostgreSQL database breaks while the database is still saving it.
 - **Alerts**: when several main servers share a database, a worker that reports to one of them is no longer reported as lost by the others, and the alert about settings that it could not apply ends when it reports to another one.
-- A server that waits for the database to delete what is old still disables clients that expire. They were disconnected, but stayed enabled and were missing in the audit log. A stop in the middle leaves none out of the audit log any more.
+- A server that waits for the database to delete what is old still disables clients that expire. They were disconnected, but stayed enabled and were missing in the audit log. A client that expired, or was not used, is disabled together with writing its audit entry, so that a stop at that moment cannot leave the entry out.
 - **Clients**: an expiry date before 1970, such as a year typed as 27, which is the year 0027 to a browser, is refused. The client was saved without an expiry date: look for clients without one that should have one.
 - **Audit log** and **Activity**: with SQLite, the search finds names with capital letters such as Ö, É or Д.
 - Without sign-in by password (`WGSUI_LOCAL_LOGIN=false`), an account whose password has to be changed can be used after single sign-on.

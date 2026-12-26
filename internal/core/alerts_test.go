@@ -806,6 +806,25 @@ func TestAlertsOfWorkerThatMoves(t *testing.T) {
 	}
 }
 
+// What could be disabled of the clients that expired is in the audit log, and
+// applied, also when the database failed for another one.
+func TestExpireWhatCan(t *testing.T) {
+	if d := os.Getenv("WGSUI_TEST_DB_DRIVER"); d != "" && d != "sqlite" {
+		t.Skip("uses a trigger of SQLite")
+	}
+	svc := mainService(t)
+	for _, name := range []string{"one", "held", "two"} {
+		c := mkClient(t, svc, name, "")
+		storetest.Exec(t, svc.Store, "UPDATE clients SET expires_at = 1000 WHERE id = '"+c.ID+"'")
+	}
+	storetest.Exec(t, svc.Store, "CREATE TRIGGER held BEFORE UPDATE ON clients WHEN NEW.name = 'held' BEGIN SELECT RAISE(ABORT, 'held'); END")
+	svc.expire(t.Context())
+	log, _, err := svc.Store.ListAudit(t.Context(), store.AuditFilter{Query: "client.expired"}, 10, 0)
+	if err != nil || len(log) != 2 {
+		t.Errorf("%d in the audit log (%v)", len(log), err)
+	}
+}
+
 // A contact that was recorded while the clock was ahead is put right with the
 // next: other servers go by it.
 func TestContactRecordedAhead(t *testing.T) {

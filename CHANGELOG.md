@@ -23,7 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Data limits**: a server that starts with its clock far behind, such as a board without a clock of its own, no longer loses how much data was used. Nothing is counted until the clock is set, or for an hour.
 - What clients moved no longer counts twice when the connection to a MySQL or PostgreSQL database breaks while the database is still saving it.
 - **Alerts**: when several main servers share a database, a worker that reports to one of them is no longer reported as lost by the others, and the alert about settings that it could not apply ends when it reports to another one.
-- A server that waits for the database to delete what is old still disconnects clients that expire.
+- A server that waits for the database to delete what is old still disables clients that expire. They were disconnected, but stayed enabled and were missing in the audit log.
 - **Clients**: an expiry date before 1970, such as a year typed as 27, which is the year 0027 to a browser, is refused. The client was saved without an expiry date.
 - **Audit log** and **Activity**: with SQLite, the search finds names with capital letters such as Ö, É or Д.
 - Without sign-in by password (`WGSUI_LOCAL_LOGIN=false`), an account whose password has to be changed can be used after single sign-on.

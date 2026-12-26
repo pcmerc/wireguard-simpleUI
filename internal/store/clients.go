@@ -624,41 +624,48 @@ func (s *Store) DeleteClient(ctx context.Context, c *Client) error {
 }
 
 // DisableExpiredClients disables enabled clients whose expiry has passed and
-// returns them.
+// returns them. Each is on its own, so that many of them, or one that somebody
+// else changes just now, do not hold up the others: with an error, it returns
+// those that it disabled all the same.
 func (s *Store) DisableExpiredClients(ctx context.Context, at int64) ([]*Client, error) {
+	rows, err := s.query(ctx, s.db, `SELECT `+clientColumns+` FROM clients WHERE enabled = ? AND expires_at > 0 AND expires_at <= ?`, true, at)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 	var out, found []*Client
-	err := s.tx(ctx, func(tx *sql.Tx) error {
-		rows, err := s.query(ctx, tx, `SELECT `+clientColumns+` FROM clients WHERE enabled = ? AND expires_at > 0 AND expires_at <= ?`, true, at)
+	for rows.Next() {
+		c, err := scanClient(rows)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		for rows.Next() {
-			c, err := scanClient(rows)
-			if err != nil {
-				rows.Close()
-				return err
-			}
-			found = append(found, c)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		for _, c := range found {
+		found = append(found, c)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	var failed error
+	for _, c := range found {
+		var n int64
+		// In a transaction: one that waits for longer than ctx is not done after it.
+		err := s.tx(ctx, func(tx *sql.Tx) error {
 			// Not one that was given more time since it was read.
 			res, err := s.exec(ctx, tx, `UPDATE clients SET enabled = ?, updated_at = ? WHERE id = ? AND enabled = ? AND expires_at > 0 AND expires_at <= ?`, false, at, c.ID, true, at)
-			if err != nil {
-				return err
+			if err == nil {
+				n, err = res.RowsAffected()
 			}
-			if n, err := res.RowsAffected(); err != nil {
-				return err
-			} else if n > 0 {
-				out = append(out, c)
+			return err
+		})
+		if err != nil {
+			failed = err
+			if ctx.Err() != nil {
+				break
 			}
+		} else if n > 0 {
+			out = append(out, c)
 		}
-		return nil
-	})
-	return out, err
+	}
+	return out, failed
 }
 
 // DisableUnusedClient disables the client c, which was last used at since

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -142,6 +144,46 @@ func TestDisableExpired(t *testing.T) {
 	got, err := s.DisableExpiredClients(ctx, now)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("expired: %d %v", len(got), err)
+	}
+}
+
+// Those that expired do not wait for one that somebody else changes, or for
+// one another when there is no time for all.
+func TestExpireWhatCan(t *testing.T) {
+	d := os.Getenv("WGSUI_TEST_DB_DRIVER")
+	s := open(t)
+	now := time.Now().Unix()
+	for _, id := range []string{"a", "b", "c"} {
+		if err := s.CreateClient(t.Context(), &Client{ID: id, Name: id, PublicKey: id, Enabled: true, ExpiresAt: now - 10}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	want, free := "a", func() {}
+	if d == "" || d == "sqlite" {
+		storetest.Exec(t, s, "CREATE TRIGGER held BEFORE UPDATE ON clients WHEN NEW.id = 'b' BEGIN SELECT RAISE(ABORT, 'held'); END")
+		want = "a c"
+	} else {
+		free = storetest.Uncommitted(t, s, "UPDATE clients SET notes = 'x' WHERE id = 'b'")
+	}
+	got, err := s.DisableExpiredClients(ctx, now)
+	free()
+	var done []string
+	for _, c := range got {
+		done = append(done, c.ID)
+	}
+	if err == nil || strings.Join(done, " ") != want {
+		t.Errorf("disabled %q (%v), want %q", done, err, want)
+	}
+	all, err := s.ListClients(t.Context(), ClientScope{All: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range all {
+		if c.Enabled == slices.Contains(done, c.ID) {
+			t.Errorf("%s: enabled %v", c.ID, c.Enabled)
+		}
 	}
 }
 

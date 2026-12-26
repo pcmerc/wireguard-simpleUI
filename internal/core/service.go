@@ -509,7 +509,7 @@ func (svc *Service) RunBackground(ctx context.Context) {
 
 // watchPurge deletes what is old, once an hour. It does so on its own: when
 // the database holds it up, such as for a server that vanished in the middle
-// of a change, clients still expire.
+// of a change, clients that expire are still disabled.
 func (svc *Service) watchPurge(ctx context.Context) {
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
@@ -599,13 +599,12 @@ func (svc *Service) restoreRules(ctx context.Context) {
 }
 
 func (svc *Service) expire(ctx context.Context) {
-	// When the database holds it up, resync leaves out those that expired.
+	// They are disconnected without it (see watchApplied).
 	dctx, cancel := context.WithTimeout(ctx, readTimeout)
 	expired, err := svc.Store.DisableExpiredClients(dctx, time.Now().Unix())
 	cancel()
 	if err != nil {
-		svc.Log.Error("expiring clients failed", "err", err)
-		return
+		svc.Log.Error("expiring clients failed", "disabled", len(expired), "err", err)
 	}
 	if len(expired) == 0 {
 		return

@@ -434,6 +434,8 @@ func (s *Store) lockMigrations(ctx context.Context) (unlock func(), err error) {
 			c.Close()
 			return nil, err
 		}
+		// It only waits, for as long as the changes take.
+		_, _ = c.ExecContext(ctx, `SET LOCAL idle_in_transaction_session_timeout = 0`)
 	}
 	unlock = func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)

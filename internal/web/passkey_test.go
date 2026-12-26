@@ -642,6 +642,7 @@ func settingsForm(t *testing.T, b *browser) url.Values {
 		"persistent_keepalive": {strconv.Itoa(st.PersistentKeepalive)},
 		"firewall_backend":     {st.FirewallBackend}, "one_time_link_hours": {strconv.Itoa(st.OneTimeLinkHours)},
 		"audit_retention_days": {strconv.Itoa(st.AuditRetentionDays)}, "history_days": {strconv.Itoa(st.HistoryDays)},
+		"default_user_quota": {strconv.FormatInt(st.DefaultUserQuota, 10)},
 	}
 	if st.NAT {
 		v.Set("nat", "on")

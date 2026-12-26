@@ -87,6 +87,11 @@
       method: "POST", credentials: "same-origin", cache: "no-store",
       headers: { "X-CSRF-Token": token, "Accept": "application/json" }
     }).then(function (res) {
+      // Without a session (any more) the answer is the page to go to first.
+      if (res.redirected) {
+        var to = new URL(res.url);
+        return { redirect: to.pathname + to.search };
+      }
       return res.json().catch(function () { return {}; });
     }).then(function (reply) {
       if (reply.redirect && reply.redirect.charAt(0) === "/" && reply.redirect.charAt(1) !== "/") {

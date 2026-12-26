@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.14.9] - 2026-12-26
+
+### Security
+- What clients send to other networks by UDP no longer leaves from the port that WireGuard listens on, so it cannot get in the way of another client's connection. Where the server runs on the host itself, not in a container with a network of its own, a device that could not connect because of this before the upgrade can again once it was off for two minutes, or after a restart of the host.
+
+### Fixed
+- *Back* in Chrome shows what is stored now, also when the browser kept the page in memory. 0.14.8 did so only when it loaded the page again.
+- The list of clients: a click on a column or a page while filters are still being applied is no longer lost when several requests are waiting, and *Back* no longer leaves a text in the search field that the list is not filtered by. A list that was open during an upgrade keeps working.
+- The email settings and the profile keep what was entered when something in it is wrong. The email settings used to go back to what was stored, so saving them again could say "saved" without the new server. A new password has to be entered again, and the page says so.
+- *Send test email* asks to save first when something was changed: it uses the settings that are saved.
+- An empty *Audit retention* or *Default client limit* is refused. It used to be saved as 365 days and as 0 clients. A data or speed limit that is refused is shown as it was entered, no longer as "none".
+- *Show configuration* for several locations: the page names the location, and always shows the one that was asked for last.
+- A passkey form that is used after its session ended leads to the sign-in page.
+- A client's page says so when only the last days of the month are still kept, like *Activity → Data used*.
+- *Generate random values* for AmneziaWG keeps what was entered in the other settings.
+
+### Changed
+- README and the PostgreSQL compose file: which characters a database password can have.
+- A request that the browser gave up, for example because another letter was typed in a search, no longer leaves an error in the log.
+
 ## [0.14.8] - 2026-12-26
 
 ### Changed

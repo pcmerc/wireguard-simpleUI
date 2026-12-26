@@ -28,7 +28,7 @@ func TestSettingsListsRoundTrip(t *testing.T) {
 			"addresses": {addresses}, "allowed_ips": {allowed}, "dns": {dns},
 			"persistent_keepalive": {strconv.Itoa(st.PersistentKeepalive)},
 			"firewall_backend":     {st.FirewallBackend}, "one_time_link_hours": {strconv.Itoa(st.OneTimeLinkHours)},
-			"audit_retention_days": {strconv.Itoa(st.AuditRetentionDays)}, "history_days": {"90"},
+			"audit_retention_days": {strconv.Itoa(st.AuditRetentionDays)}, "history_days": {"90"}, "default_user_quota": {strconv.FormatInt(st.DefaultUserQuota, 10)},
 		}
 		if st.NAT {
 			v.Set("nat", "on")

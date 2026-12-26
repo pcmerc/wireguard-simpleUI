@@ -121,7 +121,7 @@ func TestClientConfigRender(t *testing.T) {
 		t.Errorf("%v\n%s", err, s)
 	}
 	c.Amnezia = &Amnezia{}
-	if s, err = c.Render(); err != nil || strings.Contains(s, "Jc") || strings.Contains(s, "H1") {
+	if s, err = c.Render(); err != nil || strings.Contains(s, "\nJc = ") || strings.Contains(s, "\nH1 = ") {
 		t.Errorf("%v\n%s", err, s)
 	}
 }

@@ -269,6 +269,11 @@ func (s *Server) handleSMTPTest(w http.ResponseWriter, r *http.Request) {
 		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, st, []string{"settings.err_test_no_email"}, "")
 		return
 	}
+	// It would try what is stored, and the page show what was entered.
+	if c, err := s.svc.MailConfig(ctx); err == nil && (&settingsData{Mail: c}).mailEntered(r, &st) {
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, st, st, []string{"settings.err_test_unsaved"}, "")
+		return
+	}
 	if !s.mailSend.Allow("test:" + rc.user.ID) {
 		s.settingsPage(w, r, http.StatusTooManyRequests, st, st, []string{"login.err_rate_limited"}, "")
 		return

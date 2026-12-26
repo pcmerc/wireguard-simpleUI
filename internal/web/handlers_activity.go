@@ -197,6 +197,15 @@ func monthDays(t time.Time) (first, last int64) {
 	return t.Unix() / 86400, t.AddDate(0, 1, 0).Unix()/86400 - 1
 }
 
+// keptFrom returns the first day that is kept of a month that begins on first,
+// when the history is kept for days; "" when all of it is.
+func keptFrom(first int64, now time.Time, days int) string {
+	if kept := now.UTC().AddDate(0, 0, -days); kept.Unix()/86400 > first {
+		return kept.Format(time.DateOnly)
+	}
+	return ""
+}
+
 func (s *Server) activityUsage(r *http.Request, v *activityView, f store.HistoryFilter, now time.Time) error {
 	ctx := r.Context()
 	now = now.UTC()
@@ -214,9 +223,7 @@ func (s *Server) activityUsage(r *http.Request, v *activityView, f store.History
 		return err
 	}
 	first, last := monthDays(month)
-	if kept := now.AddDate(0, 0, -v.Days); kept.Unix()/86400 > first {
-		v.MonthFrom = kept.Format(time.DateOnly)
-	}
+	v.MonthFrom = keptFrom(first, now, v.Days)
 	usage, err := s.svc.Store.ListUsage(ctx, f, store.UsageByClient, first, last)
 	if err != nil {
 		return err
@@ -292,13 +299,14 @@ func (s *Server) activityUnused(r *http.Request, v *activityView, now time.Time)
 
 // clientHistory is the history on a client's page.
 type clientHistory struct {
-	Days     int
-	Rows     []connectionRow
-	Total    int
-	Rx, Tx   int64 // this month
-	Last     int64
-	Began    int64
-	Location bool // show where
+	Days      int
+	Rows      []connectionRow
+	Total     int
+	Rx, Tx    int64  // this month
+	MonthFrom string // see activityView
+	Last      int64
+	Began     int64
+	Location  bool // show where
 }
 
 const clientHistoryRows = 5
@@ -321,6 +329,7 @@ func (s *Server) historyOf(r *http.Request, c *store.Client, days int) (*clientH
 		return nil, err
 	}
 	first, last := monthDays(now.UTC())
+	h.MonthFrom = keptFrom(first, now, days)
 	usage, err := s.svc.Store.ListUsage(ctx, f, store.UsageByClient, first, last)
 	if err != nil {
 		return nil, err

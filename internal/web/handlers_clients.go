@@ -3,6 +3,7 @@ package web
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -92,13 +93,18 @@ func (l *clientList) Link(kv ...string) string {
 	return "/clients?" + v.Encode()
 }
 
-// SortLink toggles direction for the active column.
-func (l *clientList) SortLink(col string) string {
-	dir := "asc"
+// toggled is the order that a click on col gives.
+func (l *clientList) toggled(col string) string {
 	if l.Sort == col && l.Dir == "asc" {
-		dir = "desc"
+		return "desc"
 	}
-	return l.Link("sort", col, "dir", dir, "page", "")
+	return "asc"
+}
+
+// SortQuery is the order that a click on col gives, SortLink the list in it.
+func (l *clientList) SortQuery(col string) string { return "sort=" + col + "&dir=" + l.toggled(col) }
+func (l *clientList) SortLink(col string) string {
+	return l.Link("sort", col, "dir", l.toggled(col), "page", "")
 }
 
 // SortClass returns the CSS class for a column header.
@@ -122,20 +128,6 @@ func (l *clientList) SortAria(col string) string {
 
 // PageLink links to page n.
 func (l *clientList) PageLink(n int) string { return l.Link("page", strconv.Itoa(n)) }
-
-// SortGet and PageGet are SortLink and PageLink without the filters: the
-// browser adds them as they are then (clients.html).
-func (l *clientList) SortGet(col string) string { return withoutFilters(l.SortLink(col)) }
-func (l *clientList) PageGet(n int) string      { return withoutFilters(l.PageLink(n)) }
-
-func withoutFilters(link string) string {
-	path, query, _ := strings.Cut(link, "?")
-	v, _ := url.ParseQuery(query) // as Link wrote it
-	for _, k := range []string{"q", "status", "group", "per_page"} {
-		v.Del(k)
-	}
-	return path + "?" + v.Encode()
-}
 
 // PageNumbers returns a compact list of page numbers (0 = ellipsis).
 func (l *clientList) PageNumbers() []int {
@@ -1394,7 +1386,11 @@ func (s *Server) handleClientConfig(w http.ResponseWriter, r *http.Request) {
 		if !s.auditSecret(w, r, "client.config_viewed", c.Name, kind+s.locationDetail(li)) {
 			return
 		}
-		s.render(w, r, http.StatusOK, "client_detail", &Page{Partial: "config_view", Data: map[string]any{"Config": text, "Managed": c.Managed()}})
+		where := ""
+		if s.svc.Distributed() {
+			where = cmp.Or(li.Name, s.tr(r, "location.main"))
+		}
+		s.render(w, r, http.StatusOK, "client_detail", &Page{Partial: "config_view", Data: map[string]any{"Config": text, "Managed": c.Managed(), "Location": where}})
 		return
 	}
 	if !s.auditSecret(w, r, "client.config_downloaded", c.Name, kind+s.locationDetail(li)) {

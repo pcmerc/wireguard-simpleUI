@@ -30,19 +30,27 @@ func (f bandwidthForm) Periods() []string {
 }
 func (f bandwidthForm) Actions() []string { return store.Actions }
 
-// GiB and Mbit are what the inputs show: nothing where there is no limit.
-func (f bandwidthForm) GiB(v int64) string {
+// GiB and Mbit are what the inputs show: nothing where there is no limit, and
+// what was entered where it could not be read.
+func (f bandwidthForm) GiB(field string, v int64) string {
 	if v <= 0 {
-		return ""
+		return f.entered(field, v < 0)
 	}
 	return store.GiB(v)
 }
 
-func (f bandwidthForm) Mbit(v int) string {
+func (f bandwidthForm) Mbit(field string, v int) string {
 	if v <= 0 {
-		return ""
+		return f.entered(field, v < 0)
 	}
 	return store.Mbit(v)
+}
+
+func (f bandwidthForm) entered(field string, refused bool) string {
+	if !refused {
+		return ""
+	}
+	return f.P.r.PostFormValue(f.Name(field))
 }
 
 // parseBandwidth reads the fields of a bandwidthForm. What cannot be read is

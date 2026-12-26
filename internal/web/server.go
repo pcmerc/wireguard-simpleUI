@@ -501,8 +501,16 @@ func (s *Server) serverError(w http.ResponseWriter, r *http.Request, err error) 
 		s.errorPage(w, r, http.StatusServiceUnavailable, "login.err_rate_limited")
 		return
 	}
-	s.log.Error("request failed", "path", logPath(r), "err", err)
+	if !left(r, err) {
+		s.log.Error("request failed", "path", logPath(r), "err", err)
+	}
 	s.errorPage(w, r, http.StatusInternalServerError, "error.internal")
+}
+
+// left reports whether err only says that the browser no longer waits for the
+// answer: another page was opened, or the next letter typed in a search.
+func left(r *http.Request, err error) bool {
+	return errors.Is(err, context.Canceled) && r.Context().Err() != nil
 }
 
 func containsStr(list []string, v string) bool {

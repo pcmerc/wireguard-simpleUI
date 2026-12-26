@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,6 +37,7 @@ type profileData struct {
 	// Bandwidth is what limits all clients of the user together.
 	Bandwidth []bandwidthRow
 	Shown     string // see encodeShown
+	Fields    profileFields
 }
 
 // profileFields is what the profile page shows and edits.
@@ -49,9 +51,15 @@ func shownProfile(u *store.User) profileFields {
 	return profileFields{DisplayName: u.DisplayName, Email: u.Email, Language: u.Language}
 }
 
-func (s *Server) profilePage(w http.ResponseWriter, r *http.Request, status int, errs []string) {
+// profilePage shows the profile, or what was entered in its form.
+func (s *Server) profilePage(w http.ResponseWriter, r *http.Request, status int, errs []string, entered bool) {
 	rc := getRC(r)
-	d := profileData{Shown: encodeShown(shownProfile(rc.user))}
+	d := profileData{Shown: encodeShown(shownProfile(rc.user)), Fields: shownProfile(rc.user)}
+	if shown := r.PostFormValue("shown"); entered && shown != "" {
+		// With what the form showed: what was not changed here stays.
+		d.Shown = shown
+		d.Fields = profileFields{DisplayName: r.PostFormValue("display_name"), Email: r.PostFormValue("email"), Language: r.PostFormValue("language")}
+	}
 	d.SSO, _ = s.svc.Store.ListSSOIdentities(r.Context(), rc.user.ID)
 	d.Recovery, _ = s.svc.Store.CountRecoveryCodes(r.Context(), rc.user.ID)
 	gm, _, _ := s.nameMaps(r)
@@ -76,7 +84,7 @@ func (s *Server) profilePage(w http.ResponseWriter, r *http.Request, status int,
 }
 
 func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
-	s.profilePage(w, r, http.StatusOK, nil)
+	s.profilePage(w, r, http.StatusOK, nil, false)
 }
 
 func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
@@ -128,7 +136,7 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(errs) > 0 {
-		s.profilePage(w, r, http.StatusUnprocessableEntity, errs)
+		s.profilePage(w, r, http.StatusUnprocessableEntity, errs, !slices.Contains(errs, "user.err_changed"))
 		return
 	}
 	// Only what was changed: u was loaded when the request started, and
@@ -141,10 +149,10 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 		SetEmail: emailChanged, OldEmail: shown.Email, Email: u.Email, Session: rc.session.IDHash})
 	switch {
 	case errors.Is(err, store.ErrEmailInUse):
-		s.profilePage(w, r, http.StatusUnprocessableEntity, []string{"user.err_email_in_use"})
+		s.profilePage(w, r, http.StatusUnprocessableEntity, []string{"user.err_email_in_use"}, true)
 		return
 	case errors.Is(err, store.ErrUserChanged):
-		s.profilePage(w, r, http.StatusUnprocessableEntity, []string{"user.err_changed"})
+		s.profilePage(w, r, http.StatusUnprocessableEntity, []string{"user.err_changed"}, false)
 		return
 	case err != nil:
 		s.found(w, r, err)

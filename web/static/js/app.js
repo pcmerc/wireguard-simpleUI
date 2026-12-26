@@ -30,7 +30,37 @@
       e.detail.target.replaceChildren(p);
     });
   });
+  // The columns and pages of the client list go through the form of its filters.
+  // So there is one request at a time, the newest, with all that was chosen.
+  document.addEventListener("click", function (e) {
+    var a = e.target.closest("a[data-list]"), form = document.getElementById("client-filters");
+    if (!a || !form || !window.htmx || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    new URLSearchParams(a.getAttribute("data-list")).forEach(function (v, k) {
+      form.elements[k].value = v;
+      form.elements[k].disabled = false;
+    });
+    window.htmx.trigger(form, "submit");
+    form.elements.page.disabled = true; // the next filter begins at the first
+  });
   document.addEventListener("htmx:historyCacheMissLoadError", function () { window.location.reload(); });
+  // An answer that is still on its way must not change the address after Back,
+  // nor what was typed just before it: that waits a moment (hx-trigger).
+  var back = -1000;
+  window.addEventListener("popstate", function () {
+    var form = document.getElementById("client-filters");
+    back = performance.now();
+    if (form && window.htmx) window.htmx.trigger(form, "htmx:abort");
+  });
+  document.addEventListener("htmx:beforeRequest", function (e) {
+    if (e.target.id === "client-filters" && performance.now() - back < 500) e.preventDefault();
+  });
+  // Browsers can keep a page in memory for Back, as it was left, also with
+  // "no-store". What is shown has to be what is stored now. (Loading the
+  // answer to a form again would send the form again.)
+  window.addEventListener("pageshow", function (e) {
+    if (e.persisted && !document.body.hasAttribute("data-posted")) window.location.reload();
+  });
 
   // ---- theme ----
   var themes = ["auto", "light", "dark"];

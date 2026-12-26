@@ -8,11 +8,11 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.14.8](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.8)**:
-fixes for forms after *Back*, a double click or the end of a session, for the
-keyboard and screen readers, for emails that wait while the service stops, and
-less memory for many sign-ins at once. Coming from 0.14.5 or earlier, it also
-brings security and reliability fixes, and upgrading is recommended. Read the
+**Latest release: [v0.14.9](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.9)**:
+a security fix so a connected client can no longer keep another from
+connecting, with fixes for the browser's *Back* button, the email and profile
+forms, and the settings; upgrading is recommended. Coming from 0.14.5 or
+earlier, it also brings further security and reliability fixes. Read the
 [notes](#upgrading) first, above all if you make backups with `backup -` in a
 terminal, with distributed mode and, coming from 0.14.3 or earlier, with single
 sign-on that gives roles or groups, PostgreSQL, a second Docker Compose file,
@@ -154,7 +154,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.14.8` in production so upgrades happen only when
+Pin a release tag such as `0.14.9` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -210,6 +210,12 @@ end in `-wal` and `-shm` in the data directory; with MySQL or PostgreSQL,
 let the earlier version use a new, empty database. Then
 [restore](#backup-and-restore) the backup made before the upgrade with the
 earlier version. What was changed since then is lost.
+
+**Upgrading to 0.14.9.** A security fix (what clients send by UDP no longer
+leaves from the port that WireGuard listens on) and fixes for the web
+interface. The database does not change: 0.14.1 to 0.14.8 can use it again.
+Update the main server and the workers in any order; there is nothing to do.
+Coming from 0.14.7 or earlier, read the notes for 0.14.8 below too.
 
 **Upgrading to 0.14.8.** Fixes for the web interface, emails and memory. The
 database does not change: 0.14.1 to 0.14.7 can use it again. Update the main
@@ -864,7 +870,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.14.8
+VERSION=0.14.9
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -1327,8 +1333,11 @@ is open, because the page comes from that server.
 
 ### Access by group
 
-By default a connected client reaches everything the VPN server can reach. To
-limit that by group:
+By default a connected client reaches everything the VPN server can reach. On
+a server at a cloud provider that includes the metadata service at
+`169.254.169.254`, which can hand out credentials of the server: restrict the
+clients there, or see that it answers only the server itself (on AWS, require
+IMDSv2 with a hop limit of 1). To limit what clients reach by group:
 
 1. On **Resources**, name each server or network and list its destinations,
    in the form used for [per-client filtering](#firewall): for example `NAS`
@@ -1856,7 +1865,7 @@ administration, where keys are made, email, AmneziaWG) live in the database and 
 | `WGSUI_ACME_CACHE_DIR` | `<data dir>/acme` | Where the certificates of Let's Encrypt and their keys are kept |
 | `WGSUI_HTTP_REDIRECT_LISTEN` | – | e.g. `:80` for HTTP→HTTPS redirects and ACME HTTP-01 |
 | `WGSUI_DB_DRIVER` | `sqlite` | `sqlite`, `mysql`, `postgres` |
-| `WGSUI_DB_DSN` / `_FILE` | – | DSN for MySQL/PostgreSQL. Over a network, have the database's certificate checked: `sslmode=verify-full` (PostgreSQL) or `tls=true` (MySQL); `sslmode=require` accepts any server. MySQL and MariaDB sessions use a strict `sql_mode`: leave `sql_mode` out of the DSN, or include `STRICT_ALL_TABLES` or `STRICT_TRANS_TABLES`. Servers that share a database need host names that differ (what clients move is counted by them) and clocks that agree |
+| `WGSUI_DB_DSN` / `_FILE` | – | DSN for MySQL/PostgreSQL. In a `postgres://` address, special characters of the password are written as `%` and their code, such as `%40` for `@`. Over a network, have the database's certificate checked: `sslmode=verify-full` (PostgreSQL) or `tls=true` (MySQL); `sslmode=require` accepts any server. MySQL and MariaDB sessions use a strict `sql_mode`: leave `sql_mode` out of the DSN, or include `STRICT_ALL_TABLES` or `STRICT_TRANS_TABLES`. Servers that share a database need host names that differ (what clients move is counted by them) and clocks that agree |
 | `WGSUI_SESSION_IDLE_TIMEOUT` | `30m` | Idle session timeout. A page that updates itself, such as an open dashboard, does not count as use |
 | `WGSUI_SESSION_ABSOLUTE_TIMEOUT` | `12h` | Maximum session lifetime |
 | `WGSUI_WG_INTERFACE` | `wg0` | Interface name. After a change, the interface with the old name is removed at the next start. One that belongs to another WireGuard server is left alone. Another name does not let two installations share a host: each needs a network of its own |
@@ -2397,7 +2406,13 @@ stay intact:
   speeds are in the chain `WGSUILIMIT` of the `mangle` table.
 - **Many clients**: a packet is compared with a few dozen rules to find its
   client, also with thousands of them, and clients with the same allowed
-  destinations share one list.
+  destinations share one list. What they send to other networks by UDP never
+  gets the port that WireGuard listens on. From higher ports than that, which
+  most devices use, it gets only higher ports: with 51820 there is room for
+  about 14,000 connections at a time to one address and port outside. That can
+  matter with well over a thousand busy devices that all use one DNS resolver
+  outside. Use a resolver on this server then, or a listen port below 1024 or
+  above 64511, which leaves room for over 60,000.
 - **auto**: nftables if `nft` works, else iptables, else none. When neither
   answers later, the one that is in use stays.
 - **Fail closed**: rules are applied before WireGuard peers. If they cannot be

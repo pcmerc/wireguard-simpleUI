@@ -794,6 +794,13 @@ private keys, so the web UI is treated as a high-value target.
   (30 seconds to 2 minutes without a packet) opens a new one, which the client
   can answer. Stop or restrict such a service itself when access to it is
   taken away for good.
+- What clients send to other networks by UDP, when this program masquerades it
+  (**Settings → Masquerade (NAT) client traffic**), never leaves from the port
+  that WireGuard listens on, so it is not taken for the server's own, nor gets
+  in the way of another client's connection. Rules by which the host itself
+  masquerades what clients send do not see to that. It holds for the port as
+  this host has it: a router or container host that leads a port to it, and does
+  masquerading of its own, should use the same number.
 - ICMP errors pass only when they are about a connection of the client that
   sends them, and only to the other side of it. This is a rule for restricted
   clients: when there are none, clients that are isolated from each other can
@@ -1046,7 +1053,7 @@ off rather than ended as if it were complete.
 - [ ] Review the audit log regularly; adjust retention in Settings, and forward it to a log server (`WGSUI_AUDIT_FORWARD=tls://…`).
 - [ ] Limit administration to networks you trust, such as the VPN, once `WGSUI_TRUSTED_PROXIES` is right.
 - [ ] Disable accounts of people who leave; that cuts off their VPN clients too. Have unused clients disabled automatically.
-- [ ] Restrict groups, and clients without a group, to the resources they need.
+- [ ] Restrict groups, and clients without a group, to the resources they need. At a cloud provider, keep clients away from its metadata service (`169.254.169.254`).
 - [ ] Require a regular sign-in for the clients of people, and exempt only servers and site-to-site clients.
 - [ ] Keep the image up to date, and consider letting the server look for new versions (`make vuln` runs `govulncheck`).
 - [ ] Don't log full request paths at the reverse proxy, or redact `/l/…` and `/account/…`: they carry single-use tokens.

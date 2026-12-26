@@ -1,6 +1,7 @@
 package web
 
 import (
+	"html"
 	"net/http"
 	"net/url"
 	"os"
@@ -104,32 +105,47 @@ func TestEnterSaves(t *testing.T) {
 	}
 }
 
-// The links of the list leave the filters to the browser, which sends those that
-// are in the form by then. Without JavaScript they have those of the page.
+// A click on a column or page of the list goes through the form of the filters
+// (app.js), which has the order. Without JavaScript the links have all of it.
 func TestListLinksAndFilters(t *testing.T) {
 	e := newEnv(t)
 	for i := range 11 {
 		e.client("phone-"+strconv.Itoa(i), "", "")
 	}
-	page := e.login("admin").get("/clients?q=phone&status=enabled&per_page=10&sort=status&dir=desc").Body
+	page := e.login("admin").get("/clients?q=phone&status=enabled&per_page=10&sort=status&dir=asc").Body
 	links := regexp.MustCompile(`<a [^>]*id="(?:sort|page)-[^>]*>`).FindAllString(page, -1)
 	if len(links) != 7+2 {
 		t.Errorf("%d links", len(links))
 	}
 	for _, a := range links {
-		_, whole, _ := strings.Cut(a, ` href="`)
-		_, part, _ := strings.Cut(a, `hx-get="`)
-		whole, _, _ = strings.Cut(whole, `"`)
-		part, _, _ = strings.Cut(part, `"`)
-		if !strings.Contains(whole, "q=phone") || !strings.Contains(whole, "status=enabled") || !strings.Contains(whole, "per_page=10") {
-			t.Errorf("without JavaScript: %s", whole)
+		a = html.UnescapeString(a)
+		_, href, _ := strings.Cut(a, ` href="/clients?`)
+		href, _, _ = strings.Cut(href, `"`)
+		_, list, _ := strings.Cut(a, `data-list="`)
+		list, _, _ = strings.Cut(list, `"`)
+		all, err := url.ParseQuery(href)
+		part, err2 := url.ParseQuery(list)
+		if err != nil || err2 != nil || len(part) == 0 {
+			t.Fatal(a)
 		}
-		if !strings.HasPrefix(part, "/clients?") || strings.Contains(part, "q=") || strings.Contains(part, "status=") || strings.Contains(part, "per_page=") || !strings.Contains(part, "sort=") {
-			t.Errorf("with JavaScript: %s", part)
+		if all.Get("q") != "phone" || all.Get("status") != "enabled" || all.Get("per_page") != "10" || all.Get("sort") == "" {
+			t.Errorf("without JavaScript: %s", href)
+		}
+		for k := range part {
+			if part.Get(k) != all.Get(k) || k != "sort" && k != "dir" && k != "page" {
+				t.Errorf("%s: %q with JavaScript, %q without", k, part.Get(k), all.Get(k))
+			}
+		}
+		if strings.Contains(a, "hx-get") {
+			t.Errorf("asks by itself: %s", a)
 		}
 	}
-	if !strings.Contains(page, `hx-include="#client-filters [name=q], #client-filters select"`) {
-		t.Error("the links do not send the filters")
+	_, form, _ := strings.Cut(page, `id="client-filters"`)
+	form, _, _ = strings.Cut(form, "</form>")
+	for _, want := range []string{` autocomplete="off"`, `name="sort" value="status"`, `name="dir" value="asc"`, `name="page" disabled`} {
+		if !strings.Contains(form, want) {
+			t.Errorf("the form of the filters has no %s", want)
+		}
 	}
 }
 

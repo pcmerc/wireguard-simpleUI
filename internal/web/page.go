@@ -41,6 +41,9 @@ type Page struct {
 	AppVersion string
 }
 
+// Posted reports whether the page is the answer to a form.
+func (p *Page) Posted() bool { return p.r.Method == http.MethodPost }
+
 func (p *Page) init(s *Server, r *http.Request) {
 	p.s, p.r, p.rc = s, r, getRC(r)
 	p.Ver = s.assetVer

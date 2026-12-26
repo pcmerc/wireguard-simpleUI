@@ -64,7 +64,8 @@ func TestPasskeyAnswersMixedUp(t *testing.T) {
 		return full
 	}
 	accepted, refused := 0, 0
-	for range 12 {
+	// What is tried is drawn: go on until there was enough of both.
+	for i := 0; i < 12 || i < 60 && (accepted < 3 || refused < 3); i++ {
 		// The limits are not what is tried here.
 		e.noLimits()
 		type place struct {

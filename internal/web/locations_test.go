@@ -697,3 +697,20 @@ func TestTotalsDoNotWrap(t *testing.T) {
 		t.Errorf("metrics %d: %v", r.StatusCode, got)
 	}
 }
+
+// The configuration that is shown says which location it is for.
+func TestConfigViewNamesLocation(t *testing.T) {
+	e := mainEnv(t)
+	a := e.login("admin")
+	c := e.client("phone", "", "")
+	path := "/clients/" + c.ID + "/config?view=1"
+	if r := a.get(path); r.StatusCode != http.StatusOK || !strings.Contains(r.Body, `<h4 class="qr-title">`) {
+		t.Errorf("status %d: %s", r.StatusCode, r.Body)
+	}
+	// With one server there is nothing to name.
+	e2 := newEnv(t)
+	c = e2.client("phone", "", "")
+	if r := e2.login("admin").get("/clients/" + c.ID + "/config?view=1"); r.StatusCode != http.StatusOK || strings.Contains(r.Body, "qr-title") {
+		t.Errorf("status %d: %s", r.StatusCode, r.Body)
+	}
+}

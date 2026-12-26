@@ -5,8 +5,8 @@
   {{template "csrf" .}}
   <input type="hidden" name="shown" value="{{$d.Shown}}">
   <div class="detail-title">{{template "avatar" (av $ $u.Email $u.Name)}}<div><h2>{{$u.Username}}</h2><span class="badge role-{{$u.Role}}">{{.T (printf "role.%s" $u.Role)}}</span> {{range $d.Groups}}<span class="tag">{{.}}</span>{{end}}</div></div>
-  <label class="field"><span>{{.T "user.display_name"}}</span><input type="text" name="display_name" value="{{$u.DisplayName}}" maxlength="128"></label>
-  <label class="field"><span>{{.T "client.email"}}</span><input type="email" name="email" value="{{$u.Email}}" maxlength="254"><small>{{.T "profile.gravatar_hint"}}</small></label>
+  <label class="field"><span>{{.T "user.display_name"}}</span><input type="text" name="display_name" value="{{$d.Fields.DisplayName}}" maxlength="128"></label>
+  <label class="field"><span>{{.T "client.email"}}</span><input type="email" name="email" value="{{$d.Fields.Email}}" maxlength="254"><small>{{.T "profile.gravatar_hint"}}</small></label>
   {{if $u.PasswordHash}}
   <label class="field"><span>{{.T "password.current"}}</span><input type="password" name="password" autocomplete="current-password" maxlength="256"><small>{{.T "profile.reauth_email_hint"}}</small></label>
   {{else if .Code}}
@@ -15,7 +15,7 @@
   <label class="field"><span>{{.T "profile.language"}}</span>
     <select name="language">
       <option value="">{{.T "profile.language_auto"}}</option>
-      {{range .Languages}}<option value="{{.Code}}" lang="{{.Code}}" {{if eq .Code $u.Language}}selected{{end}}>{{.Name}}</option>{{end}}
+      {{range .Languages}}<option value="{{.Code}}" lang="{{.Code}}" {{if eq .Code $d.Fields.Language}}selected{{end}}>{{.Name}}</option>{{end}}
     </select></label>
   <label class="field"><span>{{.T "profile.theme"}}</span>
     <select data-theme-select>

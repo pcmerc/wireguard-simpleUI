@@ -196,14 +196,14 @@ func (w *Worker) load() (*workerState, error) {
 	}
 	plain, err := w.Box.Open(strings.TrimSpace(string(b)), aadState)
 	if err != nil {
-		return nil, errors.New("cluster: cannot decrypt the worker state; is the secret key correct?")
+		return nil, fmt.Errorf("cluster: cannot decrypt the worker state; is the secret key correct? If the file is damaged, %s", w.anew())
 	}
 	st := &workerState{}
 	if err := json.Unmarshal(plain, st); err != nil {
-		return nil, fmt.Errorf("cluster: invalid worker state: %w", err)
+		return nil, fmt.Errorf("cluster: invalid worker state (%w): %s", err, w.anew())
 	}
 	if len(st.TLSKey) != ed25519.SeedSize || !wg.ValidKey(st.WGKey) {
-		return nil, errors.New("cluster: invalid worker state")
+		return nil, errors.New("cluster: invalid worker state: " + w.anew())
 	}
 	// A last contact in the future was recorded with a clock that was
 	// ahead: it says nothing about how long ago it was, so the offline
@@ -213,6 +213,11 @@ func (w *Worker) load() (*workerState, error) {
 		st.LastContact = 0
 	}
 	return st, nil
+}
+
+// anew says what helps when the state is lost.
+func (w *Worker) anew() string {
+	return "remove " + w.statePath() + " and join again with a new token"
 }
 
 // futureContact is how far in the future a saved last contact may lie

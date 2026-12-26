@@ -86,6 +86,9 @@ func OpenExisting(ctx context.Context, driver, dsn, dataDir string) (*Store, err
 	}
 	if v != SchemaVersion() {
 		s.Close()
+		if v > SchemaVersion() {
+			return nil, fmt.Errorf("store: the database was used by a newer version (its schema is version %d, this version uses %d): use that version or a newer one", v, SchemaVersion())
+		}
 		return nil, fmt.Errorf("store: the database schema is version %d, this version uses %d: run the service of this version once to upgrade it", v, SchemaVersion())
 	}
 	return s, nil

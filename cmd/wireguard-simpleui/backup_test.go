@@ -175,6 +175,19 @@ func TestBackupCommand(t *testing.T) {
 	if err := runBackup("", "", other); err == nil || !strings.Contains(err.Error(), "no passphrase") {
 		t.Fatalf("no passphrase: %v", err)
 	}
+	// A terminal would damage it.
+	if tty, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0); err != nil {
+		t.Log("no terminal to try:", err)
+	} else {
+		before := stdout
+		stdout = tty
+		err := runBackup("", passFile(t, testPass), "-")
+		stdout = before
+		tty.Close()
+		if err == nil || !strings.Contains(err.Error(), "is a terminal") {
+			t.Errorf("a backup to a terminal: %v", err)
+		}
+	}
 	// From a terminal the passphrase is asked twice.
 	isTerminal = func() bool { return true }
 	answers := []string{testPass, testPass + "x"}

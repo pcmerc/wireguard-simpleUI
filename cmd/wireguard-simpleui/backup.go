@@ -107,6 +107,9 @@ func runBackup(configPath, passFile, out string) error {
 		if _, err := os.Lstat(out); err == nil {
 			return fmt.Errorf("%s already exists", out)
 		}
+	} else if f, ok := stdout.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		// It would add the messages and change the line ends of the backup.
+		return errors.New("standard output is a terminal, which would damage the backup: name a file, or use a pipe (docker exec without -t, systemd-run with --pipe instead of --pty)")
 	}
 	master, _, err := currentKey(cfg)
 	if err != nil {

@@ -775,6 +775,7 @@ unset. Compose then builds the image locally:
 git clone https://github.com/pcmerc/wireguard-simpleUI.git
 cd wireguard-simpleUI
 cp .env.example .env    # set WGSUI_ENDPOINT and WGSUI_BASE_URL
+chmod 600 .env          # it can hold passwords
 docker compose up -d --build
 
 # AmneziaWG (experimental)
@@ -1891,7 +1892,9 @@ systemd reads the file with the settings here, as it does for the service. A
 shell would read some characters differently, such as a `$` in the passphrase.
 
 `-passphrase-file FILE` reads the passphrase from a file instead (`-` for
-standard input), and `-` as the output file writes to standard output.
+standard input), and `-` as the output file writes to standard output. That
+needs a pipe: `docker exec` without `-t`, or `systemd-run` with `--pipe` instead
+of `--pty`, with the passphrase in the settings or a file.
 A backup holds at most 256 MiB of uncompressed data and 2 million rows. The
 audit log is usually the largest part: when the data is over these limits,
 the oldest audit log entries are left out until it fits, and the command,

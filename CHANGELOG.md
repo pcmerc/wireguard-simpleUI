@@ -29,6 +29,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Without sign-in by password (`WGSUI_LOCAL_LOGIN=false`), an account whose password has to be changed can be used after single sign-on.
 - A cache in front of the server gets no cookies with the style sheets and scripts, and keeps none of another version.
 - The email about a change of an account by an administrator no longer names the address that the administrator works from.
+- **Backups**: the command `backup -` refuses to write to a terminal, as with `docker exec -it … backup - > file`. The terminal changed the bytes, so that the file could not be restored, and the command said that it worked. **If you make backups this way, make a new one** without `-t`.
+- The README and the compose file say to make `.env` readable by its owner only, also when the image is built from source.
+- The messages about a database of a newer version and about a damaged state of a worker say what helps.
 - The commands `backup` and `restore` name an empty `WGSUI_SECRET_KEY_FILE` as the reason, not the key in the data directory.
 - The file with the first administrator's password (`WGSUI_ADMIN_PASSWORD_FILE`) can be deleted once there is an account.
 - While the database fails, no page says any more that the group, the owner or a location of a client does not exist, or that the address of the main server is not set. The audit log no longer says that a request to reset a password was for an account that does not exist.

@@ -1,6 +1,7 @@
 # Production deployment of wireguard-simpleUI.
 #
 #   cp .env.example .env   # set WGSUI_ENDPOINT and friends
+#   chmod 600 .env         # it can hold passwords
 #   docker compose up -d --build                     # build from source, or
 #   docker compose pull && docker compose up -d --no-build   # with WGSUI_IMAGE=ghcr.io/...
 #

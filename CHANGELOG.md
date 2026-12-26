@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - When an account has to set a new password or a second factor while its dashboard or list is open, the page for it opens, instead of appearing inside the list.
 - The list of clients keeps its order when it is filtered, and one click while the filter still works is no longer lost.
 - Errors that concern a part of the client form that is folded in unfold it.
+- The menu button, which does something only in narrow windows, is no longer shown in wide ones.
 - Long names no longer make pages wider than a phone's screen, or cover other names.
 - Many sign-ins at the same time take about 300 MiB of memory at most. It used to be about 700 MiB, which could be too much for a small host.
 - Emails that wait when the service is stopped are sent before it ends, for up to 8 seconds, and each that could not be sent is named in the log. They used to be lost without a word.

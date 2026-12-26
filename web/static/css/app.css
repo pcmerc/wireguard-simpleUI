@@ -103,7 +103,7 @@ p { margin: 0 0 .8em; }
 .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .topbar { display: flex; align-items: center; gap: 12px; padding: 18px 32px 6px; }
 .topbar h1 { margin: 0; font-size: 22px; }
-.menu-btn { display: none; }
+.topbar .menu-btn { display: none; }
 .content { padding: 16px 32px 32px; max-width: 1280px; width: 100%; }
 .footer { margin-top: auto; padding: 16px 32px; color: var(--text-3); font-size: 12px; }
 
@@ -421,7 +421,7 @@ input[type=checkbox], input[type=radio] { width: 16px; height: 16px; accent-colo
 @media (max-width: 860px) {
   .sidebar { position: fixed; left: 0; visibility: hidden; transform: translateX(-100%); transition: transform .2s, visibility .2s; box-shadow: var(--shadow-lg); }
   .sidebar.open { visibility: visible; transform: none; transition: transform .2s; }
-  .menu-btn { display: inline-flex; }
+  .topbar .menu-btn { display: inline-flex; }
   .topbar, .content, .footer { padding-left: 16px; padding-right: 16px; }
   .grid-2, .grid-3 { grid-template-columns: 1fr; }
   .grid-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); }

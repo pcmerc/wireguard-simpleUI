@@ -179,7 +179,7 @@ func (s *Spec) natPorts() []natPorts {
 	case port == 0:
 		return nil
 	case port < first: // the kernel keeps to ports below 1024 for those below
-		return []natPorts{{1, first - 1, first, last}}
+		return []natPorts{{0, first - 1, first, last}}
 	case port-first < few:
 		return []natPorts{{first, last, port + 1, last}}
 	case last-port < few:

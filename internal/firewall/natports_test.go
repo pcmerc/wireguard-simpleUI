@@ -22,7 +22,7 @@ func TestNATPorts(t *testing.T) {
 	for _, listen := range []int{1, 53, 443, 600, 1023, 1024, 1025, 2047, 2048, 33279, 33280, 51820, 64511, 64512, 65534, 65535} {
 		s := &Spec{ListenPort: listen}
 		kept := 0
-		for port := 1; port <= 65535; port++ {
+		for port := 0; port <= 65535; port++ {
 			low, high := class(port)
 			for _, p := range s.natPorts() {
 				if port >= p.from && port <= p.to {

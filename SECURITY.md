@@ -1051,7 +1051,7 @@ off rather than ended as if it were complete.
 - [ ] Review the audit log regularly; adjust retention in Settings, and forward it to a log server (`WGSUI_AUDIT_FORWARD=tls://…`).
 - [ ] Limit administration to networks you trust, such as the VPN, once `WGSUI_TRUSTED_PROXIES` is right.
 - [ ] Disable accounts of people who leave; that cuts off their VPN clients too. Have unused clients disabled automatically.
-- [ ] Restrict groups, and clients without a group, to the resources they need.
+- [ ] Restrict groups, and clients without a group, to the resources they need. At a cloud provider, keep clients away from its metadata service (`169.254.169.254`).
 - [ ] Require a regular sign-in for the clients of people, and exempt only servers and site-to-site clients.
 - [ ] Keep the image up to date, and consider letting the server look for new versions (`make vuln` runs `govulncheck`).
 - [ ] Don't log full request paths at the reverse proxy, or redact `/l/…` and `/account/…`: they carry single-use tokens.

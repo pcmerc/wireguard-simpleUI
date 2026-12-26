@@ -1327,8 +1327,11 @@ is open, because the page comes from that server.
 
 ### Access by group
 
-By default a connected client reaches everything the VPN server can reach. To
-limit that by group:
+By default a connected client reaches everything the VPN server can reach. On
+a server at a cloud provider that includes the metadata service at
+`169.254.169.254`, which can hand out credentials of the server: restrict the
+clients there, or see that it answers only the server itself (on AWS, require
+IMDSv2 with a hop limit of 1). To limit what clients reach by group:
 
 1. On **Resources**, name each server or network and list its destinations,
    in the form used for [per-client filtering](#firewall): for example `NAS`

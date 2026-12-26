@@ -30,6 +30,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Without sign-in by password (`WGSUI_LOCAL_LOGIN=false`), an account whose password has to be changed can be used after single sign-on.
 - A cache in front of the server gets no cookies with the style sheets and scripts, and keeps none of another version.
 - The email about a change of an account by an administrator no longer names the address that the administrator works from.
+- **Service log**: email addresses are shortened wherever they come from. Some were in it in full: when a mail server refused an alert, when single sign-on refused somebody, and when somebody asked to reset a password with an address that no account has.
+- Nobody is told by email that the access of a client ends soon when it is cut off already, as the account of its owner is disabled.
 - **Backups**: the command `backup -` refuses to write to a terminal, as with `docker exec -it … backup - > file`. The terminal changed the bytes, so that the file cannot be restored as it is, and the command said that it worked. **If you make backups this way, make a new one** without `-t`. The README, under *Upgrading to 0.14.6*, says how to repair an old one.
 - The README and the compose file say to make `.env` readable by its owner only, also when the image is built from source.
 - The messages about a database of a newer version and about a damaged state of a worker say what helps.

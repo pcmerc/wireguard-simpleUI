@@ -745,8 +745,7 @@ private keys, so the web UI is treated as a high-value target.
 - Client configurations and private keys are never emailed, only one-time
   download links. Users with the *user* role can send them only to their own
   confirmed address, and link emails are capped per user and per day.
-- Header values are validated against CR/LF injection, and email addresses
-  are redacted in logs, also in the answers of the mail server.
+- Header values are validated against CR/LF injection.
 
 ### System interaction
 - No shell is ever invoked. `ip`, `wg`, `nft` and `iptables-restore` are run
@@ -984,6 +983,11 @@ off rather than ended as if it were complete.
 ### Logs
 - The service's log names a request to a one-time, invitation or reset link
   without its token, since a link that failed may still work.
+- In the service's log, email addresses are shortened to their first character
+  and the domain, wherever they come from: from the answer of a mail server,
+  from the provider of a single sign-on, or as the name of an account. The
+  audit log has them in full, and so has the copy of it that
+  `WGSUI_AUDIT_FORWARD` sends elsewhere, also to `stdout`.
 - Names of accounts, clients, groups and the like cannot have control
   characters. Format characters, which are invisible or change the direction of
   the text, are taken out when a name is saved, except those that join or

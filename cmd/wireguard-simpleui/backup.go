@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -161,7 +160,7 @@ func recordCommand(ctx context.Context, cfg *config.Config, st *store.Store, e *
 	if cfg.Audit.Forward == "stdout" {
 		return
 	}
-	f, err := auditForwarder(cfg, slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	f, err := auditForwarder(cfg, newLogger(stderr, "error"))
 	if err != nil {
 		fmt.Fprintln(stderr, "warning: cannot forward the audit log:", err)
 	} else if f != nil {

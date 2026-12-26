@@ -594,7 +594,8 @@ func (svc *Service) enqueueOnce(ctx context.Context, kind, ref string, r recipie
 
 // expiryWarnings emails the owner (or, without an owner, the client
 // address) of every client that expires within the warning window. Each
-// expiry date is announced once.
+// expiry date is announced once. A client that is cut off already, as its
+// owner's account is disabled, is left out.
 func (svc *Service) expiryWarnings(ctx context.Context) {
 	if !svc.MailConfigured(ctx) {
 		return
@@ -603,14 +604,14 @@ func (svc *Service) expiryWarnings(ctx context.Context) {
 	if err != nil || st.ExpiryWarningDays <= 0 {
 		return
 	}
-	clients, err := svc.Store.ListClients(ctx, storeAll)
+	clients, a, err := svc.clientAssignments(ctx, true)
 	if err != nil {
 		return
 	}
 	now := time.Now()
 	horizon := now.Add(time.Duration(st.ExpiryWarningDays) * 24 * time.Hour).Unix()
 	for _, c := range clients {
-		if !c.Enabled || c.ExpiresAt == 0 || c.ExpiresAt <= now.Unix() || c.ExpiresAt > horizon {
+		if !c.Enabled || c.ExpiresAt == 0 || c.ExpiresAt <= now.Unix() || c.ExpiresAt > horizon || a.access.OwnerOff(c) {
 			continue
 		}
 		r, err := svc.clientRecipient(ctx, c)

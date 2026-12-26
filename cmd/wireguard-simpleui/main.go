@@ -11,6 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/big"
 	"net"
@@ -74,7 +75,7 @@ func main() {
 	}
 }
 
-func newLogger(level string) *slog.Logger {
+func newLogger(w io.Writer, level string) *slog.Logger {
 	var l slog.Level
 	switch strings.ToLower(level) {
 	case "debug":
@@ -86,7 +87,7 @@ func newLogger(level string) *slog.Logger {
 	default:
 		l = slog.LevelInfo
 	}
-	return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: l}))
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: l, ReplaceAttr: mail.HideInLog}))
 }
 
 func run(configPath string) error {
@@ -97,7 +98,7 @@ func run(configPath string) error {
 	if err != nil {
 		return err
 	}
-	log := newLogger(cfg.LogLevel)
+	log := newLogger(os.Stdout, cfg.LogLevel)
 	web.Version = version
 	log.Info("starting wireguard-simpleUI", "version", version, "mode", cfg.Cluster.Mode, "implementation", cfg.WireGuard.Implementation)
 	for _, w := range cfg.Warnings {

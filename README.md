@@ -2400,7 +2400,13 @@ stay intact:
   speeds are in the chain `WGSUILIMIT` of the `mangle` table.
 - **Many clients**: a packet is compared with a few dozen rules to find its
   client, also with thousands of them, and clients with the same allowed
-  destinations share one list.
+  destinations share one list. What they send to other networks by UDP never
+  gets the port that WireGuard listens on. From higher ports than that, which
+  most devices use, it gets only higher ports: with 51820 there is room for
+  about 14,000 connections at a time to one address and port outside. That can
+  matter with well over a thousand busy devices that all use one DNS resolver
+  outside. Use a resolver on this server then, or a listen port below 1024 or
+  above 64511, which leaves room for over 60,000.
 - **auto**: nftables if `nft` works, else iptables, else none. When neither
   answers later, the one that is in use stays.
 - **Fail closed**: rules are applied before WireGuard peers. If they cannot be

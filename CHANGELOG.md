@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Security
-- What clients send to other networks by UDP no longer leaves from the port that WireGuard listens on, so it cannot get in the way of another client's connection.
+- What clients send to other networks by UDP no longer leaves from the port that WireGuard listens on, so it cannot get in the way of another client's connection. Where the server runs on the host itself, not in a container with a network of its own, a device that could not connect because of this before the upgrade can again once it was off for two minutes, or after a restart of the host.
 
 ### Fixed
 - *Back* in Chrome shows what is stored now, also when the browser kept the page in memory. 0.14.8 did so only when it loaded the page again.

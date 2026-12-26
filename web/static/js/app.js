@@ -44,10 +44,16 @@
     form.elements.page.disabled = true; // the next filter begins at the first
   });
   document.addEventListener("htmx:historyCacheMissLoadError", function () { window.location.reload(); });
-  // An answer that is still on its way must not change the address after Back.
+  // An answer that is still on its way must not change the address after Back,
+  // nor what was typed just before it: that waits a moment (hx-trigger).
+  var back = -1000;
   window.addEventListener("popstate", function () {
     var form = document.getElementById("client-filters");
+    back = performance.now();
     if (form && window.htmx) window.htmx.trigger(form, "htmx:abort");
+  });
+  document.addEventListener("htmx:beforeRequest", function (e) {
+    if (e.target.id === "client-filters" && performance.now() - back < 500) e.preventDefault();
   });
   // Browsers can keep a page in memory for Back, as it was left, also with
   // "no-store". What is shown has to be what is stored now. (Loading the

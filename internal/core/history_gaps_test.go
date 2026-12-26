@@ -345,11 +345,11 @@ func TestClockThatWasAhead(t *testing.T) {
 			tr.at(c, "192.0.2.1:1000", 2000, 2000)
 			tr.step(50 * time.Second)
 			tr.peers = map[string]wg.PeerStat{} // nothing moves from here on
-			start, wait := now.Add(-2*time.Minute), clockSettle
-			svc.counting = countClock{start: start, clock: clock{wall: now.Add(ahead).Round(0), up: 2 * time.Minute}}
+			wait := clockSettle
+			svc.counting = countClock{start: now.Add(-2 * time.Minute), clock: clock{wall: now.Add(ahead).Round(0), up: 2 * time.Minute}}
 			if stopped {
 				tr.restart(true)
-				start, wait = now, clockUnset
+				wait = clockUnset
 				svc.counting = countClock{}
 			}
 			if counts(now) || counts(now.Add(wait-time.Second)) {

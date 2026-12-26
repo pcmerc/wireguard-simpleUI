@@ -13,11 +13,14 @@ import (
 
 // The limits as the kernel takes them and the tools list them: in a network
 // namespace of its own, where that is allowed.
-func TestLimitsOnKernel(t *testing.T) {
+func TestLimitsOnKernel(t *testing.T) { inNamespace(t, "TestLimitsOnKernelChild", "WGSUI_TEST_LIMITS") }
+
+// inNamespace runs a test in a network namespace of its own, for each backend.
+func inNamespace(t *testing.T, test, env string) {
 	for _, backend := range []string{BackendNFTables, BackendIPTables} {
 		t.Run(backend, func(t *testing.T) {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestLimitsOnKernelChild$", "-test.v")
-			cmd.Env = append(os.Environ(), "WGSUI_TEST_LIMITS="+backend)
+			cmd := exec.Command(os.Args[0], "-test.run=^"+test+"$", "-test.v")
+			cmd.Env = append(os.Environ(), env+"="+backend)
 			cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNET}
 			if os.Getuid() != 0 {
 				cmd.SysProcAttr.Cloneflags |= syscall.CLONE_NEWUSER
@@ -92,5 +95,51 @@ func TestLimitsOnKernelChild(t *testing.T) {
 	}
 	if out, _ := ExecRunner(ctx, "", probe[0], probe[1:]...); strings.Contains(strings.ToUpper(out), "LIMIT") {
 		t.Errorf("left behind:\n%s", out)
+	}
+}
+
+// The rules for the ports of masqueraded traffic, whatever port WireGuard has.
+func TestNATPortsOnKernel(t *testing.T) {
+	inNamespace(t, "TestNATPortsOnKernelChild", "WGSUI_TEST_NAT")
+}
+
+func TestNATPortsOnKernelChild(t *testing.T) {
+	backend := os.Getenv("WGSUI_TEST_NAT")
+	if backend == "" {
+		t.Skip("run by TestNATPortsOnKernel")
+	}
+	ctx := context.Background()
+	probe := map[string][]string{BackendNFTables: {"nft", "list", "ruleset"}, BackendIPTables: {"iptables", "-w", "-t", "nat", "-S"}}[backend]
+	if out, err := ExecRunner(ctx, "", probe[0], probe[1:]...); err != nil {
+		t.Skipf("no access: %v %s", err, out)
+	}
+	for _, port := range []int{1, 443, 1023, 1024, 1500, 51820, 65000, 65535} {
+		s := &Spec{Interface: "wg0", ListenPort: port, NAT: true, Networks: []netip.Prefix{netip.MustParsePrefix("10.8.0.0/24")}}
+		var err error
+		if backend == BackendNFTables {
+			_, err = ExecRunner(ctx, nftScript(s), "nft", "-f", "-")
+		} else {
+			for _, table := range iptTablesOf(s, false, nil) {
+				if strings.HasPrefix(table, "*nat") {
+					_, err = ExecRunner(ctx, table, "iptables-restore", "-w", "-n")
+				}
+			}
+		}
+		if err != nil {
+			t.Fatalf("port %d: %v", port, err)
+		}
+		out, err := ExecRunner(ctx, "", probe[0], probe[1:]...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range s.natPorts() {
+			from, to := fmt.Sprintf("--sport %d:%d ", p.from, p.to), fmt.Sprintf("--to-ports %d-%d", p.min, p.max)
+			if backend == BackendNFTables {
+				from, to = fmt.Sprintf("udp sport %d-%d ", p.from, p.to), fmt.Sprintf("masquerade to :%d-%d", p.min, p.max)
+			}
+			if !strings.Contains(out, from) || !strings.Contains(out, to) {
+				t.Errorf("port %d: no rule with %q and %q:\n%s", port, from, to, out)
+			}
+		}
 	}
 }

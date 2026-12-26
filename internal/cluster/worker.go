@@ -413,10 +413,22 @@ func (w *Worker) join(ctx context.Context, old *workerState) (*workerState, erro
 	return st, nil
 }
 
+// errNoKey is what the log says for KeyErr, whose text names the file: that is
+// for the caller, who gets it.
+var errNoKey = errors.New("there is no usable secret key")
+
 // Run joins if needed and serves until ctx is done. If it fails, it
 // disconnects every client first: a worker that is not running must not
 // keep serving them.
-func (w *Worker) Run(ctx context.Context) (err error) {
+func (w *Worker) Run(ctx context.Context) error {
+	if w.KeyErr != nil {
+		w.dropOnError(errNoKey)
+		return w.KeyErr
+	}
+	return w.joinAndServe(ctx)
+}
+
+func (w *Worker) joinAndServe(ctx context.Context) (err error) {
 	defer func() {
 		if err != nil {
 			w.dropOnError(err)
@@ -439,9 +451,6 @@ func (w *Worker) Run(ctx context.Context) (err error) {
 	}
 	w.kick = make(chan struct{}, 1)
 	w.run = secure.RandomID()
-	if w.KeyErr != nil {
-		return w.KeyErr
-	}
 	st, err := w.load()
 	if err != nil {
 		return err

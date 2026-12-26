@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.14.6] - 2026-12-26
+
 ### Changed
 - After a new password, the session in which it was set has a new cookie: a copy of the one before is worthless, like the other sessions. An import or a bulk action that runs in another tab stops.
 - The restore says that accounts, passwords, second factors, client keys and access are again as in the backup, and the README what to do then.

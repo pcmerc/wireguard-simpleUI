@@ -8,11 +8,12 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.14.5](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.5)**:
-security and reliability fixes for preshared keys, scheduled backups, single
-sign-on, distributed mode and moments in which the database fails. Upgrading is
-recommended. Read the [notes](#upgrading) first, above all with distributed
-mode and, coming from 0.14.3 or earlier, with single sign-on that gives roles
+**Latest release: [v0.14.6](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.6)**:
+security and reliability fixes for backups, email settings, accounts that are
+deleted, expiry dates, data limits, workers and several main servers with one
+database. Upgrading is recommended. Read the [notes](#upgrading) first, above
+all if you make backups with `backup -` in a terminal, with distributed mode
+and, coming from 0.14.3 or earlier, with single sign-on that gives roles
 or groups, PostgreSQL, a second Docker Compose file, workers, or a network that
 reaches the server by two interfaces. Coming from 0.11.2 or earlier, **clients
 of disabled accounts stop working** (since 0.12.0).
@@ -151,7 +152,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.14.5` in production so upgrades happen only when
+Pin a release tag such as `0.14.6` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -844,7 +845,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.14.5
+VERSION=0.14.6
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"

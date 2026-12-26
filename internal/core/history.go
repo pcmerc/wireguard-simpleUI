@@ -725,8 +725,11 @@ func (h *historian) end(at place, there map[string]*store.Client) {
 	if there[at.client] == nil {
 		delete(h.counters, at)
 		delete(h.changed, at)
-	} else if a != nil && (a.RxBytes != 0 || a.TxBytes != 0) {
+	} else if worker := at.location != store.MainLocation; a != nil && (a.RxBytes != 0 || a.TxBytes != 0 || worker && a.Server != "") {
 		a.RxBytes, a.TxBytes, h.changed[at] = 0, 0, true
+		if worker {
+			a.Server = "" // it can get the key again after another client used it
+		}
 	}
 }
 

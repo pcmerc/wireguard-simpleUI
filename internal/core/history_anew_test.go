@@ -196,6 +196,47 @@ func TestCountsFirstUseOfUsedKeyWhileOff(t *testing.T) {
 	}
 }
 
+// A client that gets a key back which another one used meanwhile is not charged
+// with what that one moved, also when the main server stops before it knows that
+// the worker has the change.
+func TestCountsKeyThereAndBack(t *testing.T) {
+	for _, contact := range []bool{true, false} {
+		for wait, alice := range map[time.Duration]int64{time.Second: 5, 2 * time.Minute: 8} {
+			if !contact {
+				alice = 5 // what is moved until the main server knows is nobody's
+			}
+			t.Run(fmt.Sprintf("contact=%v/%s", contact, wait), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					w := newContactWorld(t)
+					w.moves(4)
+					w.pass(2 * time.Minute)
+					first := w.client()
+					w.must(w.svc.RotateKeys(w.Context(), first, ""))
+					w.again2(w.bob) // with the key that alice's had
+					w.pass(5 * time.Minute)
+					w.moves(9)
+					w.pass(5 * time.Minute)
+					w.contact = contact
+					w.off("deleted")
+					w.id = first.ID
+					time.Sleep(time.Second)
+					w.must(w.svc.RotateKeys(w.Context(), w.client(), w.key))
+					w.pass(wait)
+					w.count(true) // the stop
+					time.Sleep(time.Hour)
+					w.moves(3)
+					w.restarted()
+					w.count(false)
+					w.contact = true
+					w.pass(3 * time.Minute)
+					w.count(true)
+					w.moved("there and back", alice, 9, 0)
+				})
+			})
+		}
+	}
+}
+
 // quietMeter is a meter whose peers have a handshake only when they move something.
 type quietMeter struct {
 	*meter

@@ -18,7 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - *Enter* in a field of the settings saves them. With AmneziaWG it used to make new random values, and in the email settings it sent a test email, both without what had been typed. *Enter* on a ticked client in the list no longer enables the ticked clients.
 - A double click sends a form once: it used to make two clients, or to use up a one-time link without showing its configuration.
 - When an account has to set a new password or a second factor while its dashboard or list is open, the page for it opens, instead of appearing inside the list.
-- The list of clients keeps its order when it is filtered, and one click while the filter still works is no longer lost.
+- The list of clients keeps its order when it is filtered. A click on a column or a page while the filter still works is no longer lost, and does not undo the filter, also with a slow connection.
 - Errors that concern a part of the client form that is folded in unfold it.
 - The menu button, which does something only in narrow windows, is no longer shown in wide ones.
 - Long names no longer make pages wider than a phone's screen, or cover other names.

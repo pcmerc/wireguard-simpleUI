@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -100,6 +101,35 @@ func TestEnterSaves(t *testing.T) {
 	}
 	if !strings.Contains(page, `formaction="/settings/mail/test"`) {
 		t.Error("no test email")
+	}
+}
+
+// The links of the list leave the filters to the browser, which sends those that
+// are in the form by then. Without JavaScript they have those of the page.
+func TestListLinksAndFilters(t *testing.T) {
+	e := newEnv(t)
+	for i := range 11 {
+		e.client("phone-"+strconv.Itoa(i), "", "")
+	}
+	page := e.login("admin").get("/clients?q=phone&status=enabled&per_page=10&sort=status&dir=desc").Body
+	links := regexp.MustCompile(`<a [^>]*id="(?:sort|page)-[^>]*>`).FindAllString(page, -1)
+	if len(links) != 7+2 {
+		t.Errorf("%d links", len(links))
+	}
+	for _, a := range links {
+		_, whole, _ := strings.Cut(a, ` href="`)
+		_, part, _ := strings.Cut(a, `hx-get="`)
+		whole, _, _ = strings.Cut(whole, `"`)
+		part, _, _ = strings.Cut(part, `"`)
+		if !strings.Contains(whole, "q=phone") || !strings.Contains(whole, "status=enabled") || !strings.Contains(whole, "per_page=10") {
+			t.Errorf("without JavaScript: %s", whole)
+		}
+		if !strings.HasPrefix(part, "/clients?") || strings.Contains(part, "q=") || strings.Contains(part, "status=") || strings.Contains(part, "per_page=") || !strings.Contains(part, "sort=") {
+			t.Errorf("with JavaScript: %s", part)
+		}
+	}
+	if !strings.Contains(page, `hx-include="#client-filters [name=q], #client-filters select"`) {
+		t.Error("the links do not send the filters")
 	}
 }
 

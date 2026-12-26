@@ -123,6 +123,20 @@ func (l *clientList) SortAria(col string) string {
 // PageLink links to page n.
 func (l *clientList) PageLink(n int) string { return l.Link("page", strconv.Itoa(n)) }
 
+// SortGet and PageGet are SortLink and PageLink without the filters: the
+// browser adds them as they are then (clients.html).
+func (l *clientList) SortGet(col string) string { return withoutFilters(l.SortLink(col)) }
+func (l *clientList) PageGet(n int) string      { return withoutFilters(l.PageLink(n)) }
+
+func withoutFilters(link string) string {
+	path, query, _ := strings.Cut(link, "?")
+	v, _ := url.ParseQuery(query) // as Link wrote it
+	for _, k := range []string{"q", "status", "group", "per_page"} {
+		v.Del(k)
+	}
+	return path + "?" + v.Encode()
+}
+
 // PageNumbers returns a compact list of page numbers (0 = ellipsis).
 func (l *clientList) PageNumbers() []int {
 	var out []int

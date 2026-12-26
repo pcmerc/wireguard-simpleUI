@@ -13,7 +13,7 @@
 WGSUI_CLUSTER_JOIN_TOKEN_FILE=/run/secrets/wgsui_join_token</pre>
 </div>
 {{end}}
-<form method="post" action="{{if $f.IsNew}}/locations{{else}}/locations/{{$f.ID}}{{end}}" class="form form-wide">
+<form method="post" action="{{if $f.IsNew}}/locations{{else}}/locations/{{$f.ID}}{{end}}" class="form form-wide"{{if not $f.IsNew}} autocomplete="off"{{end}}>
   {{template "csrf" .}}{{if not $f.IsNew}}<input type="hidden" name="version" value="{{$f.Version}}">{{end}}
   <section class="card">
     <h2>{{if $f.Main}}{{.T "location.main"}}{{else}}{{.T "location.general"}}{{end}}</h2>

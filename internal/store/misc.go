@@ -365,7 +365,8 @@ func (s *Store) DeleteOneTimeLink(ctx context.Context, tokenHash string) error {
 	return err
 }
 
-// purgeBatch bounds how many links PurgeOneTimeLinks deletes at once.
+// purgeBatch bounds how many rows PurgeOneTimeLinks and PurgeAudit delete at
+// once.
 const purgeBatch = 500
 
 // PurgeOneTimeLinks deletes used or expired links older than before, and those
@@ -547,10 +548,23 @@ func (s *Store) auditRows(ctx context.Context, clauses string, args ...any) ([]*
 	return out, rows.Err()
 }
 
-// PurgeAudit deletes entries older than before (unix nanoseconds).
+// PurgeAudit deletes entries older than before (unix nanoseconds), a part at a
+// time: with SQLite, everything else that is written waits for each.
 func (s *Store) PurgeAudit(ctx context.Context, before int64) error {
-	_, err := s.exec(ctx, s.db, `DELETE FROM audit_log WHERE at < ?`, before)
-	return err
+	for {
+		var last int64 // of a part
+		err := s.queryRow(ctx, s.db, `SELECT at FROM audit_log WHERE at < ? ORDER BY at LIMIT 1 OFFSET `+strconv.Itoa(purgeBatch-1), before).Scan(&last)
+		if errors.Is(err, sql.ErrNoRows) {
+			_, err = s.exec(ctx, s.db, `DELETE FROM audit_log WHERE at < ?`, before)
+			return err
+		}
+		if err == nil {
+			_, err = s.exec(ctx, s.db, `DELETE FROM audit_log WHERE at <= ?`, last)
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func escapeLike(s string) string {

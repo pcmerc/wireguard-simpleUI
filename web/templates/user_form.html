@@ -3,7 +3,7 @@
 {{if $f.NewPassword}}
 <div class="alert alert-success">
   <p><b>{{.T "user.password_once"}}</b></p>
-  <div class="copy-row"><input type="text" readonly value="{{$f.NewPassword}}" id="new-pw" class="mono"><button type="button" class="btn btn-sm" data-copy-target="#new-pw">{{.T "action.copy"}}</button></div>
+  <div class="copy-row"><input type="text" readonly value="{{$f.NewPassword}}" id="new-pw" aria-label="{{.T "user.password_once"}}" class="mono"><button type="button" class="btn btn-sm" data-copy-target="#new-pw">{{.T "action.copy"}}</button></div>
 </div>
 {{end}}
 <form method="post" action="{{if $f.IsNew}}/users{{else}}/users/{{$u.ID}}{{end}}" class="form form-wide" autocomplete="off">

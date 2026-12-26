@@ -46,7 +46,7 @@
     {{template "csrf" .}}
     <input type="hidden" name="credential">
     <label class="field"><span>{{.T "passkey.name"}}</span><input type="text" name="name" maxlength="64" placeholder="{{.T "passkey.name_hint"}}"></label>
-    <div class="alert alert-error" data-passkey-error hidden></div>
+    <div class="alert alert-error" data-passkey-error role="alert" hidden></div>
     <button type="submit" class="btn btn-primary">{{.T "passkey.add"}}</button>
   </form>
   <p class="hint" data-passkey-unsupported>{{.T "passkey.unsupported"}}</p>

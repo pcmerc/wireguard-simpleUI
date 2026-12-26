@@ -6,7 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- What is sent after the session ended is answered with a message on the sign-in page: it was not saved. Signing in leads back to the page.
+- What is sent from a page after somebody else signed in with the same browser is refused.
+- Lists, the configuration of a client and the dashboard say so when the server does not answer, instead of showing the old content as if it were current.
+- Buttons that ask before they do something are only there once they can ask: not while the page still loads, and not with JavaScript turned off. A note says so.
+- Keyboard and screen reader: the field, button or link that is selected has a clear outline, also with high contrast; it stays selected when the dashboard refreshes, and when a list is sorted or turned to another page; *Escape* closes the menu on a phone, whose links are skipped while it is closed; error messages and the order of a list are announced. Grey, green and red texts have more contrast.
+
 ### Fixed
+- A form that is opened again with the browser's *Back* shows what is stored now. It used to show what had been in it before, and saving it could undo what was changed since.
+- *Enter* in a field of the settings saves them. With AmneziaWG it used to make new random values, and in the email settings it sent a test email, both without what had been typed. *Enter* on a ticked client in the list no longer enables the ticked clients.
+- A double click sends a form once: it used to make two clients, or to use up a one-time link without showing its configuration.
+- When an account has to set a new password or a second factor while its dashboard or list is open, the page for it opens, instead of appearing inside the list.
+- The list of clients keeps its order when it is filtered, and one click while the filter still works is no longer lost.
+- Errors that concern a part of the client form that is folded in unfold it.
+- Long names no longer make pages wider than a phone's screen, or cover other names.
+- Many sign-ins at the same time take about 300 MiB of memory at most. It used to be about 700 MiB, which could be too much for a small host.
+- Emails that wait when the service is stopped are sent before it ends, for up to 8 seconds, and each that could not be sent is named in the log. They used to be lost without a word.
+- Deleting very many old entries of the audit log no longer holds up everything else with SQLite.
 - **Data limits and history**: when a client gets the key that another one had, and uses it at a location for the first time while the main server is stopped, that counts for it also when the clock of the worker is a few seconds behind.
 
 ## [0.14.7] - 2026-12-26

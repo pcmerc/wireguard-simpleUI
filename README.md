@@ -987,11 +987,12 @@ To try passkeys locally, start the dev server with
   [restricted](#access-by-group).
 - **Concurrent changes**: saving a client's form is refused when the client,
   or its locations, changed in any way after the form was opened, for example
-  by another user: reload the page and make the changes again. Changing a
-  client's keys or preshared key changes only the keys, so it never undoes
-  another change. When a client was moved to another group or owner
-  meanwhile, deleting, enabling or disabling it checks your access to it
-  again, and a one-time link for it is refused.
+  by another user: reload the page and make the changes again. A form that is
+  opened again with the browser's *Back* shows what is stored now, not what was
+  typed before. Changing a client's keys or preshared key changes only the
+  keys, so it never undoes another change. When a client was moved to another
+  group or owner meanwhile, deleting, enabling or disabling it checks your
+  access to it again, and a one-time link for it is refused.
 - **Account and group changes**: the user and group forms save only what was
   changed in them: the fields edited, and the groups or members ticked or
   unticked. A change someone else made after the form was opened, for
@@ -2344,6 +2345,12 @@ To an account's address that nobody confirmed, at most 10 a day go out,
 and they call the client by its VPN address instead of its name. A warning
 before a client expires or is disabled that could not be sent, because of that
 limit or too many emails at once, is tried again every hour.
+
+An email that the mail server does not take is tried three more times, within
+about six minutes. Emails wait in memory: when the service is stopped, those
+that wait are tried once more, for up to 8 seconds, and each that could not be
+sent is an error in the log (`email not sent: the service stops`), to be sent
+again from the page of the client or account.
 
 Configure the server on **Settings → Email**, or in the YAML file or
 environment. Values set in the file or environment take precedence and are

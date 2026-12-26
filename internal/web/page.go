@@ -95,8 +95,13 @@ func (p *Page) Dir() string { return "ltr" }
 // Languages lists available languages.
 func (p *Page) Languages() []i18n.Language { return p.s.i18n.Languages() }
 
-// CSRF returns the CSRF token.
-func (p *Page) CSRF() string { return p.rc.csrf }
+// CSRF returns the form token: that of the cookie, and for whom the page is.
+func (p *Page) CSRF() string {
+	if p.rc.user == nil {
+		return p.rc.csrf
+	}
+	return p.rc.csrf + "." + p.rc.csrfOf()
+}
 
 // User returns the signed-in user (nil when anonymous).
 func (p *Page) User() *store.User {

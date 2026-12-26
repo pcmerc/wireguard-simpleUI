@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <meta name="referrer" content="no-referrer">
 <meta name="csrf-token" content="{{.CSRF}}">
-<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"selfRequestsOnly":true,"historyCacheSize":0}'>
+<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"selfRequestsOnly":true,"historyCacheSize":0,"timeout":30000}'>
 <title>{{.T .Title}} · wireguard-simpleUI</title>
 <link rel="icon" href="/static/img/logo.svg?v={{.Ver}}" type="image/svg+xml">
 <link rel="stylesheet" href="/static/css/app.css?v={{.Ver}}">
@@ -15,7 +15,7 @@
 <script src="/static/js/app.js?v={{.Ver}}" defer></script>
 <script src="/static/js/passkey.js?v={{.Ver}}" defer></script>
 </head>
-<body>
+<body data-no-answer="{{.T "error.no_answer"}}">
 {{if .User}}
 <div class="shell">
   <aside class="sidebar" id="sidebar">
@@ -66,12 +66,13 @@
   </aside>
   <div class="main">
     <header class="topbar">
-      <button type="button" class="icon-btn menu-btn" data-sidebar-toggle aria-label="{{.T "nav.menu"}}"><span class="ico ico-menu"></span></button>
+      <button type="button" class="icon-btn menu-btn" data-sidebar-toggle aria-expanded="false" aria-controls="sidebar" aria-label="{{.T "nav.menu"}}"><span class="ico ico-menu"></span></button>
       <h1>{{.T .Title}}</h1>
     </header>
     <main class="content{{if .Wide}} content-wide{{end}}">
       {{if .Away}}<div class="alert alert-info">{{.T "away.banner" (.T (printf "role.%s" .User.Role)) .Address}}</div>{{end}}
       {{template "flash" .}}
+      <noscript><div class="alert alert-warn">{{.T "nav.no_script"}}</div></noscript>
       {{template "content" .}}
     </main>
     <footer class="footer">wireguard-simpleUI {{.AppVersion}}</footer>

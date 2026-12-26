@@ -471,7 +471,8 @@ func maskAll(ps []netip.Prefix) []netip.Prefix {
 // with it, and nothing restricts the clients that are connected.
 const RulesInterval = 10 * time.Second
 
-// RunBackground starts periodic jobs until ctx is cancelled.
+// RunBackground starts periodic jobs until ctx is cancelled. The Mailer is
+// not one of them: requests that end later send emails, too.
 func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.Collector.Run(ctx)
 	go svc.watchUnlocks(ctx)
@@ -482,9 +483,6 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.watchUpdate(ctx)
 	go svc.watchPurge(ctx)
 	go svc.watchBackups(ctx, 5*time.Minute, backupHangs)
-	if svc.Mailer != nil {
-		go svc.Mailer.Run(ctx)
-	}
 	expiry := time.NewTicker(30 * time.Second)
 	resync := time.NewTicker(5 * time.Minute)
 	retry := time.NewTicker(retryInterval)

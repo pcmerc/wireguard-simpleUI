@@ -146,7 +146,7 @@ func TestReasonsWhileTheDatabaseFails(t *testing.T) {
 		if r := action("send_link"); r.StatusCode != http.StatusInternalServerError {
 			t.Errorf("a reset link: %d %s", r.StatusCode, r.Header.Get("Location"))
 		}
-		if r := a.post("/users", url.Values{"username": {"zoe"}, "email": {"zoe@example.com"}, "role": {"user"}, "send_invite": {"on"}}); !strings.Contains(r.Body, `alert-error" role="status" data-autohide>`+msg("error.internal")) {
+		if r := a.post("/users", url.Values{"username": {"zoe"}, "email": {"zoe@example.com"}, "role": {"user"}, "send_invite": {"on"}}); !strings.Contains(r.Body, `alert-error" role="status">`+msg("error.internal")) {
 			t.Errorf("a new user with an invitation: %d", r.StatusCode)
 		}
 	})

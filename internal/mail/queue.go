@@ -21,7 +21,15 @@ type Mailer struct {
 	log     *slog.Logger
 	queue   chan Message
 	retries []time.Duration
+	last    time.Duration // how long Run still sends once it is stopped
+
+	mu    sync.Mutex
+	ended bool // nobody takes from queue any more
 }
+
+// LastTries is how long what still waits is sent after the end of Run's
+// context. The rest of the program stops in the same time.
+const LastTries = 8 * time.Second
 
 // NewMailer returns a mailer with a bounded queue.
 func NewMailer(resolve Resolver, sender Sender, log *slog.Logger) *Mailer {
@@ -32,6 +40,7 @@ func NewMailer(resolve Resolver, sender Sender, log *slog.Logger) *Mailer {
 		resolve: resolve, sender: sender, log: log,
 		queue:   make(chan Message, 256),
 		retries: []time.Duration{10 * time.Second, time.Minute, 5 * time.Minute},
+		last:    LastTries,
 	}
 }
 
@@ -45,6 +54,12 @@ func (m *Mailer) Configured(ctx context.Context) bool {
 // email is not configured or the queue is full.
 func (m *Mailer) Enqueue(ctx context.Context, msg Message) bool {
 	if !m.Configured(ctx) {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.ended {
+		m.notSent(msg)
 		return false
 	}
 	select {
@@ -68,39 +83,74 @@ func (m *Mailer) SendNow(ctx context.Context, msg Message) error {
 	return m.sender.Send(ctx, cfg, msg)
 }
 
-// Run delivers queued messages until ctx is cancelled.
+// Run delivers queued messages until ctx is cancelled. Then it tries once more
+// what still waits, for LastTries in all, and logs what is not sent.
 func (m *Mailer) Run(ctx context.Context) {
-	var wg sync.WaitGroup
-	defer wg.Wait()
-	for {
+	// What is just being sent is not cut off: the mail server may have it
+	// already, and would get it twice.
+	sending, cut := context.WithCancel(context.WithoutCancel(ctx))
+	defer cut()
+	defer context.AfterFunc(ctx, func() { time.AfterFunc(m.last, cut) })()
+
+	var retries sync.WaitGroup
+	var mu sync.Mutex
+	var again []Message // failed before
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
-			return
 		case msg := <-m.queue:
-			if err := m.deliver(ctx, msg); err != nil {
-				// Retry in the background without blocking the queue.
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					m.retry(ctx, msg)
-				}()
+			if m.deliver(sending, msg) == nil {
+				continue
 			}
+			// Retry in the background without blocking the queue.
+			retries.Go(func() {
+				if !m.retry(ctx, sending, msg) {
+					mu.Lock()
+					defer mu.Unlock()
+					again = append(again, msg)
+				}
+			})
 		}
+	}
+	retries.Wait()
+	m.mu.Lock()
+	m.ended = true
+	m.mu.Unlock()
+	close(m.queue) // Enqueue sends no more
+	for msg := range m.queue {
+		m.lastTry(sending, msg)
+	}
+	for _, msg := range again {
+		m.lastTry(sending, msg)
 	}
 }
 
-func (m *Mailer) retry(ctx context.Context, msg Message) {
+// retry tries msg again, later and later. It returns false when ctx ended
+// before it was sent or given up.
+func (m *Mailer) retry(ctx, sending context.Context, msg Message) bool {
 	for _, d := range m.retries {
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-time.After(d):
 		}
-		if m.deliver(ctx, msg) == nil {
-			return
+		if m.deliver(sending, msg) == nil {
+			return true
 		}
 	}
 	m.log.Error("giving up delivering email", "to", redact(msg.To), "subject", msg.Subject)
+	return true
+}
+
+func (m *Mailer) lastTry(ctx context.Context, msg Message) {
+	if ctx.Err() != nil || m.deliver(ctx, msg) != nil {
+		m.notSent(msg)
+	}
+}
+
+// notSent logs that msg is lost.
+func (m *Mailer) notSent(msg Message) {
+	m.log.Error("email not sent: the service stops", "to", redact(msg.To), "subject", msg.Subject)
 }
 
 func (m *Mailer) deliver(ctx context.Context, msg Message) error {

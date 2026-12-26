@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"runtime"
 	"slices"
 	"sync"
 )
@@ -103,8 +104,11 @@ func (t *turns) take(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// give returns the place of take.
+// give returns the place of take. The memory that it was for is freed first:
+// it is garbage, which otherwise stays until there is as much of it again, and
+// the next password would take its own on top.
 func (t *turns) give() {
+	runtime.GC()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.next()

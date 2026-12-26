@@ -109,6 +109,17 @@ func (l *clientList) SortClass(col string) string {
 	return "sortable sorted-" + l.Dir
 }
 
+// SortAria is the order of col in the words of aria-sort.
+func (l *clientList) SortAria(col string) string {
+	switch {
+	case l.Sort != col:
+		return "none"
+	case l.Dir == "desc":
+		return "descending"
+	}
+	return "ascending"
+}
+
 // PageLink links to page n.
 func (l *clientList) PageLink(n int) string { return l.Link("page", strconv.Itoa(n)) }
 

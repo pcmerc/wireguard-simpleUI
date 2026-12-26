@@ -1,6 +1,6 @@
 {{define "content"}}
 {{$f := .Data}}
-<form method="post" action="{{if $f.IsNew}}/clients{{else}}/clients/{{$f.ID}}{{end}}" class="form form-wide">
+<form method="post" action="{{if $f.IsNew}}/clients{{else}}/clients/{{$f.ID}}{{end}}" class="form form-wide"{{if not $f.IsNew}} autocomplete="off"{{end}}>
   {{template "csrf" .}}
   {{if $f.Version}}<input type="hidden" name="version" value="{{$f.Version}}">{{end}}
   <input type="hidden" name="tz_offset" value="0" data-tz-offset="expires_at">
@@ -84,7 +84,7 @@
   {{end}}
 
   {{if $f.CanNetwork}}
-  <details class="card" {{if not $f.IsNew}}open{{end}}>
+  <details class="card" {{if or (not $f.IsNew) .Errors}}open{{end}}>
     <summary><h2>{{.T "client.section_network"}}</h2></summary>
     <div class="grid-2">
       <label class="field"><span>{{.T "client.addresses"}}</span>

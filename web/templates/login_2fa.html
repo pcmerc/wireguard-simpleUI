@@ -7,7 +7,7 @@
   <input type="hidden" name="next" value="{{$d.Next}}">
   <input type="hidden" name="credential">
   <p class="muted">{{.T "passkey.second_prompt"}}</p>
-  <div class="alert alert-error" data-passkey-error hidden></div>
+  <div class="alert alert-error" data-passkey-error role="alert" hidden></div>
   <button type="submit" class="btn btn-primary btn-block">{{.T "passkey.use"}}</button>
 </form>
 <p class="hint" data-passkey-unsupported>{{.T "passkey.unsupported"}}</p>

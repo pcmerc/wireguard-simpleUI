@@ -173,7 +173,7 @@ func TestUnlockEnds(t *testing.T) {
 			shown := FormFields(u, nil)
 			want := shown
 			want.Disabled = true
-			_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+			_, err := s.UpdateUserForm(ctx, u.ID, shown, want)
 			return err
 		}, true},
 		{"deleted", func(u *User, _ *Client) error { _, err := s.DeleteUser(ctx, u.ID); return err }, true},
@@ -247,7 +247,7 @@ func TestRaceUnlockWhileSessionsEnd(t *testing.T) {
 				shown := FormFields(u, nil)
 				want := shown
 				want.Disabled = true
-				_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+				_, err := s.UpdateUserForm(ctx, u.ID, shown, want)
 				return err
 			}
 		}

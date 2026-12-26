@@ -528,10 +528,12 @@ func TestOwnChangesNeedTheSession(t *testing.T) {
 			return s.ChangePassword(ctx, u.ID, "pw", "new", session, session+"-new")
 		},
 		"address": func(u *User, session string) error {
-			return s.UpdateProfile(ctx, u.ID, ProfileChange{SetEmail: true, Email: "new@example.com", Session: session})
+			_, _, err := s.UpdateProfile(ctx, u.ID, ProfileChange{SetEmail: true, Email: "new@example.com", Session: session})
+			return err
 		},
 		"name": func(u *User, session string) error {
-			return s.UpdateProfile(ctx, u.ID, ProfileChange{DisplayName: "new", Session: session})
+			_, _, err := s.UpdateProfile(ctx, u.ID, ProfileChange{DisplayName: "new", Session: session})
+			return err
 		},
 	} {
 		u := newUser(t, s, &User{Username: "u-" + strings.ReplaceAll(name, " ", "-"), Role: "user", PasswordHash: "pw"})

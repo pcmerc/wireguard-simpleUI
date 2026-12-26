@@ -336,7 +336,7 @@ func (s *Server) handleLocationUpdate(w http.ResponseWriter, r *http.Request) {
 			s.auditAll(r, "location.updated", s.locationLabel(f), d)
 		}
 		if errs = validationErrs(err); err != nil && errs == nil {
-			s.serverError(w, r, err)
+			s.found(w, r, err) // it may have been deleted meanwhile
 			return
 		}
 		if saved {

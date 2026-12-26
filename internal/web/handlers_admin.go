@@ -355,12 +355,15 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 			}
 			u.PasswordHash = h
 		}
-		err := s.svc.Store.CreateUser(ctx, u, groups...)
-		if errors.Is(err, store.ErrConflict) {
+		// Those deleted meanwhile are left out.
+		joined, err := s.svc.Store.CreateMember(ctx, u, groups)
+		if err == nil {
+			groups = joined
+		} else if errors.Is(err, store.ErrConflict) {
 			errs = append(errs, "username already exists")
 		} else if errors.Is(err, store.ErrEmailInUse) {
 			errs = append(errs, "user.err_email_in_use")
-		} else if err != nil {
+		} else {
 			s.serverError(w, r, err)
 			return
 		}
@@ -491,12 +494,11 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	if u.ID == getRC(r).user.ID && (want.Disabled != shown.Disabled || want.Role != shown.Role) {
 		errs = append(errs, "user.err_self")
 	}
-	var before, after *store.User
-	var saved []string
+	var saved *store.UserSaved
 	sentShown := r.PostFormValue("shown")
 	if len(errs) == 0 {
 		var err error
-		before, after, saved, err = s.svc.Store.UpdateUserForm(ctx, u.ID, shown, want)
+		saved, err = s.svc.Store.UpdateUserForm(ctx, u.ID, shown, want)
 		var ce *store.ChangedError
 		switch {
 		case errors.As(err, &ce):
@@ -532,6 +534,7 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 		s.userFormPage(w, r, http.StatusUnprocessableEntity, &userForm{U: &updated, GroupIDs: groups, Shown: sentShown}, errs, "")
 		return
 	}
+	before, after := saved.Before, saved.After
 	// A new role and a disable also ended the account's sessions
 	// (UpdateUserForm).
 	// A new address also revoked the pending links (UpdateUserForm).
@@ -539,10 +542,10 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 		s.notifyEmailChange(r, before, after)
 	}
 	d := &auditDetails{}
-	d.text(fmt.Sprintf("role=%s disabled=%t groups=%d", after.Role, after.Disabled, len(saved)))
+	d.text(fmt.Sprintf("role=%s disabled=%t groups=%d", after.Role, after.Disabled, len(saved.Groups)))
 	d.fields(store.FormFields(before, nil), store.FormFields(after, nil))
 	gm, _, _ := s.nameMaps(r)
-	d.change("groups", names(gm, shown.Groups), names(gm, want.Groups))
+	d.change("groups", names(gm, saved.GroupsWere), names(gm, saved.Groups))
 	if before.Disabled != after.Disabled {
 		if err := s.offboarded(ctx, d, after); err != nil {
 			s.log.Error("listing the clients of an account failed", "user", after.ID, "err", err)

@@ -938,7 +938,7 @@ WireGuard peers and traffic.
 ```bash
 make dev          # http://127.0.0.1:5000  admin / Dev-Secret-Passw0rd!
 make test         # unit + HTTP integration tests (SQLite, race detector)
-make test-db      # the store, core, cluster and web tests against PostgreSQL and MySQL in Docker
+make test-db      # the command, store, core, cluster and web tests against PostgreSQL and MySQL in Docker
 make lint         # gofmt + go vet
 make docker-dev   # the dev stack in Docker
 ```

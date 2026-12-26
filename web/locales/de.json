@@ -557,6 +557,7 @@
   "import.link_emailed": "Link gesendet",
   "import.note_client_failed": "Der Client wurde nicht angelegt: %s",
   "import.note_conflict": "Nicht angelegt: Der Benutzername oder die E-Mail-Adresse wurde inzwischen vergeben.",
+  "import.note_group_gone": "Nicht in %s: inzwischen gelöscht.",
   "import.note_invite_failed": "Die Einladung konnte nicht gesendet werden. Senden Sie sie von der Seite des Benutzers.",
   "import.note_link_failed": "Der Link konnte nicht gesendet werden. Senden Sie ihn von der Seite des Clients.",
   "import.note_link_limit": "Der Link wurde nicht gesendet: Das Tageslimit für per E-Mail gesendete Links ist erreicht.",

@@ -351,6 +351,7 @@ func runRestore(o restoreOptions) error {
 		return fmt.Errorf("the current data cannot be saved first: %v; run again with -no-safety-copy to replace it without a copy", err)
 	}
 	copyCurrent := func() error {
+		safety = nil // not two in memory
 		if safety, err = core.MakeBackup(ctx, st, cur, version); err != nil {
 			return cannotSave(err)
 		}
@@ -431,10 +432,8 @@ func runRestore(o restoreOptions) error {
 			return err
 		}
 		// There was none a moment ago.
-		if has, err := st.HasData(ctx); err != nil {
+		if err := noDataSince(ctx, st); err != nil {
 			return err
-		} else if has {
-			return errors.New("the database has data that was not there before; nothing was changed: run the restore again")
 		}
 	case older:
 		running, err := st.Instances(ctx)
@@ -454,6 +453,16 @@ func runRestore(o restoreOptions) error {
 			if err := copyCurrent(); err != nil {
 				return upgraded(err)
 			}
+		}
+	case !o.yes && saves:
+		// While the question waited, a server of another host may have run and
+		// stopped again: what it changed belongs in the copy.
+		if err := copyCurrent(); err != nil {
+			return err
+		}
+	case !o.yes && !hasData:
+		if err := noDataSince(ctx, st); err != nil {
+			return err
 		}
 	}
 
@@ -542,6 +551,17 @@ func runRestore(o restoreOptions) error {
 	}
 	if msg, err := locationsIgnored(ctx, cfg, st); err == nil && msg != "" {
 		fmt.Fprintln(stderr, "warning:", msg)
+	}
+	return nil
+}
+
+// noDataSince refuses when the database, which had no data, has some now: it
+// would be replaced without a word and without a copy.
+func noDataSince(ctx context.Context, st *store.Store) error {
+	if has, err := st.HasData(ctx); err != nil {
+		return err
+	} else if has {
+		return errors.New("the database has data that was not there before; nothing was changed: run the restore again")
 	}
 	return nil
 }

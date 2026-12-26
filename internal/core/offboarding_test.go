@@ -30,7 +30,7 @@ func setDisabled(t *testing.T, svc *Service, u *store.User, off bool) {
 	shown := store.FormFields(cur, nil)
 	want := shown
 	want.Disabled = off
-	if _, _, _, err := svc.Store.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
+	if _, err := svc.Store.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
 		t.Fatal(err)
 	}
 }

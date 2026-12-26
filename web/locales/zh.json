@@ -557,6 +557,7 @@
   "import.link_emailed": "链接已发送",
   "import.note_client_failed": "客户端未创建：%s",
   "import.note_conflict": "未创建：用户名或邮箱地址在此期间已被占用。",
+  "import.note_group_gone": "未加入 %s：期间已被删除。",
   "import.note_invite_failed": "无法发送邀请。请在该用户的页面上发送。",
   "import.note_link_failed": "无法发送链接。请在该客户端的页面上发送。",
   "import.note_link_limit": "链接未发送：已达到每日邮件链接上限。",

@@ -159,11 +159,10 @@ private keys, so the web UI is treated as a high-value target.
   password change and a password set through a link do not write back the
   rest of the account as it was when the request started, so an
   administrator's change made meanwhile (disabling, a new role, a password
-  reset, the address or its confirmation) is kept. A password change goes
+  reset, the name, the address or its confirmation) is kept. A password change goes
   through only from the password it checked, and an address change only
-  from the address the user saw. The user and group forms send the fields
-  as they showed them, and a save writes only what the administrator
-  changed; groups and members join or leave one at a time. A change someone
+  from the address the user saw. The profile, user and group forms send the fields
+  as they showed them, and a save writes only what was changed there; groups and members join or leave one at a time. A change someone
   else made since the form was opened (another administrator, the
   account's own user, a sign-in's role or group sync) is kept, and nobody
   can hold off an administrator's change by changing another field. A field

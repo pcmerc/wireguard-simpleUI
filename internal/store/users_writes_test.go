@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 
 	. "github.com/pcmerc/wireguard-simpleui/internal/store"
@@ -55,7 +56,7 @@ func TestUpdateProfileWritesProfileOnly(t *testing.T) {
 	s := open(t)
 	m := newUser(t, s, &User{Username: "mallory", Email: "m@example.test", EmailVerified: true, Role: "admin", PasswordHash: "old"})
 	adminChange(t, s, m)
-	if err := s.UpdateProfile(ctx, m.ID, ProfileChange{DisplayName: "Mallory", Language: "de"}); err != nil {
+	if _, _, err := s.UpdateProfile(ctx, m.ID, ProfileChange{DisplayName: "Mallory", Language: "de"}); err != nil {
 		t.Fatal(err)
 	}
 	checkAdminChangeKept(t, s, m.ID)
@@ -66,7 +67,7 @@ func TestUpdateProfileWritesProfileOnly(t *testing.T) {
 
 	// An address change goes from the address the user saw, and is
 	// unconfirmed.
-	if err := s.UpdateProfile(ctx, m.ID, ProfileChange{DisplayName: "M", SetEmail: true, OldEmail: "m@example.test", Email: "m2@example.test"}); err != nil {
+	if _, _, err := s.UpdateProfile(ctx, m.ID, ProfileChange{DisplayName: "M", SetEmail: true, OldEmail: "m@example.test", Email: "m2@example.test"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := reloadUser(t, s, m.ID); got.Email != "m2@example.test" || got.EmailVerified || got.DisplayName != "M" {
@@ -75,7 +76,7 @@ func TestUpdateProfileWritesProfileOnly(t *testing.T) {
 	checkAdminChangeKept(t, s, m.ID)
 	// The administrator changed the address since: the user's change is
 	// refused and writes nothing.
-	if err := s.UpdateProfile(ctx, m.ID, ProfileChange{DisplayName: "X", SetEmail: true, OldEmail: "m@example.test", Email: "m3@example.test"}); !errors.Is(err, ErrUserChanged) {
+	if _, _, err := s.UpdateProfile(ctx, m.ID, ProfileChange{DisplayName: "X", SetEmail: true, OldEmail: "m@example.test", Email: "m3@example.test"}); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("change from an old address: %v", err)
 	}
 	if got := reloadUser(t, s, m.ID); got.Email != "m2@example.test" || got.DisplayName != "M" {
@@ -83,10 +84,10 @@ func TestUpdateProfileWritesProfileOnly(t *testing.T) {
 	}
 	// Another account's address is refused.
 	newUser(t, s, &User{Username: "alice", Email: "alice@example.test", Role: "user"})
-	if err := s.UpdateProfile(ctx, m.ID, ProfileChange{SetEmail: true, OldEmail: "m2@example.test", Email: "alice@example.test"}); !errors.Is(err, ErrEmailInUse) {
+	if _, _, err := s.UpdateProfile(ctx, m.ID, ProfileChange{SetEmail: true, OldEmail: "m2@example.test", Email: "alice@example.test"}); !errors.Is(err, ErrEmailInUse) {
 		t.Fatalf("another account's address: %v", err)
 	}
-	if err := s.UpdateProfile(ctx, "missing", ProfileChange{DisplayName: "x"}); !errors.Is(err, ErrNotFound) {
+	if _, _, err := s.UpdateProfile(ctx, "missing", ProfileChange{DisplayName: "x"}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted account: %v", err)
 	}
 }
@@ -165,10 +166,10 @@ func TestSetUserRoleComparesRoleAndDisabled(t *testing.T) {
 	if err := s.SetUserRole(ctx, "missing", "viewer", "admin"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted account: %v", err)
 	}
-	if _, err := s.SyncUserGroups(ctx, u.ID, nil); !errors.Is(err, ErrUserChanged) {
+	if _, _, err := s.SyncUserGroups(ctx, u.ID, nil); !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("group sync on a disabled account: %v", err)
 	}
-	if _, err := s.SyncUserGroups(ctx, "missing", nil); !errors.Is(err, ErrNotFound) {
+	if _, _, err := s.SyncUserGroups(ctx, "missing", nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("group sync on a deleted account: %v", err)
 	}
 }
@@ -225,7 +226,7 @@ func TestEmailUniqueAcrossDomainSpellings(t *testing.T) {
 		t.Fatalf("other spelling of a used address: %v", err)
 	}
 	other := newUser(t, s, &User{Username: "al", Email: "al@xn--bcher-kva.example", Role: "user"})
-	if err := s.UpdateProfile(ctx, other.ID, ProfileChange{SetEmail: true, OldEmail: other.Email, Email: "jo@bücher.example"}); !errors.Is(err, ErrEmailInUse) {
+	if _, _, err := s.UpdateProfile(ctx, other.ID, ProfileChange{SetEmail: true, OldEmail: other.Email, Email: "jo@bücher.example"}); !errors.Is(err, ErrEmailInUse) {
 		t.Fatalf("profile change to the other spelling: %v", err)
 	}
 	for _, addr := range []string{"jo@bücher.example", "jo@xn--bcher-kva.example"} {
@@ -269,4 +270,50 @@ func TestLinkSSOIdentityDuringDelete(t *testing.T) {
 			t.Fatalf("round %d: identity of a deleted account left: %+v", i, l)
 		}
 	}
+}
+
+// Whatever puts an account into groups puts it into those that exist, and
+// says which.
+func TestDeletedGroupsHaveNoMembers(t *testing.T) {
+	ctx := t.Context()
+	s := open(t)
+	var ids []string
+	for _, n := range []string{"a", "b"} {
+		g := &Group{Name: n, ClientQuota: -1}
+		if err := s.CreateGroup(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, g.ID)
+	}
+	if _, err := s.DeleteGroup(ctx, ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	groups, want := []string{ids[1], "", ids[0], ids[0], "x"}, ids[:1]
+	is := func(what, id string, said []string, err error) {
+		t.Helper()
+		if err != nil || !slices.Equal(said, want) {
+			t.Errorf("%s: says %v, %v", what, said, err)
+		}
+		if got, err := s.UserGroupIDs(ctx, id); err != nil || !slices.Equal(got, want) {
+			t.Errorf("%s: %v, %v", what, got, err)
+		}
+	}
+	u := &User{Username: "u", Role: "user"}
+	joined, err := s.CreateMember(ctx, u, groups)
+	is("a new account", u.ID, joined, err)
+	v := &User{Username: "v", Role: "user"}
+	joined, err = s.CreateSSOUser(ctx, v, &SSOIdentity{Provider: "corp", Subject: "v"}, groups)
+	is("a new account of single sign-on", v.ID, joined, err)
+	if err := s.SetUserGroups(ctx, u.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	before, after, err := s.SyncUserGroups(ctx, u.ID, groups)
+	is("a sign-in", u.ID, after, err)
+	if len(before) > 0 {
+		t.Errorf("before: %v", before)
+	}
+	if err := s.SetUserGroups(ctx, u.ID, groups); err != nil {
+		t.Fatal(err)
+	}
+	is("the groups set", u.ID, want, nil)
 }

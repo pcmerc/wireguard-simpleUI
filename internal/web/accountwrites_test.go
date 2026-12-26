@@ -201,7 +201,7 @@ func TestStaleUserFormKeepsOtherChanges(t *testing.T) {
 	// The account's user changing their name cannot hold off a disable.
 	jo := e.user("jo", rbac.RoleUser)
 	shown = admin.shown("/users/" + jo.ID)
-	if err := e.svc.Store.UpdateProfile(ctx, jo.ID, store.ProfileChange{DisplayName: "Jo"}); err != nil {
+	if _, _, err := e.svc.Store.UpdateProfile(ctx, jo.ID, store.ProfileChange{DisplayName: "Jo"}); err != nil {
 		t.Fatal(err)
 	}
 	form = url.Values{"username": {"jo"}, "email": {""}, "role": {rbac.RoleUser}, "disabled": {"on"}, "shown": {shown}}

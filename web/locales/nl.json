@@ -557,6 +557,7 @@
   "import.link_emailed": "Link gemaild",
   "import.note_client_failed": "De client is niet aangemaakt: %s",
   "import.note_conflict": "Niet aangemaakt: de gebruikersnaam of het e-mailadres is intussen in gebruik genomen.",
+  "import.note_group_gone": "Niet in %s: intussen verwijderd.",
   "import.note_invite_failed": "De uitnodiging kon niet worden verzonden. Verstuur hem vanaf de pagina van de gebruiker.",
   "import.note_link_failed": "De link kon niet worden verzonden. Verstuur hem vanaf de pagina van de client.",
   "import.note_link_limit": "De link is niet verzonden: de daglimiet voor gemailde links is bereikt.",

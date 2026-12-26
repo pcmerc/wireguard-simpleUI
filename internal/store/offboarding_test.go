@@ -73,7 +73,7 @@ func TestDisableUserAndClients(t *testing.T) {
 		shown := FormFields(cur, nil)
 		want := shown
 		want.Disabled = disabled
-		if _, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
+		if _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
 			t.Fatal(err)
 		}
 	}

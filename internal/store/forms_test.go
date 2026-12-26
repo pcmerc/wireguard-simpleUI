@@ -60,7 +60,7 @@ func TestUpdateUserFormKeepsOtherChanges(t *testing.T) {
 	if err := s.UpdateUser(ctx, cur); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.UpdateProfile(ctx, u.ID, ProfileChange{DisplayName: "Bobby", Language: "fr"}); err != nil {
+	if _, _, err := s.UpdateProfile(ctx, u.ID, ProfileChange{DisplayName: "Bobby", Language: "fr"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SetUserGroups(ctx, u.ID, []string{g[0].ID, g[2].ID}); err != nil {
@@ -71,10 +71,11 @@ func TestUpdateUserFormKeepsOtherChanges(t *testing.T) {
 	want := shown
 	want.Role = "viewer"
 	want.Groups = []string{g[0].ID, g[1].ID}
-	before, after, groups, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+	saved, err := s.UpdateUserForm(ctx, u.ID, shown, want)
 	if err != nil {
 		t.Fatal(err)
 	}
+	before, after, groups := saved.Before, saved.After, saved.Groups
 	got := reloadUser(t, s, u.ID)
 	if !got.Disabled || got.DisplayName != "Bobby" || got.Role != "viewer" || got.PasswordHash != "pw" || got.Language != "fr" {
 		t.Fatalf("after save: %+v", got)
@@ -94,7 +95,7 @@ func TestUpdateUserFormKeepsOtherChanges(t *testing.T) {
 	}
 	want = shown
 	want.Groups = []string{g[2].ID}
-	if _, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
+	if _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
 		t.Fatal(err)
 	}
 	if ids := userGroups(t, s, u.ID); !slices.Equal(ids, []string{g[2].ID}) {
@@ -108,8 +109,8 @@ func TestUpdateUserFormKeepsOtherChanges(t *testing.T) {
 	}
 	want = shown
 	want.Groups = []string{g[1].ID, g[2].ID}
-	if _, _, groups, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil || !slices.Equal(groups, []string{g[2].ID}) {
-		t.Fatalf("deleted group: %v %v", groups, err)
+	if got, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil || !slices.Equal(got.Groups, []string{g[2].ID}) {
+		t.Fatalf("deleted group: %+v %v", got, err)
 	}
 }
 
@@ -145,7 +146,7 @@ func TestUpdateUserFormRefusesBothChanged(t *testing.T) {
 		want := shown
 		want.Groups = []string{g[0].ID}
 		c.mine(&want)
-		_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+		_, err := s.UpdateUserForm(ctx, u.ID, shown, want)
 		var ce *ChangedError
 		if !errors.Is(err, ErrUserChanged) || !errors.As(err, &ce) || !slices.Equal(ce.Fields, []string{c.named}) {
 			t.Fatalf("%s changed by both: %v", c.field, err)
@@ -169,7 +170,7 @@ func TestUpdateUserFormRefusesBothChanged(t *testing.T) {
 	}
 	want := shown
 	want.ClientQuota, want.Disabled, want.DisplayName = 7, true, "Rob"
-	if _, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
+	if _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
 		t.Fatalf("same change by both: %v", err)
 	}
 	if got := reloadUser(t, s, u.ID); got.ClientQuota != 7 || !got.Disabled || got.DisplayName != "Rob" {
@@ -195,14 +196,14 @@ func TestUpdateUserFormErrors(t *testing.T) {
 		want := shown
 		want.DisplayName = "Bob"
 		c.change(&want)
-		if _, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want); !errors.Is(err, c.err) {
+		if _, err := s.UpdateUserForm(ctx, u.ID, shown, want); !errors.Is(err, c.err) {
 			t.Errorf("%s: %v", c.what, err)
 		}
 		if got := reloadUser(t, s, u.ID); got.DisplayName != "" {
 			t.Errorf("%s: refused save wrote", c.what)
 		}
 	}
-	if _, _, _, err := s.UpdateUserForm(ctx, "missing", shown, shown); !errors.Is(err, ErrNotFound) {
+	if _, err := s.UpdateUserForm(ctx, "missing", shown, shown); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted account: %v", err)
 	}
 }
@@ -252,22 +253,24 @@ func TestAddressAndPasswordChangesRevokeLinks(t *testing.T) {
 			shown := FormFields(reloadUser(t, s, u.ID), nil)
 			want := shown
 			want.DisplayName = "Bob"
-			_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+			_, err := s.UpdateUserForm(ctx, u.ID, shown, want)
 			return err
 		}, false},
 		{"address (form)", func() error {
 			shown := FormFields(reloadUser(t, s, u.ID), nil)
 			want := shown
 			want.Email = "bob2@example.test"
-			_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+			_, err := s.UpdateUserForm(ctx, u.ID, shown, want)
 			return err
 		}, true},
 		{"name only (profile)", func() error {
-			return s.UpdateProfile(ctx, u.ID, ProfileChange{DisplayName: "B"})
+			_, _, err := s.UpdateProfile(ctx, u.ID, ProfileChange{DisplayName: "B"})
+			return err
 		}, false},
 		{"address (profile)", func() error {
 			cur := reloadUser(t, s, u.ID)
-			return s.UpdateProfile(ctx, u.ID, ProfileChange{SetEmail: true, OldEmail: cur.Email, Email: "bob3@example.test"})
+			_, _, err := s.UpdateProfile(ctx, u.ID, ProfileChange{SetEmail: true, OldEmail: cur.Email, Email: "bob3@example.test"})
+			return err
 		}, true},
 		{"password change", func() error {
 			return s.ChangePassword(ctx, u.ID, reloadUser(t, s, u.ID).PasswordHash, "changed", "", "")
@@ -277,14 +280,14 @@ func TestAddressAndPasswordChangesRevokeLinks(t *testing.T) {
 			shown := FormFields(reloadUser(t, s, u.ID), nil)
 			want := shown
 			want.Disabled = false
-			_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+			_, err := s.UpdateUserForm(ctx, u.ID, shown, want)
 			return err
 		}, false},
 		{"disable (form)", func() error {
 			shown := FormFields(reloadUser(t, s, u.ID), nil)
 			want := shown
 			want.Disabled = true
-			_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+			_, err := s.UpdateUserForm(ctx, u.ID, shown, want)
 			return err
 		}, true},
 		{"enable (form)", func() error {
@@ -293,7 +296,7 @@ func TestAddressAndPasswordChangesRevokeLinks(t *testing.T) {
 			shown := FormFields(reloadUser(t, s, u.ID), nil)
 			want := shown
 			want.Disabled = false
-			_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+			_, err := s.UpdateUserForm(ctx, u.ID, shown, want)
 			return err
 		}, true},
 	} {
@@ -405,14 +408,14 @@ func TestLastAdminKept(t *testing.T) {
 		shown := FormFields(reloadUser(t, s, id), nil)
 		want := shown
 		want.Role = "operator"
-		_, _, _, err := s.UpdateUserForm(ctx, id, shown, want)
+		_, err := s.UpdateUserForm(ctx, id, shown, want)
 		return err
 	}
 	disable := func(id string) error {
 		shown := FormFields(reloadUser(t, s, id), nil)
 		want := shown
 		want.Disabled = true
-		_, _, _, err := s.UpdateUserForm(ctx, id, shown, want)
+		_, err := s.UpdateUserForm(ctx, id, shown, want)
 		return err
 	}
 	if err := demote(a1.ID); err != nil {
@@ -697,7 +700,7 @@ func TestFormConflictsNamedAndRefreshed(t *testing.T) {
 	}
 	want := shown
 	want.DisplayName, want.ClientQuota, want.Disabled = "Mine", 3, true
-	_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+	_, err := s.UpdateUserForm(ctx, u.ID, shown, want)
 	var ce *ChangedError
 	if !errors.As(err, &ce) || !slices.Equal(ce.Fields, []string{"display_name", "client_quota"}) || !errors.Is(err, ErrUserChanged) {
 		t.Fatalf("two conflicts: %v", err)
@@ -710,7 +713,7 @@ func TestFormConflictsNamedAndRefreshed(t *testing.T) {
 	if err := s.UpdateUser(ctx, other); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
+	if _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
 		t.Fatalf("refreshed form: %v", err)
 	}
 	if got := reloadUser(t, s, u.ID); !got.Disabled || got.DisplayName != "Theirs again" || got.ClientQuota != 5 {
@@ -766,8 +769,8 @@ func TestFormIgnoresUnknownIDs(t *testing.T) {
 	want := FormFields(reloadUser(t, s, u.ID), nil)
 	want.Groups = append([]string{gs[1].ID, gs[2].ID}, bogus[:1000]...)
 	start := time.Now()
-	if _, _, groups, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil || !slices.Equal(groups, sorted(gs[1].ID, gs[2].ID)) {
-		t.Fatalf("user form: %v %v", groups, err)
+	if got, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil || !slices.Equal(got.Groups, sorted(gs[1].ID, gs[2].ID)) {
+		t.Fatalf("user form: %+v %v", got, err)
 	}
 	took := time.Since(start)
 

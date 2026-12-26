@@ -86,7 +86,7 @@ func TestCreateSessionRacesReset(t *testing.T) {
 					shown := FormFields(cur, nil)
 					want := shown
 					want.Disabled = true
-					_, _, _, err = s.UpdateUserForm(ctx, u.ID, shown, want)
+					_, err = s.UpdateUserForm(ctx, u.ID, shown, want)
 				}
 				return err
 			},
@@ -102,7 +102,7 @@ func TestCreateSessionRacesReset(t *testing.T) {
 			shown := FormFields(cur, nil)
 			want := shown
 			want.Disabled = false
-			if _, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
+			if _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.SetPassword(ctx, u.ID, fmt.Sprintf("pw%d", i+1), false, "", ""); err != nil {
@@ -159,7 +159,7 @@ func TestAccountChangesEndSessions(t *testing.T) {
 		shown := FormFields(reloadUser(t, s, u.ID), nil)
 		want := shown
 		change(&want)
-		_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+		_, err := s.UpdateUserForm(ctx, u.ID, shown, want)
 		return err
 	}
 	enrol := func(u *User, keep string) error {

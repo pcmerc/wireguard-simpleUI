@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 )
 
-// The user and group forms carry, in a hidden field "shown", the fields as
-// they showed them, so that a save writes only what the administrator
-// changed (store.UpdateUserForm, store.UpdateGroupForm). The field is not a
-// secret and needs no integrity: an administrator who edits it can only
+// The user, group and profile forms carry, in a hidden field "shown", the
+// fields as they showed them, so that a save writes only what was changed
+// (store.UpdateUserForm, store.UpdateGroupForm, store.UpdateProfile). The
+// field is not a secret and needs no integrity: whoever edits it can only
 // make their own save write what they could write with a reloaded form.
 
 // maxShown bounds the hidden field; a request body is smaller still.

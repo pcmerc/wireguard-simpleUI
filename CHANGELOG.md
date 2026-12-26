@@ -13,6 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - **When someone leaves**: a client that was saved or imported for an account in the moment in which that account was deleted could stay enabled. That is refused now, and such clients are disabled when the service starts.
 - **Import of users**: when the database fails in the middle, the page shows which accounts were made, their clients work at once and the import is in the audit log.
+- **Import of users**: the accounts that are made after somebody deleted one of their groups are not in it, and the page and the audit log say so. The same holds for a new account and for single sign-on.
+- A user who saves the profile page no longer puts back a display name that an administrator changed since the page was opened. A change of the email address since then no longer makes the page ask for the password.
+- **Audit log**: when two administrators change the groups of an account in the same way, only the entry of the first one names them.
+- Saving a location that somebody deletes in that moment says that it does not exist, instead of an internal error.
+- **Restore**: the copy of the current data is made again after the confirmation, so that what a server of another host changed while the question waited is in it. When the database was empty before and has data then, the restore stops.
 - When the database fails in the middle of an import or a bulk action, the page and the audit log no longer say that the administrator was signed out.
 - **Email settings**: when the SMTP server is changed, the password has to be entered again. The saved one is no longer sent to the new server. A server that is set in the environment or the configuration file still gets the saved one unless a password is set there too.
 - An audit log retention of more than 100 years counts as 100 years. With some centuries, every entry was deleted.

@@ -112,7 +112,7 @@ func TestOneIdentityPerProvider(t *testing.T) {
 	ctx := context.Background()
 	s := open(t)
 	u := &User{Username: "jo", Email: "jo@example.test", Role: "user"}
-	if err := s.CreateSSOUser(ctx, u, &SSOIdentity{Provider: "corp", Subject: "employee-1", Email: u.Email}); err != nil {
+	if _, err := s.CreateSSOUser(ctx, u, &SSOIdentity{Provider: "corp", Subject: "employee-1", Email: u.Email}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if l, err := s.GetSSOIdentity(ctx, "corp", "employee-1"); err != nil || l.UserID != u.ID {
@@ -125,7 +125,7 @@ func TestOneIdentityPerProvider(t *testing.T) {
 		t.Fatalf("identity of another provider: %v", err)
 	}
 	// A creation whose address is taken links nothing.
-	if err := s.CreateSSOUser(ctx, &User{Username: "jo2", Email: u.Email, Role: "user"}, &SSOIdentity{Provider: "corp", Subject: "employee-3", Email: u.Email}); !errors.Is(err, ErrEmailInUse) {
+	if _, err := s.CreateSSOUser(ctx, &User{Username: "jo2", Email: u.Email, Role: "user"}, &SSOIdentity{Provider: "corp", Subject: "employee-3", Email: u.Email}, nil); !errors.Is(err, ErrEmailInUse) {
 		t.Fatalf("creation with a taken address: %v", err)
 	}
 	if _, err := s.GetSSOIdentity(ctx, "corp", "employee-3"); !errors.Is(err, ErrNotFound) {

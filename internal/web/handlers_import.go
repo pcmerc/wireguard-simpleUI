@@ -58,6 +58,21 @@ type importRow struct {
 	Notes       []string // translated warnings
 }
 
+// keepGroups leaves the groups joined in the row, and returns the names of the
+// others.
+func (row *importRow) keepGroups(joined []string) (gone []string) {
+	var kept []string
+	for i, id := range row.GroupIDs {
+		if slices.Contains(joined, id) {
+			kept = append(kept, row.GroupNames[i])
+		} else {
+			gone = append(gone, row.GroupNames[i])
+		}
+	}
+	row.GroupIDs, row.GroupNames = joined, kept
+	return gone
+}
+
 // CanInvite reports whether users can be invited to set a password: not when
 // nobody can sign in with one.
 func (f *importForm) CanInvite() bool { return f.MailReady && f.LocalLogin }
@@ -158,7 +173,8 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		u := &row.User
-		if err := s.svc.Store.CreateUser(ctx, u, row.GroupIDs...); err != nil {
+		joined, err := s.svc.Store.CreateMember(ctx, u, row.GroupIDs)
+		if err != nil {
 			u.ID = "" // CreateUser assigns the ID before inserting
 			if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrEmailInUse) {
 				row.Notes = append(row.Notes, tr("import.note_conflict"))
@@ -170,6 +186,9 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		f.Created++
+		if gone := row.keepGroups(joined); len(gone) > 0 {
+			row.Notes = append(row.Notes, tr("import.note_group_gone", strings.Join(gone, ", ")))
+		}
 		d := &auditDetails{}
 		d.text("import role=" + u.Role)
 		d.list("groups", names(gm, row.GroupIDs))

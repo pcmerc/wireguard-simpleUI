@@ -557,6 +557,7 @@
   "import.link_emailed": "Link enviado",
   "import.note_client_failed": "O cliente não foi criado: %s",
   "import.note_conflict": "Não criado: o nome de usuário ou e-mail foi usado nesse meio-tempo.",
+  "import.note_group_gone": "Não está em %s: excluído entretanto.",
   "import.note_invite_failed": "Não foi possível enviar o convite. Envie-o pela página do usuário.",
   "import.note_link_failed": "Não foi possível enviar o link. Envie-o pela página do cliente.",
   "import.note_link_limit": "O link não foi enviado: o limite diário de links por e-mail foi atingido.",

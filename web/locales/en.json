@@ -557,6 +557,7 @@
   "import.link_emailed": "Link emailed",
   "import.note_client_failed": "The client was not created: %s",
   "import.note_conflict": "Not created: the username or email address was taken meanwhile.",
+  "import.note_group_gone": "Not in %s: deleted meanwhile.",
   "import.note_invite_failed": "The invitation could not be sent. Send it from the user's page.",
   "import.note_link_failed": "The link could not be sent. Send it from the client's page.",
   "import.note_link_limit": "The link was not sent: the daily limit for emailed links is reached.",

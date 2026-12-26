@@ -557,6 +557,7 @@
   "import.link_emailed": "Lien envoyé",
   "import.note_client_failed": "Le client n'a pas été créé : %s",
   "import.note_conflict": "Non créé : le nom d'utilisateur ou l'adresse e-mail a été pris entre-temps.",
+  "import.note_group_gone": "Pas dans %s : supprimé entre-temps.",
   "import.note_invite_failed": "L'invitation n'a pas pu être envoyée. Envoyez-la depuis la page de l'utilisateur.",
   "import.note_link_failed": "Le lien n'a pas pu être envoyé. Envoyez-le depuis la page du client.",
   "import.note_link_limit": "Le lien n'a pas été envoyé : la limite quotidienne de liens par e-mail est atteinte.",

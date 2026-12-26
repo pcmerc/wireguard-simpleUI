@@ -428,7 +428,7 @@ func TestDisableWhileInUse(t *testing.T) {
 				_ = s.TouchSession(ctx, id(k), at+1)
 			}
 			return nil
-		}, func() error { _, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want); return err })
+		}, func() error { _, err := s.UpdateUserForm(ctx, u.ID, shown, want); return err })
 		if errs[1] != nil {
 			t.Fatal(errs[1])
 		}
@@ -449,7 +449,7 @@ func TestCreateUserWithGroups(t *testing.T) {
 		groups = append(groups, g.ID)
 	}
 	storetest.Exec(t, s, `ALTER TABLE group_members RENAME TO gone`)
-	if err := s.CreateUser(ctx, &User{Username: "alice", Role: "user", ClientQuota: -1}, groups...); err == nil || errors.Is(err, ErrConflict) {
+	if _, err := s.CreateMember(ctx, &User{Username: "alice", Role: "user", ClientQuota: -1}, groups); err == nil || errors.Is(err, ErrConflict) {
 		t.Errorf("when groups cannot be written: %v", err)
 	}
 	storetest.Exec(t, s, `ALTER TABLE gone RENAME TO group_members`)
@@ -460,7 +460,7 @@ func TestCreateUserWithGroups(t *testing.T) {
 		create := func(k int) func() error {
 			return func() error {
 				u := &User{Username: fmt.Sprintf("u%d-%d", i, k), Role: "user", ClientQuota: -1}
-				if err := s.CreateUser(ctx, u, groups...); err != nil {
+				if _, err := s.CreateMember(ctx, u, groups); err != nil {
 					return err
 				}
 				if ids, err := s.UserGroupIDs(ctx, u.ID); err != nil || len(ids) != len(groups) {

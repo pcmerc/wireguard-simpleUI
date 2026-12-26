@@ -217,7 +217,8 @@ func TestAccountTokenRacesAccountChange(t *testing.T) {
 			},
 			func() error {
 				if i%2 == 0 {
-					return s.UpdateProfile(ctx, u.ID, ProfileChange{SetEmail: true, OldEmail: old, Email: moved})
+					_, _, err := s.UpdateProfile(ctx, u.ID, ProfileChange{SetEmail: true, OldEmail: old, Email: moved})
+					return err
 				}
 				cur, err := s.GetUser(ctx, u.ID)
 				if err != nil {
@@ -227,7 +228,7 @@ func TestAccountTokenRacesAccountChange(t *testing.T) {
 				want := shown
 				want.Email = moved
 				want.Disabled = i%4 == 1
-				_, _, _, err = s.UpdateUserForm(ctx, u.ID, shown, want)
+				_, err = s.UpdateUserForm(ctx, u.ID, shown, want)
 				return err
 			},
 		)
@@ -241,7 +242,7 @@ func TestAccountTokenRacesAccountChange(t *testing.T) {
 			shown := FormFields(cur, nil)
 			want := shown
 			want.Disabled = false
-			if _, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
+			if _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
 				t.Fatal(err)
 			}
 		}

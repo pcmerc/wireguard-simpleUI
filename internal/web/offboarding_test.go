@@ -366,6 +366,14 @@ func TestAdminNetworksStopSender(t *testing.T) {
 	e := newEnv(t)
 	op := e.user("op", rbac.RoleOperator)
 	ctx := context.Background()
+	same := func(rc *reqCtx) bool {
+		t.Helper()
+		ok, err := e.srv.sameSender(ctx, rc)
+		if err != nil {
+			t.Error(err)
+		}
+		return ok
+	}
 	for _, u := range []*store.User{e.users["admin"], op} {
 		sess := &store.Session{IDHash: "s-" + u.Username, UserID: u.ID, CreatedAt: 1, LastSeen: 1, ExpiresAt: time.Now().Unix() + 3600}
 		if err := e.svc.Store.CreateSession(ctx, sess, store.SessionFor{}); err != nil {
@@ -373,20 +381,20 @@ func TestAdminNetworksStopSender(t *testing.T) {
 		}
 		rc := &reqCtx{ip: "198.51.100.9", session: sess, user: u}
 		rc.subject, rc.away = e.srv.subjectOf(ctx, u, nil, rc)
-		if !e.srv.sameSender(ctx, rc) || rc.away {
+		if !same(rc) || rc.away {
 			t.Errorf("%s: stopped", u.Username)
 		}
 		e.adminNetworks(true, "10.8.0.0/24")
-		if e.srv.sameSender(ctx, rc) {
+		if same(rc) {
 			t.Errorf("%s: goes on", u.Username)
 		}
 		rc.subject, rc.away = e.srv.subjectOf(ctx, u, nil, rc)
-		if !e.srv.sameSender(ctx, rc) || !rc.away {
+		if !same(rc) || !rc.away {
 			t.Errorf("%s: from elsewhere", u.Username)
 		}
 		// The clock of the server is put right.
 		storetest.Exec(t, e.svc.Store, fmt.Sprintf("UPDATE sessions SET last_seen = %d, expires_at = %d", time.Now().Unix()+864000, time.Now().Unix()+867600))
-		if e.srv.sameSender(ctx, rc) {
+		if same(rc) {
 			t.Errorf("%s: goes on with a session made ahead", u.Username)
 		}
 		e.adminNetworks(false)

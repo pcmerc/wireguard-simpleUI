@@ -37,8 +37,11 @@ const aadState = "worker:state"
 // Worker runs a worker server: it joins its location once, then keeps
 // applying the snapshots the main server sends and reports back.
 type Worker struct {
-	DataDir        string
-	Box            *secure.Box
+	DataDir string
+	Box     *secure.Box
+	// KeyErr says why there is no Box: the worker disconnects its clients
+	// and stops, as with a state that it cannot read.
+	KeyErr         error
 	Device         wg.Device
 	Applier        *core.Applier
 	Implementation string
@@ -193,14 +196,14 @@ func (w *Worker) load() (*workerState, error) {
 	}
 	plain, err := w.Box.Open(strings.TrimSpace(string(b)), aadState)
 	if err != nil {
-		return nil, errors.New("cluster: cannot decrypt the worker state; is the secret key correct?")
+		return nil, fmt.Errorf("cluster: cannot decrypt the worker state; is the secret key correct? If the file is damaged, %s", w.anew())
 	}
 	st := &workerState{}
 	if err := json.Unmarshal(plain, st); err != nil {
-		return nil, fmt.Errorf("cluster: invalid worker state: %w", err)
+		return nil, fmt.Errorf("cluster: invalid worker state (%w): %s", err, w.anew())
 	}
 	if len(st.TLSKey) != ed25519.SeedSize || !wg.ValidKey(st.WGKey) {
-		return nil, errors.New("cluster: invalid worker state")
+		return nil, errors.New("cluster: invalid worker state: " + w.anew())
 	}
 	// A last contact in the future was recorded with a clock that was
 	// ahead: it says nothing about how long ago it was, so the offline
@@ -210,6 +213,15 @@ func (w *Worker) load() (*workerState, error) {
 		st.LastContact = 0
 	}
 	return st, nil
+}
+
+// anew says what helps when the state is lost.
+func (w *Worker) anew() string { return Anew(w.statePath()) }
+
+// Anew says how a worker goes on without its state, the file path. That is not
+// deleted: with it goes the WireGuard key, and it may turn out to be good.
+func Anew(path string) string {
+	return "move " + path + " away and join again with a new token; the server then has a new WireGuard key, and its clients need new configurations"
 }
 
 // futureContact is how far in the future a saved last contact may lie
@@ -401,10 +413,22 @@ func (w *Worker) join(ctx context.Context, old *workerState) (*workerState, erro
 	return st, nil
 }
 
+// errNoKey is what the log says for KeyErr, whose text names the file: that is
+// for the caller, who gets it.
+var errNoKey = errors.New("there is no usable secret key")
+
 // Run joins if needed and serves until ctx is done. If it fails, it
 // disconnects every client first: a worker that is not running must not
 // keep serving them.
-func (w *Worker) Run(ctx context.Context) (err error) {
+func (w *Worker) Run(ctx context.Context) error {
+	if w.KeyErr != nil {
+		w.dropOnError(errNoKey)
+		return w.KeyErr
+	}
+	return w.joinAndServe(ctx)
+}
+
+func (w *Worker) joinAndServe(ctx context.Context) (err error) {
 	defer func() {
 		if err != nil {
 			w.dropOnError(err)

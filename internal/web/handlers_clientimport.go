@@ -109,7 +109,7 @@ func (s *Server) handleClientsImportPost(w http.ResponseWriter, r *http.Request)
 			continue
 		} else if err != nil {
 			s.log.Error("import: creating client failed", "line", row.Line, "err", err)
-			row.Notes = append(row.Notes, tr("import.note_client_failed", "internal error"))
+			row.Notes = append(row.Notes, tr("import.note_client_failed", tr("error.internal")))
 			continue
 		}
 		row.ClientID = c.ID
@@ -154,6 +154,10 @@ func (s *Server) handleClientsImportPost(w http.ResponseWriter, r *http.Request)
 	}
 	f.Results = rows
 	f.CSV = ""
+	if sender.err != nil {
+		s.clientImportPage(w, r, http.StatusInternalServerError, f, []string{"error.internal"})
+		return
+	}
 	s.clientImportPage(w, r, http.StatusOK, f, nil)
 }
 
@@ -187,13 +191,17 @@ func (s *Server) parseClientImport(r *http.Request, data []byte, link bool, tz *
 	if len(errs) > 0 {
 		return nil, errs
 	}
+	failed := func(err error) ([]*clientImportRow, []string) {
+		s.log.Error("checking the clients to import failed", "err", err)
+		return nil, []string{"error.internal"}
+	}
 	groups, err := s.svc.Store.ListGroups(ctx)
 	if err != nil {
-		return nil, []string{"error.internal"}
+		return failed(err)
 	}
 	existing, err := s.svc.Store.ListClients(ctx, store.ClientScope{All: true})
 	if err != nil {
-		return nil, []string{"error.internal"}
+		return failed(err)
 	}
 	// Client names need not be unique, but a name that is already taken
 	// most likely means the file was imported before.
@@ -244,9 +252,12 @@ func (s *Server) parseClientImport(r *http.Request, data []byte, link bool, tz *
 
 		if name := core.NormalizeUsername(get(rec, "owner")); name != "" {
 			u, seen := owners[name]
-			if !seen {
-				if u, err = s.svc.Store.GetUserByUsername(ctx, name); err != nil {
+			// PostgreSQL gives an error for a name that nobody can have.
+			if !seen && plainText(name) {
+				if u, err = s.svc.Store.GetUserByUsername(ctx, name); errors.Is(err, store.ErrNotFound) {
 					u = nil
+				} else if err != nil {
+					return failed(err)
 				}
 				owners[name] = u
 			}

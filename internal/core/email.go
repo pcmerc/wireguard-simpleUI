@@ -120,8 +120,11 @@ func (svc *Service) smtpRootCAs() (*x509.CertPool, error) {
 
 // SetSMTP puts the UI-editable SMTP settings into st, for UpdateSettings.
 // Locked fields keep their stored value. The password is replaced only when
-// newPassword is not empty, and removed when clearPassword is set. The
-// resulting effective configuration must be valid.
+// newPassword is not empty, and removed when clearPassword is set. Another
+// server that is entered here does not get the one saved for the server before:
+// it has to be entered again. A server that the configuration sets gets the
+// saved one, whoever changes that. The resulting effective configuration must
+// be valid.
 func (svc *Service) SetSMTP(st *Settings, in SMTPSettings, newPassword string, clearPassword bool) error {
 	l := svc.SMTPLocks()
 	cur := st.SMTP
@@ -138,7 +141,10 @@ func (svc *Service) SetSMTP(st *Settings, in SMTPSettings, newPassword string, c
 	if !l.Port {
 		cur.Port = in.Port
 	}
-	if !l.Password {
+	moved := cur.Password != "" && cur.Host != "" && !strings.EqualFold(cur.Host, st.SMTP.Host)
+	if l.Password && moved {
+		cur.Password = "" // of the server before; the configuration's is used
+	} else if !l.Password {
 		switch {
 		case newPassword != "":
 			if strings.ContainsAny(newPassword, "\r\n") || len(newPassword) > 512 {
@@ -151,6 +157,8 @@ func (svc *Service) SetSMTP(st *Settings, in SMTPSettings, newPassword string, c
 			cur.Password = sealed
 		case clearPassword:
 			cur.Password = ""
+		case moved:
+			return &ValidationError{Errs: []string{"settings.err_smtp_password_again"}}
 		}
 	}
 	name, ok := CleanText(cur.FromName, 128)
@@ -447,7 +455,9 @@ func greetingName(u *store.User) string {
 }
 
 // NotifySecurity tells u, at u.Email, about a security relevant change of
-// their account. It is best effort and never blocks.
+// their account, made from ip ("" when someone else made it: where
+// administrators work is not for others to know). It is best effort and never
+// blocks.
 func (svc *Service) NotifySecurity(ctx context.Context, u *store.User, event, ip string, args ...any) {
 	if u.Email == "" || !svc.MailConfigured(ctx) {
 		return
@@ -584,7 +594,8 @@ func (svc *Service) enqueueOnce(ctx context.Context, kind, ref string, r recipie
 
 // expiryWarnings emails the owner (or, without an owner, the client
 // address) of every client that expires within the warning window. Each
-// expiry date is announced once.
+// expiry date is announced once. A client that is cut off already, as its
+// owner's account is disabled, is left out.
 func (svc *Service) expiryWarnings(ctx context.Context) {
 	if !svc.MailConfigured(ctx) {
 		return
@@ -593,14 +604,14 @@ func (svc *Service) expiryWarnings(ctx context.Context) {
 	if err != nil || st.ExpiryWarningDays <= 0 {
 		return
 	}
-	clients, err := svc.Store.ListClients(ctx, storeAll)
+	clients, a, err := svc.clientAssignments(ctx, true)
 	if err != nil {
 		return
 	}
 	now := time.Now()
 	horizon := now.Add(time.Duration(st.ExpiryWarningDays) * 24 * time.Hour).Unix()
 	for _, c := range clients {
-		if !c.Enabled || c.ExpiresAt == 0 || c.ExpiresAt <= now.Unix() || c.ExpiresAt > horizon {
+		if !c.Enabled || c.ExpiresAt == 0 || c.ExpiresAt <= now.Unix() || c.ExpiresAt > horizon || a.access.OwnerOff(c) {
 			continue
 		}
 		r, err := svc.clientRecipient(ctx, c)

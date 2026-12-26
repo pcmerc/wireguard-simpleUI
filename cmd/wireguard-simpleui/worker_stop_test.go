@@ -79,7 +79,7 @@ func TestWorkerProcess(t *testing.T) {
 	cfg.Cluster.Mode = config.ModeWorker
 	cfg.Cluster.JoinToken = os.Getenv("WGSUI_TEST_WORKER_TOKEN")
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err = runWorker(ctx, cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)), box)
+	err = runWorker(ctx, cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)), box, nil)
 	stop()
 	if err != nil {
 		os.Exit(1)

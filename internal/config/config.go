@@ -34,22 +34,25 @@ type Config struct {
 	TrustedProxies []string `yaml:"trusted_proxies"`
 	// AdminNetworks are the networks administrators may work from. They
 	// replace those of the settings page.
-	AdminNetworks []string        `yaml:"admin_networks"`
-	SecretKey     string          `yaml:"secret_key"`
-	SecretKeyFile string          `yaml:"secret_key_file"`
-	TLS           TLSConfig       `yaml:"tls"`
-	Database      DatabaseConfig  `yaml:"database"`
-	Session       SessionConfig   `yaml:"session"`
-	WireGuard     WireGuardConfig `yaml:"wireguard"`
-	Firewall      FirewallConfig  `yaml:"firewall"`
-	Auth          AuthConfig      `yaml:"auth"`
-	Metrics       MetricsConfig   `yaml:"metrics"`
-	SMTP          SMTPConfig      `yaml:"smtp"`
-	Backup        BackupConfig    `yaml:"backup"`
-	Audit         AuditConfig     `yaml:"audit"`
-	Alerts        AlertsConfig    `yaml:"alerts"`
-	Cluster       ClusterConfig   `yaml:"cluster"`
-	Bootstrap     BootstrapConfig `yaml:"bootstrap"`
+	AdminNetworks []string `yaml:"admin_networks"`
+	SecretKey     string   `yaml:"secret_key"`
+	SecretKeyFile string   `yaml:"secret_key_file"`
+	// SecretKeyErr says why a worker's SecretKeyFile could not be read: the
+	// worker disconnects its clients before it stops.
+	SecretKeyErr error           `yaml:"-"`
+	TLS          TLSConfig       `yaml:"tls"`
+	Database     DatabaseConfig  `yaml:"database"`
+	Session      SessionConfig   `yaml:"session"`
+	WireGuard    WireGuardConfig `yaml:"wireguard"`
+	Firewall     FirewallConfig  `yaml:"firewall"`
+	Auth         AuthConfig      `yaml:"auth"`
+	Metrics      MetricsConfig   `yaml:"metrics"`
+	SMTP         SMTPConfig      `yaml:"smtp"`
+	Backup       BackupConfig    `yaml:"backup"`
+	Audit        AuditConfig     `yaml:"audit"`
+	Alerts       AlertsConfig    `yaml:"alerts"`
+	Cluster      ClusterConfig   `yaml:"cluster"`
+	Bootstrap    BootstrapConfig `yaml:"bootstrap"`
 	// Warnings are what the configuration says that has no effect.
 	Warnings []string `yaml:"-"`
 
@@ -308,6 +311,9 @@ type BootstrapConfig struct {
 	AdminUsername     string `yaml:"admin_username"`
 	AdminPassword     string `yaml:"admin_password"`
 	AdminPasswordFile string `yaml:"admin_password_file"`
+	// PasswordMissing says that this file does not exist: only a server
+	// without an account needs it.
+	PasswordMissing error `yaml:"-"`
 	// Endpoint seeds the public endpoint (host[:port]) on first start.
 	Endpoint string `yaml:"endpoint"`
 }
@@ -543,7 +549,13 @@ func (c *Config) resolveFiles() error {
 		*dst = strings.TrimSpace(string(b))
 		return nil
 	}
-	if err := read(c.SecretKeyFile, &c.SecretKey); err != nil {
+	err := read(c.SecretKeyFile, &c.SecretKey)
+	if err == nil && c.SecretKeyFile != "" && c.SecretKey == "" {
+		err = fmt.Errorf("config: %s is empty", c.SecretKeyFile)
+	}
+	if err != nil && c.Worker() {
+		c.SecretKeyErr = err
+	} else if err != nil {
 		return err
 	}
 	if err := read(c.Database.DSNFile, &c.Database.DSN); err != nil {
@@ -552,7 +564,9 @@ func (c *Config) resolveFiles() error {
 	if err := read(c.Metrics.TokenFile, &c.Metrics.Token); err != nil {
 		return err
 	}
-	if err := read(c.Bootstrap.AdminPasswordFile, &c.Bootstrap.AdminPassword); err != nil {
+	if err := read(c.Bootstrap.AdminPasswordFile, &c.Bootstrap.AdminPassword); errors.Is(err, fs.ErrNotExist) {
+		c.Bootstrap.PasswordMissing = err // it is spent once there is an account
+	} else if err != nil {
 		return err
 	}
 	if err := read(c.SMTP.PasswordFile, &c.SMTP.Password); err != nil {

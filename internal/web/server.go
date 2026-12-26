@@ -417,11 +417,16 @@ func (s *Server) staticHandler() http.Handler {
 			http.NotFound(w, r) // no directory listings
 			return
 		}
-		if r.URL.Query().Get("v") != "" {
+		switch r.URL.Query().Get("v") {
+		case s.assetVer:
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		} else {
+		case "":
 			w.Header().Set("Cache-Control", "public, max-age=3600")
+		default: // of another version, which has other files
+			w.Header().Set("Cache-Control", "no-store")
 		}
+		// A cache gives these to everyone, and a cookie is for one browser.
+		w.Header().Del("Set-Cookie")
 		fsrv.ServeHTTP(w, r)
 	})
 }

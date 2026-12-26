@@ -653,6 +653,91 @@ func TestSavedBeforeAnotherServer(t *testing.T) {
 	}
 }
 
+// A connection can break while the database is still saving a batch: it
+// counts once, also when the server was started again since.
+func TestSaveUnderWay(t *testing.T) {
+	ctx := t.Context()
+	for name, restarted := range map[string]bool{"goes on": false, "restarted": true} {
+		t.Run(name, func(t *testing.T) {
+			svc := mainService(t)
+			c := mkClient(t, svc, "laptop", "")
+			limitClient(t, svc, c, dataLimit(1<<30, store.ActionCut, 0))
+			tr := newTracker(t, svc)
+			tr.at(c, "192.0.2.1:1", 0, 0)
+			tr.step(historySave + time.Second)
+			tr.at(c, "192.0.2.1:1", 200, 0)
+			tr.step(10 * time.Second)
+			tr.at(c, "192.0.2.1:1", 1200, 0)
+			tr.step(10 * time.Second)
+			before := movedBy(t, svc, store.ClientSubject(c.ID))
+			if before != 200 {
+				t.Fatalf("saved %d", before)
+			}
+			// What the batch with the 1000 since changes, but the count.
+			h := &svc.history
+			mark := tr.now.UnixNano()
+			commit := storetest.Uncommitted(t, svc.Store,
+				fmt.Sprintf("UPDATE client_activity SET rx_bytes = %d WHERE client_id = '' AND location_id = ''", mark),
+				fmt.Sprintf("UPDATE client_activity SET rx_bytes = %d WHERE client_id = '' AND location_id LIKE 'mark%%'", mark),
+				fmt.Sprintf("UPDATE client_activity SET rx_bytes = 1200 WHERE client_id = '%s'", c.ID))
+			if h.mark, h.unsure = mark, true; restarted {
+				h.historyState = historyState{}
+			}
+			go func() {
+				time.Sleep(500 * time.Millisecond)
+				commit()
+			}()
+			if err := svc.recordHistory(ctx, tr.now, true); err != nil {
+				t.Fatal(err)
+			}
+			if got := movedBy(t, svc, store.ClientSubject(c.ID)); got != before {
+				t.Errorf("counted %d again", got-before)
+			}
+		})
+	}
+}
+
+// What tells one batch from the next is not the same twice, also after a
+// clock that was ahead.
+func TestMarkOfNextBatch(t *testing.T) {
+	ctx := t.Context()
+	svc := mainService(t)
+	tr := newTracker(t, svc)
+	c := mkClient(t, svc, "laptop", "")
+	now := tr.now
+	saves := func(at time.Time, rx int64) {
+		t.Helper()
+		tr.now = at
+		tr.at(c, "192.0.2.1:1", rx, 0)
+		svc.Collector.Ingest([]wg.PeerStat{tr.peers[c.PublicKey]}, at)
+		if err := svc.recordHistory(ctx, at, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saves(now.Add(5*time.Minute), 100)
+	h := &svc.history
+	own := h.mark
+	// Another server, whose mark is lower, saved since.
+	if err := svc.Store.SaveHistory(ctx, &store.HistoryBatch{Mark: own - 1, Server: h.host + "-2"}); err != nil {
+		t.Fatal(err)
+	}
+	h.historyState = historyState{}
+	saves(now, 200)
+	if h.mark == own {
+		t.Error("the mark is the one of the batch before")
+	}
+	// The batch that puts the mark right is not saved.
+	saves(now.Add(2*time.Hour), 300)
+	tr.peers = map[string]wg.PeerStat{}
+	h.mark, h.unsure = now.UnixNano(), true
+	tr.now = now
+	tr.step(time.Second)
+	tr.step(historySave + time.Second)
+	if at, err := svc.Store.HistorySaved(ctx); err != nil || at > tr.now.UnixNano() {
+		t.Errorf("the mark stays ahead by %v (%v)", time.Unix(0, at).Sub(tr.now), err)
+	}
+}
+
 // A restore does not begin the count of data anew: that would connect those
 // again whose data is used up.
 func TestDataCountRestored(t *testing.T) {

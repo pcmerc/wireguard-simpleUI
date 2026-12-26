@@ -234,3 +234,85 @@ func TestClockWasAhead(t *testing.T) {
 		}
 	}
 }
+
+// A copy of the cookie of the session in which a new password is set is
+// worthless afterwards, and the session itself goes on.
+func TestNewPasswordRenewsSession(t *testing.T) {
+	e := newEnv(t)
+	base, _ := url.Parse(e.ts.URL)
+	const next = "Another-Passw0rd-1"
+	copyOf := func(b *browser) *browser {
+		c := e.anon()
+		c.c.Jar.SetCookies(base, b.c.Jar.Cookies(base))
+		return c
+	}
+	works := func(b *browser) bool {
+		r := b.get("/profile")
+		return r.StatusCode < 400 && !strings.HasPrefix(r.Header.Get("Location"), "/login")
+	}
+	for name, change := range map[string]func(b *browser) result{
+		"own password": func(b *browser) result {
+			return b.post("/profile/password", url.Values{"current_password": {testPassword}, "new_password": {next}, "confirm_password": {next}})
+		},
+		"own reset": func(b *browser) result {
+			return b.post("/users/"+e.users["admin"].ID+"/action", url.Values{"action": {"reset_password"}})
+		},
+	} {
+		if err := e.svc.Store.SetPassword(t.Context(), e.users["admin"].ID, e.users["admin"].PasswordHash, false, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		b, other := e.login("admin"), e.login("admin")
+		thief := copyOf(b)
+		if !works(b) || !works(other) || !works(thief) {
+			t.Fatalf("%s: a session does not work before", name)
+		}
+		before := b.senderRequest()
+		if r := change(b); r.StatusCode >= 400 {
+			t.Fatalf("%s: %d", name, r.StatusCode)
+		}
+		if !works(b) || works(other) || works(copyOf(thief)) {
+			t.Errorf("%s: own session %v, another %v, the copy %v", name, works(b), works(other), works(copyOf(thief)))
+		}
+		was, is := getRC(before).session, getRC(b.senderRequest()).session
+		if was.IDHash == is.IDHash || was.CreatedAt != is.CreatedAt || was.ExpiresAt != is.ExpiresAt || was.UserAgent != is.UserAgent {
+			t.Errorf("%s: %+v became %+v", name, was, is)
+		}
+		if !e.srv.stepUp.get(was.IDHash).IsZero() || e.srv.stepUp.get(is.IDHash).IsZero() {
+			t.Errorf("%s: the confirmation of the identity did not go along", name)
+		}
+		// An open page that asked with the cookie before does not take away
+		// the new one.
+		for _, path := range []string{"/dashboard/live", "/clients/x/stats.json", "/dashboard", "/login"} {
+			if r := thief.get(path); strings.Contains(strings.Join(r.Header.Values("Set-Cookie"), " "), "wgsui_session=") {
+				t.Errorf("%s: %s: %d %q", name, path, r.StatusCode, r.Header.Values("Set-Cookie"))
+			}
+		}
+	}
+}
+
+// There is no new password without a new token for the session.
+func TestNewPasswordWhileSessionCannotBeRenewed(t *testing.T) {
+	e := newEnv(t)
+	e.sqliteOnly()
+	b := e.login("admin")
+	const next = "Another-Passw0rd-1"
+	id := getRC(b.senderRequest()).session.IDHash
+	storetest.Exec(t, e.svc.Store, "CREATE TRIGGER fixed BEFORE UPDATE OF id_hash ON sessions BEGIN SELECT RAISE(ABORT, 'refused'); END")
+	for path, form := range map[string]url.Values{
+		"/profile/password":                         {"current_password": {testPassword}, "new_password": {next}, "confirm_password": {next}},
+		"/users/" + e.users["admin"].ID + "/action": {"action": {"reset_password"}},
+	} {
+		if r := b.post(path, form); r.StatusCode != http.StatusInternalServerError || r.Header.Get("Set-Cookie") != "" {
+			t.Errorf("%s: %d %q", path, r.StatusCode, r.Header.Get("Set-Cookie"))
+		}
+	}
+	if u := e.fresh("admin"); u.PasswordHash != e.users["admin"].PasswordHash || u.MustChangePassword {
+		t.Error("the password is another one")
+	}
+	if n := e.auditCount("password.changed", "admin") + e.auditCount("user.password_reset", "admin"); n != 0 {
+		t.Errorf("%d changes recorded", n)
+	}
+	if got := getRC(b.senderRequest()).session.IDHash; got != id || b.get("/profile").StatusCode != http.StatusOK {
+		t.Error("the session does not go on")
+	}
+}

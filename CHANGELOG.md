@@ -6,6 +6,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.14.6] - 2026-12-26
+
+### Changed
+- After a new password, the session in which it was set has a new cookie: a copy of the one before is worthless, like the other sessions. An import or a bulk action that runs in another tab stops.
+- The restore says that accounts, passwords, second factors, client keys and access are again as in the backup, and the README what to do then.
+
+### Fixed
+- **When someone leaves**: a client that was saved or imported for an account in the moment in which that account was deleted could stay enabled. That is refused now, and such clients are disabled when the service starts.
+- **Import of users**: when the database fails in the middle, the page shows which accounts were made, their clients work at once and the import is in the audit log.
+- **Import of users**: the accounts that are made after somebody deleted one of their groups are not in it, and the page and the audit log say so. The same holds for a new account and for single sign-on.
+- A user who saves the profile page no longer puts back a display name that an administrator changed since the page was opened. A change of the email address since then no longer makes the page ask for the password.
+- **Audit log**: when two administrators change the groups of an account in the same way, only the entry of the first one names them.
+- Saving a location that somebody deletes in that moment says that it does not exist, instead of an internal error.
+- **Restore**: the copy of the current data is made again after the confirmation, so that what a server of another host changed while the question waited is in it. When the database was empty before and has data then, the restore stops.
+- When the database fails in the middle of an import or a bulk action, the page and the audit log no longer say that the administrator was signed out.
+- **Email settings**: when the SMTP server is changed, the password has to be entered again. The saved one is no longer sent to the new server. A server that is set in the environment or the configuration file still gets the saved one unless a password is set there too.
+- An audit log retention of more than 100 years counts as 100 years. With some centuries, every entry was deleted.
+- The server cannot be given an address that a client has: that client could not reach anything any more.
+- The log says when old entries, such as those of the audit log, cannot be deleted.
+- A server that has data but no secret key says that the key is missing, and no longer makes a new one, which cannot be the right one, before it stops. So does a worker that joined.
+- **Workers**: a worker whose secret key, or its file (`WGSUI_SECRET_KEY_FILE`), is missing or damaged disconnects its clients before it stops, as with a state that it cannot read.
+- **Data limits**: a server that starts with its clock far behind, such as a board without a clock of its own, no longer loses how much data was used. Nothing is counted until the clock is set, or for an hour.
+- An unexpected error inside the server while a client is saved no longer holds up all later changes to clients until a restart.
+- What clients moved no longer counts twice when the connection to a MySQL or PostgreSQL database breaks while the database is still saving it.
+- **Alerts**: when several main servers share a database, a worker that reports to one of them is no longer reported as lost by the others, and the alert about settings that it could not apply ends when it reports to another one.
+- A server that waits for the database to delete what is old still disables clients that expire. They were disconnected, but stayed enabled and were missing in the audit log. A client that expired, or was not used, is disabled together with writing its audit entry, so that a stop at that moment cannot leave the entry out.
+- **Clients**: an expiry date before 1970, such as a year typed as 27, which is the year 0027 to a browser, is refused. The client was saved without an expiry date: look for clients without one that should have one.
+- **Audit log** and **Activity**: with SQLite, the search finds names with capital letters such as Ö, É or Д.
+- **Distributed mode**: a main server whose clock was wrong when it first started in this mode, such as a board without a clock of its own, can have workers once the clock is right. They refused its certificate. The README, under *Upgrading to 0.14.6*, says how to repair a server that has such a certificate already.
+- Without sign-in by password (`WGSUI_LOCAL_LOGIN=false`), an account whose password has to be changed can be used after single sign-on.
+- A cache in front of the server gets no cookies with the style sheets and scripts, and keeps none of another version.
+- The email about a change of an account by an administrator no longer names the address that the administrator works from.
+- **Service log**: email addresses are shortened wherever they come from. Some were in it in full: when a mail server refused an alert, when single sign-on refused somebody, and when somebody asked to reset a password with an address that no account has.
+- Nobody is told by email that the access of a client ends soon when it is cut off already, as the account of its owner is disabled.
+- **Backups**: the command `backup -` refuses to write to a terminal, as with `docker exec -it … backup - > file`. The terminal changed the bytes, so that the file cannot be restored as it is, and the command said that it worked. **If you make backups this way, make a new one** without `-t`. The README, under *Upgrading to 0.14.6*, says how to repair an old one.
+- The README and the compose file say to make `.env` readable by its owner only, also when the image is built from source.
+- The messages about a database of a newer version and about a damaged state of a worker say what helps.
+- The commands `backup` and `restore` name an empty `WGSUI_SECRET_KEY_FILE` as the reason, not the key in the data directory.
+- The file with the first administrator's password (`WGSUI_ADMIN_PASSWORD_FILE`) can be deleted once there is an account, together with its setting.
+- **Audit log forwarding**: when the service stops and the log server does not close the connection in time, the service log says how many of the last entries it may not have.
+- While the database fails, no page says any more that the group, the owner or a location of a client does not exist, or that the address of the main server is not set. The audit log no longer says that a request to reset a password was for an account that does not exist.
+
 ## [0.14.5] - 2026-12-25
 
 ### Changed

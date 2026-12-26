@@ -58,6 +58,21 @@ type importRow struct {
 	Notes       []string // translated warnings
 }
 
+// keepGroups leaves the groups joined in the row, and returns the names of the
+// others.
+func (row *importRow) keepGroups(joined []string) (gone []string) {
+	var kept []string
+	for i, id := range row.GroupIDs {
+		if slices.Contains(joined, id) {
+			kept = append(kept, row.GroupNames[i])
+		} else {
+			gone = append(gone, row.GroupNames[i])
+		}
+	}
+	row.GroupIDs, row.GroupNames = joined, kept
+	return gone
+}
+
 // CanInvite reports whether users can be invited to set a password: not when
 // nobody can sign in with one.
 func (f *importForm) CanInvite() bool { return f.MailReady && f.LocalLogin }
@@ -152,21 +167,28 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 	clients := map[*importRow]*store.Client{}
 	gm, _, _ := s.nameMaps(r)
 	sender := s.senderCheck(r)
+	failed := false
 	for _, row := range rows {
 		if !sender.ok() {
 			break
 		}
 		u := &row.User
-		if err := s.svc.Store.CreateUser(ctx, u, row.GroupIDs...); err != nil {
+		joined, err := s.svc.Store.CreateMember(ctx, u, row.GroupIDs)
+		if err != nil {
 			u.ID = "" // CreateUser assigns the ID before inserting
 			if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrEmailInUse) {
 				row.Notes = append(row.Notes, tr("import.note_conflict"))
 				continue
 			}
-			s.serverError(w, r, err)
-			return
+			// The rows before it are done, and are shown as such.
+			s.log.Error("import: creating a user failed; the rows from here on were left out", "line", row.Line, "err", err)
+			failed = true
+			break
 		}
 		f.Created++
+		if gone := row.keepGroups(joined); len(gone) > 0 {
+			row.Notes = append(row.Notes, tr("import.note_group_gone", strings.Join(gone, ", ")))
+		}
 		d := &auditDetails{}
 		d.text("import role=" + u.Role)
 		d.list("groups", names(gm, row.GroupIDs))
@@ -191,7 +213,7 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 				continue
 			} else if err != nil {
 				s.log.Error("import: creating client failed", "user", u.Username, "err", err)
-				row.Notes = append(row.Notes, tr("import.note_client_failed", "internal error"))
+				row.Notes = append(row.Notes, tr("import.note_client_failed", tr("error.internal")))
 				continue
 			}
 			row.ClientID = c.ID
@@ -225,14 +247,22 @@ func (s *Server) handleUsersImportPost(w http.ResponseWriter, r *http.Request) {
 		}
 		row.LinkEmailed = true
 	}
+	note := stoppedNote(sender)
+	if failed {
+		note += " (stopped: a user could not be saved)"
+	}
 	s.audit(r, "users.imported", fmt.Sprintf("%d users", f.Created),
-		fmt.Sprintf("rows=%d access=%s clients=%t links=%t", len(rows), f.Access, f.CreateClient, f.ClientLink)+stoppedNote(sender))
+		fmt.Sprintf("rows=%d access=%s clients=%t links=%t", len(rows), f.Access, f.CreateClient, f.ClientLink)+note)
 	if sender.stopped {
 		redirect(w, r, "/login")
 		return
 	}
 	f.Results = rows
 	f.CSV = ""
+	if failed || sender.err != nil {
+		s.importPage(w, r, http.StatusInternalServerError, f, []string{"error.internal"})
+		return
+	}
 	s.importPage(w, r, http.StatusOK, f, nil)
 }
 

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -720,6 +721,171 @@ func TestAlertsOfTwoServers(t *testing.T) {
 		if err := a.deliverAlerts(context.Background()); err != nil || len(hook.got()) != 3 {
 			t.Errorf("clocks %s apart: messages %v (%v)", skew, hook.got(), err)
 		}
+	}
+}
+
+// Of several main servers, a worker reports to one: the others do not take it
+// for lost, unless it is.
+func TestAlertsOfWorkerElsewhere(t *testing.T) {
+	ctx := t.Context()
+	a, b, hook, at := twoServers(t, 0)
+	a.Cfg.Cluster.Mode = "main"
+	l := join(t, a, mkLocation(t, a, "Berlin"), strings.Repeat("a", 64))
+	start := time.Now()
+	a.locStatus = map[string]*LocationStatus{}
+	at2 := func(contact bool) func(time.Duration, ...*Service) []string {
+		return func(d time.Duration, running ...*Service) []string {
+			if now := start.Add(d); contact {
+				a.locStatus[l.ID] = &LocationStatus{LastSeen: now, Complete: true}
+				if err := a.Store.TouchLocation(ctx, l.ID, l.TLSPin, now.Unix(), "wireguard", "0.14.6"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return at(d, running...)
+		}
+	}
+	minutes(t, at2(true), 0, 30, nil, a, b)
+	minutes(t, at2(false), 30, 36, nil, a, b)
+	minutes(t, at2(false), 38, 60, []string{""}, a, b)
+	minutes(t, at2(true), 60, 65, []string{""}, a, b)
+	at2(true)(65*time.Minute, a, b)
+	minutes(t, at2(true), 66, 70, nil, a, b)
+	if err := a.deliverAlerts(ctx); err != nil || len(hook.got()) != 2 {
+		t.Errorf("messages %v (%v)", hook.got(), err)
+	}
+	// The server that it reports to is gone, and it with it.
+	minutes(t, at2(false), 70, 76, nil, b)
+	minutes(t, at2(false), 79, 90, []string{""}, b)
+}
+
+// A worker that could not apply its settings and then reports to another
+// server tells that one whether it works. And the message about one that is
+// lost with its server names its last contact with any.
+func TestAlertsOfWorkerThatMoves(t *testing.T) {
+	a, b, hook, at := twoServers(t, 0)
+	a.Cfg.Cluster.Mode, b.Cfg.Cluster.Mode = "main", "main"
+	l := join(t, a, mkLocation(t, a, "Berlin"), strings.Repeat("a", 64))
+	start := time.Now()
+	a.locStatus, b.locStatus = map[string]*LocationStatus{}, map[string]*LocationStatus{}
+	to := func(svc *Service, wrong string) func(time.Duration, ...*Service) []string {
+		return func(d time.Duration, running ...*Service) []string {
+			now := start.Add(d)
+			svc.locStatus[l.ID] = &LocationStatus{LastSeen: now, Complete: true, Error: wrong}
+			if err := svc.Store.TouchLocation(t.Context(), l.ID, l.TLSPin, now.Unix(), "wireguard", "0.14.6"); err != nil {
+				t.Fatal(err)
+			}
+			return at(d, running...)
+		}
+	}
+	told := func(want int) {
+		t.Helper()
+		if err := a.deliverAlerts(t.Context()); err != nil || len(hook.got()) != want {
+			t.Errorf("%d messages, want %d: %v (%v)", len(hook.got()), want, hook.got(), err)
+		}
+	}
+	to(b, "")(0, a, b)
+	to(a, "tc: not found")(time.Minute, a, b)
+	minutes(t, to(a, "tc: not found"), 3, 30, []string{"a: tc: not found"}, a, b)
+	told(1)
+	to(b, "")(30*time.Minute, a, b)
+	minutes(t, to(b, ""), 36, 60, nil, a, b)
+	told(2)
+	to(b, "nft: failed")(60*time.Minute, a, b)
+	minutes(t, to(b, "nft: failed"), 62, 70, []string{"b: nft: failed"}, a, b)
+	told(3)
+	to(a, "")(70*time.Minute, a, b)
+	minutes(t, to(a, ""), 76, 300, nil, a, b)
+	told(4)
+	at(310*time.Minute, b) // the other one too is gone
+	at(316*time.Minute, b)
+	open, err := b.Store.OpenAlerts(t.Context())
+	if err != nil || len(open) != 1 || open[0].Kind != AlertOffline {
+		t.Fatal(open, err)
+	}
+	if since := time.Unix(open[0].RaisedAt, 0).Sub(start); since < 299*time.Minute || since > 300*time.Minute {
+		t.Errorf("without contact since %v", since)
+	}
+}
+
+// Clients that expired, or were not used, are named in the service's log and
+// disconnected as soon as they are disabled.
+func TestDisabledClientsLogged(t *testing.T) {
+	ctx := t.Context()
+	svc := mainService(t)
+	var log bytes.Buffer
+	svc.Log = slog.New(slog.NewTextHandler(&log, nil))
+	late, idle := mkClient(t, svc, "late", ""), mkClient(t, svc, "idle", "")
+	mkClient(t, svc, "kept", "")
+	peers := func(want int) {
+		t.Helper()
+		if ps, err := svc.applier.Device.Peers(ctx); err != nil || len(ps) != want {
+			t.Errorf("%d connected, not %d (%v)", len(ps), want, err)
+		}
+	}
+	if err := svc.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	peers(3)
+	storetest.Exec(t, svc.Store, "UPDATE clients SET expires_at = 1000 WHERE id = '"+late.ID+"'")
+	svc.expire(ctx)
+	peers(2)
+	tr := newTracker(t, svc)
+	tr.restart(true)
+	unusedAfter(t, svc, 30, 7)
+	if _, _, err := svc.UpdateSettings(ctx, func(s *Settings) error { s.UnusedFrom = 0; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	age(t, svc, tr.now, 100)
+	storetest.Exec(t, svc.Store, "UPDATE clients SET idle_noted = "+strconv.FormatInt(tr.now.Unix()-20*86400, 10)+", keep_unused = (name = 'kept')")
+	watch(t, svc, store.MainLocation, tr.now, 50)
+	svc.disableUnused(ctx, tr.now)
+	peers(1)
+	for c, action := range map[*store.Client]string{late: "client.expired", idle: "client.unused"} {
+		if want := "msg=audit actor=system action=" + action + " target=" + c.Name + " "; strings.Count(log.String(), want) != 1 {
+			t.Errorf("%q is not there once:\n%s", want, log.String())
+		}
+	}
+}
+
+// What could be disabled of the clients that expired is in the audit log, and
+// applied, also when the database failed for another one.
+func TestExpireWhatCan(t *testing.T) {
+	if d := os.Getenv("WGSUI_TEST_DB_DRIVER"); d != "" && d != "sqlite" {
+		t.Skip("uses a trigger of SQLite")
+	}
+	svc := mainService(t)
+	for _, name := range []string{"one", "held", "two"} {
+		c := mkClient(t, svc, name, "")
+		storetest.Exec(t, svc.Store, "UPDATE clients SET expires_at = 1000 WHERE id = '"+c.ID+"'")
+	}
+	storetest.Exec(t, svc.Store, "CREATE TRIGGER held BEFORE UPDATE ON clients WHEN NEW.name = 'held' BEGIN SELECT RAISE(ABORT, 'held'); END")
+	svc.expire(t.Context())
+	log, _, err := svc.Store.ListAudit(t.Context(), store.AuditFilter{Query: "client.expired"}, 10, 0)
+	if err != nil || len(log) != 2 {
+		t.Errorf("%d in the audit log (%v)", len(log), err)
+	}
+}
+
+// A contact that was recorded while the clock was ahead is put right with the
+// next: other servers go by it.
+func TestContactRecordedAhead(t *testing.T) {
+	ctx := t.Context()
+	svc := mainService(t)
+	l := join(t, svc, mkLocation(t, svc, "Berlin"), strings.Repeat("a", 64))
+	now := time.Now().Unix()
+	report := func() {
+		t.Helper()
+		if err := svc.LocationReport(ctx, l, Report{Version: "1.0.0", Implementation: "wireguard"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report()
+	if err := svc.Store.TouchLocation(ctx, l.ID, l.TLSPin, now+7200, "wireguard", "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	report()
+	if l, err := svc.Store.GetLocation(ctx, l.ID); err != nil || l.LastSeen > now+60 {
+		t.Errorf("last contact %d s ahead (%v)", l.LastSeen-now, err)
 	}
 }
 

@@ -35,11 +35,23 @@ type profileData struct {
 	Sessions []sessionRow
 	// Bandwidth is what limits all clients of the user together.
 	Bandwidth []bandwidthRow
+	Shown     string // see encodeShown
+}
+
+// profileFields is what the profile page shows and edits.
+type profileFields struct {
+	DisplayName string `json:"display_name"`
+	Email       string `json:"email"`
+	Language    string `json:"language"`
+}
+
+func shownProfile(u *store.User) profileFields {
+	return profileFields{DisplayName: u.DisplayName, Email: u.Email, Language: u.Language}
 }
 
 func (s *Server) profilePage(w http.ResponseWriter, r *http.Request, status int, errs []string) {
 	rc := getRC(r)
-	d := profileData{}
+	d := profileData{Shown: encodeShown(shownProfile(rc.user))}
 	d.SSO, _ = s.svc.Store.ListSSOIdentities(r.Context(), rc.user.ID)
 	d.Recovery, _ = s.svc.Store.CountRecoveryCodes(r.Context(), rc.user.ID)
 	gm, _, _ := s.nameMaps(r)
@@ -71,6 +83,13 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
 	u := *rc.user
 	var errs []string
+	// The form sends the fields as it showed them, too: one that is still
+	// that was not changed here, and stays what somebody else made of it
+	// meanwhile. (A page of before an upgrade has none.)
+	shown := shownProfile(rc.user)
+	if v := r.PostFormValue("shown"); v != "" && !decodeShown(v, &shown) {
+		errs = append(errs, "user.err_changed")
+	}
 	var ok bool
 	if u.DisplayName, ok = core.CleanText(r.PostFormValue("display_name"), 128); !ok {
 		errs = append(errs, "display name is invalid")
@@ -79,15 +98,10 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 	// identities until an administrator confirms it. Addresses compare
 	// exactly: "ſam@" is not "sam@".
 	u.Email, ok = core.NormalizeEmail(r.PostFormValue("email"))
-	emailChanged := !mail.SameAddress(u.Email, rc.user.Email)
+	emailChanged := !mail.SameAddress(u.Email, shown.Email)
 	if !ok {
 		errs = append(errs, "email address is invalid")
-	} else if !emailChanged {
-		// Kept as stored, also when the form spells its domain the other way.
-	}
-	if emailChanged {
-		u.EmailVerified = false
-	}
+	} // Without a change it stays as stored, also when the form spells its domain the other way.
 	if l := r.PostFormValue("language"); l == "" || s.i18n.Has(l) {
 		u.Language = l
 	}
@@ -117,12 +131,14 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 		s.profilePage(w, r, http.StatusUnprocessableEntity, errs)
 		return
 	}
-	// Only the profile fields: u was loaded when the request started, and
+	// Only what was changed: u was loaded when the request started, and
 	// writing the rest of it back would undo an administrator's change
-	// (disabled, role, confirmation, password) made meanwhile. The address
-	// changes only from the one the user saw and re-authenticated for.
-	err := s.svc.Store.UpdateProfile(r.Context(), u.ID, store.ProfileChange{DisplayName: u.DisplayName,
-		Language: u.Language, SetEmail: emailChanged, OldEmail: rc.user.Email, Email: u.Email, Session: rc.session.IDHash})
+	// (name, disabled, role, confirmation, password) made meanwhile. The
+	// address changes only from the one the user saw and re-authenticated for.
+	before, after, err := s.svc.Store.UpdateProfile(r.Context(), u.ID, store.ProfileChange{
+		DisplayName: u.DisplayName, KeepName: u.DisplayName == shown.DisplayName,
+		Language: u.Language, KeepLanguage: u.Language == shown.Language,
+		SetEmail: emailChanged, OldEmail: shown.Email, Email: u.Email, Session: rc.session.IDHash})
 	switch {
 	case errors.Is(err, store.ErrEmailInUse):
 		s.profilePage(w, r, http.StatusUnprocessableEntity, []string{"user.err_email_in_use"})
@@ -134,16 +150,13 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	if !emailChanged {
-		u.Email, u.EmailVerified = rc.user.Email, rc.user.EmailVerified
-	}
 	d := &auditDetails{}
-	d.fields(store.FormFields(rc.user, nil), store.FormFields(&u, nil))
-	if u.Language != rc.user.Language {
-		d.text("language: " + cmp.Or(rc.user.Language, "automatic") + " -> " + cmp.Or(u.Language, "automatic"))
+	d.fields(store.FormFields(before, nil), store.FormFields(after, nil))
+	if after.Language != before.Language {
+		d.text("language: " + cmp.Or(before.Language, "automatic") + " -> " + cmp.Or(after.Language, "automatic"))
 	}
-	s.auditAll(r, "profile.updated", u.Username, d)
-	s.notifyEmailChange(r, rc.user, &u)
+	s.auditAll(r, "profile.updated", after.Username, d)
+	s.notifyEmailChange(r, before, after)
 	redirect(w, r, "/profile?flash=flash.profile_saved")
 }
 
@@ -203,14 +216,16 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 	}
 	// Only the password, and only over the one just checked: an
 	// administrator's reset made meanwhile is not undone. Every other
-	// session of this user ends with it.
-	if err := s.svc.Store.ChangePassword(ctx, u.ID, rc.user.PasswordHash, h, rc.session.IDHash); errors.Is(err, store.ErrUserChanged) {
+	// session of this user ends with it, and this one gets another token.
+	hash, use := s.newToken(w, r)
+	if err := s.svc.Store.ChangePassword(ctx, u.ID, rc.user.PasswordHash, h, rc.session.IDHash, hash); errors.Is(err, store.ErrUserChanged) {
 		fail("user.err_changed")
 		return
 	} else if err != nil {
 		s.serverError(w, r, err)
 		return
 	}
+	use()
 	u.PasswordHash, u.MustChangePassword = h, false
 	s.audit(r, "password.changed", u.Username, "")
 	s.svc.NotifySecurity(ctx, &u, core.NoticePasswordChanged, rc.ip)
@@ -226,13 +241,17 @@ func (s *Server) notifyEmailChange(r *http.Request, before, after *store.User) {
 	}
 	u := *after
 	u.Email, u.EmailVerified = before.Email, before.EmailVerified
+	ip := getRC(r).ip
+	if getRC(r).user.ID != after.ID {
+		ip = "" // an administrator's, which is not for others to know
+	}
 	if after.Email == "" || !before.EmailVerified {
 		// The new address is text of the user's own, and not for one that
 		// may be someone else's.
-		s.svc.NotifySecurity(r.Context(), &u, core.NoticeEmailReplaced, getRC(r).ip)
+		s.svc.NotifySecurity(r.Context(), &u, core.NoticeEmailReplaced, ip)
 		return
 	}
-	s.svc.NotifySecurity(r.Context(), &u, core.NoticeEmailChanged, getRC(r).ip, core.MaskEmail(after.Email))
+	s.svc.NotifySecurity(r.Context(), &u, core.NoticeEmailChanged, ip, core.MaskEmail(after.Email))
 }
 
 // ---- 2FA ----

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"errors"
+	"io/fs"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -478,9 +480,45 @@ func TestJoinTokenFileGone(t *testing.T) {
 		t.Error("a main server does without it")
 	}
 	t.Setenv("WGSUI_CLUSTER_MODE", "worker")
+	// Its secret key is asked for where the worker can still disconnect its
+	// clients.
 	t.Setenv("WGSUI_SECRET_KEY_FILE", file+"3")
+	if c, err := Load(""); err != nil || c.SecretKeyErr == nil || !strings.Contains(c.SecretKeyErr.Error(), file+"3") {
+		t.Errorf("a worker without its secret key: %v", err)
+	}
+	t.Setenv("WGSUI_CLUSTER_MODE", "main")
+	t.Setenv("WGSUI_CLUSTER_JOIN_TOKEN_FILE", "")
+	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), file+"3") {
+		t.Errorf("a main server without its secret key: %v", err)
+	}
+	// An empty file is not the same as none.
+	if err := os.WriteFile(file+"3", []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), file+"3 is empty") {
+		t.Errorf("an empty secret key: %v", err)
+	}
+}
+
+// The file of the first administrator's password is spent once there is an
+// account: whether it is needed is known only then.
+func TestAdminPasswordFileGone(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WGSUI_DATA_DIR", dir)
+	file := filepath.Join(dir, "password")
+	t.Setenv("WGSUI_ADMIN_PASSWORD_FILE", file)
+	if c, err := Load(""); err != nil || !errors.Is(c.Bootstrap.PasswordMissing, fs.ErrNotExist) || !strings.Contains(c.Bootstrap.PasswordMissing.Error(), file) {
+		t.Fatalf("without the file: %v", err)
+	}
+	if err := os.WriteFile(file, []byte("Some-Password-1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := Load(""); err != nil || c.Bootstrap.PasswordMissing != nil || c.Bootstrap.AdminPassword != "Some-Password-1" {
+		t.Fatalf("with the file: %v", err)
+	}
+	t.Setenv("WGSUI_ADMIN_PASSWORD_FILE", dir)
 	if _, err := Load(""); err == nil {
-		t.Error("a worker does without its secret key")
+		t.Error("a directory was taken for a missing file")
 	}
 }
 

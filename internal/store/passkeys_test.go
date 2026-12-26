@@ -524,12 +524,16 @@ func TestOwnChangesNeedTheSession(t *testing.T) {
 		"recovery codes": func(u *User, session string) error {
 			return s.ReplaceRecoveryCodes(ctx, u.ID, "sealed", codes("new"), session)
 		},
-		"password": func(u *User, session string) error { return s.ChangePassword(ctx, u.ID, "pw", "new", session) },
+		"password": func(u *User, session string) error {
+			return s.ChangePassword(ctx, u.ID, "pw", "new", session, session+"-new")
+		},
 		"address": func(u *User, session string) error {
-			return s.UpdateProfile(ctx, u.ID, ProfileChange{SetEmail: true, Email: "new@example.com", Session: session})
+			_, _, err := s.UpdateProfile(ctx, u.ID, ProfileChange{SetEmail: true, Email: "new@example.com", Session: session})
+			return err
 		},
 		"name": func(u *User, session string) error {
-			return s.UpdateProfile(ctx, u.ID, ProfileChange{DisplayName: "new", Session: session})
+			_, _, err := s.UpdateProfile(ctx, u.ID, ProfileChange{DisplayName: "new", Session: session})
+			return err
 		},
 	} {
 		u := newUser(t, s, &User{Username: "u-" + strings.ReplaceAll(name, " ", "-"), Role: "user", PasswordHash: "pw"})
@@ -562,7 +566,7 @@ func TestOwnChangesNeedTheSession(t *testing.T) {
 		if err := change(u, "s-"+u.ID); err != nil {
 			t.Errorf("%s from its session: %v", name, err)
 		}
-		if !sessionLeft(s, "s-"+u.ID) {
+		if !sessionLeft(s, "s-"+u.ID) && !sessionLeft(s, "s-"+u.ID+"-new") {
 			t.Errorf("%s ended its own session", name)
 		}
 	}

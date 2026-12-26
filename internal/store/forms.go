@@ -167,16 +167,16 @@ type address struct {
 // are not left again, and groups in want that do not exist are not
 // joined, so the work done does not grow with what the form sends.
 //
-// It returns the account before and after the save, and its groups after.
 // It returns ErrNotFound for a deleted account, ErrConflict for a username
 // that exists, ErrEmailInUse for another account's address, and
 // ErrLastAdmin when the save would leave no enabled administrator. A new
 // address, a disable and an enable revoke the account's pending links, a
 // disable also those to its clients, and a new role and a disable end its
 // sessions, in the same transaction.
-func (s *Store) UpdateUserForm(ctx context.Context, id string, shown, want UserFields) (before, after *User, groups []string, err error) {
+func (s *Store) UpdateUserForm(ctx context.Context, id string, shown, want UserFields) (*UserSaved, error) {
 	t := now()
-	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
+	var saved UserSaved
+	err := s.lockedTx(ctx, func(tx *sql.Tx) error {
 		cur, err := s.selectUser(ctx, tx, `WHERE id = ?`+s.forUpdate(), id)
 		if err != nil {
 			return err
@@ -264,15 +264,10 @@ func (s *Store) UpdateUserForm(ctx context.Context, id string, shown, want UserF
 		added = slices.DeleteFunc(added, func(g string) bool { return member[g] })
 		if len(added) > 0 {
 			// A group deleted meanwhile is skipped.
-			rows, err := s.query(ctx, tx, `SELECT id FROM app_groups`)
+			exists, err := s.allGroups(ctx, tx)
 			if err != nil {
 				return err
 			}
-			all, err := scanStrings(rows)
-			if err != nil {
-				return err
-			}
-			exists := lookup(all)
 			for _, g := range added {
 				if !exists[g] {
 					continue
@@ -282,16 +277,21 @@ func (s *Store) UpdateUserForm(ctx context.Context, id string, shown, want UserF
 				}
 			}
 		}
-		if groups, err = s.groupIDs(ctx, tx, id); err != nil {
-			return err
-		}
-		before, after = cur, &u
-		return nil
+		saved = UserSaved{Before: cur, After: &u, GroupsWere: curGroups}
+		saved.Groups, err = s.groupIDs(ctx, tx, id)
+		return err
 	})
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
-	return before, after, groups, nil
+	return &saved, nil
+}
+
+// UserSaved is an account before and after a save, and the groups that it was
+// and is a member of.
+type UserSaved struct {
+	Before, After      *User
+	GroupsWere, Groups []string
 }
 
 // keepAnAdmin returns ErrLastAdmin when changing the account cur to role

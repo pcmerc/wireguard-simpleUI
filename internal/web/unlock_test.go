@@ -167,7 +167,7 @@ func TestUnlockNeedsProof(t *testing.T) {
 	}
 	// The administrator requires a new password: it locks the client, and
 	// it stays locked until the user has chosen one.
-	if err := e.svc.Store.SetPassword(context.Background(), bob.ID, e.fresh("bob").PasswordHash, true, ""); err != nil {
+	if err := e.svc.Store.SetPassword(context.Background(), bob.ID, e.fresh("bob").PasswordHash, true, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	b = e.login("bob")

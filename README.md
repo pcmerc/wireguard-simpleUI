@@ -8,11 +8,12 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.14.5](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.5)**:
-security and reliability fixes for preshared keys, scheduled backups, single
-sign-on, distributed mode and moments in which the database fails. Upgrading is
-recommended. Read the [notes](#upgrading) first, above all with distributed
-mode and, coming from 0.14.3 or earlier, with single sign-on that gives roles
+**Latest release: [v0.14.6](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.6)**:
+security and reliability fixes for backups, email settings, accounts that are
+deleted, expiry dates, data limits, workers and several main servers with one
+database. Upgrading is recommended. Read the [notes](#upgrading) first, above
+all if you make backups with `backup -` in a terminal, with distributed mode
+and, coming from 0.14.3 or earlier, with single sign-on that gives roles
 or groups, PostgreSQL, a second Docker Compose file, workers, or a network that
 reaches the server by two interfaces. Coming from 0.11.2 or earlier, **clients
 of disabled accounts stop working** (since 0.12.0).
@@ -151,7 +152,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.14.5` in production so upgrades happen only when
+Pin a release tag such as `0.14.6` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -208,6 +209,51 @@ let the earlier version use a new, empty database. Then
 [restore](#backup-and-restore) the backup made before the upgrade with the
 earlier version. What was changed since then is lost.
 
+**Upgrading to 0.14.6.** Security and reliability fixes. The database does not
+change: 0.14.1 to 0.14.5 can use it again. Update the main server and the
+workers in any order. Coming from 0.14.4 or earlier, read the notes for 0.14.5
+below too.
+
+- **Backups made on a terminal** with `backup -`, such as with
+  `docker exec -it … backup - > wgsui.wgsbk`, cannot be restored as they are:
+  the terminal changed them. Make a new one, without `-t` or with the name of a
+  file. A file that has the text `Backup written to` at its end is such a one.
+  If you need it, this repairs it:
+
+  ```bash
+  perl -0777 -pe 's/\r\n/\n/g; s/^.*?(?=WGSUIBK1)//s; s/(?:(?:Note: |warning: |time=)[^\n]*\n)*Backup written to .*\z//s' wgsui.wgsbk > repaired.wgsbk
+  ```
+- **Expiry dates**: a year typed with two digits, such as 27, was saved as no
+  expiry date. Look for clients without one that should have one.
+- **Clients of accounts that no longer exist** are disabled at the first start;
+  the log and the audit log name them. Give those that are still needed an
+  owner, or none, and enable them.
+- `WGSUI_ADMIN_PASSWORD_FILE` is not needed once there is an account. Take the
+  setting out together with the file, and with its volume or secret: Docker
+  makes a directory in place of a file that is missing, and the server does not
+  start with that. An empty file can stay.
+- **Workers**: one whose secret key is missing or damaged disconnects its
+  clients before it stops. If the key comes from a file on a volume that is
+  mounted late, start the worker after it.
+- A **main server** that no worker can join, with `certificate has expired or is
+  not yet valid` in the worker's log although all clocks are right, was started
+  first with a wrong clock. If no worker ever joined, stop it, run
+  `DELETE FROM app_settings WHERE name IN ('cluster_key', 'cluster_cert')` in its
+  database, start it, and make a new join token.
+- **Email**: a new SMTP server needs the password to be entered again. If you
+  changed the server before without entering it, that server got the password of
+  the one before: change this password.
+- An `.env` file that you copied from the repository can be read by every user
+  of the host: `chmod 600 .env`.
+- **Clocks**: a server whose clock is more than 10 minutes behind what it saved
+  last counts no data until the clock is set, or for an hour. That can happen
+  once after the upgrade if the clock was ahead before.
+- **Several main servers with one database** need host names that differ and
+  clocks that agree: see [SECURITY.md](SECURITY.md#several-servers-with-one-database).
+- **Audit log forwarding**: when the service stops, its log can say that the log
+  server did not close the connection in time. Some of the last entries may be
+  missing there; the audit log has them.
+
 **Upgrading to 0.14.5.** Security and reliability fixes. The database does not
 change: 0.14.1 to 0.14.4 can use it again. Coming from 0.14.3 or earlier, read
 the notes for 0.14.4 below too.
@@ -225,6 +271,9 @@ the notes for 0.14.4 below too.
   from networks that this host reaches through the tunnel.
 - The log names settings that have no effect, such as misspelt `WGSUI_`
   variables: look at it after the first start.
+- **Workers**: the file with the spent join token is no longer needed. Before
+  you go back to an earlier version, take `WGSUI_CLUSTER_JOIN_TOKEN_FILE` out
+  too if you removed the file.
 
 **Upgrading to 0.14.4.** Security and reliability fixes; upgrading is
 recommended. The database does not change: 0.14.1 to 0.14.3 can use it again.
@@ -772,6 +821,7 @@ unset. Compose then builds the image locally:
 git clone https://github.com/pcmerc/wireguard-simpleUI.git
 cd wireguard-simpleUI
 cp .env.example .env    # set WGSUI_ENDPOINT and WGSUI_BASE_URL
+chmod 600 .env          # it can hold passwords
 docker compose up -d --build
 
 # AmneziaWG (experimental)
@@ -798,7 +848,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.14.5
+VERSION=0.14.6
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -892,7 +942,7 @@ WireGuard peers and traffic.
 ```bash
 make dev          # http://127.0.0.1:5000  admin / Dev-Secret-Passw0rd!
 make test         # unit + HTTP integration tests (SQLite, race detector)
-make test-db      # the store, core, cluster and web tests against PostgreSQL and MySQL in Docker
+make test-db      # the command, store, core, cluster and web tests against PostgreSQL and MySQL in Docker
 make lint         # gofmt + go vet
 make docker-dev   # the dev stack in Docker
 ```
@@ -971,8 +1021,8 @@ To try passkeys locally, start the dev server with
   once its whole body has arrived, so a request held back while its sender
   was disabled, demoted or signed out is refused. An import or a bulk action
   checks again before each user or client and stops, keeping what it did,
-  once its sender is signed out, disabled or given another role or groups. A
-  request body over 1 MiB, or 64 KiB without a session, is refused with
+  once its sender is signed out, disabled or given another role or groups, or
+  sets a new password. A request body over 1 MiB, or 64 KiB without a session, is refused with
   status 413. A sign-out that cannot
   end the session shows an error instead of seeming to succeed.
 - **Wrong passwords and codes**: the second step of a sign-in can be tried 10
@@ -983,8 +1033,10 @@ To try passkeys locally, start the dev server with
   after wrong passwords (**Unlock** on its user page) needs a recent sign-in.
   Attempts at sign-in and those of someone who is signed in count apart, so
   a stranger cannot use up yours, and neither can whoever has one of your
-  sessions: in another one you still change the password, which ends theirs. Passwords for one name are checked one
-  after the other.
+  sessions: you still change the password in another one, which ends theirs. If
+  they have a copy of the cookie of your own session, you share its attempts:
+  sign in again and change the password there. Passwords for one name are
+  checked one after the other.
 - **Limits**: users, viewers and operators can make up to 300 changes an hour
   and see or download client configurations up to 300 times an hour. Changes
   to the own account, such as a new password or ending sessions, count apart:
@@ -1334,7 +1386,9 @@ not an administrator gives the client another group or owner.
 
 Two things that go on: a client with no owner, and a copy of a configuration
 that belongs to another account. If a leaver could see configurations of
-others, such as an operator, give those clients new key pairs.
+others, such as an operator, give those clients new key pairs. An administrator
+could also download a [backup](#backup-and-restore), which has every secret of
+the server: the audit log says who did (`backup.downloaded`).
 
 With [single sign-on](#single-sign-on), someone who is removed from the
 provider can no longer sign in through it, but the server is not told about it.
@@ -1351,7 +1405,10 @@ provider can no longer sign in through it, but the server is not told about it.
 
 Someone whose account you delete while the provider still lets them in gets a new
 one at their next sign-in, when `auto_create` is on. Disable the account
-instead.
+instead. If it never signed in through the provider, and has another email
+address here than there or none, that does not keep them out either: they get
+a second account, with nothing of the first. Take them off the provider, or
+out of what it allows here.
 
 ### Unused clients
 
@@ -1594,11 +1651,16 @@ stays the complete record:
 
 - While the log server cannot be reached, up to 4096 entries wait. Then the
   oldest are left out, and an entry says how many. Entries still waiting
-  when the service stops are not sent; the service's log says how many.
+  when the service stops are not sent; the service's log says how many. It
+  also says when the log server did not close the connection within a second
+  after the last entries: it may still read them, or not have them.
 - Syslog has no acknowledgements. When the log server closes a connection,
   the entries of the last 15 seconds are sent again on the next one, with
   the same `id`, so an entry can arrive twice. Let the log server keep idle
   connections open for longer than that.
+- An entry about many things at once can have up to about 27 KB. Raise the
+  limit of a log server that takes less, such as rsyslog, which takes 8 KB
+  unless `maxMessageSize` says otherwise.
 - The Audit log page shows the target and the last error. An
   [alert](#alerts) about it stays open until an entry was sent, also when the
   service is restarted meanwhile.
@@ -1650,7 +1712,7 @@ something stops working, and another one when it works again:
 
 | Problem | A message is sent |
 |---|---|
-| Location without contact (distributed mode) | about 7 minutes after the last contact |
+| Location without contact (distributed mode) | about 7 minutes after the last contact, or 10 when its main server is lost too and another one tells |
 | Settings not applied: the VPN or firewall settings of a server failed, or it cannot limit speeds | after 1 minute |
 | Scheduled backup failed | at once |
 | Audit log not forwarded | after 5 minutes |
@@ -1776,7 +1838,7 @@ administration, where keys are made, email, AmneziaWG) live in the database and 
 | `WGSUI_ACME_CACHE_DIR` | `<data dir>/acme` | Where the certificates of Let's Encrypt and their keys are kept |
 | `WGSUI_HTTP_REDIRECT_LISTEN` | – | e.g. `:80` for HTTP→HTTPS redirects and ACME HTTP-01 |
 | `WGSUI_DB_DRIVER` | `sqlite` | `sqlite`, `mysql`, `postgres` |
-| `WGSUI_DB_DSN` / `_FILE` | – | DSN for MySQL/PostgreSQL. Over a network, have the database's certificate checked: `sslmode=verify-full` (PostgreSQL) or `tls=true` (MySQL); `sslmode=require` accepts any server. MySQL and MariaDB sessions use a strict `sql_mode`: leave `sql_mode` out of the DSN, or include `STRICT_ALL_TABLES` or `STRICT_TRANS_TABLES` |
+| `WGSUI_DB_DSN` / `_FILE` | – | DSN for MySQL/PostgreSQL. Over a network, have the database's certificate checked: `sslmode=verify-full` (PostgreSQL) or `tls=true` (MySQL); `sslmode=require` accepts any server. MySQL and MariaDB sessions use a strict `sql_mode`: leave `sql_mode` out of the DSN, or include `STRICT_ALL_TABLES` or `STRICT_TRANS_TABLES`. Servers that share a database need host names that differ (what clients move is counted by them) and clocks that agree |
 | `WGSUI_SESSION_IDLE_TIMEOUT` | `30m` | Idle session timeout. A page that updates itself, such as an open dashboard, does not count as use |
 | `WGSUI_SESSION_ABSOLUTE_TIMEOUT` | `12h` | Maximum session lifetime |
 | `WGSUI_WG_INTERFACE` | `wg0` | Interface name. After a change, the interface with the old name is removed at the next start. One that belongs to another WireGuard server is left alone. Another name does not let two installations share a host: each needs a network of its own |
@@ -1794,13 +1856,13 @@ administration, where keys are made, email, AmneziaWG) live in the database and 
 | `WGSUI_METRICS_TOKEN` / `_FILE` | – | Bearer token (≥ 16 characters), for example from `openssl rand -hex 24`. The server does not start with the sample of earlier versions |
 | `WGSUI_METRICS_ALLOW_UNAUTHENTICATED` | `false` | Metrics without a token, for a network that nobody else reaches |
 | `WGSUI_ADMIN_USERNAME` | `admin` | First administrator (first start only) |
-| `WGSUI_ADMIN_PASSWORD` / `_FILE` | random | First administrator's password |
+| `WGSUI_ADMIN_PASSWORD` / `_FILE` | random | First administrator's password; not needed any more once there is an account: take the setting out together with the file (an empty file can stay) |
 | `WGSUI_ENDPOINT` | – | Public `host[:port]` for client configs (first start) |
 | `WGSUI_OAUTH_<ID>_CLIENT_ID` / `_CLIENT_SECRET` / `_CLIENT_SECRET_FILE` | – | SSO provider credentials |
 | `WGSUI_SMTP_HOST` | – | SMTP server; enables email (see [Email](#email)) |
 | `WGSUI_SMTP_PORT` | by security | 587 (`starttls`), 465 (`tls`), 25 (`none`) |
 | `WGSUI_SMTP_SECURITY` | `starttls` | `starttls`, `tls`, or `none` (localhost only) |
-| `WGSUI_SMTP_USERNAME`, `WGSUI_SMTP_PASSWORD` / `_FILE` | – | SMTP credentials |
+| `WGSUI_SMTP_USERNAME`, `WGSUI_SMTP_PASSWORD` / `_FILE` | – | SMTP credentials. Set `WGSUI_SMTP_HOST` with them: otherwise they go to the server that an administrator enters |
 | `WGSUI_SMTP_FROM`, `WGSUI_SMTP_FROM_NAME` | – | Sender address and name |
 | `WGSUI_SMTP_CA_FILE` | – | PEM CA bundle for a server with a private certificate |
 | `WGSUI_BACKUP_PASSPHRASE` / `_FILE`, `WGSUI_BACKUP_*` | – | Scheduled backups (see [Backup and restore](#backup-and-restore)) |
@@ -1878,7 +1940,9 @@ systemd reads the file with the settings here, as it does for the service. A
 shell would read some characters differently, such as a `$` in the passphrase.
 
 `-passphrase-file FILE` reads the passphrase from a file instead (`-` for
-standard input), and `-` as the output file writes to standard output.
+standard input), and `-` as the output file writes to standard output. That
+needs a pipe: `docker exec` without `-t`, or `systemd-run` with `--pipe` instead
+of `--pty`, with the passphrase in the settings or a file.
 A backup holds at most 256 MiB of uncompressed data and 2 million rows. The
 audit log is usually the largest part: when the data is over these limits,
 the oldest audit log entries are left out until it fits, and the command,
@@ -1938,7 +2002,12 @@ The restore:
   needs it is replaced, and when a power failure brings back the data of
   before, the service names the file that has its key;
 - signs everyone out; one-time links, invitations and join tokens no longer
-  work.
+  work;
+- brings back the accounts, passwords, second factors, client keys and access as
+  they were when the backup was made. Whoever was disabled or deleted since,
+  or lost a role, a group or a device, has it again, and the audit log is the old
+  one too. Export the audit log before the restore, and disable, delete and
+  change again what it says.
 
 If the secret key comes from `WGSUI_SECRET_KEY(_FILE)` and differs from the
 backup's, the restore never overwrites it: run it with `-key-out FILE`, then
@@ -2100,8 +2169,9 @@ uses. To replace a worker, create a new join token for its location and start
 the new worker with it: once it joins, the old one is refused. A worker that
 rejoins with a new token keeps its WireGuard key, so client configurations
 stay valid, but serves no clients until it has received the configuration of
-its new token; a worker on a new server has a new key, and its clients need the
-location's configuration again. A worker serves one location: a join with a
+its new token; a worker on a new server, or one whose `worker.state` was lost
+or moved away, has a new key, and its clients need the location's
+configuration again. A worker serves one location: a join with a
 key that another location uses is refused. Deleting a location refuses its
 worker, which then disconnects all its clients and keeps them disconnected,
 also after a restart. A worker that is stopped at the time has no clients

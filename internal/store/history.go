@@ -106,19 +106,30 @@ func (s *Store) HistoryBegan(ctx context.Context) (int64, error) {
 
 // HistorySaved returns the Mark of the last batch that any server saved, or 0.
 func (s *Store) HistorySaved(ctx context.Context) (int64, error) {
-	return s.historyMark(ctx, historyBegan)
+	return s.historyMark(ctx, s.db, historyBegan)
 }
 
 // HistoryMark returns the Mark of the last batch that server saved, or 0.
 // When the connection to the database breaks, SaveHistory can fail although
 // the batch was saved: this tells, also when another server saved one since.
-func (s *Store) HistoryMark(ctx context.Context, server string) (int64, error) {
-	return s.historyMark(ctx, markRow(server))
+// The database can still be about to commit it, as when a proxy in between gave
+// up: so this waits for the row that every batch changes first.
+func (s *Store) HistoryMark(ctx context.Context, server string) (mark int64, err error) {
+	err = s.retryTx(ctx, func(tx *sql.Tx) error {
+		var last int64
+		err := s.queryRow(ctx, tx, `SELECT rx_bytes FROM client_activity WHERE client_id = ? AND location_id = ?`+s.forUpdate(), historyBegan, historyBegan).Scan(&last)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		mark, err = s.historyMark(ctx, tx, markRow(server))
+		return err
+	})
+	return mark, err
 }
 
-func (s *Store) historyMark(ctx context.Context, row string) (int64, error) {
+func (s *Store) historyMark(ctx context.Context, q querier, row string) (int64, error) {
 	var mark int64
-	err := s.queryRow(ctx, s.db, `SELECT COALESCE(MAX(rx_bytes), 0) FROM client_activity WHERE client_id = ? AND location_id = ?`, historyBegan, row).Scan(&mark)
+	err := s.queryRow(ctx, q, `SELECT COALESCE(MAX(rx_bytes), 0) FROM client_activity WHERE client_id = ? AND location_id = ?`, historyBegan, row).Scan(&mark)
 	return mark, err
 }
 

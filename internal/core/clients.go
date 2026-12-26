@@ -201,8 +201,8 @@ func (in *ClientInput) normalize(v *ValidationError) {
 		rules = append(rules, rule.String())
 	}
 	in.FilterRules = rules
-	if in.ExpiresAt < 0 {
-		in.ExpiresAt = 0
+	if in.ExpiresAt < 0 { // not never
+		v.add("expiry date is invalid")
 	}
 }
 
@@ -358,7 +358,10 @@ func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, crea
 			return nil, err
 		}
 	}
-	locs := svc.checkClientLocations(ctx, &in, v)
+	locs, err := svc.checkClientLocations(ctx, &in, v)
+	if err != nil {
+		return nil, err
+	}
 	c.CreatedBy = createdBy
 	place := svc.place(c, in, v, func(s *Settings) {
 		if c.PrivateKey != "" && s.DeviceKeysOnly { // turned on meanwhile
@@ -371,13 +374,20 @@ func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, crea
 	if in.OwnerLimit != nil {
 		limit = *in.OwnerLimit
 	}
-	svc.syncMu.Lock() // one after the other, with what else changes clients
-	err = svc.Store.PlaceClient(ctx, c, limit, place, locs...)
-	svc.syncMu.Unlock()
+	err = svc.oneByOne(func() error { return svc.Store.PlaceClient(ctx, c, limit, place, locs...) })
 	if err != nil {
 		return nil, saveErr(err)
 	}
 	return c, nil
+}
+
+// oneByOne runs save after or before what else changes clients. The web server
+// goes on after a panic, so the lock does not outlive one: nobody could be
+// disconnected any more.
+func (svc *Service) oneByOne(save func() error) error {
+	svc.syncMu.Lock()
+	defer svc.syncMu.Unlock()
+	return save()
 }
 
 // saveErr turns the store's errors for a client that cannot be saved as
@@ -389,6 +399,8 @@ func saveErr(err error) error {
 		return &ValidationError{Errs: []string{"this public key is already registered"}}
 	case errors.Is(err, store.ErrNoGroup):
 		return &ValidationError{Errs: []string{"group does not exist"}}
+	case errors.Is(err, store.ErrNoOwner):
+		return &ValidationError{Errs: []string{"owner does not exist"}}
 	case errors.Is(err, store.ErrNoLocation):
 		return &ValidationError{Errs: []string{"unknown location"}}
 	case errors.Is(err, store.ErrChanged):
@@ -398,15 +410,16 @@ func saveErr(err error) error {
 }
 
 // checkClientLocations validates the locations of in, when it sets them.
-func (svc *Service) checkClientLocations(ctx context.Context, in *ClientInput, v *ValidationError) []string {
+func (svc *Service) checkClientLocations(ctx context.Context, in *ClientInput, v *ValidationError) ([]string, error) {
 	if !in.SetLocations {
-		return nil
+		return nil, nil
 	}
 	ids, err := svc.checkLocationIDs(ctx, in.Locations)
-	if err != nil {
-		v.add("%s", "unknown location")
+	if ve := new(ValidationError); errors.As(err, &ve) {
+		v.Errs = append(v.Errs, ve.Errs...)
+		return nil, nil
 	}
-	return ids
+	return ids, err
 }
 
 func mustServerPub(ctx context.Context, svc *Service) string {
@@ -439,7 +452,10 @@ func InputFromClient(c *store.Client) ClientInput {
 func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in ClientInput) error {
 	v := &ValidationError{}
 	in.normalize(v)
-	locs := svc.checkClientLocations(ctx, &in, v)
+	locs, err := svc.checkClientLocations(ctx, &in, v)
+	if err != nil {
+		return err
+	}
 	prev := *c
 	place := svc.place(c, in, v, func(*Settings) {
 		// Re-enabling an expired client requires moving the expiry forward.
@@ -450,11 +466,11 @@ func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in Client
 	// The fields the input leaves as they were are written back too, so
 	// the store refuses the update when the client changed since the form
 	// showed it, rather than undo that change.
-	err := store.ErrChanged
+	err = store.ErrChanged
 	if in.Version != "" {
-		svc.syncMu.Lock()
-		err = svc.Store.UpdatePlacedClient(ctx, c, in.Version, place, in.SetLocations, locs)
-		svc.syncMu.Unlock()
+		err = svc.oneByOne(func() error {
+			return svc.Store.UpdatePlacedClient(ctx, c, in.Version, place, in.SetLocations, locs)
+		})
 	}
 	if err != nil {
 		*c = prev

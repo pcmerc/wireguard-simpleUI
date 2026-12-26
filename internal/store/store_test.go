@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -41,6 +43,9 @@ func TestClientScope(t *testing.T) {
 		if err := s.CreateGroup(ctx, &Group{ID: g, Name: g}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := s.CreateUser(ctx, &User{ID: "u1", Username: "u1", Role: "user"}); err != nil {
+		t.Fatal(err)
 	}
 	mk := func(name, group, owner string) {
 		if err := s.CreateClient(ctx, &Client{Name: name, PublicKey: name, GroupID: group, OwnerID: owner, Addresses: []string{"10.0.0." + name}}); err != nil {
@@ -136,10 +141,109 @@ func TestDisableExpired(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, err := s.DisableExpiredClients(ctx, now)
+	var got []*Client
+	err := s.DisableExpiredClients(ctx, now, expiredEntry, func(c *Client, _ *AuditEntry) { got = append(got, c) })
 	if err != nil || len(got) != 1 {
 		t.Fatalf("expired: %d %v", len(got), err)
 	}
+}
+
+func expiredEntry(c *Client) *AuditEntry { return &AuditEntry{Action: "client.expired", Target: c.ID} }
+
+// checkExpired checks that done are the clients that are disabled, and those
+// that the audit log says so of.
+func checkExpired(t *testing.T, s *Store, done []string) {
+	t.Helper()
+	all, err := s.ListClients(t.Context(), ClientScope{All: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range all {
+		if c.Enabled == slices.Contains(done, c.ID) {
+			t.Errorf("%s: enabled %v", c.ID, c.Enabled)
+		}
+		_, n, err := s.ListAudit(t.Context(), AuditFilter{Actions: []string{"client.expired"}, Query: c.ID}, 1, 0)
+		if err != nil || n == 0 != c.Enabled {
+			t.Errorf("%s: enabled %v, %d audit entries (%v)", c.ID, c.Enabled, n, err)
+		}
+	}
+}
+
+// One that is being disabled when the server stops is finished, and told.
+func TestExpireWhileStopping(t *testing.T) {
+	s := open(t)
+	now := time.Now().Unix()
+	for _, id := range []string{"first", "second"} {
+		if err := s.CreateClient(t.Context(), &Client{ID: id, Name: id, PublicKey: id, Enabled: true, ExpiresAt: now - 10}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	free := storetest.Uncommitted(t, s, "UPDATE clients SET notes = 'x' WHERE id = 'first'")
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+		time.Sleep(200 * time.Millisecond)
+		free()
+	}()
+	var done []string
+	err := s.DisableExpiredClients(ctx, now, expiredEntry, func(c *Client, _ *AuditEntry) { done = append(done, c.ID) })
+	if err == nil || strings.Join(done, " ") != "first" {
+		t.Errorf("%v, told %v", err, done)
+	}
+	checkExpired(t, s, done)
+}
+
+// Without its audit entry, nothing is disabled.
+func TestExpireWithoutAudit(t *testing.T) {
+	s := open(t)
+	now := time.Now().Unix()
+	if err := s.CreateClient(t.Context(), &Client{ID: "one", Name: "one", PublicKey: "one", Enabled: true, ExpiresAt: now - 10}); err != nil {
+		t.Fatal(err)
+	}
+	storetest.Exec(t, s, "ALTER TABLE audit_log RENAME TO away")
+	err := s.DisableExpiredClients(t.Context(), now, expiredEntry, func(c *Client, _ *AuditEntry) { t.Errorf("told %s", c.ID) })
+	storetest.Exec(t, s, "ALTER TABLE away RENAME TO audit_log")
+	if err == nil {
+		t.Error("no error")
+	}
+	checkExpired(t, s, nil)
+	if err := s.DisableExpiredClients(t.Context(), now, expiredEntry, func(*Client, *AuditEntry) {}); err != nil {
+		t.Error(err)
+	}
+	checkExpired(t, s, []string{"one"})
+}
+
+// Those that expired do not wait for one that somebody else changes, and when
+// there is no more time, what was done is known.
+func TestExpireWhatCan(t *testing.T) {
+	d := os.Getenv("WGSUI_TEST_DB_DRIVER")
+	s := open(t)
+	now := time.Now().Unix()
+	for _, id := range []string{"id-a", "id-b", "id-c", "id-d"} {
+		if err := s.CreateClient(t.Context(), &Client{ID: id, Name: id, PublicKey: id, Enabled: true, ExpiresAt: now - 10}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	free := func() {}
+	if d == "" || d == "sqlite" {
+		storetest.Exec(t, s, "CREATE TRIGGER held BEFORE UPDATE ON clients WHEN NEW.id = 'id-b' BEGIN SELECT RAISE(ABORT, 'held'); END")
+	} else {
+		free = storetest.Uncommitted(t, s, "UPDATE clients SET notes = 'x' WHERE id = 'id-b'")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var done []string
+	err := s.DisableExpiredClients(ctx, now, expiredEntry, func(c *Client, _ *AuditEntry) {
+		if done = append(done, c.ID); c.ID == "id-c" {
+			cancel()
+		}
+	})
+	free()
+	if err == nil || strings.Join(done, " ") != "id-a id-c" {
+		t.Errorf("disabled %q (%v)", done, err)
+	}
+	checkExpired(t, s, done)
 }
 
 // A client that is given more time while the expired ones are disabled stays
@@ -158,7 +262,8 @@ func TestExtendedWhileExpiring(t *testing.T) {
 	}
 	// As if somebody saved the other client in this moment.
 	storetest.Exec(t, s, "CREATE TRIGGER more AFTER UPDATE OF enabled ON clients BEGIN UPDATE clients SET expires_at = expires_at + 1000 WHERE id <> NEW.id; END")
-	got, err := s.DisableExpiredClients(ctx, now)
+	var got []*Client
+	err := s.DisableExpiredClients(ctx, now, expiredEntry, func(c *Client, _ *AuditEntry) { got = append(got, c) })
 	if err != nil || len(got) != 1 {
 		t.Fatalf("%d disabled, %v", len(got), err)
 	}

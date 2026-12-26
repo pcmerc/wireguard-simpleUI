@@ -355,12 +355,15 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 			}
 			u.PasswordHash = h
 		}
-		err := s.svc.Store.CreateUser(ctx, u, groups...)
-		if errors.Is(err, store.ErrConflict) {
+		// Those deleted meanwhile are left out.
+		joined, err := s.svc.Store.CreateMember(ctx, u, groups)
+		if err == nil {
+			groups = joined
+		} else if errors.Is(err, store.ErrConflict) {
 			errs = append(errs, "username already exists")
 		} else if errors.Is(err, store.ErrEmailInUse) {
 			errs = append(errs, "user.err_email_in_use")
-		} else if err != nil {
+		} else {
 			s.serverError(w, r, err)
 			return
 		}
@@ -491,12 +494,11 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	if u.ID == getRC(r).user.ID && (want.Disabled != shown.Disabled || want.Role != shown.Role) {
 		errs = append(errs, "user.err_self")
 	}
-	var before, after *store.User
-	var saved []string
+	var saved *store.UserSaved
 	sentShown := r.PostFormValue("shown")
 	if len(errs) == 0 {
 		var err error
-		before, after, saved, err = s.svc.Store.UpdateUserForm(ctx, u.ID, shown, want)
+		saved, err = s.svc.Store.UpdateUserForm(ctx, u.ID, shown, want)
 		var ce *store.ChangedError
 		switch {
 		case errors.As(err, &ce):
@@ -532,6 +534,7 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 		s.userFormPage(w, r, http.StatusUnprocessableEntity, &userForm{U: &updated, GroupIDs: groups, Shown: sentShown}, errs, "")
 		return
 	}
+	before, after := saved.Before, saved.After
 	// A new role and a disable also ended the account's sessions
 	// (UpdateUserForm).
 	// A new address also revoked the pending links (UpdateUserForm).
@@ -539,10 +542,10 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 		s.notifyEmailChange(r, before, after)
 	}
 	d := &auditDetails{}
-	d.text(fmt.Sprintf("role=%s disabled=%t groups=%d", after.Role, after.Disabled, len(saved)))
+	d.text(fmt.Sprintf("role=%s disabled=%t groups=%d", after.Role, after.Disabled, len(saved.Groups)))
 	d.fields(store.FormFields(before, nil), store.FormFields(after, nil))
 	gm, _, _ := s.nameMaps(r)
-	d.change("groups", names(gm, shown.Groups), names(gm, want.Groups))
+	d.change("groups", names(gm, saved.GroupsWere), names(gm, saved.Groups))
 	if before.Disabled != after.Disabled {
 		if err := s.offboarded(ctx, d, after); err != nil {
 			s.log.Error("listing the clients of an account failed", "user", after.ID, "err", err)
@@ -622,18 +625,23 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		// It also revokes the pending links, in the same transaction, so
 		// a link in use cannot set its password over this one, and ends
 		// the account's sessions: whoever held the old password is signed
-		// out, also when administrators reset their own.
-		if err := s.svc.Store.SetPassword(ctx, u.ID, h, true, keep); errors.Is(err, store.ErrNotFound) {
+		// out, also when administrators reset their own. Their session gets
+		// another token then.
+		hash, use := s.newToken(w, r)
+		if err := s.svc.Store.SetPassword(ctx, u.ID, h, true, keep, hash); errors.Is(err, store.ErrNotFound) {
 			s.notFound(w, r)
 			return
 		} else if err != nil {
 			s.serverError(w, r, err)
 			return
 		}
+		if self {
+			use()
+		}
 		u.PasswordHash, u.MustChangePassword = h, true
 		s.audit(r, "user.password_reset", u.Username, "")
 		if !self {
-			s.svc.NotifySecurity(ctx, u, core.NoticePasswordResetAdmin, getRC(r).ip)
+			s.svc.NotifySecurity(ctx, u, core.NoticePasswordResetAdmin, "")
 		}
 		// Reloaded, so the form shows (and saves over) the account as it is.
 		if cur, err := s.svc.Store.GetUser(ctx, u.ID); err == nil {
@@ -651,7 +659,7 @@ func (s *Server) handleUserAction(w http.ResponseWriter, r *http.Request) {
 		}
 		s.audit(r, "user.2fa_reset", u.Username, "")
 		if !self {
-			s.svc.NotifySecurity(ctx, u, core.Notice2FAReset, getRC(r).ip)
+			s.svc.NotifySecurity(ctx, u, core.Notice2FAReset, "")
 		}
 		redirect(w, r, "/users/"+u.ID+"?flash=flash.2fa_reset")
 	case "send_link":

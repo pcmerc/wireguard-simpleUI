@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -20,7 +21,7 @@ import (
 	"github.com/go-sql-driver/mysql"   // MySQL driver
 	"github.com/jackc/pgx/v5/pgconn"   // PostgreSQL errors
 	_ "github.com/jackc/pgx/v5/stdlib" // PostgreSQL driver
-	_ "modernc.org/sqlite"             // pure Go SQLite driver
+	"modernc.org/sqlite"               // pure Go SQLite driver
 )
 
 // ErrNotFound is returned when a record does not exist.
@@ -36,6 +37,18 @@ var ErrEmailInUse = errors.New("store: email address in use")
 // ErrProviderLinked is returned when an identity would be linked to an
 // account that already has one from the same provider.
 var ErrProviderLinked = errors.New("store: account already linked to this provider")
+
+// SQLite's own LOWER leaves every letter but A to Z as it is, so that a
+// search for a name in lower case, as the other databases have it, would not
+// find "Österreich".
+func init() {
+	sqlite.MustRegisterDeterministicScalarFunction("lower", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		if s, ok := args[0].(string); ok {
+			return strings.ToLower(s), nil
+		}
+		return args[0], nil
+	})
+}
 
 type dialect int
 
@@ -73,9 +86,16 @@ func OpenExisting(ctx context.Context, driver, dsn, dataDir string) (*Store, err
 	}
 	if v != SchemaVersion() {
 		s.Close()
+		if v > SchemaVersion() {
+			return nil, errNewerSchema(v)
+		}
 		return nil, fmt.Errorf("store: the database schema is version %d, this version uses %d: run the service of this version once to upgrade it", v, SchemaVersion())
 	}
 	return s, nil
+}
+
+func errNewerSchema(v int64) error {
+	return fmt.Errorf("store: the database was used by a newer version (its schema is version %d, this version uses %d): use that version or a newer one", v, SchemaVersion())
 }
 
 // OpenAsIs connects to an existing database without creating or changing
@@ -281,8 +301,8 @@ func (s *Store) tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }() // also at a panic; nothing after the commit
 	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	return tx.Commit()
@@ -405,15 +425,14 @@ func (s *Store) lockedTxOnce(ctx context.Context, fn func(tx *sql.Tx) error) err
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }() // also at a panic; nothing after the commit
 	if s.d != dialectSQLite {
 		var v int64
 		if err := s.queryRow(ctx, tx, `SELECT version FROM schema_migrations WHERE version = 1 FOR UPDATE`).Scan(&v); err != nil {
-			_ = tx.Rollback()
 			return fmt.Errorf("store: lock assignments: %w", err)
 		}
 	}
 	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	return tx.Commit()

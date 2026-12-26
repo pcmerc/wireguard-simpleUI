@@ -84,6 +84,9 @@ type problem struct {
 	// unknown says that whether it is still wrong cannot be told, such as
 	// the state of a worker without contact: an alert stays as it is.
 	unknown bool
+	// elsewhere says that a worker without contact to this server had some
+	// since, by the database: with another main server, if there is one.
+	elsewhere bool
 }
 
 // alertState is what checkAlerts remembers between its runs.
@@ -132,6 +135,13 @@ func (svc *Service) problems(ctx context.Context, now time.Time) (wrong map[aler
 		st, ok := svc.LocationStatusOf(li.ID)
 		if !ok || !st.Online(now) {
 			p.since = st.LastSeen
+			seen := time.Unix(li.Location.LastSeen, 0)
+			if seen.After(st.LastSeen) {
+				p.elsewhere = now.Sub(seen).Abs() < 5*time.Minute
+				if !p.since.IsZero() && seen.Before(now) {
+					p.since = seen
+				}
+			}
 			wrong[offline] = p
 			wrong[notApplied] = problem{unknown: true}
 		} else if p.detail = cmp.Or(st.Error, st.LimitsError); p.detail != "" {
@@ -241,6 +251,10 @@ func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
 		return err
 	}
 	for k, p := range found {
+		if len(others) > 0 && p.elsewhere {
+			delete(found, k)
+			continue
+		}
 		if len(others) > 0 && p.detail != "" {
 			p.detail = host + ": " + p.detail
 		}
@@ -260,10 +274,13 @@ func (svc *Service) checkAlerts(ctx context.Context, now time.Time) error {
 	gone := map[string]time.Time{} // what stays of st.clear
 	for _, a := range open {
 		k := alertKey{a.Kind, a.Subject}
-		if _, runs := others[a.Server]; runs {
+		p, wrong := found[k]
+		// A worker says itself whether it works, also when it reported to
+		// another server before.
+		says := a.Kind == AlertNotApplied && !k.own() && watched[k]
+		if _, runs := others[a.Server]; runs && !says {
 			continue // what this server sees says nothing about that one
 		}
-		p, wrong := found[k]
 		// What a server that stopped had for itself goes on with the one that
 		// runs in its place: on the same host, or alone and only since then,
 		// as a container that was made anew. Another one, which ran next to

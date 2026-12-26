@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/pcmerc/wireguard-simpleui/internal/secure"
 )
@@ -59,7 +60,8 @@ var ErrQuota = errors.New("store: the owner has as many clients as allowed")
 
 // CreateClient inserts c, narrowed to locations when there are any (none:
 // all of its group's), in one transaction. It returns ErrNoGroup when c's
-// group does not exist and ErrNoLocation for an unknown location.
+// group does not exist, ErrNoOwner when its owner does not, and
+// ErrNoLocation for an unknown location.
 func (s *Store) CreateClient(ctx context.Context, c *Client, locations ...string) error {
 	return s.CreateClientWithin(ctx, c, -1, locations...)
 }
@@ -103,6 +105,9 @@ func (s *Store) PlaceClient(ctx context.Context, c *Client, maxOwned int64, plac
 		t := now()
 		c.CreatedAt, c.UpdatedAt = t, t
 		if err := s.checkGroup(ctx, tx, c.GroupID); err != nil {
+			return err
+		}
+		if err := s.checkOwner(ctx, tx, c.OwnerID); err != nil {
 			return err
 		}
 		if maxOwned >= 0 {
@@ -156,8 +161,8 @@ func ClientVersion(c *Client, narrowed []string) string {
 // ClientVersion of the client as the form showed it. Keys are left alone
 // (SetClientKeys and SetClientPresharedKey write them). It returns
 // ErrChanged when the stored client and its narrowing no longer have that
-// version, ErrNotFound when it does not exist and ErrNoGroup when c's group
-// does not exist.
+// version, ErrNotFound when it does not exist, and ErrNoGroup and ErrNoOwner
+// when c's group or owner does not exist.
 func (s *Store) UpdateClient(ctx context.Context, c *Client, version string) error {
 	return s.UpdatePlacedClient(ctx, c, version, nil, false, nil)
 }
@@ -197,6 +202,9 @@ func (s *Store) UpdatePlacedClient(ctx context.Context, c *Client, version strin
 			return ErrChanged
 		}
 		if err := s.checkGroup(ctx, tx, c.GroupID); err != nil {
+			return err
+		}
+		if err := s.checkOwner(ctx, tx, c.OwnerID); err != nil {
 			return err
 		}
 		if c.OwnerID != cur.OwnerID && cur.OwnerID != "" {
@@ -460,6 +468,61 @@ func (s *Store) checkGroup(ctx context.Context, tx *sql.Tx, id string) error {
 	return err
 }
 
+// ErrNoOwner is returned for a client of an account that does not exist.
+var ErrNoOwner = errors.New("store: the owner does not exist")
+
+// checkOwner returns ErrNoOwner when the account id ("" for none) does not
+// exist: one that is deleted at the same moment must not leave a client that
+// works (see DeleteUser).
+func (s *Store) checkOwner(ctx context.Context, tx *sql.Tx, id string) error {
+	if id == "" {
+		return nil
+	}
+	var one int
+	err := s.queryRow(ctx, tx, `SELECT 1 FROM app_users WHERE id = ?`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNoOwner
+	}
+	return err
+}
+
+// ReleaseOrphans does what DeleteUser does for clients of accounts that do
+// not exist, which versions before 0.14.6 could leave (see checkOwner), and
+// returns the names of those it disabled.
+func (s *Store) ReleaseOrphans(ctx context.Context) (disabled []string, err error) {
+	const orphan = `owner_id <> '' AND owner_id NOT IN (SELECT id FROM app_users)`
+	err = s.lockedTx(ctx, func(tx *sql.Tx) error {
+		disabled = nil
+		var n int
+		if err := s.queryRow(ctx, tx, `SELECT COUNT(*) FROM clients WHERE `+orphan).Scan(&n); err != nil || n == 0 {
+			return err
+		}
+		if err := s.revokeLinksOf(ctx, tx, orphan); err != nil {
+			return err
+		}
+		rows, err := s.query(ctx, tx, `SELECT name FROM clients WHERE `+orphan+` AND enabled = ? AND keep_without_owner = ? ORDER BY name, id`, true, false)
+		if err != nil {
+			return err
+		}
+		if disabled, err = scanStrings(rows); err != nil {
+			return err
+		}
+		if _, err := s.exec(ctx, tx, `UPDATE clients SET enabled = ?, updated_at = ? WHERE `+orphan+` AND keep_without_owner = ?`, false, now(), false); err != nil {
+			return err
+		}
+		// An address that the owner chose.
+		if _, err := s.exec(ctx, tx, `UPDATE clients SET email = '' WHERE `+orphan+` AND created_by = owner_id`); err != nil {
+			return err
+		}
+		_, err = s.exec(ctx, tx, `UPDATE clients SET owner_id = '' WHERE `+orphan)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return disabled, nil
+}
+
 // GetClient returns a client by ID.
 func (s *Store) GetClient(ctx context.Context, id string) (*Client, error) {
 	return scanClient(s.queryRow(ctx, s.db, `SELECT `+clientColumns+` FROM clients WHERE id = ?`, id))
@@ -561,48 +624,78 @@ func (s *Store) DeleteClient(ctx context.Context, c *Client) error {
 	})
 }
 
-// DisableExpiredClients disables enabled clients whose expiry has passed and
-// returns them.
-func (s *Store) DisableExpiredClients(ctx context.Context, at int64) ([]*Client, error) {
-	var out, found []*Client
-	err := s.tx(ctx, func(tx *sql.Tx) error {
-		rows, err := s.query(ctx, tx, `SELECT `+clientColumns+` FROM clients WHERE enabled = ? AND expires_at > 0 AND expires_at <= ?`, true, at)
+// expireWait bounds disabling one client that expired or was not used.
+const expireWait = 5 * time.Second
+
+// DisableExpiredClients disables enabled clients whose expiry has passed, each
+// together with writing the audit entry that entry returns for it, and calls
+// did with that as soon as it is done. Each is on its own, so that many of
+// them, or one that somebody else changes just now, do not hold up the others:
+// with an error, others may be disabled all the same.
+func (s *Store) DisableExpiredClients(ctx context.Context, at int64, entry func(*Client) *AuditEntry, did func(*Client, *AuditEntry)) error {
+	rows, err := s.query(ctx, s.db, `SELECT `+clientColumns+` FROM clients WHERE enabled = ? AND expires_at > 0 AND expires_at <= ?`, true, at)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var found []*Client
+	for rows.Next() {
+		c, err := scanClient(rows)
 		if err != nil {
 			return err
 		}
-		for rows.Next() {
-			c, err := scanClient(rows)
-			if err != nil {
-				rows.Close()
-				return err
-			}
-			found = append(found, c)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
+		found = append(found, c)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	var failed error
+	for _, c := range found {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		for _, c := range found {
-			// Not one that was given more time since it was read.
-			res, err := s.exec(ctx, tx, `UPDATE clients SET enabled = ?, updated_at = ? WHERE id = ? AND enabled = ? AND expires_at > 0 AND expires_at <= ?`, false, at, c.ID, true, at)
-			if err != nil {
-				return err
-			}
-			if n, err := res.RowsAffected(); err != nil {
-				return err
-			} else if n > 0 {
-				out = append(out, c)
-			}
+		e := entry(c)
+		if done, err := s.disableExpired(ctx, c.ID, at, e); err != nil {
+			failed = err
+		} else if done {
+			did(c, e)
 		}
-		return nil
+	}
+	return failed
+}
+
+// disableExpired disables a client unless it was given more time since it was
+// read. The end of ctx does not cut it off, or nobody would know whether it
+// did; and what waits for longer is not done later, as it is in a transaction.
+func (s *Store) disableExpired(ctx context.Context, id string, at int64, e *AuditEntry) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), expireWait)
+	defer cancel()
+	done := false
+	err := s.retryTx(ctx, func(tx *sql.Tx) error {
+		done = false
+		res, err := s.exec(ctx, tx, `UPDATE clients SET enabled = ?, updated_at = ? WHERE id = ? AND enabled = ? AND expires_at > 0 AND expires_at <= ?`, false, at, id, true, at)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return err
+		}
+		done = true
+		return s.addAudit(ctx, tx, e)
 	})
-	return out, err
+	return done && err == nil, err
 }
 
 // DisableUnusedClient disables the client c, which was last used at since
-// at the latest, and returns whether it did: not when it was used, changed
-// or exempted since c was read.
-func (s *Store) DisableUnusedClient(ctx context.Context, c *Client, since int64) (bool, error) {
+// at the latest, together with writing the audit entry e, and returns whether
+// it did: not when it was used, changed or exempted since c was read. The end
+// of ctx does not cut it off, as with those that expired.
+func (s *Store) DisableUnusedClient(ctx context.Context, c *Client, since int64, e *AuditEntry) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), expireWait)
+	defer cancel()
 	done := false
 	err := s.retryTx(ctx, func(tx *sql.Tx) error {
 		done = false
@@ -623,7 +716,7 @@ func (s *Store) DisableUnusedClient(ctx context.Context, c *Client, since int64)
 			return err
 		}
 		done = true
-		return nil
+		return s.addAudit(ctx, tx, e)
 	})
 	return done && err == nil, err
 }

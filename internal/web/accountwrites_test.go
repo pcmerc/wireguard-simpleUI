@@ -147,7 +147,7 @@ func TestPasswordChangeKeepsAdministratorReset(t *testing.T) {
 	}
 	w := b.postDuringChange("/profile/password", url.Values{"current_password": {testPassword},
 		"new_password": {"Mine-Passw0rd-123456"}, "confirm_password": {"Mine-Passw0rd-123456"}}, func() {
-		if err := e.svc.Store.SetPassword(context.Background(), jo.ID, reset, true, ""); err != nil {
+		if err := e.svc.Store.SetPassword(context.Background(), jo.ID, reset, true, "", ""); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -201,7 +201,7 @@ func TestStaleUserFormKeepsOtherChanges(t *testing.T) {
 	// The account's user changing their name cannot hold off a disable.
 	jo := e.user("jo", rbac.RoleUser)
 	shown = admin.shown("/users/" + jo.ID)
-	if err := e.svc.Store.UpdateProfile(ctx, jo.ID, store.ProfileChange{DisplayName: "Jo"}); err != nil {
+	if _, _, err := e.svc.Store.UpdateProfile(ctx, jo.ID, store.ProfileChange{DisplayName: "Jo"}); err != nil {
 		t.Fatal(err)
 	}
 	form = url.Values{"username": {"jo"}, "email": {""}, "role": {rbac.RoleUser}, "disabled": {"on"}, "shown": {shown}}
@@ -397,7 +397,7 @@ func TestAccountLinkAfterAdministratorReset(t *testing.T) {
 		t.Fatalf("link page: %d", page.StatusCode)
 	}
 	w := b.postDuringChange("/account/"+tok, url.Values{"new_password": {"Link-Passw0rd-12345"}, "confirm_password": {"Link-Passw0rd-12345"}}, func() {
-		if err := e.svc.Store.SetPassword(ctx, bob.ID, "admin-reset", true, ""); err != nil {
+		if err := e.svc.Store.SetPassword(ctx, bob.ID, "admin-reset", true, "", ""); err != nil {
 			t.Fatal(err)
 		}
 	})

@@ -640,7 +640,7 @@ func (s *Server) resolveSSOUser(r *http.Request, p *auth.Provider, id *auth.Iden
 			// concurrent sign-in with the same address finds the account
 			// already linked, and none finds it without its groups, which
 			// later ones do not have to apply (sync_on_login).
-			err = s.svc.Store.CreateSSOUser(ctx, u, &store.SSOIdentity{Provider: p.Cfg.ID, Subject: id.Subject, Email: id.Email}, groups...)
+			groups, err = s.svc.Store.CreateSSOUser(ctx, u, &store.SSOIdentity{Provider: p.Cfg.ID, Subject: id.Subject, Email: id.Email}, groups)
 			if errors.Is(err, store.ErrEmailInUse) {
 				return nil, ssoRefused("an account with this email address was created meanwhile")
 			} else if errors.Is(err, store.ErrConflict) {
@@ -729,7 +729,7 @@ func (s *Server) applySSOMappings(r *http.Request, u *store.User, d auth.Decisio
 	if err != nil {
 		return err
 	}
-	before, err := s.svc.Store.SyncUserGroups(ctx, u.ID, ids)
+	before, after, err := s.svc.Store.SyncUserGroups(ctx, u.ID, ids)
 	switch {
 	case errors.Is(err, store.ErrUserChanged):
 		return ssoDisabled(u)
@@ -738,7 +738,7 @@ func (s *Server) applySSOMappings(r *http.Request, u *store.User, d auth.Decisio
 	case err != nil:
 		return err
 	}
-	s.auditSSOGroups(r, u, before, ids)
+	s.auditSSOGroups(r, u, before, after)
 	return nil
 }
 

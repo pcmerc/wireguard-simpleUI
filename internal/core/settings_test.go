@@ -105,8 +105,10 @@ func TestSettingsOfTwoServers(t *testing.T) {
 func TestServerNetworksOfClients(t *testing.T) {
 	ctx := context.Background()
 	svc := syncService(t, &atomic.Bool{})
-	if _, err := svc.CreateClient(ctx, ClientInput{Name: "site", Enabled: true, Keepalive: -1, RoutedIPs: []string{"10.9.0.0/24"}}, ""); err != nil {
+	if c, err := svc.CreateClient(ctx, ClientInput{Name: "site", Enabled: true, Keepalive: -1, RoutedIPs: []string{"10.9.0.0/24"}}, ""); err != nil {
 		t.Fatal(err)
+	} else if c.Addresses[0] != "10.8.0.2/32" {
+		t.Fatalf("addresses %v", c.Addresses)
 	}
 	set := func(addresses ...string) error {
 		_, _, err := svc.UpdateSettings(ctx, func(s *Settings) error { s.Addresses = addresses; return nil })
@@ -116,6 +118,8 @@ func TestServerNetworksOfClients(t *testing.T) {
 		{"10.8.0.1/23", ""},
 		{"10.8.0.1/15", "routed to client"},
 		{"10.1.0.1/24", "outside the new server networks"},
+		{"10.8.0.2/24", "has the new server address 10.8.0.2"},
+		{"10.8.0.3/24", ""},
 	} {
 		err := set(tc.address, "fd42:42:42::1/64")
 		if ve := new(ValidationError); tc.want == "" && err != nil || tc.want != "" && (!errors.As(err, &ve) || !strings.Contains(err.Error(), tc.want)) {

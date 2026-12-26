@@ -74,12 +74,12 @@ jobs:
         env:
           WGSUI_TEST_DB_DRIVER: postgres
           WGSUI_TEST_DB_DSN: postgres://wgsui:wgsui@127.0.0.1:5432/wgsui?sslmode=disable
-        run: go test -count=1 -timeout 30m -p 1 ./internal/store/... ./internal/core/... ./internal/cluster/... ./internal/web/...
+        run: go test -count=1 -timeout 30m -p 1 ./cmd/... ./internal/store/... ./internal/core/... ./internal/cluster/... ./internal/web/...
       - name: test (MySQL)
         env:
           WGSUI_TEST_DB_DRIVER: mysql
           WGSUI_TEST_DB_DSN: wgsui:wgsui@tcp(127.0.0.1:3306)/wgsui
-        run: go test -count=1 -timeout 30m -p 1 ./internal/store/... ./internal/core/... ./internal/cluster/... ./internal/web/...
+        run: go test -count=1 -timeout 30m -p 1 ./cmd/... ./internal/store/... ./internal/core/... ./internal/cluster/... ./internal/web/...
 
   docker:
     runs-on: ubuntu-latest

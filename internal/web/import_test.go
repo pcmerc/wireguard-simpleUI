@@ -16,6 +16,7 @@ import (
 	"github.com/pcmerc/wireguard-simpleui/internal/config"
 	"github.com/pcmerc/wireguard-simpleui/internal/rbac"
 	"github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 	"github.com/pcmerc/wireguard-simpleui/internal/wg"
 )
 
@@ -338,7 +339,15 @@ func TestInvitationsNeedPasswords(t *testing.T) {
 			t.Errorf("%s: no invitation", p)
 		}
 	}
+	bob := e.login("bob")
+	storetest.Exec(t, e.svc.Store, "UPDATE app_users SET must_change_password = TRUE WHERE username = 'bob'")
+	if r := bob.get("/profile"); r.Header.Get("Location") != "/profile/password" {
+		t.Errorf("a password that has to be changed: %d", r.StatusCode)
+	}
 	e.srv.cfg.Auth.LocalLogin = false
+	if r := bob.get("/profile"); r.StatusCode != http.StatusOK {
+		t.Errorf("without sign-in by password: %d %s", r.StatusCode, r.Header.Get("Location"))
+	}
 	e.srv.cfg.Auth.Providers = []config.ProviderConfig{{ID: "corp", Type: "oidc", DisplayName: "Corp", IssuerURL: "https://sso.example.com"}}
 	for _, p := range pages {
 		if r := a.get(p); r.StatusCode != http.StatusOK || invite.MatchString(r.Body) {

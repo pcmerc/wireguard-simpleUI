@@ -19,6 +19,32 @@ func auditIDs(list []*AuditEntry) []string {
 	return out
 }
 
+// A search finds names in any script, whatever their case.
+func TestSearchOfNames(t *testing.T) {
+	ctx := t.Context()
+	s := open(t)
+	for i, n := range []string{"Österreich", "ÉMILE", "Дмитрий", "plain"} {
+		if err := s.AddAudit(ctx, &AuditEntry{Actor: "ann", Action: "client.created", Target: n}); err != nil {
+			t.Fatal(err)
+		}
+		c := &Client{Name: n, PublicKey: fmt.Sprint("key", i)}
+		if err := s.CreateClient(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SaveHistory(ctx, &HistoryBatch{Mark: int64(i + 1), New: []*Connection{{ClientID: c.ID, LocationID: MainLocation, Address: "192.0.2.1", Network: "192.0.2.0/24", StartedAt: 1, LastSeen: 2}}}); err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{n, strings.ToLower(n), strings.ToUpper(n)} {
+			if list, _, err := s.ListAudit(ctx, AuditFilter{Query: q}, 10, 0); err != nil || len(list) != 1 || list[0].Target != n {
+				t.Errorf("audit log: %q finds %d (%v)", q, len(list), err)
+			}
+			if list, _, err := s.ListConnections(ctx, HistoryFilter{Query: q, Scope: ClientScope{All: true}}, 10, 0); err != nil || len(list) != 1 || list[0].ClientID != c.ID {
+				t.Errorf("activity: %q finds %d (%v)", q, len(list), err)
+			}
+		}
+	}
+}
+
 func TestAuditFilter(t *testing.T) {
 	ctx := context.Background()
 	s := open(t)

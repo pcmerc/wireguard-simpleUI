@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Resolver returns the current SMTP configuration. It is called for every
@@ -112,7 +113,7 @@ func (m *Mailer) deliver(ctx context.Context, msg Message) error {
 	}
 	if err != nil {
 		// The mail server's answer often repeats the address.
-		m.log.Warn("sending email failed", "to", redact(msg.To), "err", strings.ReplaceAll(err.Error(), msg.To, redact(msg.To)))
+		m.log.Warn("sending email failed", "to", redact(msg.To), "err", HideAddresses(strings.ReplaceAll(err.Error(), msg.To, redact(msg.To))))
 		return err
 	}
 	m.log.Info("email sent", "to", redact(msg.To), "subject", msg.Subject)
@@ -125,7 +126,8 @@ func redact(addr string) string {
 	if !ok || local == "" {
 		return "***"
 	}
-	return local[:1] + "***@" + domain
+	_, n := utf8.DecodeRuneInString(local)
+	return local[:n] + "***@" + domain
 }
 
 func cutLast(s, sep string) (string, string, bool) {

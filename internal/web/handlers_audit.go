@@ -1,6 +1,7 @@
 package web
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/csv"
@@ -162,7 +163,7 @@ func (s *Server) handleAuditExport(w http.ResponseWriter, r *http.Request) {
 	sender := s.senderCheck(r.WithContext(ctx))
 	err := s.svc.Store.EachAudit(ctx, f, auditExportPage, func(page []*store.AuditEntry) error {
 		if !sender.ok() {
-			return errors.New("the sender was signed out or their account changed")
+			return cmp.Or(sender.err, errors.New("the sender was signed out or their account changed"))
 		}
 		// The server's own limit on the whole answer would cut long ones.
 		_ = rc.SetWriteDeadline(time.Now().Add(auditExportWrite))

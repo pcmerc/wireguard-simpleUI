@@ -434,6 +434,8 @@ func (s *Store) lockMigrations(ctx context.Context) (unlock func(), err error) {
 			c.Close()
 			return nil, err
 		}
+		// It only waits, for as long as the changes take.
+		_, _ = c.ExecContext(ctx, `SET LOCAL idle_in_transaction_session_timeout = 0`)
 	}
 	unlock = func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -516,7 +518,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		return fmt.Errorf("store: read schema version: %w", err)
 	}
 	if current > int64(len(migrations)) {
-		return fmt.Errorf("store: database schema version %d is newer than this binary supports (%d)", current, len(migrations))
+		return errNewerSchema(current)
 	}
 	// MySQL commits each change of the schema at once: what is left of an
 	// upgrade that was interrupted, or of the first start, is there already.

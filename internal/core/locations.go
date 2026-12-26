@@ -927,6 +927,9 @@ func (svc *Service) WorkerByPin(ctx context.Context, pin string) (*store.Locatio
 	return svc.Store.GetLocationByPin(ctx, pin)
 }
 
+// ErrNoClusterAddress is returned while no address for workers is known.
+var ErrNoClusterAddress = errors.New("core: set the server's endpoint, or WGSUI_CLUSTER_ADDRESS, so workers can reach it")
+
 // ClusterAddress returns the host:port at which workers reach this server:
 // the configured address, or the WireGuard endpoint's host with the port
 // the main server listens on for workers.
@@ -945,7 +948,7 @@ func (svc *Service) ClusterAddress(ctx context.Context) (string, error) {
 	host = strings.Trim(host, "[]")
 	_, port, err := net.SplitHostPort(svc.Cfg.Cluster.Listen)
 	if host == "" || err != nil {
-		return "", errors.New("core: set the server's endpoint, or WGSUI_CLUSTER_ADDRESS, so workers can reach it")
+		return "", ErrNoClusterAddress
 	}
 	return net.JoinHostPort(host, port), nil
 }
@@ -1305,18 +1308,36 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 	if err != nil {
 		return err
 	}
+	prev, err := svc.takeReport(l, r, gen, now, complete, keys, may, listed)
+	if err != nil {
+		return err
+	}
+	// The database records contact at most once a minute, and only while
+	// the worker is still the location's.
+	if prev == nil || now.Sub(time.Unix(cur.LastSeen, 0)).Abs() >= time.Minute || prev.Version != r.Version || cur.AppVersion != r.Version {
+		if err := svc.Store.TouchLocation(ctx, l.ID, l.TLSPin, now.Unix(), r.Implementation, r.Version); err != nil {
+			svc.Log.Warn("recording worker contact failed", "location", l.ID, "err", err)
+		}
+	}
+	return nil
+}
+
+// takeReport takes in a report for LocationReport, unless the location's
+// statistics were reset since gen, and returns the status before it. keys are
+// the clients that the location serves (nil if that is not known), may those
+// that may use it, and listed those that the report has.
+func (svc *Service) takeReport(l *store.Location, r Report, gen uint64, now time.Time, complete bool, keys, may, listed map[string]bool) (*LocationStatus, error) {
 	svc.statsMu.Lock()
+	defer svc.statsMu.Unlock() // also at a panic, after which the server goes on
 	if svc.statsGen[l.ID] != gen {
-		svc.statsMu.Unlock()
-		return ErrWorkerReplaced
+		return nil, ErrWorkerReplaced
 	}
 	was := svc.removals[l.ID]
 	seen := was.of(r.Run)
 	if r.Seq > 0 && r.Seq <= seen.seq {
 		// It was on its way for long: its counters are lower than those of a
 		// later one, and would seem to have begun anew.
-		svc.statsMu.Unlock()
-		return ErrReportLate
+		return nil, ErrReportLate
 	}
 	if seen.back > was.back && seen.back%360 == 3 {
 		svc.Log.Warn("two workers report as the same one: was its state directory copied to another host? Each worker needs its own; remove one of the two", "location", l.ID, "name", l.Name)
@@ -1413,15 +1434,7 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 	}
 	svc.removals[l.ID] = seen
 	c.IngestAll(r.Peers, removed, now) // before a later report
-	svc.statsMu.Unlock()
-	// The database records contact at most once a minute, and only while
-	// the worker is still the location's.
-	if prev == nil || now.Sub(time.Unix(cur.LastSeen, 0)) >= time.Minute || prev.Version != r.Version || cur.AppVersion != r.Version {
-		if err := svc.Store.TouchLocation(ctx, l.ID, l.TLSPin, now.Unix(), r.Implementation, r.Version); err != nil {
-			svc.Log.Warn("recording worker contact failed", "location", l.ID, "err", err)
-		}
-	}
-	return nil
+	return prev, nil
 }
 
 // LocationStatusOf returns the last report of a worker location.

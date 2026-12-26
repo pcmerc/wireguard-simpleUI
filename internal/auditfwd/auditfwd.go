@@ -312,6 +312,9 @@ func (f *Forwarder) run(ctx context.Context) {
 		}
 	}
 	left(0)
+	if c.unsure > 0 {
+		f.log.Warn("the log server did not close the connection in time after the last audit entries: it may still read them, or not have them; the audit log has them", "target", f.target.String(), "entries", c.unsure)
+	}
 }
 
 // incomplete reports whether entries were left out and that was not told.
@@ -395,6 +398,9 @@ type conn struct {
 	// stands fires when l has stood for long enough to say that forwarding
 	// works; nil when that is known.
 	stands <-chan time.Time
+	// unsure is how many entries nobody will know of whether they arrived,
+	// after the end.
+	unsure int
 }
 
 // message is an entry to send. One that says that n others were left out
@@ -633,6 +639,23 @@ func (c *conn) dial(ctx context.Context) error {
 	return err
 }
 
+// recent returns how many entries were written less than f.confirm before at,
+// so that they may not have been received.
+func (c *conn) recent(at time.Time) int {
+	n := 0
+	for _, w := range c.sent {
+		if at.Sub(w.at) < c.f.confirm {
+			n += w.n
+		}
+	}
+	for _, o := range c.over {
+		if at.Sub(o.to) < c.f.confirm {
+			n += o.n
+		}
+	}
+	return n
+}
+
 // finish ends the connection once the server has read everything. It
 // reports false when something is to be sent again.
 func (c *conn) finish(ctx context.Context) bool {
@@ -640,14 +663,15 @@ func (c *conn) finish(ctx context.Context) bool {
 		return len(c.again) == 0
 	}
 	l := c.l
-	if w, ok := l.Conn.(interface{ CloseWrite() error }); ok && w.CloseWrite() == nil {
-		t := time.NewTimer(goodbye)
-		defer t.Stop()
-		select {
-		case <-l.gone:
-		case <-ctx.Done():
-		case <-t.C:
-		}
+	if w, ok := l.Conn.(interface{ CloseWrite() error }); ok {
+		_ = w.CloseWrite() // when it fails, the connection ended, and l.gone says how
+	}
+	t := time.NewTimer(goodbye)
+	defer t.Stop()
+	select {
+	case <-l.gone:
+	case <-ctx.Done():
+	case <-t.C:
 	}
 	select {
 	case <-l.gone:
@@ -655,6 +679,7 @@ func (c *conn) finish(ctx context.Context) bool {
 			c.lost()
 		}
 	default:
+		c.unsure = c.recent(time.Now())
 	}
 	return len(c.again) == 0
 }

@@ -190,6 +190,7 @@ type clock struct {
 const (
 	clockJump   = 10 * time.Minute // what a clock does not gain or lose by itself
 	clockSettle = 5 * time.Minute  // after that it is right: it was set, or the host was asleep
+	clockUnset  = time.Hour        // for how long after the start one that is behind what was saved is not set yet
 )
 
 // right reports whether wall is the time, up after the program started.
@@ -204,13 +205,53 @@ func (c *clock) right(wall time.Time, up time.Duration) bool {
 	return false
 }
 
+// unset reports whether the clock is not set yet at time now, up after the
+// program started: a host without a clock of its own starts years back, until
+// it has the time from the network, and what is saved then would take the place
+// of what was counted before.
+func (svc *Service) unset(ctx context.Context, now time.Time, up time.Duration) (bool, error) {
+	if up >= clockUnset {
+		return false, nil
+	}
+	saved, err := svc.Store.HistorySaved(ctx)
+	return now.Add(clockJump).UnixNano() < saved, err
+}
+
+// countClock is the clock by which what clients move is counted.
+type countClock struct {
+	mu    sync.Mutex
+	start time.Time
+	clock
+}
+
+// countsAt returns why nothing is to be counted at time now, or "".
+func (svc *Service) countsAt(ctx context.Context, now time.Time) (string, error) {
+	c := &svc.counting
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.start.IsZero() {
+		c.start = now
+	}
+	up := now.Sub(c.start)
+	if c.wall.IsZero() { // what is saved after it was right once is by this clock, also when that was ahead
+		if unset, err := svc.unset(ctx, now, up); err != nil {
+			return "", err
+		} else if unset {
+			return "the clock of this host is behind what was saved last; what clients move is counted when it is set, or in an hour", nil
+		}
+	}
+	if !c.right(now.Round(0), up) {
+		return "the clock of this host jumped; what clients move is counted again when it is back, or in some minutes", nil
+	}
+	return "", nil
+}
+
 func (svc *Service) watchHistory(ctx context.Context) {
 	t := time.NewTicker(historyTick)
 	defer t.Stop()
 	failing := false
 	var checked time.Time
-	var clock clock
-	start := time.Now()
+	var told string
 	for {
 		select {
 		case <-ctx.Done():
@@ -218,13 +259,18 @@ func (svc *Service) watchHistory(ctx context.Context) {
 		case <-t.C:
 		}
 		now := time.Now()
-		if odd := clock.odd; !clock.right(now.Round(0), now.Sub(start)) {
-			if !odd {
-				svc.Log.Warn("the clock of this host jumped; what clients move is counted again when it is back, or in some minutes", "now", now.UTC().Format(time.RFC3339))
+		why, err := svc.countsAt(ctx, now)
+		if why != "" {
+			if why != told {
+				svc.Log.Warn(why, "now", now.UTC().Format(time.RFC3339))
 			}
+			told = why
 			continue
 		}
-		err := svc.recordHistory(ctx, now, false)
+		if err == nil {
+			told = ""
+			err = svc.recordHistory(ctx, now, false)
+		}
 		if err == nil && (now.Sub(checked) >= historySave || now.Before(checked)) {
 			err = svc.watchBandwidth(ctx)
 			checked = now
@@ -270,7 +316,7 @@ func (svc *Service) recordHistory(ctx context.Context, now time.Time, save bool)
 			// It was saved after all: go on from there.
 			saved, h.loaded = h.historyState, false
 		} else {
-			h.unsure = false
+			h.unsure, h.mark = false, max(h.mark, last) // so that one that is ahead is put right
 		}
 	}
 	if !h.loaded {
@@ -310,6 +356,14 @@ func (svc *Service) loadHistory(ctx context.Context, h *historian, now time.Time
 	if err := svc.Store.BeginHistory(ctx, now.Unix()); err != nil {
 		return err
 	}
+	if h.host == "" {
+		h.host, _ = os.Hostname()
+	}
+	// First, as it waits for what the run before is still saving.
+	own, err := svc.Store.HistoryMark(ctx, h.host)
+	if err != nil {
+		return err
+	}
 	activity, err := svc.Store.ClientActivity(ctx)
 	if err != nil {
 		return err
@@ -327,13 +381,13 @@ func (svc *Service) loadHistory(ctx context.Context, h *historian, now time.Time
 	if err != nil {
 		return err
 	}
-	if h.host == "" {
-		h.host, _ = os.Hostname()
-	}
 	h.reset()
 	h.loaded, h.began, h.saved, h.startDay = true, now, now, day
 	if mark > 0 {
 		h.from = time.Unix(0, mark)
+	}
+	if h.mark == 0 {
+		h.mark = max(mark, own) // the next one has to be another
 	}
 	for at, n := range started {
 		h.started[place{at[0], at[1]}] = n
@@ -892,7 +946,13 @@ func endpointAddress(endpoint string) (address, network string) {
 // saveHistory writes what happened since the last time. When that fails it
 // is kept for the next.
 func (svc *Service) saveHistory(ctx context.Context, h *historian, now time.Time) error {
-	h.mark = max(h.mark+1, now.UnixNano())
+	at := now.UnixNano()
+	ahead := h.mark-at > int64(clockJump) // of a clock that is right again: see unset
+	if ahead || at > h.mark {
+		h.mark = at
+	} else {
+		h.mark++ // another one than the last
+	}
 	b := &store.HistoryBatch{Mark: h.mark, Server: h.host}
 	var conns []*openConn
 	for _, c := range h.open {
@@ -912,7 +972,7 @@ func (svc *Service) saveHistory(ctx context.Context, h *historian, now time.Time
 	for at := range h.changed {
 		b.Activity = append(b.Activity, *h.counters[at])
 	}
-	if len(conns)+len(b.Usage)+len(b.Activity) > 0 {
+	if ahead || len(conns)+len(b.Usage)+len(b.Activity) > 0 {
 		if err := svc.Store.SaveHistory(ctx, b); err != nil {
 			h.unsure = true
 			return err

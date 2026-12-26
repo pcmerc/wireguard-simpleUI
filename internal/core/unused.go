@@ -163,6 +163,9 @@ func (svc *Service) disableUnused(ctx context.Context, now time.Time) {
 	changed := false
 	var soon, not, off []string // to be noted
 	for _, c := range clients {
+		if ctx.Err() != nil {
+			return
+		}
 		if cut[c.ID] && c.IdleFrom/86400 < now.Unix()/86400 {
 			// These days do not count when it can be used again.
 			off = append(off, c.ID)
@@ -177,12 +180,13 @@ func (svc *Service) disableUnused(ctx context.Context, now time.Time) {
 		switch {
 		case !ok:
 		case u.Left == 0:
-			done, err := svc.Store.DisableUnusedClient(ctx, c, u.Since)
+			e := auditEntry(nil, "", "client.unused", c.Name, fmt.Sprintf("client disabled: not connected since %s", time.Unix(u.Since, 0).UTC().Format(time.RFC3339)))
+			done, err := svc.Store.DisableUnusedClient(ctx, c, u.Since, e)
 			if err != nil {
 				svc.Log.Error("disabling an unused client failed", "client", c.ID, "err", err)
 			} else if done {
 				changed = true
-				svc.Audit(ctx, nil, "", "client.unused", c.Name, fmt.Sprintf("client disabled: not connected since %s", time.Unix(u.Since, 0).UTC().Format(time.RFC3339)))
+				svc.logAudit(e)
 			}
 		case mail && u.Left <= s.UnusedWarnDays:
 			svc.warnUnused(ctx, c, u)

@@ -166,14 +166,14 @@ func TestUnlockEnds(t *testing.T) {
 		change func(u *User, c *Client) error
 		locked bool
 	}{
-		{"password", func(u *User, _ *Client) error { return s.SetPassword(ctx, u.ID, "new", false, "keep") }, true},
+		{"password", func(u *User, _ *Client) error { return s.SetPassword(ctx, u.ID, "new", false, "keep", "renewed") }, true},
 		{"signed out everywhere else", func(u *User, _ *Client) error { return s.DeleteUserSessions(ctx, u.ID, "keep") }, true},
 		{"2FA reset", func(u *User, _ *Client) error { return s.Reset2FA(ctx, u.ID, "") }, true},
 		{"disabled", func(u *User, _ *Client) error {
 			shown := FormFields(u, nil)
 			want := shown
 			want.Disabled = true
-			_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+			_, err := s.UpdateUserForm(ctx, u.ID, shown, want)
 			return err
 		}, true},
 		{"deleted", func(u *User, _ *Client) error { _, err := s.DeleteUser(ctx, u.ID); return err }, true},
@@ -241,13 +241,13 @@ func TestRaceUnlockWhileSessionsEnd(t *testing.T) {
 			}
 			end = func() error { return s.UnlinkSSOIdentities(ctx, u.ID, "") }
 		case 1:
-			end = func() error { return s.SetPassword(ctx, u.ID, "new", false, "") }
+			end = func() error { return s.SetPassword(ctx, u.ID, "new", false, "", "") }
 		case 2:
 			end = func() error {
 				shown := FormFields(u, nil)
 				want := shown
 				want.Disabled = true
-				_, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want)
+				_, err := s.UpdateUserForm(ctx, u.ID, shown, want)
 				return err
 			}
 		}

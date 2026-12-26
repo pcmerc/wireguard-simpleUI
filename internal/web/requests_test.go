@@ -35,10 +35,13 @@ func TestDatabaseErrorKeepsSession(t *testing.T) {
 			t.Errorf("%s: %d %s afterwards", table, r.StatusCode, r.Header.Get("Location"))
 		}
 	}
-	// A session that is gone is not kept.
+	// A session that is gone is not kept, and its cookie is not in the way.
 	storetest.Exec(t, e.svc.Store, "DELETE FROM sessions")
-	if r := b.get("/profile"); r.StatusCode != http.StatusSeeOther || !strings.Contains(r.Header.Get("Set-Cookie"), "wgsui_session=;") {
-		t.Errorf("%d %q", r.StatusCode, r.Header.Get("Set-Cookie"))
+	if r := b.get("/profile"); r.StatusCode != http.StatusSeeOther || !strings.HasPrefix(r.Header.Get("Location"), "/login") {
+		t.Errorf("%d %s", r.StatusCode, r.Header.Get("Location"))
+	}
+	if r := b.post("/login", url.Values{"username": {"admin"}, "password": {testPassword}}); r.StatusCode != http.StatusSeeOther || b.get("/profile").StatusCode != http.StatusOK {
+		t.Errorf("signing in again: %d", r.StatusCode)
 	}
 }
 

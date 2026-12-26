@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -107,6 +106,9 @@ func runBackup(configPath, passFile, out string) error {
 		if _, err := os.Lstat(out); err == nil {
 			return fmt.Errorf("%s already exists", out)
 		}
+	} else if f, ok := stdout.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		// It would add the messages and change the line ends of the backup.
+		return errors.New("standard output is a terminal, which would damage the backup: name a file, or use a pipe (docker exec without -t, systemd-run with --pipe instead of --pty)")
 	}
 	master, _, err := currentKey(cfg)
 	if err != nil {
@@ -158,7 +160,7 @@ func recordCommand(ctx context.Context, cfg *config.Config, st *store.Store, e *
 	if cfg.Audit.Forward == "stdout" {
 		return
 	}
-	f, err := auditForwarder(cfg, slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	f, err := auditForwarder(cfg, newLogger(stderr, "error"))
 	if err != nil {
 		fmt.Fprintln(stderr, "warning: cannot forward the audit log:", err)
 	} else if f != nil {
@@ -194,6 +196,9 @@ process of this host that no longer runs does not count. If the data
 directory cannot be locked, or a service that was killed or whose host is
 gone left its record, -force restores anyway. Everyone has to sign in
 again afterwards; one-time links, invitations and join tokens are void.
+Accounts, passwords, second factors, client keys and access are again as in
+the backup: disable, delete or change again what was since, such as the
+account of somebody who left or the key of a lost device.
 
 The current data is saved first as wireguard-simpleui-before-restore-
 <time>.wgsbk in the backup directory, encrypted with the configured backup
@@ -346,6 +351,7 @@ func runRestore(o restoreOptions) error {
 		return fmt.Errorf("the current data cannot be saved first: %v; run again with -no-safety-copy to replace it without a copy", err)
 	}
 	copyCurrent := func() error {
+		safety = nil // not two in memory
 		if safety, err = core.MakeBackup(ctx, st, cur, version); err != nil {
 			return cannotSave(err)
 		}
@@ -401,6 +407,7 @@ func runRestore(o restoreOptions) error {
 		}
 	}
 	fmt.Fprintln(stderr, "Everyone will have to sign in again; one-time links, invitations and join tokens become void.")
+	fmt.Fprintln(stderr, "Accounts, passwords, second factors, client keys and access will be as in the backup: disable, delete or\nchange again what was since. The audit log of now is replaced too; export it before if you need it for that.")
 	if workers > 0 && o.rejoinWorkers {
 		fmt.Fprintf(stderr, "Every worker (%d) will have to join again with a new token from its location's page.\n", workers)
 	} else if workers > 0 {
@@ -425,10 +432,8 @@ func runRestore(o restoreOptions) error {
 			return err
 		}
 		// There was none a moment ago.
-		if has, err := st.HasData(ctx); err != nil {
+		if err := noDataSince(ctx, st); err != nil {
 			return err
-		} else if has {
-			return errors.New("the database has data that was not there before; nothing was changed: run the restore again")
 		}
 	case older:
 		running, err := st.Instances(ctx)
@@ -448,6 +453,16 @@ func runRestore(o restoreOptions) error {
 			if err := copyCurrent(); err != nil {
 				return upgraded(err)
 			}
+		}
+	case !o.yes && saves:
+		// While the question waited, a server of another host may have run and
+		// stopped again: what it changed belongs in the copy.
+		if err := copyCurrent(); err != nil {
+			return err
+		}
+	case !o.yes && !hasData:
+		if err := noDataSince(ctx, st); err != nil {
+			return err
 		}
 	}
 
@@ -536,6 +551,17 @@ func runRestore(o restoreOptions) error {
 	}
 	if msg, err := locationsIgnored(ctx, cfg, st); err == nil && msg != "" {
 		fmt.Fprintln(stderr, "warning:", msg)
+	}
+	return nil
+}
+
+// noDataSince refuses when the database, which had no data, has some now: it
+// would be replaced without a word and without a copy.
+func noDataSince(ctx context.Context, st *store.Store) error {
+	if has, err := st.HasData(ctx); err != nil {
+		return err
+	} else if has {
+		return errors.New("the database has data that was not there before; nothing was changed: run the restore again")
 	}
 	return nil
 }

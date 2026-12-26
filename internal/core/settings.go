@@ -320,6 +320,7 @@ func (s *Settings) Validate() error {
 	if s.AuditRetentionDays < 1 {
 		s.AuditRetentionDays = 365
 	}
+	s.AuditRetentionDays = min(s.AuditRetentionDays, maxAuditRetention)
 	if s.HistoryDays < 0 || s.HistoryDays > store.MaxHistoryDays {
 		add("the history of connections must be kept between 0 (off) and %d days", store.MaxHistoryDays)
 	}
@@ -460,13 +461,19 @@ func (svc *Service) updateSettings(ctx context.Context, change func(*Settings) e
 }
 
 // checkServerNetworks refuses networks of the server that leave clients
-// without their addresses, or that take those routed to one.
+// without their addresses, or that take those routed to one, and an address of
+// the server that a client has: it could not reach anything any more.
 func checkServerNetworks(nets []netip.Prefix, clients []*store.Client) error {
 	for _, c := range clients {
 		addrs, _ := wg.ParsePrefixes(c.Addresses)
 		for _, a := range addrs {
 			if !wg.ContainedIn(a, nets) {
 				return &ValidationError{Errs: []string{fmt.Sprintf("client %q address %s is outside the new server networks; change it first", c.Name, a)}}
+			}
+			for _, n := range nets {
+				if a.Contains(n.Addr()) {
+					return &ValidationError{Errs: []string{fmt.Sprintf("client %q has the new server address %s; change it first", c.Name, n.Addr())}}
+				}
 			}
 		}
 		routed, _ := wg.ParsePrefixes(c.RoutedIPs)

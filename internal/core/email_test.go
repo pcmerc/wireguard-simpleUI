@@ -2,8 +2,10 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -521,4 +523,61 @@ func TestDataWarningSentLater(t *testing.T) {
 	}
 	look()
 	waitMessages(t, rec, 2)
+}
+
+// The saved password is sent to no other server than the one that it was
+// entered for, also not by way of none.
+func TestSMTPPasswordStaysWithItsServer(t *testing.T) {
+	svc := mainService(t)
+	const from = "vpn@example.test"
+	for _, step := range []struct {
+		host, from, password string
+		clear                bool
+		want                 string // the password then; "-": refused
+	}{
+		{"localhost", from, "secret", false, "secret"},
+		{"127.0.0.1", from, "", false, "-"},
+		{"LocalHost", from, "", false, "secret"},
+		{"", "", "", false, "secret"},
+		{"127.0.0.1", from, "", false, "-"},
+		{"127.0.0.1", from, "other", false, "other"},
+		{"localhost", from, "", true, ""},
+		{"127.0.0.1", from, "", false, ""},
+	} {
+		_, _, err := svc.UpdateSettings(t.Context(), func(st *Settings) error {
+			return svc.SetSMTP(st, SMTPSettings{Host: step.host, From: step.from, Security: mail.SecurityNone}, step.password, step.clear)
+		})
+		if step.want == "-" {
+			if ve := new(ValidationError); !errors.As(err, &ve) || !slices.Equal(ve.Errs, []string{"settings.err_smtp_password_again"}) {
+				t.Errorf("%+v: %v", step, err)
+			}
+			continue
+		}
+		mc, merr := svc.MailConfig(t.Context())
+		if err != nil || merr != nil || mc.Password != step.want || mc.Host != step.host {
+			t.Errorf("%+v: %q for %q (%v, %v)", step, mc.Password, mc.Host, err, merr)
+		}
+	}
+	// While the configuration has a password, nothing is asked: the saved one
+	// must not come back for another server when that is taken out again.
+	save := func(host, password string) {
+		t.Helper()
+		if _, _, err := svc.UpdateSettings(t.Context(), func(st *Settings) error {
+			return svc.SetSMTP(st, SMTPSettings{Host: host, From: from, Security: mail.SecurityNone}, password, false)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("127.0.0.1", "secret")
+	for _, host := range []string{"127.0.0.1", "localhost"} {
+		svc.Cfg.SMTP.Password = "configured"
+		save(host, "")
+		if mc, err := svc.MailConfig(t.Context()); err != nil || mc.Password != "configured" {
+			t.Errorf("%s: %q (%v)", host, mc.Password, err)
+		}
+		svc.Cfg.SMTP.Password = ""
+		if mc, err := svc.MailConfig(t.Context()); err != nil || (mc.Password == "secret") != (host == "127.0.0.1") {
+			t.Errorf("%s afterwards: %q (%v)", host, mc.Password, err)
+		}
+	}
 }

@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -72,7 +73,7 @@ func TestDisableUserAndClients(t *testing.T) {
 		shown := FormFields(cur, nil)
 		want := shown
 		want.Disabled = disabled
-		if _, _, _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
+		if _, err := s.UpdateUserForm(ctx, u.ID, shown, want); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -147,9 +148,12 @@ func TestDisableUnusedClient(t *testing.T) {
 	_, plain, shared, off := owned(t, s)
 	try := func(what string, c *Client, since int64, want bool) {
 		t.Helper()
-		done, err := s.DisableUnusedClient(ctx, c, since)
+		done, err := s.DisableUnusedClient(ctx, c, since, &AuditEntry{Action: "client.unused", Target: what})
 		if err != nil || done != want {
 			t.Errorf("%s: %t %v", what, done, err)
+		}
+		if _, n, err := s.ListAudit(ctx, AuditFilter{Actions: []string{"client.unused"}}, 1, 0); err != nil || n == 1 != want && what != "deleted" {
+			t.Errorf("%s: %d audit entries (%v)", what, n, err)
 		}
 	}
 	try("one that is kept", shared, 100, false)
@@ -245,4 +249,83 @@ func TestClientsOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	want("account deleted", 2)
+}
+
+// A client that is saved while the account of its owner is deleted is either
+// disabled with it or refused, but does not go on.
+func TestClientOfDeletedOwner(t *testing.T) {
+	s := storetest.Open(t)
+	ctx := context.Background()
+	u, plain, _, _ := owned(t, s)
+	free := &Client{Name: "free", PublicKey: "k-free", Enabled: true}
+	if err := s.CreateClient(ctx, free); err != nil {
+		t.Fatal(err)
+	}
+	version := ClientVersion(free, nil)
+	done := make(chan error)
+	go func() {
+		var err error
+		for i := 0; err == nil && i < 2000; i++ {
+			err = s.CreateClient(ctx, &Client{Name: "new", PublicKey: fmt.Sprintf("k-%d", i), Enabled: true, OwnerID: u.ID})
+		}
+		done <- err
+	}()
+	if _, err := s.DeleteUser(ctx, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, ErrNoOwner) {
+		t.Errorf("a new client of a deleted account: %v", err)
+	}
+	free.OwnerID = u.ID
+	if err := s.UpdateClient(ctx, free, version); !errors.Is(err, ErrNoOwner) {
+		t.Errorf("a client given to a deleted account: %v", err)
+	}
+	all, err := s.ListClients(ctx, ClientScope{All: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range all {
+		if c.OwnerID != "" || c.Enabled && !c.KeepWithoutOwner && c.ID != free.ID {
+			t.Errorf("%s goes on: owner %q", c.Name, c.OwnerID)
+		}
+	}
+	if c, err := s.GetClient(ctx, plain.ID); err != nil || c.Enabled {
+		t.Errorf("%+v %v", c, err)
+	}
+}
+
+// What earlier versions left of such clients.
+func TestReleaseOrphans(t *testing.T) {
+	s := storetest.Open(t)
+	ctx := context.Background()
+	u, plain, shared, off := owned(t, s)
+	other := newUser(t, s, &User{Username: "bob", Role: "user", PasswordHash: "pw"})
+	own := &Client{Name: "phone", PublicKey: "k-phone", Enabled: true, OwnerID: u.ID, CreatedBy: u.ID, Email: "own@example.test"}
+	theirs := &Client{Name: "bobs", PublicKey: "k-bobs", Enabled: true, OwnerID: other.ID, Email: "bob@example.test"}
+	free := &Client{Name: "free", PublicKey: "k-free", Enabled: true}
+	for _, c := range []*Client{own, theirs, free} {
+		if err := s.CreateClient(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	storetest.Exec(t, s, "UPDATE clients SET email = 'given@example.test' WHERE name = 'laptop'")
+	if names, err := s.ReleaseOrphans(ctx); err != nil || len(names) != 0 {
+		t.Fatalf("nothing to do: %q %v", names, err)
+	}
+	storetest.Exec(t, s, "DELETE FROM app_users WHERE id = '"+u.ID+"'")
+	if names, err := s.ReleaseOrphans(ctx); err != nil || !slices.Equal(names, []string{"laptop", "phone"}) {
+		t.Errorf("disabled: %q %v", names, err)
+	}
+	for _, x := range []struct {
+		c     *Client
+		on    bool
+		owner string
+		email string
+		links int
+	}{{plain, false, "", "given@example.test", 0}, {shared, true, "", "", 0}, {off, false, "", "", 0}, {own, false, "", "", 0}, {theirs, true, other.ID, "bob@example.test", 0}, {free, true, "", "", 0}} {
+		got, err := s.GetClient(ctx, x.c.ID)
+		if err != nil || got.Enabled != x.on || got.OwnerID != x.owner || got.Email != x.email || links(t, s, x.c) != x.links {
+			t.Errorf("%s: %+v %v", x.c.Name, got, err)
+		}
+	}
 }

@@ -159,11 +159,10 @@ private keys, so the web UI is treated as a high-value target.
   password change and a password set through a link do not write back the
   rest of the account as it was when the request started, so an
   administrator's change made meanwhile (disabling, a new role, a password
-  reset, the address or its confirmation) is kept. A password change goes
+  reset, the name, the address or its confirmation) is kept. A password change goes
   through only from the password it checked, and an address change only
-  from the address the user saw. The user and group forms send the fields
-  as they showed them, and a save writes only what the administrator
-  changed; groups and members join or leave one at a time. A change someone
+  from the address the user saw. The profile, user and group forms send the fields
+  as they showed them, and a save writes only what was changed there; groups and members join or leave one at a time. A change someone
   else made since the form was opened (another administrator, the
   account's own user, a sign-in's role or group sync) is kept, and nobody
   can hold off an administrator's change by changing another field. A field
@@ -180,13 +179,15 @@ private keys, so the web UI is treated as a high-value target.
   prefix when served over HTTPS.
 - Idle (30 min) and absolute (12 h) timeouts. The requests of a page that
   updates itself are not use. The session ID is rotated at
-  login and after 2FA.
+  login, after 2FA and when the user sets a new password.
 - Every new password (a change, an administrator's reset, also of their
   own account, or a link), every 2FA change (enabling, turning off, adding
   or removing a passkey, new recovery codes, an administrator's reset), a role change, also by single sign-on, a disable and
   unlinking the account's SSO identities end the account's sessions in the
   same transaction as the change. The session of the account's own user
-  making the change stays; all others end. A sign-out whose session cannot
+  making the change stays; all others end. After a new password it has a new
+  ID, so a copy of its cookie is worthless too; after the other changes, and
+  when you end your other sessions, such a copy works until you sign out. A sign-out whose session cannot
   be ended answers with an error, and so does a sign-in over a session
   that cannot be ended: neither seems to succeed while the old session
   still works.
@@ -205,7 +206,8 @@ private keys, so the web UI is treated as a high-value target.
   password, second factors or recovery codes is saved only while the
   session that asked for it exists. A sign-in through SSO gets a session only
   while its identity is still linked to the account, checked in the same
-  step, so one that runs while an administrator unlinks it starts none.
+  step. One that has not come back from the provider yet when an administrator
+  unlinks it is a new one, which can link the account again.
 - The body of a request that changes something is read in full before its
   session is checked (up to 1 MiB, and up to 64 KiB without a session, so that
   nobody can fill the memory from outside), so the change is made with the account and session
@@ -340,10 +342,15 @@ private keys, so the web UI is treated as a high-value target.
   data of the clients it serves, but not make a count too large for the
   database, which would keep the limits from being applied. A clock that jumps
   by more than 10 minutes is waited out for 5 before anything is counted, so
-  that the counts survive a wrong date. While the date is wrong, and up to a
+  that the counts survive a wrong date. A clock that is behind when the server
+  starts, as on a board without a clock of its own, is given an hour to pass
+  the time of what was saved last, and so is one that is right when the server
+  was stopped while its clock was ahead; one that is ahead at the start is
+  taken as right.
+  While the server waits for the date, and up to a
   minute after, a limit that
-  is used up may not hold. A date that is wrong when the server starts is taken
-  as right. The counts are in
+  is used up may not hold, and what a client that is made meanwhile moved by
+  then does not count. The counts are in
   backups. When speed limits cannot be applied, the
   clients stay connected without them and the server reports it, unlike the
   rules that restrict clients, which fail closed.
@@ -688,7 +695,12 @@ private keys, so the web UI is treated as a high-value target.
   TLS is also supported. Unencrypted delivery is allowed only to a server on
   localhost. Certificates are always verified (TLS 1.2+), and credentials are
   only sent over TLS or to localhost. The SMTP password is encrypted at rest
-  when set in the UI and never shown again.
+  when set in the UI and never shown again. An administrator who enters
+  another server has to enter the password again. Whoever sets the server in
+  the environment or the configuration file decides over the password too: that
+  server gets the one saved in the UI unless one is set there as well. A
+  password that is set there without a server goes to the one that an
+  administrator enters.
 - Changing the email settings requires re-authentication, because they decide
   where password reset links go. Changing your own email address also requires
   re-authentication, and the previous address is notified. It is possible five
@@ -732,8 +744,7 @@ private keys, so the web UI is treated as a high-value target.
 - Client configurations and private keys are never emailed, only one-time
   download links. Users with the *user* role can send them only to their own
   confirmed address, and link emails are capped per user and per day.
-- Header values are validated against CR/LF injection, and email addresses
-  are redacted in logs, also in the answers of the mail server.
+- Header values are validated against CR/LF injection.
 
 ### System interaction
 - No shell is ever invoked. `ip`, `wg`, `nft` and `iptables-restore` are run
@@ -902,7 +913,8 @@ copied to a log server as they are written (`WGSUI_AUDIT_FORWARD`). Over
 `tcp://` and `udp://` are not encrypted, which is logged as a warning.
 Forwarding is best effort: the database stays the record. Entries that had to
 be left out are counted in an entry sent in their place, or in the service's
-log when it stops, and the page shows the last error. Syslog has no
+log when it stops, which also counts those that a log server may not have, as
+it did not close the connection. The page shows the last error. Syslog has no
 acknowledgements, so the entries of the last 15 seconds before the log
 server closed a connection are sent again, with the same ID. The `backup`
 and `restore` commands forward what they record as well: replacing the audit
@@ -971,6 +983,11 @@ off rather than ended as if it were complete.
 ### Logs
 - The service's log names a request to a one-time, invitation or reset link
   without its token, since a link that failed may still work.
+- In the service's log, email addresses are shortened to their first character
+  and the domain, wherever they come from: from the answer of a mail server,
+  from the provider of a single sign-on, or as the name of an account. The
+  audit log has them in full, and so has the copy of it that
+  `WGSUI_AUDIT_FORWARD` sends elsewhere, also to `stdout`.
 - Names of accounts, clients, groups and the like cannot have control
   characters. Format characters, which are invisible or change the direction of
   the text, are taken out when a name is saved, except those that join or
@@ -984,6 +1001,19 @@ off rather than ended as if it were complete.
   change is announced in the database. If that fails, they are applied
   within 5 minutes, and those that cut off a client (its account, its data,
   its sign-in) still within 10 seconds.
+- Give each server a host name of its own: which of them counted what a client
+  moved is told by it. With the same name on two of them, data counts twice
+  when one was down for a minute, and a data limit is used up too early.
+- Behind one name, send all requests of a browser to the same server: only the
+  server that asked somebody to confirm who they are, or for a passkey, knows
+  the answer. The page **Locations** shows the workers that report to the
+  server that shows it as online, and the others as offline.
+- A server that loses its power or network in the middle of a change can leave
+  it open in the database. Until the database gives up on it, after about two
+  hours with the usual settings, the others can wait for it, and a client that
+  used up its data stays connected. End that sooner in `WGSUI_DB_DSN`: with
+  `idle_in_transaction_session_timeout=60000` for PostgreSQL, or
+  `idle_transaction_timeout=60` for MariaDB.
 - Whoever can write to the database can make themselves an administrator:
   protect its password like an administrator's.
 

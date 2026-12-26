@@ -128,7 +128,7 @@ func TestAppCodeConfirmsLikeItSignsIn(t *testing.T) {
 
 			// An account without a password confirms with the app where that
 			// is accepted, and with its passkey first otherwise.
-			if err := e.svc.Store.SetPassword(ctx, admin.ID, "", false, ""); err != nil {
+			if err := e.svc.Store.SetPassword(ctx, admin.ID, "", false, "", ""); err != nil {
 				t.Fatal(err)
 			}
 			s = e.sessionWithoutProof("admin")
@@ -156,7 +156,7 @@ func TestPasskeyConfirmsChangeWithoutPassword(t *testing.T) {
 	e.login("dave").addPasskey(a, "Key")
 	e.enableApp(dave.ID)
 	e.requireFactors([]string{rbac.RoleUser}, nil)
-	if err := e.svc.Store.SetPassword(context.Background(), dave.ID, "", false, ""); err != nil {
+	if err := e.svc.Store.SetPassword(context.Background(), dave.ID, "", false, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	s := e.sessionWithoutProof("dave")

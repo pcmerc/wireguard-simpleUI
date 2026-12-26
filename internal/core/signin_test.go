@@ -201,7 +201,7 @@ func TestWatchUnlocks(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() { svc.watchUnlocks(ctx); close(done) }()
-	if err := svc.Store.SetPassword(ctx, u.ID, "new", false, ""); err != nil {
+	if err := svc.Store.SetPassword(ctx, u.ID, "new", false, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	svc.CheckUnlocks()

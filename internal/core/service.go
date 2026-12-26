@@ -75,7 +75,8 @@ type Service struct {
 	unlockOnce  sync.Once
 	unlockCheck chan struct{}
 
-	history historian
+	history  historian
+	counting countClock
 	// purgeClock tells whether the time can be relied on to delete what is
 	// old, since purgeFrom.
 	purgeClock clock
@@ -153,6 +154,14 @@ func (svc *Service) Init(ctx context.Context) error {
 			return err
 		}
 	}
+	names, err := svc.Store.ReleaseOrphans(ctx)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		svc.Log.Warn("client disabled: the account that it belonged to does not exist", "client", name)
+		svc.Audit(ctx, nil, "", "client.disabled", name, "the account that it belonged to does not exist")
+	}
 	return svc.bootstrapAdmin(ctx)
 }
 
@@ -199,6 +208,9 @@ func (svc *Service) bootstrapAdmin(ctx context.Context) error {
 	n, err := svc.Store.CountUsers(ctx)
 	if err != nil || n > 0 {
 		return err
+	}
+	if err := svc.Cfg.Bootstrap.PasswordMissing; err != nil {
+		return fmt.Errorf("the password of the first administrator: %w", err)
 	}
 	username := NormalizeUsername(svc.Cfg.Bootstrap.AdminUsername)
 	if !ValidUsername(username) {
@@ -468,18 +480,39 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.watchHistory(ctx)
 	go svc.watchAlerts(ctx)
 	go svc.watchUpdate(ctx)
+	go svc.watchPurge(ctx)
 	go svc.watchBackups(ctx, 5*time.Minute, backupHangs)
 	if svc.Mailer != nil {
 		go svc.Mailer.Run(ctx)
 	}
 	expiry := time.NewTicker(30 * time.Second)
-	purge := time.NewTicker(time.Hour)
 	resync := time.NewTicker(5 * time.Minute)
 	retry := time.NewTicker(retryInterval)
 	defer retry.Stop()
 	defer expiry.Stop()
-	defer purge.Stop()
 	defer resync.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-expiry.C:
+			svc.expire(ctx)
+		case <-retry.C:
+			svc.retrySync(ctx)
+		case <-resync.C:
+			// Periodically re-assert state in case something else changed
+			// the interface or firewall.
+			_ = svc.resync(ctx)
+		}
+	}
+}
+
+// watchPurge deletes what is old, once an hour. It does so on its own: when
+// the database holds it up, such as for a server that vanished in the middle
+// of a change, clients that expire are still disabled.
+func (svc *Service) watchPurge(ctx context.Context) {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
 	// The clock may be set only now, when the host has just started.
 	svc.purgeFrom = time.Now()
 	svc.purgeClock.right(svc.purgeFrom.Round(0), 0)
@@ -489,19 +522,10 @@ func (svc *Service) RunBackground(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-expiry.C:
-			svc.expire(ctx)
-		case <-purge.C:
-			svc.purge(ctx)
+		case <-t.C:
 		case <-first.C:
-			svc.purge(ctx)
-		case <-retry.C:
-			svc.retrySync(ctx)
-		case <-resync.C:
-			// Periodically re-assert state in case something else changed
-			// the interface or firewall.
-			_ = svc.resync(ctx)
 		}
+		svc.purge(ctx)
 	}
 }
 
@@ -575,23 +599,32 @@ func (svc *Service) restoreRules(ctx context.Context) {
 }
 
 func (svc *Service) expire(ctx context.Context) {
-	expired, err := svc.Store.DisableExpiredClients(ctx, time.Now().Unix())
-	if err != nil {
-		svc.Log.Error("expiring clients failed", "err", err)
-		return
+	// They are disconnected without it (see watchApplied).
+	dctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	n := 0
+	entry := func(c *store.Client) *store.AuditEntry {
+		return auditEntry(nil, "", "client.expired", c.Name, "client disabled at expiry")
 	}
-	if len(expired) == 0 {
-		return
-	}
-	for _, c := range expired {
-		svc.Audit(ctx, nil, "", "client.expired", c.Name, "client disabled at expiry")
+	err := svc.Store.DisableExpiredClients(dctx, time.Now().Unix(), entry, func(c *store.Client, e *store.AuditEntry) {
+		n++
 		svc.Log.Info("client expired and was disabled", "client", c.ID)
+		svc.logAudit(e)
+	})
+	if err != nil && ctx.Err() == nil {
+		svc.Log.Error("expiring clients failed", "disabled", n, "err", err)
 	}
-	_ = svc.Sync(ctx)
+	if n > 0 && ctx.Err() == nil {
+		_ = svc.Sync(ctx)
+	}
 }
 
 // firstPurge is how long after the start purge runs first.
 const firstPurge = 10 * time.Minute
+
+// maxAuditRetention is for how many days audit entries can be kept: with some
+// centuries, the date before which they are old has no number any more.
+const maxAuditRetention = 36500
 
 // purge deletes what is old, unless the clock jumped just now: with one that is
 // ahead for a moment, that would be everything.
@@ -604,14 +637,25 @@ func (svc *Service) purge(ctx context.Context) {
 		svc.Log.Warn("the clock of this host jumped; what is old is deleted in an hour", "now", t.UTC().Format(time.RFC3339))
 		return
 	}
-	_ = svc.Store.PurgeSessions(ctx, t.Unix(), t.Add(-svc.Cfg.Session.IdleTimeout).Unix())
-	_ = svc.Store.PurgeOneTimeLinks(ctx, t.Add(-24*time.Hour).Unix())
-	_ = svc.Store.PurgeUnlocks(ctx, t)
-	_ = svc.Store.PurgeAlerts(ctx, t.Add(-alertKeep).Unix())
-	_ = svc.Store.PurgeAccountTokens(ctx, t.Add(-24*time.Hour).Unix())
-	_ = svc.Store.PurgeNotifications(ctx, t.AddDate(0, 0, -180).Unix())
-	if s, err := svc.Settings(ctx); err == nil {
-		_ = svc.Store.PurgeAudit(ctx, t.AddDate(0, 0, -s.AuditRetentionDays).UnixNano())
+	if unset, err := svc.unset(ctx, t, t.Sub(svc.purgeFrom)); err != nil || unset {
+		svc.Log.Warn("the clock of this host is behind what was saved last, or that cannot be read; what is old is deleted in an hour", "now", t.UTC().Format(time.RFC3339), "err", err)
+		return
+	}
+	did := func(what string, err error) {
+		if err != nil && ctx.Err() == nil {
+			svc.Log.Warn("deleting what is old failed", "what", what, "err", err)
+		}
+	}
+	did("sessions", svc.Store.PurgeSessions(ctx, t.Unix(), t.Add(-svc.Cfg.Session.IdleTimeout).Unix()))
+	did("one-time links", svc.Store.PurgeOneTimeLinks(ctx, t.Add(-24*time.Hour).Unix()))
+	did("VPN sign-ins", svc.Store.PurgeUnlocks(ctx, t))
+	did("alerts", svc.Store.PurgeAlerts(ctx, t.Add(-alertKeep).Unix()))
+	did("links of accounts", svc.Store.PurgeAccountTokens(ctx, t.Add(-24*time.Hour).Unix()))
+	did("records of emails", svc.Store.PurgeNotifications(ctx, t.AddDate(0, 0, -180).Unix()))
+	if s, err := svc.Settings(ctx); err != nil {
+		did("audit log and history", err)
+	} else {
+		did("audit log", svc.Store.PurgeAudit(ctx, t.AddDate(0, 0, -min(s.AuditRetentionDays, maxAuditRetention)).UnixNano()))
 		svc.purgeHistory(ctx, &s, t)
 	}
 	svc.expiryWarnings(ctx)
@@ -628,7 +672,12 @@ func (svc *Service) purge(ctx context.Context) {
 // the next start.
 func (svc *Service) Shutdown(ctx context.Context) {
 	hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	if err := svc.recordHistory(hctx, time.Now(), true); err != nil {
+	now := time.Now()
+	why, err := svc.countsAt(hctx, now)
+	if err == nil && why == "" { // otherwise it is counted after the next start
+		err = svc.recordHistory(hctx, now, true)
+	}
+	if err != nil {
 		svc.Log.Warn("saving the history of connections failed", "err", err)
 	}
 	cancel()

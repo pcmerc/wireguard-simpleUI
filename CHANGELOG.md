@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.14.7] - 2026-12-26
+
 ### Changed
 - All texts of the user interface in the nine other languages were compared with the English ones, and about 200 were corrected. In French and Italian, one word stood for both the sign-in of an owner and the connection or access of a client; in Russian, one for both a disabled client and one that is only disconnected; the hours until the next sign-in had no unit in Japanese.
 - The hints next to email addresses say that links and messages go there, too, and not only that they serve for the avatar. *Speed limits not applied* replaces *No speed limits* at a location where they could not be set. The email about a changed address says which of the two gets no more messages. The hint for deleting a group says that owners still see their clients.

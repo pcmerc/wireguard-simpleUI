@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -14,10 +16,15 @@ import (
 func (w *contactWorld) restart() {
 	w.Helper()
 	w.count(true)
+	w.restarted()
+	w.count(false)
+}
+
+// restarted leaves the service with what a new process knows.
+func (w *contactWorld) restarted() {
 	svc := w.svc
 	svc.served, svc.givenFrom, svc.givenHash, svc.removals, svc.remote, svc.locStatus = nil, nil, nil, nil, nil, nil
 	svc.history.reset()
-	w.count(false)
 }
 
 // movedAs checks how many GiB counted for the client id itself.
@@ -156,4 +163,79 @@ func TestCountsMadeAgainThenOtherServer(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A client gets the key that another one had, at a location with contact, and
+// uses it there first while the main server is off: that counts for it.
+func TestCountsFirstUseOfUsedKeyWhileOff(t *testing.T) {
+	for _, before := range []bool{false, true} { // used it before the stop, too
+		t.Run(fmt.Sprintf("before=%v", before), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newContactWorld(t)
+				w.moves(9)
+				w.pass(2 * time.Minute)
+				w.again(w.bob, nil) // deleted, and made again for bob with its key
+				w.pass(10 * time.Minute)
+				bob := int64(5)
+				if before {
+					w.moves(1)
+					w.pass(2 * time.Minute)
+					bob = 6
+				}
+				w.count(true) // the stop
+				for range 5 { // the worker serves on for some hours
+					time.Sleep(time.Hour)
+					w.moves(1)
+				}
+				w.restarted()
+				w.count(false)
+				w.pass(3 * time.Minute)
+				w.moved("used while the server was off", 10, bob, 0)
+			})
+		})
+	}
+}
+
+// quietMeter is a meter whose peers have a handshake only when they move something.
+type quietMeter struct {
+	*meter
+	at map[string]time.Time
+}
+
+func (m *quietMeter) use(key string, n int64) { m.add(key, n); m.at[key] = time.Now() }
+
+func (m *quietMeter) Peers(ctx context.Context) ([]wg.PeerStat, error) {
+	list, err := m.meter.Peers(ctx)
+	for i := range list {
+		list[i].LatestHandshake = m.at[list[i].PublicKey]
+	}
+	return list, err
+}
+
+// As TestCountsUsedKeyAfterRestart, at the main server's own interface: what is
+// moved with a used key while the server is off counts for who has it.
+func TestCountsUsedKeyAtMainAfterRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newContactWorld(t)
+		m := &quietMeter{meter: &meter{Device: w.svc.Device, moved: map[string]int64{}}, at: map[string]time.Time{}}
+		starts := func() {
+			w.svc.Device = wg.Counted(m)
+			w.svc.Collector = wg.NewCollector(w.svc.Device, time.Second, time.Hour, w.svc.Log)
+		}
+		starts()
+		w.pass(20 * time.Second)
+		m.use(w.key, 9*giB)
+		w.pass(2 * time.Minute)
+		w.again(w.bob, nil)
+		w.pass(5 * time.Minute)
+		w.count(true)
+		m.use(w.key, 5*giB) // while it is off
+		time.Sleep(time.Hour)
+		starts()
+		w.restarted()
+		w.must(w.svc.Sync(w.Context()))
+		w.count(false)
+		w.pass(3 * time.Minute)
+		w.moved("at the main server", 10, 5, 0)
+	})
 }

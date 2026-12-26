@@ -670,9 +670,7 @@ func (svc *Service) countPresent(h *historian, loc string, peers map[string]wg.P
 			a = &store.Activity{ClientID: g.to.ID, LocationID: loc}
 			h.counters[at] = a
 		}
-		if loc == store.MainLocation {
-			a.Server = h.host
-		}
+		a.Server = h.whose(loc, g.st.PublicKey)
 		a.RxBytes, a.TxBytes, h.changed[at] = max(g.st.RxBytes, 0), max(g.st.TxBytes, 0), true
 		h.setLast(keyAt{loc, g.st.PublicKey}, g.to, g.st)
 	}
@@ -772,7 +770,7 @@ func (h *historian) movedSince(c *store.Client, last *store.Activity, st wg.Peer
 	// from when it stopped, so they go on.
 	another := !r.known && st.PublicKey == c.PublicKey && c.HandedAt > c.OwnedFrom && st.Added.Unix() < c.HandedAt
 	switch {
-	case last == nil || last.RxBytes < 0 || another && last.LocationID != store.MainLocation && last.LastSeen <= c.HandedAt:
+	case last == nil || last.RxBytes < 0 || another && last.LocationID != store.MainLocation && last.Server != st.PublicKey && last.LastSeen <= c.HandedAt:
 		// Nothing is known of what it moved until now: count from here,
 		// unless it was added since, for this client.
 		if another || !st.Added.After(h.began) {
@@ -783,6 +781,15 @@ func (h *historian) movedSince(c *store.Client, last *store.Activity, st wg.Peer
 		return moved(0, st.RxBytes), moved(0, st.TxBytes)
 	}
 	return moved(last.RxBytes, st.RxBytes), moved(last.TxBytes, st.TxBytes)
+}
+
+// whose returns what the counters of a location are of: this server's interface,
+// or the key at a worker, as a client can have had another one.
+func (h *historian) whose(loc, public string) string {
+	if loc == store.MainLocation {
+		return h.host
+	}
+	return public
 }
 
 // use counts what was moved for k.
@@ -853,17 +860,11 @@ func (h *historian) observe(c *store.Client, loc string, st wg.PeerStat, r readi
 	rx, tx := h.movedSince(c, last, st, r)
 	owner := h.ownerOf(c, loc, last, r.given, st, r.taken) // of what this reading tells
 	if last == nil {
-		last = &store.Activity{ClientID: c.ID, LocationID: loc}
-		if loc == store.MainLocation {
-			last.Server = h.host
-		}
+		last = &store.Activity{ClientID: c.ID, LocationID: loc, Server: h.whose(loc, st.PublicKey)}
 		h.counters[at], h.changed[at] = last, true
 	}
 	if last.RxBytes != st.RxBytes || last.TxBytes != st.TxBytes {
-		last.RxBytes, last.TxBytes = st.RxBytes, st.TxBytes
-		if loc == store.MainLocation {
-			last.Server = h.host
-		}
+		last.RxBytes, last.TxBytes, last.Server = st.RxBytes, st.TxBytes, h.whose(loc, st.PublicKey)
 		h.changed[at] = true
 	}
 	switch {

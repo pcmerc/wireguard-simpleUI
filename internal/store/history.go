@@ -67,7 +67,8 @@ type Activity struct {
 	OwnerID    string // the client's owner at LastSeen
 	// Server is the host whose interface the counters are of, at the main
 	// server: several can share the database. Elsewhere they are the
-	// worker's, whichever server it reports to.
+	// worker's, whichever server it reports to, and this is the public key
+	// that they are of ("" in rows from before 0.14.8).
 	Server string
 }
 

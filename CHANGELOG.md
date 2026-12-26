@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Data limits and history**: when a client gets the key that another one had, and uses it at a location for the first time while the main server is stopped, that counts for it also when the clock of the worker is a few seconds behind.
+
 ## [0.14.7] - 2026-12-26
 
 ### Changed

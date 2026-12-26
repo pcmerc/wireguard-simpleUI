@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- The list of clients: a click on a column or a page while filters are still being applied is no longer lost when several requests are waiting, and *Back* no longer leaves a text in the search field that the list is not filtered by. A list that was open during an upgrade keeps working.
+- A client's page says so when only the last days of the month are still kept, like *Activity → Data used*.
+- *Generate random values* for AmneziaWG keeps what was entered in the other settings.
+
+### Changed
+- README and the PostgreSQL compose file: which characters a database password can have.
+
 ## [0.14.8] - 2026-12-26
 
 ### Changed

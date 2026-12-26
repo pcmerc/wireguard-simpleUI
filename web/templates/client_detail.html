@@ -96,7 +96,7 @@
     <canvas id="usage-chart" data-usage-url="/clients/{{$c.ID}}/usage.json" data-label-rx="{{$.T "client.rx_rate"}}" data-label-tx="{{$.T "client.tx_rate"}}" aria-label="{{$.T "activity.per_day"}}" role="img"></canvas>
   </div>
   {{template "connections" (conns $ .Rows false .Location)}}
-  <p class="hint">{{$.T "activity.kept" .Days}} {{$.T "activity.utc"}}</p>
+  <p class="hint">{{$.T "activity.kept" .Days}} {{with .MonthFrom}}{{$.T "activity.month_short" .}} {{end}}{{$.T "activity.utc"}}</p>
 </section>
 {{end}}
 

@@ -1195,12 +1195,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	s.settingsPage(w, r, http.StatusOK, st, st, nil, "")
 }
 
-func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
-	// Settings decide 2FA policy, firewalling and what clients connect to.
-	if !s.requireRecentAuth(w, r, "/settings") {
-		return
+// settingsFromForm puts what was entered into st, the settings that are stored,
+// and returns what is wrong with it. rt is how this request arrives.
+func (s *Server) settingsFromForm(r *http.Request, rt *core.Routing, lang string, st *core.Settings) []string {
+	if r.PostFormValue("version") != settingsVersion(*st) {
+		return []string{"settings.err_changed"}
 	}
-	_ = r.ParseForm()
 	var errs []string
 	atoi := func(name string, dst *int) {
 		v := strings.TrimSpace(r.PostFormValue(name))
@@ -1214,93 +1214,98 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		}
 		*dst = n
 	}
-	rt, lang := s.svc.Routing(r.Context(), adminAddrs(r), ""), s.i18n.Resolve(getRC(r).user.Language, r)
-	fill := func(st *core.Settings) {
-		had := *st
-		st.Endpoint = r.PostFormValue("endpoint")
-		atoi("listen_port", &st.ListenPort)
-		st.Addresses = splitList(r.PostFormValue("addresses"))
-		st.DNS = splitList(r.PostFormValue("dns"))
-		atoi("mtu", &st.MTU)
-		atoi("persistent_keepalive", &st.PersistentKeepalive)
-		st.AllowedIPs = splitList(r.PostFormValue("allowed_ips"))
-		st.RoutedNetworks = splitList(r.PostFormValue("routed_networks"))
-		errs = append(errs, s.cutsOff(rt, st, &had, lang)...)
-		st.FirewallBackend = r.PostFormValue("firewall_backend")
-		st.WANInterface = strings.TrimSpace(r.PostFormValue("wan_interface"))
-		st.NAT = r.PostFormValue("nat") == "on"
-		st.ClientIsolation = r.PostFormValue("client_isolation") == "on"
-		st.OpenListenPort = r.PostFormValue("open_listen_port") == "on"
-		atoi("one_time_link_hours", &st.OneTimeLinkHours)
-		st.DeviceKeysOnly = r.PostFormValue("device_keys_only") == "on"
-		var quota int
-		atoi("default_user_quota", &quota)
-		st.DefaultUserQuota = int64(quota)
-		st.Gravatar = r.PostFormValue("gravatar") == "on"
-		st.UpdateCheck = r.PostFormValue("update_check") == "on"
-		atoi("audit_retention_days", &st.AuditRetentionDays)
-		if atoi("history_days", &st.HistoryDays); strings.TrimSpace(r.PostFormValue("history_days")) == "" {
-			errs = append(errs, "history_days must be a number") // 0 deletes the history
-		}
-		atoi("unused_days", &st.UnusedDays)
-		atoi("unused_warn_days", &st.UnusedWarnDays)
-		atoi("bandwidth_warn_percent", &st.BandwidthWarnPercent)
-		if len(s.cfg.AdminNetworks) == 0 {
-			st.AdminNetworks = splitList(r.PostFormValue("admin_networks"))
-		}
-		st.AdminNetworksOperators = r.PostFormValue("admin_networks_operators") == "on"
-		if key := s.shutsOut(r, st, &had); key != "" {
-			errs = append(errs, key)
-		}
-		st.Require2FARoles = nil
-		for _, role := range r.PostForm["require_2fa"] {
-			if rbac.ValidRole(role) {
-				st.Require2FARoles = append(st.Require2FARoles, role)
-			}
-		}
-		// Without passkeys on this site (see auth.NewPasskeys) the form has no
-		// such field, and the stored rule is kept for when they are back; it
-		// does not apply meanwhile.
-		if s.passkeys != nil {
-			st.RequirePasskeyRoles = nil
-			for _, role := range r.PostForm["require_passkey"] {
-				if rbac.ValidRole(role) {
-					st.RequirePasskeyRoles = append(st.RequirePasskeyRoles, role)
-				}
-			}
-			// Whoever makes the rule for their own role shows first that
-			// passkeys work here: otherwise it could shut every administrator
-			// out of this page.
-			if u := getRC(r).user; st.RequiresPasskey(u.Role) && !had.RequiresPasskey(u.Role) && !s.usesPasskey(u) {
-				errs = append(errs, "settings.err_own_passkey")
-			}
-		}
-		if s.cfg.WireGuard.Implementation == "amneziawg" {
-			atoi("awg_jc", &st.Amnezia.Jc)
-			atoi("awg_jmin", &st.Amnezia.Jmin)
-			atoi("awg_jmax", &st.Amnezia.Jmax)
-			atoi("awg_s1", &st.Amnezia.S1)
-			atoi("awg_s2", &st.Amnezia.S2)
-			for i, dst := range []*uint32{&st.Amnezia.H1, &st.Amnezia.H2, &st.Amnezia.H3, &st.Amnezia.H4} {
-				v := strings.TrimSpace(r.PostFormValue(fmt.Sprintf("awg_h%d", i+1)))
-				if v == "" {
-					*dst = 0
-					continue
-				}
-				n, err := strconv.ParseUint(v, 10, 32)
-				if err != nil {
-					errs = append(errs, fmt.Sprintf("H%d must be a 32-bit number", i+1))
-				}
-				*dst = uint32(n)
-			}
+	had := *st
+	st.Endpoint = r.PostFormValue("endpoint")
+	atoi("listen_port", &st.ListenPort)
+	st.Addresses = splitList(r.PostFormValue("addresses"))
+	st.DNS = splitList(r.PostFormValue("dns"))
+	atoi("mtu", &st.MTU)
+	atoi("persistent_keepalive", &st.PersistentKeepalive)
+	st.AllowedIPs = splitList(r.PostFormValue("allowed_ips"))
+	st.RoutedNetworks = splitList(r.PostFormValue("routed_networks"))
+	errs = append(errs, s.cutsOff(rt, st, &had, lang)...)
+	st.FirewallBackend = r.PostFormValue("firewall_backend")
+	st.WANInterface = strings.TrimSpace(r.PostFormValue("wan_interface"))
+	st.NAT = r.PostFormValue("nat") == "on"
+	st.ClientIsolation = r.PostFormValue("client_isolation") == "on"
+	st.OpenListenPort = r.PostFormValue("open_listen_port") == "on"
+	atoi("one_time_link_hours", &st.OneTimeLinkHours)
+	st.DeviceKeysOnly = r.PostFormValue("device_keys_only") == "on"
+	var quota int
+	atoi("default_user_quota", &quota)
+	st.DefaultUserQuota = int64(quota)
+	st.Gravatar = r.PostFormValue("gravatar") == "on"
+	st.UpdateCheck = r.PostFormValue("update_check") == "on"
+	atoi("audit_retention_days", &st.AuditRetentionDays)
+	if strings.TrimSpace(r.PostFormValue("history_days")) != "" {
+		atoi("history_days", &st.HistoryDays)
+	} else {
+		errs = append(errs, "history_days must be a number") // 0 deletes the history
+	}
+	atoi("unused_days", &st.UnusedDays)
+	atoi("unused_warn_days", &st.UnusedWarnDays)
+	atoi("bandwidth_warn_percent", &st.BandwidthWarnPercent)
+	if len(s.cfg.AdminNetworks) == 0 {
+		st.AdminNetworks = splitList(r.PostFormValue("admin_networks"))
+	}
+	st.AdminNetworksOperators = r.PostFormValue("admin_networks_operators") == "on"
+	if key := s.shutsOut(r, st, &had); key != "" {
+		errs = append(errs, key)
+	}
+	st.Require2FARoles = nil
+	for _, role := range r.PostForm["require_2fa"] {
+		if rbac.ValidRole(role) {
+			st.Require2FARoles = append(st.Require2FARoles, role)
 		}
 	}
-	before, st, err := s.svc.UpdateSettings(r.Context(), func(st *core.Settings) error {
-		if r.PostFormValue("version") != settingsVersion(*st) {
-			errs = []string{"settings.err_changed"}
-			return errFormInvalid
+	// Without passkeys on this site (see auth.NewPasskeys) the form has no
+	// such field, and the stored rule is kept for when they are back; it
+	// does not apply meanwhile.
+	if s.passkeys != nil {
+		st.RequirePasskeyRoles = nil
+		for _, role := range r.PostForm["require_passkey"] {
+			if rbac.ValidRole(role) {
+				st.RequirePasskeyRoles = append(st.RequirePasskeyRoles, role)
+			}
 		}
-		if fill(st); len(errs) > 0 {
+		// Whoever makes the rule for their own role shows first that
+		// passkeys work here: otherwise it could shut every administrator
+		// out of this page.
+		if u := getRC(r).user; st.RequiresPasskey(u.Role) && !had.RequiresPasskey(u.Role) && !s.usesPasskey(u) {
+			errs = append(errs, "settings.err_own_passkey")
+		}
+	}
+	if s.cfg.WireGuard.Implementation == "amneziawg" {
+		atoi("awg_jc", &st.Amnezia.Jc)
+		atoi("awg_jmin", &st.Amnezia.Jmin)
+		atoi("awg_jmax", &st.Amnezia.Jmax)
+		atoi("awg_s1", &st.Amnezia.S1)
+		atoi("awg_s2", &st.Amnezia.S2)
+		for i, dst := range []*uint32{&st.Amnezia.H1, &st.Amnezia.H2, &st.Amnezia.H3, &st.Amnezia.H4} {
+			v := strings.TrimSpace(r.PostFormValue(fmt.Sprintf("awg_h%d", i+1)))
+			if v == "" {
+				*dst = 0
+				continue
+			}
+			n, err := strconv.ParseUint(v, 10, 32)
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("H%d must be a 32-bit number", i+1))
+			}
+			*dst = uint32(n)
+		}
+	}
+	return errs
+}
+
+func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
+	// Settings decide 2FA policy, firewalling and what clients connect to.
+	if !s.requireRecentAuth(w, r, "/settings") {
+		return
+	}
+	rt, lang := s.svc.Routing(r.Context(), adminAddrs(r), ""), s.i18n.Resolve(getRC(r).user.Language, r)
+	var errs []string
+	before, st, err := s.svc.UpdateSettings(r.Context(), func(st *core.Settings) error {
+		if errs = s.settingsFromForm(r, rt, lang, st); len(errs) > 0 {
 			return errFormInvalid
 		}
 		return nil
@@ -1335,10 +1340,17 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 // errFormInvalid ends saving a form with mistakes.
 var errFormInvalid = errors.New("web: the form has mistakes")
 
+// handleAmneziaRandomize fills in the form that is sent, and stores nothing.
 func (s *Server) handleAmneziaRandomize(w http.ResponseWriter, r *http.Request) {
 	st, err := s.svc.Settings(r.Context())
 	if err != nil {
 		s.serverError(w, r, err)
+		return
+	}
+	stored := st
+	rt, lang := s.svc.Routing(r.Context(), adminAddrs(r), ""), s.i18n.Resolve(getRC(r).user.Language, r)
+	if errs := s.settingsFromForm(r, rt, lang, &st); errs != nil {
+		s.settingsPage(w, r, http.StatusUnprocessableEntity, stored, st, errs, "")
 		return
 	}
 	rnd := func(lo, hi int) int {
@@ -1363,7 +1375,6 @@ func (s *Server) handleAmneziaRandomize(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
-	stored := st
 	st.Amnezia = a
 	s.settingsPage(w, r, http.StatusOK, stored, st, nil, "flash.amnezia_generated")
 }

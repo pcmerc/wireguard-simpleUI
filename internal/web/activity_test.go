@@ -199,6 +199,7 @@ func TestActivityFilters(t *testing.T) {
 // were whole.
 func TestActivityMonthNotWhole(t *testing.T) {
 	e := newEnv(t)
+	c := e.client("phone", "", "")
 	now := time.Now().UTC()
 	b := e.login("admin")
 	short := func(month string) string {
@@ -222,5 +223,8 @@ func TestActivityMonthNotWhole(t *testing.T) {
 	}
 	if got := short(whole.Format("2006-01")); (got != "") != (now.Day() > 2) {
 		t.Errorf("this month, with 1 day kept: %q", got)
+	}
+	if got := strings.Contains(b.get("/clients/"+c.ID).Body, "Of this month, only the days from "); got != (now.Day() > 2) {
+		t.Errorf("the client's page says so: %t", got)
 	}
 }

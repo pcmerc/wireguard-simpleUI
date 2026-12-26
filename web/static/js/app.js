@@ -30,6 +30,19 @@
       e.detail.target.replaceChildren(p);
     });
   });
+  // The columns and pages of the client list go through the form of its filters.
+  // So there is one request at a time, the newest, with all that was chosen.
+  document.addEventListener("click", function (e) {
+    var a = e.target.closest("a[data-list]"), form = document.getElementById("client-filters");
+    if (!a || !form || !window.htmx || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    new URLSearchParams(a.getAttribute("data-list")).forEach(function (v, k) {
+      form.elements[k].value = v;
+      form.elements[k].disabled = false;
+    });
+    window.htmx.trigger(form, "submit");
+    form.elements.page.disabled = true; // the next filter begins at the first
+  });
   document.addEventListener("htmx:historyCacheMissLoadError", function () { window.location.reload(); });
 
   // ---- theme ----

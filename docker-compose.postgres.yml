@@ -3,7 +3,8 @@
 # Set COMPOSE_FILE=docker-compose.yml:docker-compose.postgres.yml in .env, so that
 # every docker compose command uses both files, then: docker compose up -d
 #
-# Set POSTGRES_PASSWORD in .env (generate it, e.g. `openssl rand -hex 24`).
+# Set POSTGRES_PASSWORD in .env (generate it, e.g. `openssl rand -hex 24`). It
+# becomes part of an address: letters and digits only.
 services:
   wireguard-simpleui:
     depends_on:

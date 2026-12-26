@@ -75,8 +75,8 @@
     {{end}}
     <div class="grid-3">
       <label class="field"><span>{{.T "settings.otl_hours"}}</span><input type="number" name="one_time_link_hours" value="{{$s.OneTimeLinkHours}}" min="1" max="720"></label>
-      <label class="field"><span>{{.T "settings.default_quota"}}</span><input type="number" name="default_user_quota" value="{{$s.DefaultUserQuota}}" min="-1" max="10000"><small>{{.T "settings.default_quota_hint"}}</small></label>
-      <label class="field"><span>{{.T "settings.audit_retention"}}</span><input type="number" name="audit_retention_days" value="{{$s.AuditRetentionDays}}" min="1" max="3650"></label>
+      <label class="field"><span>{{.T "settings.default_quota"}}</span><input type="number" name="default_user_quota" value="{{$s.DefaultUserQuota}}" min="-1" max="10000" required><small>{{.T "settings.default_quota_hint"}}</small></label>
+      <label class="field"><span>{{.T "settings.audit_retention"}}</span><input type="number" name="audit_retention_days" value="{{$s.AuditRetentionDays}}" min="1" max="3650" required></label>
       <label class="field"><span>{{.T "settings.history_days"}}</span><input type="number" name="history_days" value="{{$s.HistoryDays}}" min="0" max="365" required><small>{{.T "settings.history_hint"}}</small></label>
       <label class="field"><span>{{.T "settings.unused_days"}}</span><input type="number" name="unused_days" value="{{$s.UnusedDays}}" min="0" max="365"><small>{{.T "settings.unused_hint"}}{{if ge $d.Unused 0}} {{.T "settings.unused_count" $d.Unused}} <a href="/activity?tab=unused">{{.T "activity.unused"}}</a>{{end}}</small></label>
       <label class="field"><span>{{.T "settings.unused_warn_days"}}</span><input type="number" name="unused_warn_days" value="{{$s.UnusedWarnDays}}" min="0" max="90"><small>{{.T "settings.unused_warn_hint"}}</small></label>
@@ -127,11 +127,11 @@
       </div>
       <label class="field"><span>{{.T "settings.smtp_username"}}</span><input type="text" name="smtp_username" value="{{$m.Username}}" maxlength="254" autocomplete="off" {{if $l.Username}}disabled{{end}}></label>
       <label class="field"><span>{{.T "settings.smtp_password"}}</span><input type="password" name="smtp_password" maxlength="512" autocomplete="new-password" placeholder="{{if $d.PasswordSet}}{{.T "settings.smtp_password_set"}}{{end}}" {{if $l.Password}}disabled{{end}}>
-        <small>{{.T "settings.smtp_password_hint"}}</small></label>
+        <small>{{.T "settings.smtp_password_hint"}}</small>{{if $d.PasswordAgain}}<small class="text-danger">{{.T "settings.smtp_password_again"}}</small>{{end}}</label>
       <label class="field"><span>{{.T "settings.smtp_from"}}</span><input type="email" name="smtp_from" value="{{$m.From}}" maxlength="254" placeholder="vpn@example.com" {{if $l.From}}disabled{{end}}></label>
       <label class="field"><span>{{.T "settings.smtp_from_name"}}</span><input type="text" name="smtp_from_name" value="{{$m.FromName}}" maxlength="128" placeholder="wireguard-simpleUI" {{if $l.FromName}}disabled{{end}}></label>
     </div>
-    {{if and $d.PasswordSet (not $l.Password)}}<label class="check"><input type="checkbox" name="smtp_clear_password"> {{.T "settings.smtp_clear_password"}}</label>{{end}}
+    {{if and $d.PasswordSet (not $l.Password)}}<label class="check"><input type="checkbox" name="smtp_clear_password" {{if $d.PasswordClear}}checked{{end}}> {{.T "settings.smtp_clear_password"}}</label>{{end}}
     <div class="grid-3">
       <label class="field"><span>{{.T "settings.invite_hours"}}</span><input type="number" name="invite_link_hours" value="{{$s.InviteLinkHours}}" min="1" max="720"></label>
       <label class="field"><span>{{.T "settings.expiry_warning_days"}}</span><input type="number" name="expiry_warning_days" value="{{$s.ExpiryWarningDays}}" min="0" max="90"><small>{{.T "settings.expiry_warning_hint"}}</small></label>

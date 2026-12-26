@@ -329,12 +329,15 @@ func renderNAT(w func(string, ...any), s *Spec, v6 bool) {
 	if v6 {
 		nets = nets6
 	}
+	out := "! -o " + s.Interface
+	if s.WANInterface != "" {
+		out = "-o " + s.WANInterface
+	}
 	for _, n := range nets {
-		if s.WANInterface != "" {
-			w("-A %s -s %s -o %s -j MASQUERADE", post, n, s.WANInterface)
-		} else {
-			w("-A %s -s %s ! -o %s -j MASQUERADE", post, n, s.Interface)
+		for _, p := range s.natPorts() {
+			w("-A %s -s %s %s -p udp --sport %d:%d -j MASQUERADE --to-ports %d-%d", post, n, out, p.from, p.to, p.min, p.max)
 		}
+		w("-A %s -s %s %s -j MASQUERADE", post, n, out)
 	}
 }
 

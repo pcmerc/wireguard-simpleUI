@@ -161,6 +161,36 @@ type Spec struct {
 	anywhere bool
 }
 
+// natPorts says which source port what clients send by UDP may get outside.
+type natPorts struct {
+	from, to int // the ports that clients send from
+	min, max int // the ports that they get
+}
+
+// natPorts returns the ports for what clients send by UDP, so that nothing
+// leaves from the port that WireGuard listens on. The kernel would take what a
+// client sent from there to the public address of another for an earlier part
+// of the same connection: that one could no longer connect. Other ports are
+// kept where that is possible, as they are without a rule.
+func (s *Spec) natPorts() []natPorts {
+	const first, last, few = 1024, 65535, 1024
+	port := s.ListenPort
+	switch {
+	case port == 0:
+		return nil
+	case port < first: // the kernel keeps to ports below 1024 for those below
+		return []natPorts{{1, first - 1, first, last}}
+	case port-first < few:
+		return []natPorts{{first, last, port + 1, last}}
+	case last-port < few:
+		return []natPorts{{first, last, first, port - 1}}
+	case port-first > last-port:
+		return []natPorts{{first, port, first, port - 1}, {port + 1, last, port + 1, last}}
+	default:
+		return []natPorts{{first, port - 1, first, port - 1}, {port, last, port + 1, last}}
+	}
+}
+
 // AsAnywhere returns s for a kernel that cannot tell by which interface a
 // sender is reached, if that is so.
 func (s *Spec) AsAnywhere(is bool) *Spec {

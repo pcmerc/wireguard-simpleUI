@@ -122,7 +122,7 @@
       <td class="num">{{if and .HasStat (not .NoTotals)}}{{bytes .Stat.RxBytes}} / {{bytes .Stat.TxBytes}}{{else}}—{{end}}</td>
       <td><div class="btn-row">{{if .Ready}}
         <a class="btn btn-sm" href="/clients/{{$c.ID}}/config?location={{.ID}}" title="{{$.T "client.download"}}"><span class="ico ico-download"></span>{{$.T "client.download_short"}}</a>
-        <button type="button" class="btn btn-sm" hx-get="/clients/{{$c.ID}}/config?view=1&amp;location={{.ID}}" hx-target="#config-view" hx-swap="innerHTML">{{$.T "client.show_config"}}</button>
+        <button type="button" class="btn btn-sm" hx-get="/clients/{{$c.ID}}/config?view=1&amp;location={{.ID}}" hx-target="#config-view" hx-swap="innerHTML" hx-sync="#config-view:replace">{{$.T "client.show_config"}}</button>
         {{if $c.Managed}}<button type="button" class="btn btn-sm" data-toggle-target="#qr-{{.ID}}"><span class="ico ico-qr"></span>{{$.T "client.qr"}}</button>{{end}}
       {{end}}</div></td>
     </tr>
@@ -218,6 +218,7 @@
 
 {{define "config_view"}}
 <div class="config-view">
+  {{with index .Data "Location"}}<h4 class="qr-title">{{.}}</h4>{{end}}
   <pre id="config-text" class="code">{{index .Data "Config"}}</pre>
   <button type="button" class="btn btn-sm" data-copy-target="#config-text">{{.T "action.copy"}}</button>
 </div>

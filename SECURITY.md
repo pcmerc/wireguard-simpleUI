@@ -794,6 +794,11 @@ private keys, so the web UI is treated as a high-value target.
   (30 seconds to 2 minutes without a packet) opens a new one, which the client
   can answer. Stop or restrict such a service itself when access to it is
   taken away for good.
+- What clients send to other networks by UDP, when it is masqueraded, never
+  leaves from the port that WireGuard listens on, so it is not taken for the
+  server's own, nor gets in the way of another client's connection. This holds
+  for the port as this host has it: a router or container host that leads a port
+  to it, and does masquerading of its own, should use the same number.
 - ICMP errors pass only when they are about a connection of the client that
   sends them, and only to the other side of it. This is a rule for restricted
   clients: when there are none, clients that are isolated from each other can

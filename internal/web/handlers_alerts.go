@@ -1,7 +1,6 @@
 package web
 
 import (
-	"context"
 	"errors"
 	"net/http"
 
@@ -220,7 +219,7 @@ func (s *Server) handleChannelTest(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, core.ErrMailUnavailable):
 		s.audit(r, "alert.channel_test_failed", f.Channel.Name, "email is not configured")
 		s.channelPage(w, r, http.StatusBadGateway, f, []string{"settings.err_mail_not_configured"}, "")
-	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
+	case left(r, err):
 		s.audit(r, "alert.channel_test_failed", f.Channel.Name, "aborted")
 	default:
 		s.audit(r, "alert.channel_test_failed", f.Channel.Name, err.Error())

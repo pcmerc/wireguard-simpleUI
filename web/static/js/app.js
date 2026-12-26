@@ -44,6 +44,17 @@
     form.elements.page.disabled = true; // the next filter begins at the first
   });
   document.addEventListener("htmx:historyCacheMissLoadError", function () { window.location.reload(); });
+  // An answer that is still on its way must not change the address after Back.
+  window.addEventListener("popstate", function () {
+    var form = document.getElementById("client-filters");
+    if (form && window.htmx) window.htmx.trigger(form, "htmx:abort");
+  });
+  // Browsers can keep a page in memory for Back, as it was left, also with
+  // "no-store". What is shown has to be what is stored now. (Loading the
+  // answer to a form again would send the form again.)
+  window.addEventListener("pageshow", function (e) {
+    if (e.persisted && !document.body.hasAttribute("data-posted")) window.location.reload();
+  });
 
   // ---- theme ----
   var themes = ["auto", "light", "dark"];

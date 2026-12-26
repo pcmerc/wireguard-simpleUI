@@ -35,7 +35,9 @@ func (s *Server) groupChoices(r *http.Request, a *store.Access) ([]groupChoice, 
 func (s *Server) access(r *http.Request) *store.Access {
 	a, err := s.svc.Store.ReadAccess(r.Context())
 	if err != nil {
-		s.log.Error("reading the access of the groups failed", "err", err)
+		if !left(r, err) {
+			s.log.Error("reading the access of the groups failed", "err", err)
+		}
 		return nil
 	}
 	return a

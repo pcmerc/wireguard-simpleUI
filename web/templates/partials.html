@@ -58,12 +58,12 @@
 
 {{define "bandwidth_fields"}}{{$f := .}}{{$p := .P}}
 <div class="grid-3">
-  <label class="field"><span>{{$p.T "bandwidth.data"}}</span><input type="number" name="{{$f.Name "data"}}" min="0" step="any" value="{{$f.GiB $f.Bytes}}" placeholder="{{$p.T "bandwidth.none"}}"></label>
+  <label class="field"><span>{{$p.T "bandwidth.data"}}</span><input type="number" name="{{$f.Name "data"}}" min="0" step="any" value="{{$f.GiB "data" $f.Bytes}}" placeholder="{{$p.T "bandwidth.none"}}"></label>
   <label class="field"><span>{{$p.T "bandwidth.period"}}</span><select name="{{$f.Name "period"}}">{{range $f.Periods}}<option value="{{.}}" {{if eq . $f.Period}}selected{{end}}>{{$p.T (printf "bandwidth.period_%s" .)}}</option>{{end}}</select></label>
   <label class="field"><span>{{$p.T "bandwidth.action"}}</span><select name="{{$f.Name "action"}}">{{range $f.Actions}}<option value="{{.}}" {{if eq . $f.Action}}selected{{end}}>{{$p.T (printf "bandwidth.action_%s" .)}}</option>{{end}}</select></label>
-  <label class="field"><span>{{$p.T "bandwidth.slow"}}</span><input type="number" name="{{$f.Name "slow"}}" min="0" step="any" value="{{$f.Mbit $f.Slow}}"></label>
-  <label class="field"><span>{{$p.T "bandwidth.down"}}</span><input type="number" name="{{$f.Name "down"}}" min="0" step="any" value="{{$f.Mbit $f.Down}}" placeholder="{{$p.T "bandwidth.none"}}"></label>
-  <label class="field"><span>{{$p.T "bandwidth.up"}}</span><input type="number" name="{{$f.Name "up"}}" min="0" step="any" value="{{$f.Mbit $f.Up}}" placeholder="{{$p.T "bandwidth.none"}}"></label>
+  <label class="field"><span>{{$p.T "bandwidth.slow"}}</span><input type="number" name="{{$f.Name "slow"}}" min="0" step="any" value="{{$f.Mbit "slow" $f.Slow}}"></label>
+  <label class="field"><span>{{$p.T "bandwidth.down"}}</span><input type="number" name="{{$f.Name "down"}}" min="0" step="any" value="{{$f.Mbit "down" $f.Down}}" placeholder="{{$p.T "bandwidth.none"}}"></label>
+  <label class="field"><span>{{$p.T "bandwidth.up"}}</span><input type="number" name="{{$f.Name "up"}}" min="0" step="any" value="{{$f.Mbit "up" $f.Up}}" placeholder="{{$p.T "bandwidth.none"}}"></label>
 </div>
 {{end}}
 

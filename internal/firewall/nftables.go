@@ -181,11 +181,14 @@ func renderNFTables(s *Spec, mark string) string {
 			if n.Addr().Is6() {
 				fam = "ip6"
 			}
+			out := "!= " + iface
 			if s.WANInterface != "" {
-				w(2, "%s saddr %s oifname %s masquerade", fam, n.Masked(), quote(s.WANInterface))
-			} else {
-				w(2, "%s saddr %s oifname != %s masquerade", fam, n.Masked(), iface)
+				out = quote(s.WANInterface)
 			}
+			for _, p := range s.natPorts() {
+				w(2, "%s saddr %s oifname %s udp sport %d-%d masquerade to :%d-%d", fam, n.Masked(), out, p.from, p.to, p.min, p.max)
+			}
+			w(2, "%s saddr %s oifname %s masquerade", fam, n.Masked(), out)
 		}
 	}
 	w(1, "}")

@@ -3,6 +3,7 @@ package web
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1385,7 +1386,11 @@ func (s *Server) handleClientConfig(w http.ResponseWriter, r *http.Request) {
 		if !s.auditSecret(w, r, "client.config_viewed", c.Name, kind+s.locationDetail(li)) {
 			return
 		}
-		s.render(w, r, http.StatusOK, "client_detail", &Page{Partial: "config_view", Data: map[string]any{"Config": text, "Managed": c.Managed()}})
+		where := ""
+		if s.svc.Distributed() {
+			where = cmp.Or(li.Name, s.tr(r, "location.main"))
+		}
+		s.render(w, r, http.StatusOK, "client_detail", &Page{Partial: "config_view", Data: map[string]any{"Config": text, "Managed": c.Managed(), "Location": where}})
 		return
 	}
 	if !s.auditSecret(w, r, "client.config_downloaded", c.Name, kind+s.locationDetail(li)) {

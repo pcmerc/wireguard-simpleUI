@@ -15,7 +15,7 @@
 <script src="/static/js/app.js?v={{.Ver}}" defer></script>
 <script src="/static/js/passkey.js?v={{.Ver}}" defer></script>
 </head>
-<body data-no-answer="{{.T "error.no_answer"}}">
+<body data-no-answer="{{.T "error.no_answer"}}"{{if .Posted}} data-posted{{end}}>
 {{if .User}}
 <div class="shell">
   <aside class="sidebar" id="sidebar">

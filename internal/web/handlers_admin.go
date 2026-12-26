@@ -1093,6 +1093,8 @@ type settingsData struct {
 	MailErr        string
 	MailConfigured bool
 	PasswordSet    bool
+	PasswordAgain  bool // one was entered, and is not shown again
+	PasswordClear  bool // the box to remove it was ticked
 	BaseURL        string
 	Securities     []string
 	Version        string // see settingsVersion
@@ -1139,6 +1141,33 @@ func versionOf(st core.Settings) string {
 	return hex.EncodeToString(sum[:16])
 }
 
+// mailEntered shows what was entered in the Email form, when it is the answer
+// to it, and reports whether emails would be sent another way with it.
+func (d *settingsData) mailEntered(r *http.Request, stored *core.Settings) bool {
+	if r.Method != http.MethodPost || r.PostFormValue("version") != mailVersion(*stored) {
+		return false
+	}
+	// What the configuration decides is not sent: its fields are disabled.
+	shown, m := d.Mail, &d.Mail
+	for name, field := range map[string]*string{"smtp_host": &m.Host, "smtp_username": &m.Username, "smtp_from": &m.From, "smtp_from_name": &m.FromName, "smtp_security": &m.Security} {
+		if r.PostForm.Has(name) {
+			*field = r.PostFormValue(name)
+		}
+	}
+	for name, field := range map[string]*int{"smtp_port": &m.Port, "invite_link_hours": &d.S.InviteLinkHours, "expiry_warning_days": &d.S.ExpiryWarningDays} {
+		if n, err := strconv.Atoi(strings.TrimSpace(r.PostFormValue(name))); err == nil {
+			*field = n
+		} else if name == "smtp_port" && r.PostForm.Has(name) {
+			m.Port = 0
+		}
+	}
+	d.S.SelfServiceReset = r.PostFormValue("self_service_reset") == "on"
+	d.S.SecurityNotifications = r.PostFormValue("security_notifications") == "on"
+	d.PasswordAgain, d.PasswordClear = r.PostFormValue("smtp_password") != "", r.PostFormValue("smtp_clear_password") == "on"
+	return d.PasswordAgain || d.PasswordClear || m.Host != shown.Host || m.Port != shown.Port || m.Username != shown.Username ||
+		m.From != shown.From || m.FromName != shown.FromName || m.Security != shown.Security
+}
+
 // settingsPage shows st, made from the settings stored.
 func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request, status int, stored, st core.Settings, errs []string, flash string) {
 	d := settingsData{S: st, Version: settingsVersion(stored), MailVersion: mailVersion(stored), Implementation: s.cfg.WireGuard.Implementation, Interface: s.svc.Device.Name(), Roles: rbac.Roles,
@@ -1174,6 +1203,7 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request, status int
 		mc.Password = ""
 		d.Mail, d.MailConfigured = mc, mc.Enabled()
 	}
+	d.mailEntered(r, &stored)
 	var fwErr error
 	d.ActiveFirewall, fwErr = s.svc.Firewall.Status()
 	if fwErr != nil {
@@ -1214,6 +1244,15 @@ func (s *Server) settingsFromForm(r *http.Request, rt *core.Routing, lang string
 		}
 		*dst = n
 	}
+	// Nothing is no number where it would mean something that nobody chose: 0
+	// days delete the history, and 0 clients are none.
+	need := func(name string, dst *int) {
+		if strings.TrimSpace(r.PostFormValue(name)) == "" {
+			errs = append(errs, name+" must be a number")
+			return
+		}
+		atoi(name, dst)
+	}
 	had := *st
 	st.Endpoint = r.PostFormValue("endpoint")
 	atoi("listen_port", &st.ListenPort)
@@ -1231,17 +1270,13 @@ func (s *Server) settingsFromForm(r *http.Request, rt *core.Routing, lang string
 	st.OpenListenPort = r.PostFormValue("open_listen_port") == "on"
 	atoi("one_time_link_hours", &st.OneTimeLinkHours)
 	st.DeviceKeysOnly = r.PostFormValue("device_keys_only") == "on"
-	var quota int
-	atoi("default_user_quota", &quota)
+	quota := int(st.DefaultUserQuota)
+	need("default_user_quota", &quota)
 	st.DefaultUserQuota = int64(quota)
 	st.Gravatar = r.PostFormValue("gravatar") == "on"
 	st.UpdateCheck = r.PostFormValue("update_check") == "on"
-	atoi("audit_retention_days", &st.AuditRetentionDays)
-	if strings.TrimSpace(r.PostFormValue("history_days")) != "" {
-		atoi("history_days", &st.HistoryDays)
-	} else {
-		errs = append(errs, "history_days must be a number") // 0 deletes the history
-	}
+	need("audit_retention_days", &st.AuditRetentionDays)
+	need("history_days", &st.HistoryDays)
 	atoi("unused_days", &st.UnusedDays)
 	atoi("unused_warn_days", &st.UnusedWarnDays)
 	atoi("bandwidth_warn_percent", &st.BandwidthWarnPercent)

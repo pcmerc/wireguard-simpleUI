@@ -22,7 +22,7 @@
   {{template "csrf" .}}
   <input type="hidden" name="next" value="{{.Data.Next}}">
   <input type="hidden" name="credential">
-  <div class="alert alert-error" data-passkey-error hidden></div>
+  <div class="alert alert-error" data-passkey-error role="alert" hidden></div>
   <button type="submit" class="btn btn-block"><span class="ico ico-passkey"></span>{{.T "passkey.sign_in"}}</button>
 </form>
 {{end}}

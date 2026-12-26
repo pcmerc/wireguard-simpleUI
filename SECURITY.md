@@ -15,14 +15,14 @@ private keys, so the web UI is treated as a high-value target.
 ### Authentication
 - Passwords are hashed with **Argon2id** (t=3, 64 MiB, p=2). At most four are
   hashed at the same time, and at most 32 sign-ins and 32 requests of accounts
-  that are signed in wait for that, so a flood of sign-ins cannot exhaust
-  memory. Those that are signed in go first, and sign-ins from different
-  networks (an IPv4 /24, an IPv6 /48) take turns. When too many wait, the
-  last one of the network that sent the most is refused with an error that
-  says to try again (`503`); it is not counted as a wrong password. A flood
-  from more than about 30 networks at once still keeps many sign-ins from
-  getting a turn: limit requests to `/login` at the reverse proxy if you
-  expect one.
+  that are signed in wait for that, and the memory of each is freed before the
+  next, so a flood of sign-ins cannot exhaust memory: it takes about 300 MiB.
+  Those that are signed in go first, and sign-ins from different networks (an
+  IPv4 /24, an IPv6 /48) take turns. When too many wait, the last one of the
+  network that sent the most is refused with an error that says to try again
+  (`503`); it is not counted as a wrong password. A flood from more than about
+  30 networks at once still keeps many sign-ins from getting a turn: limit
+  requests to `/login` at the reverse proxy if you expect one.
 - Policy: at least 12 characters from three character classes, or a passphrase
   of 20+ characters; at least 6 different ones. Common passwords and passwords
   containing the username (of 3 characters or more) are rejected.
@@ -380,7 +380,9 @@ private keys, so the web UI is treated as a high-value target.
 ### Request protection
 - **CSRF**: double-submit token (`SameSite=Strict` cookie plus form field or
   header), verified in constant time, together with Go's `CrossOriginProtection`
-  (Fetch Metadata / Origin checks). Login is also protected.
+  (Fetch Metadata / Origin checks). Login is also protected. The token of a
+  page also names the account that the page was shown to: what is sent from it
+  after somebody else signed in with the same browser is refused.
 - **Content Security Policy** without `unsafe-inline` or `unsafe-eval`
   (`default-src 'none'`), plus `X-Frame-Options: DENY`,
   `frame-ancestors 'none'`, `nosniff`, `Referrer-Policy: no-referrer`, COOP/CORP,
@@ -935,7 +937,9 @@ off rather than ended as if it were complete.
   clients connect to.
 - The history follows the access to its client, checked on every request, and
   its owner sees nothing from before the client was theirs. The same goes for
-  the address, handshake and traffic of the live statistics. A new owner's
+  the address, handshake and traffic of the live statistics. Operators and
+  viewers of its group see all of it, also what is from before it came into the
+  group, and so does a new owner who is one of them. A new owner's
   history begins once the device sent something after they got it. Whoever
   still has the client's key, such as its last owner, can go on using it:
   only a new key pair ends that.

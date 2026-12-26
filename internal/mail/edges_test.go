@@ -79,7 +79,7 @@ func TestRetryEndsWithSuccess(t *testing.T) {
 			return Config{Host: "mail.example.com", From: "vpn@example.com"}, nil
 		}, f, nil)
 		m.retries = []time.Duration{0, 0, 0}
-		m.retry(t.Context(), Message{To: "a@example.com"})
+		m.retry(t.Context(), t.Context(), Message{To: "a@example.com"})
 		if f.sent != want {
 			t.Errorf("after %d failures: sent %d times", fails, f.sent)
 		}

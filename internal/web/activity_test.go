@@ -194,3 +194,33 @@ func TestActivityFilters(t *testing.T) {
 		}
 	}
 }
+
+// A month of which the first days are not kept any more is not shown as if it
+// were whole.
+func TestActivityMonthNotWhole(t *testing.T) {
+	e := newEnv(t)
+	now := time.Now().UTC()
+	b := e.login("admin")
+	short := func(month string) string {
+		body := b.get("/activity?tab=usage&month=" + month).Body
+		m := regexp.MustCompile(`<div class="alert alert-info">([^<]*)</div>`).FindStringSubmatch(body)
+		if !strings.Contains(body, `value="`+month+`" selected`) || len(m) == 0 {
+			return ""
+		}
+		return m[1]
+	}
+	whole := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	if got := short(whole.Format("2006-01")); got != "" {
+		t.Errorf("this month, with 90 days kept: %q", got)
+	}
+	kept := now.AddDate(0, 0, -90)
+	if got := short(kept.Format("2006-01")); kept.Day() > 1 && !strings.Contains(got, "from "+kept.Format(time.DateOnly)+" on") || kept.Day() == 1 && got != "" {
+		t.Errorf("the first month, with 90 days kept: %q", got)
+	}
+	if _, _, err := e.svc.UpdateSettings(context.Background(), func(s *core.Settings) error { s.HistoryDays = 1; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got := short(whole.Format("2006-01")); (got != "") != (now.Day() > 2) {
+		t.Errorf("this month, with 1 day kept: %q", got)
+	}
+}

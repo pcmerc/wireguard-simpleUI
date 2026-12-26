@@ -36,7 +36,7 @@
 <div class="alert alert-success">
   <p><b>{{.T "otl.created"}}</b> {{.T "otl.created_hint"}}</p>
   <div class="copy-row">
-    <input type="text" readonly value="{{$d.NewLink}}" id="otl-link" class="mono"{{if $d.NewLinkIsPath}} data-origin-link{{end}}>
+    <input type="text" readonly value="{{$d.NewLink}}" id="otl-link" aria-label="{{.T "otl.created"}}" class="mono"{{if $d.NewLinkIsPath}} data-origin-link{{end}}>
     <button type="button" class="btn btn-sm" data-copy-target="#otl-link">{{.T "action.copy"}}</button>
   </div>
   {{if $d.NewLinkSetup}}<p>{{.T "otl.setup_open"}}</p>{{end}}

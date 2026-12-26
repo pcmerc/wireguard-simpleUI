@@ -767,6 +767,9 @@ func (s *Server) settings(r *http.Request) *core.Settings {
 	return rc.settings
 }
 
+// csrfOf says, in the form token of a page, which account the page is shown to.
+func (rc *reqCtx) csrfOf() string { return secure.HashToken(rc.csrf + rc.user.ID)[:16] }
+
 // csrfMiddleware validates the CSRF token on state-changing requests.
 func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -787,8 +790,12 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 		if token == "" {
 			token = sent
 		}
+		token, of, _ := strings.Cut(token, ".")
+		// A page of somebody who was signed in before is not sent as the
+		// account that is now. Signing out always works.
+		others := of != "" && rc.user != nil && !secure.Equal(of, rc.csrfOf()) && r.URL.Path != "/logout"
 		c, err := r.Cookie(s.cookieName("wgsui_csrf"))
-		if err != nil || token == "" || !secure.Equal(token, c.Value) || !secure.Equal(token, rc.csrf) {
+		if err != nil || token == "" || !secure.Equal(token, c.Value) || !secure.Equal(token, rc.csrf) || others {
 			s.log.Warn("CSRF validation failed", "path", logPath(r), "ip", rc.ip)
 			s.errorPage(w, r, http.StatusForbidden, "error.csrf")
 			return
@@ -837,25 +844,30 @@ func (s *Server) authed(h http.HandlerFunc) http.Handler {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			next := r.URL.RequestURI()
-			if r.Method != http.MethodGet {
-				next = "/"
+			if changes(r) {
+				back := s.pageOf(r)
+				if back == "/reauth" { // signing in is what it asks for
+					back = safeNext(r.PostFormValue("next"))
+				}
+				// Say so, or it looks as if it had been done.
+				http.Redirect(w, r, "/login?error=login.err_not_saved&next="+urlQueryEscape(back), http.StatusSeeOther)
+				return
 			}
-			http.Redirect(w, r, "/login?next="+urlQueryEscape(next), http.StatusSeeOther)
+			http.Redirect(w, r, "/login?next="+urlQueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 			return
 		}
 		if rc.session.MFAPending {
-			http.Redirect(w, r, "/login/2fa", http.StatusSeeOther)
+			gate(w, r, "/login/2fa")
 			return
 		}
 		if !containsStr(gatePaths, r.URL.Path) {
 			// Without sign-in by password, nobody needs to know it.
 			if rc.user.MustChangePassword && rc.user.PasswordHash != "" && s.cfg.Auth.LocalLogin {
-				http.Redirect(w, r, "/profile/password", http.StatusSeeOther)
+				gate(w, r, "/profile/password")
 				return
 			}
 			if s.needs2FA(r, rc.user) || s.needsPasskey(r, rc.user) {
-				http.Redirect(w, r, "/profile/2fa", http.StatusSeeOther)
+				gate(w, r, "/profile/2fa")
 				return
 			}
 		}
@@ -864,6 +876,17 @@ func (s *Server) authed(h http.HandlerFunc) http.Handler {
 		}
 		h(w, r)
 	})
+}
+
+// gate sends the user of r to the page at to first: the whole browser, as htmx
+// would put that page into the part that it asked for.
+func gate(w http.ResponseWriter, r *http.Request, to string) {
+	if r.Header.Get("HX-Request") == "true" {
+		w.Header().Set("HX-Redirect", to)
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	http.Redirect(w, r, to, http.StatusSeeOther)
 }
 
 // mayWrite counts a change that the user of r is about to make, and refuses

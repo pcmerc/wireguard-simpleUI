@@ -1,7 +1,7 @@
 {{define "content"}}
 {{$u := .User}}{{$d := .Data}}
 <div class="detail-grid">
-<form method="post" action="/profile" class="card form">
+<form method="post" action="/profile" class="card form" autocomplete="off">
   {{template "csrf" .}}
   <input type="hidden" name="shown" value="{{$d.Shown}}">
   <div class="detail-title">{{template "avatar" (av $ $u.Email $u.Name)}}<div><h2>{{$u.Username}}</h2><span class="badge role-{{$u.Role}}">{{.T (printf "role.%s" $u.Role)}}</span> {{range $d.Groups}}<span class="tag">{{.}}</span>{{end}}</div></div>

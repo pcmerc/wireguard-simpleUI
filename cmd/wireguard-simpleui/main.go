@@ -283,6 +283,12 @@ func run(configPath string) error {
 		},
 	}
 
+	// Requests that are answered while the service stops still send emails.
+	mailCtx, endMail := context.WithCancel(context.WithoutCancel(ctx))
+	mailed := make(chan struct{})
+	go func() { svc.Mailer.Run(mailCtx); close(mailed) }()
+	defer func() { endMail(); <-mailed }()
+
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	defer bgCancel()
 	go svc.RunBackground(bgCtx)
@@ -338,6 +344,7 @@ func run(configPath string) error {
 	if redirectSrv != nil {
 		_ = redirectSrv.Shutdown(shutdownCtx)
 	}
+	endMail() // which takes its time while the rest ends
 	// Requests that kept the HTTP server waiting must not leave the
 	// rest without time: the summary of left-out sign-in failures and the
 	// record that this server runs are written after it.

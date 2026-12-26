@@ -8,7 +8,7 @@
     {{template "csrf" .}}
     <input type="hidden" name="next" value="{{$d.Next}}">
     <input type="hidden" name="credential">
-    <div class="alert alert-error" data-passkey-error hidden></div>
+    <div class="alert alert-error" data-passkey-error role="alert" hidden></div>
     <button type="submit" class="btn btn-primary">{{.T "passkey.confirm"}}</button>
   </form>
   <p class="hint" data-passkey-unsupported>{{.T "passkey.unsupported"}}</p>

@@ -1,7 +1,7 @@
 {{define "content"}}
 {{$l := .Data}}
 <div class="toolbar">
-  <form class="filters" method="get" action="/clients" hx-get="/clients" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true" hx-trigger="input delay:350ms, change, submit" hx-sync="this:replace">
+  <form class="filters" id="client-filters" method="get" action="/clients" hx-get="/clients" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true" hx-trigger="input delay:350ms, submit" hx-sync="this:queue last">
     <label class="search">
       <span class="ico ico-search"></span>
       <input type="search" name="q" value="{{$l.Q}}" placeholder="{{.T "clients.search"}}" aria-label="{{.T "clients.search"}}" maxlength="100">
@@ -19,7 +19,6 @@
     <select name="per_page" aria-label="{{.T "clients.per_page"}}">
       {{range $n := (ints 10 25 50 100)}}<option value="{{$n}}" {{if eq $n $l.PerPage}}selected{{end}}>{{$n}} / {{$.T "clients.page"}}</option>{{end}}
     </select>
-    <input type="hidden" name="sort" value="{{$l.Sort}}"><input type="hidden" name="dir" value="{{$l.Dir}}">
     <noscript><button type="submit" class="btn">{{.T "action.filter"}}</button></noscript>
   </form>
   {{if .Can "clients:import"}}<a class="btn" href="/clients/import">{{.T "clientimport.title"}}</a>{{end}}
@@ -31,8 +30,11 @@
 {{define "client_table"}}
 {{$l := .Data}}
 {{$bulk := or (.Can "clients:state") (.Can "clients:delete")}}
-<div id="client-table">
-<form method="post" action="/clients/bulk" id="bulk-form" data-confirm-action="delete" data-confirm="{{.T "clients.bulk_delete_confirm"}}">
+{{/* One request at a time, with the filters as they are when it is sent: an
+     answer goes into the table that is there, and says what the filters say. */}}
+<div id="client-table" hx-sync="#client-filters:replace" hx-include="#client-filters [name=q], #client-filters select">
+<input type="hidden" name="sort" value="{{$l.Sort}}" form="client-filters"><input type="hidden" name="dir" value="{{$l.Dir}}" form="client-filters">
+<form method="post" action="/clients/bulk" id="bulk-form" autocomplete="off" data-confirm-action="delete" data-confirm="{{.T "clients.bulk_delete_confirm"}}">
   {{template "csrf" .}}
   <input type="hidden" name="next" value="{{$l.Link}}">
   <div class="card card-flush">
@@ -58,13 +60,13 @@
     <thead>
       <tr>
         {{if $bulk}}<th class="check"><input type="checkbox" data-check-all aria-label="{{.T "clients.select_all"}}"></th>{{end}}
-        <th><a class="{{$l.SortClass "name"}}" href="{{$l.SortLink "name"}}" hx-get="{{$l.SortLink "name"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.name"}}</a></th>
-        <th><a class="{{$l.SortClass "status"}}" href="{{$l.SortLink "status"}}" hx-get="{{$l.SortLink "status"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.status"}}</a></th>
-        <th><a class="{{$l.SortClass "address"}}" href="{{$l.SortLink "address"}}" hx-get="{{$l.SortLink "address"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.address"}}</a></th>
-        <th class="hide-sm"><a class="{{$l.SortClass "handshake"}}" href="{{$l.SortLink "handshake"}}" hx-get="{{$l.SortLink "handshake"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.handshake"}}</a></th>
-        <th class="num hide-sm"><a class="{{$l.SortClass "rx"}}" href="{{$l.SortLink "rx"}}" hx-get="{{$l.SortLink "rx"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.rx"}}</a></th>
-        <th class="num hide-sm"><a class="{{$l.SortClass "tx"}}" href="{{$l.SortLink "tx"}}" hx-get="{{$l.SortLink "tx"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.tx"}}</a></th>
-        <th class="hide-md"><a class="{{$l.SortClass "expires"}}" href="{{$l.SortLink "expires"}}" hx-get="{{$l.SortLink "expires"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.expires"}}</a></th>
+        <th aria-sort="{{$l.SortAria "name"}}"><a id="sort-name" class="{{$l.SortClass "name"}}" href="{{$l.SortLink "name"}}" hx-get="{{$l.SortGet "name"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.name"}}</a></th>
+        <th aria-sort="{{$l.SortAria "status"}}"><a id="sort-status" class="{{$l.SortClass "status"}}" href="{{$l.SortLink "status"}}" hx-get="{{$l.SortGet "status"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.status"}}</a></th>
+        <th aria-sort="{{$l.SortAria "address"}}"><a id="sort-address" class="{{$l.SortClass "address"}}" href="{{$l.SortLink "address"}}" hx-get="{{$l.SortGet "address"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.address"}}</a></th>
+        <th class="hide-sm" aria-sort="{{$l.SortAria "handshake"}}"><a id="sort-handshake" class="{{$l.SortClass "handshake"}}" href="{{$l.SortLink "handshake"}}" hx-get="{{$l.SortGet "handshake"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.handshake"}}</a></th>
+        <th class="num hide-sm" aria-sort="{{$l.SortAria "rx"}}"><a id="sort-rx" class="{{$l.SortClass "rx"}}" href="{{$l.SortLink "rx"}}" hx-get="{{$l.SortGet "rx"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.rx"}}</a></th>
+        <th class="num hide-sm" aria-sort="{{$l.SortAria "tx"}}"><a id="sort-tx" class="{{$l.SortClass "tx"}}" href="{{$l.SortLink "tx"}}" hx-get="{{$l.SortGet "tx"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.tx"}}</a></th>
+        <th class="hide-md" aria-sort="{{$l.SortAria "expires"}}"><a id="sort-expires" class="{{$l.SortClass "expires"}}" href="{{$l.SortLink "expires"}}" hx-get="{{$l.SortGet "expires"}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.T "client.expires"}}</a></th>
       </tr>
     </thead>
     <tbody>
@@ -103,13 +105,13 @@
 </form>
 {{if gt $l.Pages 1}}
 <nav class="pager" aria-label="{{.T "clients.pagination"}}">
-  {{if gt $l.Page 1}}<a href="{{$l.PageLink (sub $l.Page 1)}}" hx-get="{{$l.PageLink (sub $l.Page 1)}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true" aria-label="{{.T "clients.prev"}}">‹</a>{{end}}
+  {{if gt $l.Page 1}}<a href="{{$l.PageLink (sub $l.Page 1)}}" hx-get="{{$l.PageGet (sub $l.Page 1)}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true" id="page-prev" aria-label="{{.T "clients.prev"}}">‹</a>{{end}}
   {{range $l.PageNumbers}}
     {{if eq . 0}}<span class="gap">…</span>
-    {{else if eq . $l.Page}}<span class="current" aria-current="page">{{.}}</span>
-    {{else}}<a href="{{$l.PageLink .}}" hx-get="{{$l.PageLink .}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.}}</a>{{end}}
+    {{else if eq . $l.Page}}<span id="page-{{.}}" tabindex="-1" class="current" aria-current="page">{{.}}</span>
+    {{else}}<a id="page-{{.}}" href="{{$l.PageLink .}}" hx-get="{{$l.PageGet .}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true">{{.}}</a>{{end}}
   {{end}}
-  {{if lt $l.Page $l.Pages}}<a href="{{$l.PageLink (add $l.Page 1)}}" hx-get="{{$l.PageLink (add $l.Page 1)}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true" aria-label="{{.T "clients.next"}}">›</a>{{end}}
+  {{if lt $l.Page $l.Pages}}<a href="{{$l.PageLink (add $l.Page 1)}}" hx-get="{{$l.PageGet (add $l.Page 1)}}" hx-target="#client-table" hx-swap="outerHTML" hx-push-url="true" id="page-next" aria-label="{{.T "clients.next"}}">›</a>{{end}}
 </nav>
 {{end}}
 </div>

@@ -111,6 +111,7 @@
       var msg = err && err.shown;
       if (!msg && err && (err.name === "NotAllowedError" || err.name === "AbortError")) msg = form.getAttribute("data-cancelled");
       showError(form, msg || form.getAttribute("data-failed"));
+      if (buttons.length) buttons[0].focus(); // it lost it while it was off
     });
   }
 

@@ -1,5 +1,6 @@
-// wireguard-simpleUI client behaviour. Progressive enhancement only: every
-// action also works without JavaScript. No inline handlers (strict CSP).
+// wireguard-simpleUI client behaviour. Without it the pages still work, except
+// for the buttons that ask first (app.css) and several clients at once. No
+// inline handlers (strict CSP).
 (function () {
   "use strict";
 
@@ -10,6 +11,26 @@
     e.detail.headers["X-CSRF-Token"] = csrf;
   });
   document.addEventListener("htmx:afterSwap", function (e) { enhance(e.target); });
+  // htmx shows no error by itself, so a part that could not be loaded would look
+  // as if it were what was asked for. What refreshes itself says so and goes on
+  // trying. A list opens the address, where the server says why. For the rest,
+  // and without an answer, a message takes the place of the part.
+  ["htmx:responseError", "htmx:sendError", "htmx:timeout"].forEach(function (name) {
+    document.addEventListener(name, function (e) {
+      var stale = e.target.querySelector("[data-stale]");
+      if (stale) { stale.hidden = false; return; }
+      if (name === "htmx:responseError") {
+        if (e.detail.xhr.getResponseHeader("HX-Redirect")) return;
+        if (e.target.hasAttribute("hx-push-url")) { window.location.assign(e.detail.pathInfo.finalRequestPath); return; }
+      }
+      var p = document.createElement("p");
+      p.className = "alert alert-error";
+      p.setAttribute("role", "alert");
+      p.textContent = document.body.getAttribute("data-no-answer");
+      e.detail.target.replaceChildren(p);
+    });
+  });
+  document.addEventListener("htmx:historyCacheMissLoadError", function () { window.location.reload(); });
 
   // ---- theme ----
   var themes = ["auto", "light", "dark"];
@@ -20,6 +41,14 @@
   }
   function currentTheme() { return document.documentElement.getAttribute("data-theme") || "auto"; }
 
+  // ---- menu of narrow windows ----
+  function setMenu(open) {
+    var sb = document.getElementById("sidebar"), b = document.querySelector("[data-sidebar-toggle]");
+    if (!sb || !b) return;
+    sb.classList.toggle("open", open);
+    b.setAttribute("aria-expanded", String(open));
+  }
+
   document.addEventListener("click", function (e) {
     var el = e.target.closest("[data-theme-toggle]");
     if (el) {
@@ -28,13 +57,12 @@
     }
     el = e.target.closest("[data-sidebar-toggle]");
     if (el) {
-      document.getElementById("sidebar").classList.toggle("open");
+      var open = el.getAttribute("aria-expanded") !== "true";
+      setMenu(open);
+      if (open) document.querySelector("#sidebar a").focus();
       return;
     }
-    if (!e.target.closest("#sidebar")) {
-      var sb = document.getElementById("sidebar");
-      if (sb) sb.classList.remove("open");
-    }
+    if (!e.target.closest("#sidebar")) setMenu(false);
     el = e.target.closest("[data-copy],[data-copy-target]");
     if (el) {
       var text = el.getAttribute("data-copy");
@@ -72,9 +100,11 @@
 
   function copy(text, btn) {
     var done = function () {
+      if (btn.hasAttribute("data-copied")) return;
       var old = btn.textContent;
+      btn.setAttribute("data-copied", "");
       btn.textContent = "✓";
-      setTimeout(function () { btn.textContent = old; }, 1200);
+      setTimeout(function () { btn.textContent = old; btn.removeAttribute("data-copied"); }, 1200);
     };
     if (navigator.clipboard && window.isSecureContext) {
       navigator.clipboard.writeText(text).then(done);
@@ -121,6 +151,27 @@
       e.stopImmediatePropagation();
     }
   }, true);
+
+  // The same button of the same form twice within a second is a double click:
+  // sent twice, a link that works once would be used up without its file.
+  var sent = { form: null, by: null, at: 0 };
+  document.addEventListener("submit", function (e) {
+    if (e.defaultPrevented || e.target.getAttribute("method") !== "post") return;
+    var now = Date.now();
+    if (sent.form === e.target && sent.by === e.submitter && now - sent.at < 1000) { e.preventDefault(); return; }
+    sent = { form: e.target, by: e.submitter, at: now };
+  });
+
+  // ---- keyboard ----
+  document.addEventListener("keydown", function (e) {
+    // In a box of the client list, Enter would press the first button: enable.
+    if (e.key === "Enter" && e.target.matches("[data-check], [data-check-all]")) e.preventDefault();
+    var b = document.querySelector("[data-sidebar-toggle]");
+    if (e.key === "Escape" && b && b.getAttribute("aria-expanded") === "true") {
+      setMenu(false);
+      b.focus();
+    }
+  });
 
   // ---- avatar fallback: replace images that fail to load (e.g. Gravatar
   // blocked) with the initials placeholder ----
@@ -224,6 +275,8 @@
     history.replaceState(null, "", u.pathname + (u.search ? u.search : "") + u.hash);
   }
 
+  // From here on, what asks before it does something asks (app.css).
+  document.documentElement.setAttribute("data-asks", "");
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", function () { enhance(document); });
   } else {

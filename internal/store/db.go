@@ -190,7 +190,7 @@ func open(ctx context.Context, driver, dsn, dataDir string, migrate bool) (*Stor
 	defer cancel()
 	if err := s.db.PingContext(pingCtx); err != nil {
 		s.db.Close()
-		return nil, fmt.Errorf("store: connect: %w", err)
+		return nil, fmt.Errorf("store: connect: %w", withoutDSN(err))
 	}
 	if s.d == dialectMySQL {
 		if err := s.checkStrictMySQL(pingCtx); err != nil {
@@ -339,6 +339,22 @@ func strictMySQL(dsn string) (*mysql.Config, error) {
 	}
 	c.Params["sql_mode"] = "CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'STRICT_ALL_TABLES')"
 	return c, nil
+}
+
+// withoutDSN returns err without the text of a PostgreSQL DSN that cannot be
+// read. The driver leaves out the password, but not what follows a space in it.
+func withoutDSN(err error) error {
+	var dsn *pgconn.ParseConfigError
+	if !errors.As(err, &dsn) || strings.HasPrefix(dsn.ConnString, "postgres://") || strings.HasPrefix(dsn.ConnString, "postgresql://") {
+		return err
+	}
+	why, text := "it is not valid", dsn.Error() // cannot parse `the DSN`: why
+	in := dsn.Unwrap()
+	names := in != nil && strings.HasPrefix(in.Error(), "missing ") // a part of it, too
+	if i := strings.LastIndex(text, "`: "); i >= 0 && !names {
+		why = text[i+3:]
+	}
+	return fmt.Errorf("the DSN cannot be read: %s; a value with a space must be in single quotes", why)
 }
 
 // checkStrictMySQL refuses a MySQL session whose sql_mode lets values be cut.

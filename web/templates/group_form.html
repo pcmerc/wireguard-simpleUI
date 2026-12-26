@@ -1,6 +1,6 @@
 {{define "content"}}
 {{$f := .Data}}
-<form method="post" action="{{if $f.IsNew}}/groups{{else}}/groups/{{$f.G.ID}}{{end}}" class="form form-wide">
+<form method="post" action="{{if $f.IsNew}}/groups{{else}}/groups/{{$f.G.ID}}{{end}}" class="form form-wide"{{if not $f.IsNew}} autocomplete="off"{{end}}>
   {{template "csrf" .}}
   {{if and (not $f.IsNew) $f.Shown}}<input type="hidden" name="shown" value="{{$f.Shown}}">{{end}}
   <section class="card">

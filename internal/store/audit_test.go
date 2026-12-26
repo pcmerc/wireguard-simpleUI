@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	. "github.com/pcmerc/wireguard-simpleui/internal/store"
+	"github.com/pcmerc/wireguard-simpleui/internal/store/storetest"
 )
 
 func auditIDs(list []*AuditEntry) []string {
@@ -128,5 +129,36 @@ func TestEachAudit(t *testing.T) {
 	stop := errors.New("stop")
 	if err := s.EachAudit(ctx, AuditFilter{}, 5, func([]*AuditEntry) error { return stop }); !errors.Is(err, stop) {
 		t.Errorf("the function's error is lost: %v", err)
+	}
+}
+
+// Old entries are deleted in parts of 500, also when more than that are of the
+// same moment.
+func TestPurgeAuditInParts(t *testing.T) {
+	s := open(t)
+	ctx := t.Context()
+	n := 0
+	add := func(count int, at func(i int) int) {
+		var rows []string
+		for i := range count {
+			n++
+			rows = append(rows, fmt.Sprintf("('%05d', %d, '', '', 'x', '', '', '')", n, at(i)))
+		}
+		storetest.Exec(t, s, "INSERT INTO audit_log (id, at, actor_id, actor, action, target, details, ip) VALUES "+strings.Join(rows, ","))
+	}
+	add(520, func(i int) int { return i + 1 })
+	add(1020, func(int) int { return 5000 })
+	add(480, func(i int) int { return 6000 + i })
+	add(3, func(i int) int { return 10000 + i })
+	for _, tc := range []struct {
+		before int64
+		left   int
+	}{{1, 2023}, {5000, 1503}, {10000, 3}, {10000, 3}, {10002, 1}} {
+		if err := s.PurgeAudit(ctx, tc.before); err != nil {
+			t.Fatal(err)
+		}
+		if _, total, err := s.ListAudit(ctx, AuditFilter{}, 10, 0); err != nil || total != tc.left {
+			t.Errorf("before %d: %d left, want %d: %v", tc.before, total, tc.left, err)
+		}
 	}
 }

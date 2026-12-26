@@ -42,6 +42,7 @@
   </form>
 </div>
 <p class="hint">{{.T "activity.usage_hint"}} {{.T "activity.utc"}}</p>
+{{with $v.MonthFrom}}<div class="alert alert-info">{{$.T "activity.month_short" .}}</div>{{end}}
 <div class="card card-flush">
 {{if $v.Usage}}
 <div class="table-wrap">

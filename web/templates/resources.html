@@ -24,7 +24,7 @@
 <div class="empty"><p>{{.T "resources.empty"}}</p></div>
 {{end}}
 </div>
-<form method="post" action="/resources/no-group" class="form form-wide">
+<form method="post" action="/resources/no-group" class="form form-wide" autocomplete="off">
   {{template "csrf" .}}
   <input type="hidden" name="shown" value="{{$d.None.Shown}}">
   <section class="card" id="no-group">

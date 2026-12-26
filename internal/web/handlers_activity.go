@@ -54,6 +54,7 @@ type activityView struct {
 	// Usage and unused clients
 	Month        string
 	Months       []string
+	MonthFrom    string // its first day that is kept; "": all are
 	Usage        []usageRow
 	SumRx, SumTx int64
 	UnusedDays   int
@@ -213,6 +214,9 @@ func (s *Server) activityUsage(r *http.Request, v *activityView, f store.History
 		return err
 	}
 	first, last := monthDays(month)
+	if kept := now.AddDate(0, 0, -v.Days); kept.Unix()/86400 > first {
+		v.MonthFrom = kept.Format(time.DateOnly)
+	}
 	usage, err := s.svc.Store.ListUsage(ctx, f, store.UsageByClient, first, last)
 	if err != nil {
 		return err

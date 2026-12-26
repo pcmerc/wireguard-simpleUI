@@ -42,6 +42,7 @@
   "activity.location": "位置",
   "activity.month": "月份",
   "activity.month_rx": "本月接收",
+  "activity.month_short": "该月只保留了从 %s 起的数据。",
   "activity.month_tx": "本月发送",
   "activity.new_network": "新网络",
   "activity.new_network_hint": "“新网络”表示该客户端以前连接过,但从未从此网络连接。",

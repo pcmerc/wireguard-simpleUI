@@ -42,6 +42,7 @@
   "activity.location": "Sede",
   "activity.month": "Mese",
   "activity.month_rx": "Ricevuti questo mese",
+  "activity.month_short": "Di questo mese sono conservati solo i giorni a partire dal %s.",
   "activity.month_tx": "Inviati questo mese",
   "activity.new_network": "Nuova rete",
   "activity.new_network_hint": "\"Nuova rete\" indica un client che si era già connesso, ma mai da questa rete.",

@@ -23,6 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The list of clients keeps its order when it is filtered. A click on a column or a page while the filter still works is no longer lost, and does not undo the filter, also with a slow connection.
 - Errors that concern a part of the client form that is folded in unfold it.
 - The menu button, which does something only in narrow windows, is no longer shown in wide ones.
+- *Activity → Data used* says so when only the last days of a month are still kept. It used to show what they moved as if it were the whole month.
+- An error about a PostgreSQL address in the form `key=value` that cannot be read no longer repeats a part of it, which could be of the password.
 - Long names no longer make pages wider than a phone's screen, or cover other names.
 - Many sign-ins at the same time take about 300 MiB of memory at most. It used to be about 700 MiB, which could be too much for a small host.
 - Emails that wait when the service is stopped are sent before it ends, for up to 8 seconds, and each that could not be sent is named in the log. They used to be lost without a word.

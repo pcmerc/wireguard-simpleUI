@@ -42,6 +42,7 @@
   "activity.location": "Site",
   "activity.month": "Mois",
   "activity.month_rx": "Reçu ce mois-ci",
+  "activity.month_short": "Pour ce mois, seuls les jours à partir du %s sont encore conservés.",
   "activity.month_tx": "Envoyé ce mois-ci",
   "activity.new_network": "Nouveau réseau",
   "activity.new_network_hint": "« Nouveau réseau » signale un client qui s'était déjà connecté, mais jamais depuis ce réseau.",

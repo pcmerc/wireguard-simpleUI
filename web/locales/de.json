@@ -42,6 +42,7 @@
   "activity.location": "Standort",
   "activity.month": "Monat",
   "activity.month_rx": "Diesen Monat empfangen",
+  "activity.month_short": "Von diesem Monat sind nur noch die Tage ab dem %s vorhanden.",
   "activity.month_tx": "Diesen Monat gesendet",
   "activity.new_network": "Neues Netzwerk",
   "activity.new_network_hint": "„Neues Netzwerk“ kennzeichnet einen Client, der schon früher verbunden war, aber nie aus diesem Netzwerk.",

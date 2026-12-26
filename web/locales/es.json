@@ -42,6 +42,7 @@
   "activity.location": "Ubicación",
   "activity.month": "Mes",
   "activity.month_rx": "Recibido este mes",
+  "activity.month_short": "De este mes solo se conservan los días a partir del %s.",
   "activity.month_tx": "Enviado este mes",
   "activity.new_network": "Red nueva",
   "activity.new_network_hint": "«Red nueva» señala un cliente que ya se había conectado antes, pero nunca desde esa red.",

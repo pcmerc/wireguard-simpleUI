@@ -1691,7 +1691,8 @@ that have not connected for a while. Each client's page shows its own.
 Everybody sees the clients they may see otherwise: users their own,
 operators those of their groups. Of a client that had another owner before,
 its new owner sees only what happened since: also on the client's page, where
-the traffic is then left out, as WireGuard's counters run on. Give the client
+the traffic is then left out, as WireGuard's counters run on. Whoever sees all
+clients of its group, such as an operator, sees all of it. Give the client
 a new key pair when the last owner still has the old one; everything
 is counted anew then. A restored backup that gives a client back to an
 earlier owner counts as a new owner too, and so does a change of owner that

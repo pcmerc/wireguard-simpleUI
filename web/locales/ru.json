@@ -42,6 +42,7 @@
   "activity.location": "Локация",
   "activity.month": "Месяц",
   "activity.month_rx": "Получено за месяц",
+  "activity.month_short": "За этот месяц сохранены только дни начиная с %s.",
   "activity.month_tx": "Отправлено за месяц",
   "activity.new_network": "Новая сеть",
   "activity.new_network_hint": "«Новая сеть» отмечает клиента, который уже подключался раньше, но ни разу из этой сети.",

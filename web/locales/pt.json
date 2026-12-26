@@ -42,6 +42,7 @@
   "activity.location": "Local",
   "activity.month": "Mês",
   "activity.month_rx": "Recebido neste mês",
+  "activity.month_short": "Deste mês, só os dias a partir de %s ainda estão guardados.",
   "activity.month_tx": "Enviado neste mês",
   "activity.new_network": "Rede nova",
   "activity.new_network_hint": "\"Rede nova\" indica um cliente que já havia se conectado, mas nunca a partir dessa rede.",

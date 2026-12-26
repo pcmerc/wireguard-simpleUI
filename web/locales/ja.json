@@ -42,6 +42,7 @@
   "activity.location": "ロケーション",
   "activity.month": "月",
   "activity.month_rx": "今月の受信",
+  "activity.month_short": "この月は、%s 以降の分だけが保存されています。",
   "activity.month_tx": "今月の送信",
   "activity.new_network": "新しいネットワーク",
   "activity.new_network_hint": "「新しいネットワーク」は、以前に接続したことがあるものの、このネットワークからは初めてのクライアントを示します。",

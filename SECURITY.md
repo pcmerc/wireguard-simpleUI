@@ -937,7 +937,9 @@ off rather than ended as if it were complete.
   clients connect to.
 - The history follows the access to its client, checked on every request, and
   its owner sees nothing from before the client was theirs. The same goes for
-  the address, handshake and traffic of the live statistics. A new owner's
+  the address, handshake and traffic of the live statistics. Operators and
+  viewers of its group see all of it, also what is from before it came into the
+  group, and so does a new owner who is one of them. A new owner's
   history begins once the device sent something after they got it. Whoever
   still has the client's key, such as its last owner, can go on using it:
   only a new key pair ends that.

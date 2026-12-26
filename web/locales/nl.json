@@ -42,6 +42,7 @@
   "activity.location": "Locatie",
   "activity.month": "Maand",
   "activity.month_rx": "Deze maand ontvangen",
+  "activity.month_short": "Van deze maand worden alleen de dagen vanaf %s nog bewaard.",
   "activity.month_tx": "Deze maand verzonden",
   "activity.new_network": "Nieuw netwerk",
   "activity.new_network_hint": "\"Nieuw netwerk\" markeert een client die al eerder verbinding had, maar nooit vanaf dit netwerk.",

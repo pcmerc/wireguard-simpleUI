@@ -147,7 +147,7 @@ func (s *Server) handleProfileSave(w http.ResponseWriter, r *http.Request) {
 		s.profilePage(w, r, http.StatusUnprocessableEntity, []string{"user.err_changed"})
 		return
 	case err != nil:
-		s.serverError(w, r, err)
+		s.found(w, r, err)
 		return
 	}
 	d := &auditDetails{}
@@ -222,7 +222,7 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 		fail("user.err_changed")
 		return
 	} else if err != nil {
-		s.serverError(w, r, err)
+		s.found(w, r, err)
 		return
 	}
 	use()
@@ -353,7 +353,7 @@ func (s *Server) handle2FASetup(w http.ResponseWriter, r *http.Request) {
 		redirect(w, r, "/profile/2fa")
 		return
 	} else if err != nil {
-		s.serverError(w, r, err)
+		s.found(w, r, err)
 		return
 	}
 	s.twoFAPage(w, r, http.StatusOK, secret, nil)
@@ -364,7 +364,7 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 	rc := getRC(r)
 	u, err := s.svc.Store.GetUser(ctx, rc.user.ID)
 	if err != nil {
-		s.serverError(w, r, err)
+		s.found(w, r, err)
 		return
 	}
 	if u.TOTPEnabled {
@@ -396,7 +396,7 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_changed")
 		return
 	} else if err != nil {
-		s.serverError(w, r, err)
+		s.found(w, r, err)
 		return
 	}
 	s.audit(r, "2fa.enabled", u.Username, "")
@@ -426,7 +426,7 @@ func (s *Server) confirmChange(w http.ResponseWriter, r *http.Request, page, wro
 	if s.confirmsOnForm(r, u) {
 		failed, err := s.reauth(r, u)
 		if err != nil {
-			s.serverError(w, r, err)
+			s.found(w, r, err)
 			return "", true
 		}
 		if failed == errReauth {
@@ -521,7 +521,7 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_changed")
 		return
 	case err != nil:
-		s.serverError(w, r, err)
+		s.found(w, r, err)
 		return
 	}
 	s.audit(r, "2fa.disabled", rc.user.Username, "authenticator app")
@@ -564,7 +564,7 @@ func (s *Server) handle2FARecovery(w http.ResponseWriter, r *http.Request) {
 		redirect(w, r, "/profile/2fa?flash=flash.err_2fa_changed")
 		return
 	case err != nil:
-		s.serverError(w, r, err)
+		s.found(w, r, err)
 		return
 	}
 	s.audit(r, "2fa.recovery_regenerated", rc.user.Username, "")

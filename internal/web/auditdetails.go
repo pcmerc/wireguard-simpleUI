@@ -182,6 +182,19 @@ func (d *auditDetails) entries() []string {
 	return out
 }
 
+// namer returns what names things by their IDs in the audit log. The names are
+// read once, when they are needed, so that two lists can be compared also when
+// somebody deletes one of the things in between.
+func namer(read func() map[string]string) func(ids []string) []string {
+	var byID map[string]string
+	return func(ids []string) []string {
+		if byID == nil && len(ids) > 0 {
+			byID = read()
+		}
+		return names(byID, ids)
+	}
+}
+
 // names returns the names of ids for details, sorted. One without a name, as when the
 // names could not be read, is given by its ID.
 func names(byID map[string]string, ids []string) []string {

@@ -171,7 +171,7 @@ a.stat:hover { border-color: var(--accent); color: var(--text); transform: trans
 .session .passkey-head form { margin-left: auto; }
 .passkey .inline-form { flex: 1; min-width: 200px; }
 
-.mini-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 12px; }
+.mini-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-bottom: 12px; }
 .mini-stats > div { display: flex; flex-direction: column; background: var(--bg-sunk); border-radius: var(--radius-sm); padding: 10px 12px; }
 .chart-box { position: relative; height: 220px; }
 

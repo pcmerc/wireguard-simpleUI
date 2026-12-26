@@ -397,7 +397,7 @@ type LocationConfig struct {
 
 // ClientConfigs returns the client's configuration at every location it
 // may use whose worker has joined, the main server first. Filenames are
-// unique.
+// unique. One that is deleted meanwhile is left out.
 func (svc *Service) ClientConfigs(ctx context.Context, c *store.Client) ([]LocationConfig, error) {
 	locs, err := svc.ClientLocations(ctx, c)
 	if err != nil {
@@ -410,7 +410,9 @@ func (svc *Service) ClientConfigs(ctx context.Context, c *store.Client) ([]Locat
 			continue
 		}
 		text, err := svc.ClientConfig(ctx, c, li.ID)
-		if err != nil {
+		if errors.Is(err, ErrLocation) || errors.Is(err, ErrLocationNotReady) {
+			continue
+		} else if err != nil {
 			return nil, err
 		}
 		name := uniqueFilename(ConfigFilenameAt(c, li), used)
@@ -1174,6 +1176,15 @@ func (svc *Service) servedSince(id string, c *store.Client) (since, has time.Tim
 		return s.since, s.has
 	}
 	return time.Time{}, time.Time{}
+}
+
+// givenTo reports whether the location id was last given the key of c for c, as
+// far as known here, and not for another client.
+func (svc *Service) givenTo(id string, c *store.Client) bool {
+	svc.statsMu.Lock()
+	defer svc.statsMu.Unlock()
+	s := svc.served[id][c.PublicKey]
+	return s.client == nil || !s.until.IsZero() || s.client.ID == c.ID
 }
 
 // NoteHash records the hash that the worker of the location id will know the

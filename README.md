@@ -8,15 +8,16 @@ An all-in-one WireGuard server and web UI written in Go, with **role-based
 access control** for teams. It ships as a single static binary (or Docker
 image) that runs the VPN interface, the firewall rules and a modern web UI.
 
-**Latest release: [v0.14.6](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.6)**:
-security and reliability fixes for backups, email settings, accounts that are
-deleted, expiry dates, data limits, workers and several main servers with one
-database. Upgrading is recommended. Read the [notes](#upgrading) first, above
-all if you make backups with `backup -` in a terminal, with distributed mode
-and, coming from 0.14.3 or earlier, with single sign-on that gives roles
-or groups, PostgreSQL, a second Docker Compose file, workers, or a network that
-reaches the server by two interfaces. Coming from 0.11.2 or earlier, **clients
-of disabled accounts stop working** (since 0.12.0).
+**Latest release: [v0.14.7](https://github.com/pcmerc/wireguard-simpleUI/releases/tag/v0.14.7)**:
+fixes for data limits when a client gets a key that another one had, and
+corrected texts in all languages. Coming from 0.14.5 or earlier, it also brings
+security and reliability fixes, and upgrading is recommended. Read the
+[notes](#upgrading) first, above all if you make backups with `backup -` in a
+terminal, with distributed mode and, coming from 0.14.3 or earlier, with single
+sign-on that gives roles or groups, PostgreSQL, a second Docker Compose file,
+workers, or a network that reaches the server by two interfaces. Coming from
+0.11.2 or earlier, **clients of disabled accounts stop working** (since
+0.12.0).
 
 New since 0.14.0: an existing WireGuard server can be
 [taken over](#taking-over-a-wireguard-server) with its clients from its
@@ -152,7 +153,7 @@ Images are at `ghcr.io/pcmerc/wireguard-simpleui`:
 | `sha-<commit>` | The build of a specific commit |
 | any of the above + `-amneziawg` | The same build with AmneziaWG (experimental), e.g. `latest-amneziawg` |
 
-Pin a release tag such as `0.14.6` in production so upgrades happen only when
+Pin a release tag such as `0.14.7` in production so upgrades happen only when
 you change it. A floating tag such as `latest` or `0.2` moves on the registry
 with each release, but Docker keeps using the copy it already downloaded:
 `docker compose up` doesn't check for a newer one, so run `docker compose pull`
@@ -209,6 +210,11 @@ let the earlier version use a new, empty database. Then
 [restore](#backup-and-restore) the backup made before the upgrade with the
 earlier version. What was changed since then is lost.
 
+**Upgrading to 0.14.7.** Fixes and corrected translations. The database does
+not change: 0.14.1 to 0.14.6 can use it again. Update the main server and the
+workers in any order; there is nothing to do. Coming from 0.14.5 or earlier,
+read the notes for 0.14.6 below too.
+
 **Upgrading to 0.14.6.** Security and reliability fixes. The database does not
 change: 0.14.1 to 0.14.5 can use it again. Update the main server and the
 workers in any order. Coming from 0.14.4 or earlier, read the notes for 0.14.5
@@ -239,7 +245,9 @@ below too.
   not yet valid` in the worker's log although all clocks are right, was started
   first with a wrong clock. If no worker ever joined, stop it, run
   `DELETE FROM app_settings WHERE name IN ('cluster_key', 'cluster_cert')` in its
-  database, start it, and make a new join token.
+  database, start it, and make a new join token. With SQLite, the database is
+  the file `wireguard-simpleui.db` in the data directory or volume; the image
+  has no `sqlite3` command, so use one of the host.
 - **Email**: a new SMTP server needs the password to be entered again. If you
   changed the server before without entering it, that server got the password of
   the one before: change this password.
@@ -848,7 +856,7 @@ still route IPv6 into the tunnel, so it does not leak around the VPN.
 provenance with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-VERSION=0.14.6
+VERSION=0.14.7
 ARCH=amd64   # or arm64
 BASE=https://github.com/pcmerc/wireguard-simpleUI/releases/download/v$VERSION
 curl -fsSLO "$BASE/wireguard-simpleui_${VERSION}_linux_${ARCH}.tar.gz"
@@ -1724,9 +1732,9 @@ is told once. When a location is turned off or deleted, or backups or the
 forwarding of the audit log are turned off, their problems end without a
 message. When several servers share a database, each one reports its own
 problems, with its host name, and no other says that they are solved; those
-of one that stops go on when it is started again under the same name, and
-otherwise end without a message. This
-server cannot tell you that it is down itself: watch `/healthz` from
+of one that stops go on when it is started again under the same name, or
+when another one is started after it, and otherwise end without a message.
+This server cannot tell you that it is down itself: watch `/healthz` from
 elsewhere for that.
 
 A channel is an email address (this needs [email](#email)), a Slack incoming

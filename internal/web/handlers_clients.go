@@ -1326,14 +1326,7 @@ func (s *Server) configLocation(w http.ResponseWriter, r *http.Request, c *store
 		}
 	}
 	li, err := s.svc.ClientLocation(ctx, c, id)
-	if errors.Is(err, core.ErrLocation) || errors.Is(err, core.ErrLocationNotReady) {
-		s.notFound(w, r)
-		return core.LocationInfo{}, false
-	} else if err != nil {
-		s.serverError(w, r, err)
-		return core.LocationInfo{}, false
-	}
-	return li, true
+	return li, s.found(w, r, err)
 }
 
 // locationDetail names the location of a config in the audit log.
@@ -1369,8 +1362,7 @@ func (s *Server) handleClientConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	text, err := s.svc.ClientConfig(r.Context(), c, li.ID)
-	if err != nil {
-		s.serverError(w, r, err)
+	if !s.found(w, r, err) {
 		return
 	}
 	if r.URL.Query().Get("view") == "1" {
@@ -1459,8 +1451,7 @@ func (s *Server) handleClientQR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	text, err := s.svc.ClientConfig(r.Context(), c, li.ID)
-	if err != nil {
-		s.serverError(w, r, err)
+	if !s.found(w, r, err) {
 		return
 	}
 	png, err := configQR(text)

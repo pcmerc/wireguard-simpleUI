@@ -301,8 +301,8 @@ func (s *Store) tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }() // also at a panic; nothing after the commit
 	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	return tx.Commit()
@@ -425,15 +425,14 @@ func (s *Store) lockedTxOnce(ctx context.Context, fn func(tx *sql.Tx) error) err
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }() // also at a panic; nothing after the commit
 	if s.d != dialectSQLite {
 		var v int64
 		if err := s.queryRow(ctx, tx, `SELECT version FROM schema_migrations WHERE version = 1 FOR UPDATE`).Scan(&v); err != nil {
-			_ = tx.Rollback()
 			return fmt.Errorf("store: lock assignments: %w", err)
 		}
 	}
 	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	return tx.Commit()

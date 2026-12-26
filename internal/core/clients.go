@@ -374,13 +374,20 @@ func (svc *Service) CreateClientNoSync(ctx context.Context, in ClientInput, crea
 	if in.OwnerLimit != nil {
 		limit = *in.OwnerLimit
 	}
-	svc.syncMu.Lock() // one after the other, with what else changes clients
-	err = svc.Store.PlaceClient(ctx, c, limit, place, locs...)
-	svc.syncMu.Unlock()
+	err = svc.oneByOne(func() error { return svc.Store.PlaceClient(ctx, c, limit, place, locs...) })
 	if err != nil {
 		return nil, saveErr(err)
 	}
 	return c, nil
+}
+
+// oneByOne runs save after or before what else changes clients. The web server
+// goes on after a panic, so the lock does not outlive one: nobody could be
+// disconnected any more.
+func (svc *Service) oneByOne(save func() error) error {
+	svc.syncMu.Lock()
+	defer svc.syncMu.Unlock()
+	return save()
 }
 
 // saveErr turns the store's errors for a client that cannot be saved as
@@ -461,9 +468,9 @@ func (svc *Service) UpdateClient(ctx context.Context, c *store.Client, in Client
 	// showed it, rather than undo that change.
 	err = store.ErrChanged
 	if in.Version != "" {
-		svc.syncMu.Lock()
-		err = svc.Store.UpdatePlacedClient(ctx, c, in.Version, place, in.SetLocations, locs)
-		svc.syncMu.Unlock()
+		err = svc.oneByOne(func() error {
+			return svc.Store.UpdatePlacedClient(ctx, c, in.Version, place, in.SetLocations, locs)
+		})
 	}
 	if err != nil {
 		*c = prev

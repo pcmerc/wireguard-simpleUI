@@ -17,13 +17,17 @@ import (
 
 // The device as the kernel, iproute2 and wg have it: in a network namespace
 // of its own, where that is allowed and there is an implementation.
-func TestDeviceOnKernel(t *testing.T) {
+func TestDeviceOnKernel(t *testing.T) { inNamespace(t, "TestDeviceOnKernelChild") }
+
+// inNamespace runs the test child in a network namespace of its own.
+func inNamespace(t *testing.T, child string) {
+	t.Helper()
 	for _, tool := range []string{"ip", "wg"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skip(err)
 		}
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestDeviceOnKernelChild$", "-test.v")
+	cmd := exec.Command(os.Args[0], "-test.run=^"+child+"$", "-test.v")
 	cmd.Env = append(os.Environ(), fmt.Sprintf("WGSUI_TEST_DEVICE=wgt%d", os.Getpid()))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNET}
 	if os.Getuid() != 0 {

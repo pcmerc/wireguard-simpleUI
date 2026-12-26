@@ -682,3 +682,68 @@ func TestBorrowedRules(t *testing.T) {
 	}
 	check("nobody goes", true, true, true, true)
 }
+
+// Something removes the rules of one address family, and the next change
+// cannot load any: the clients that need rules are disconnected.
+func TestRulesOfOneFamilyGone(t *testing.T) {
+	ctx := context.Background()
+	log := slog.New(slog.DiscardHandler)
+	for _, gone := range []string{"v4", "v6", "both", "none"} {
+		for _, fail := range []string{"v4", "v6", "both"} {
+			t.Run(gone+" gone, "+fail+" fails", func(t *testing.T) {
+				dev, err := wg.NewDevice("mock", "wg0", filepath.Join(t.TempDir(), "run"), false, log)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fw := &fakeIPTables{}
+				a := &Applier{Device: dev, Firewall: firewall.NewManager(fw.run, log)}
+				x, _ := wg.GenerateKeyPair()
+				u, _ := wg.GenerateKeyPair()
+				n, _ := wg.GenerateKeyPair()
+				kp, _ := wg.GenerateKeyPair()
+				apply := func(more bool) error {
+					s := &Snapshot{Location: "main", Enabled: true, ListenPort: 51820, Addresses: []string{"10.8.0.1/24", "fd00::1/64"},
+						FirewallBackend: firewall.BackendIPTables,
+						Peers: []SnapshotPeer{{ID: "bb", PublicKey: u.Public, AllowedIPs: []string{"10.8.0.3/32", "fd00::3/128"}},
+							{ID: "aa", PublicKey: x.Public, AllowedIPs: []string{"10.8.0.2/32", "fd00::2/128"}, Filter: true, Allow: []string{"192.0.2.10/32 tcp 443"}}}}
+					if more {
+						s.Peers = append(s.Peers, SnapshotPeer{ID: "cc", PublicKey: n.Public, AllowedIPs: []string{"10.8.0.4/32"}, Filter: true, Allow: []string{"192.0.2.10/32 tcp 443"}})
+					}
+					p, err := PlanFromSnapshot(s, "mock", time.Now(), log)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return a.Apply(ctx, p, kp.Private)
+				}
+				has := func(k string) bool {
+					ps, _ := dev.Peers(ctx)
+					return slices.ContainsFunc(ps, func(p wg.PeerStat) bool { return p.PublicKey == k })
+				}
+				if err := apply(false); err != nil || !has(x.Public) {
+					t.Fatal(err)
+				}
+				fw.mu.Lock()
+				if gone == "v4" || gone == "both" {
+					fw.v4 = ""
+				}
+				if gone == "v6" || gone == "both" {
+					fw.v6 = ""
+				}
+				fw.mu.Unlock()
+				fw.failV4.Store(fail != "v6")
+				fw.failV6.Store(fail != "v4")
+				err = apply(true)
+				v4, v6 := fw.rules()
+				if err == nil {
+					t.Error("no error")
+				}
+				if has(x.Public) && (v4 == "" || v6 == "") {
+					t.Error("connected without its rules")
+				}
+				if has(n.Public) != (fail == "v6") { // it has IPv4 only, and those were loaded
+					t.Error("a new client is connected")
+				}
+			})
+		}
+	}
+}

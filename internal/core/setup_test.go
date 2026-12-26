@@ -303,3 +303,41 @@ func TestDeviceKeysOnly(t *testing.T) {
 		t.Errorf("%+v %v", got, err)
 	}
 }
+
+// The web server goes on after a panic in a request: one while a client is
+// saved leaves nothing locked, or nobody could be disconnected any more.
+func TestPanicWhileSaving(t *testing.T) {
+	ctx := t.Context()
+	svc := mainService(t)
+	c := mkClient(t, svc, "old", "")
+	mkClient(t, svc, "other", "")
+	in := ClientInput{Name: "new", Enabled: true, Keepalive: -1, MaySee: func(*store.Client) bool { panic("in between") }}
+	edit := in
+	edit.Name, edit.Version, edit.Addresses = "old", store.ClientVersion(c, nil), c.Addresses
+	for what, save := range map[string]func(){
+		"new":  func() { _, _ = svc.CreateClientNoSync(ctx, in, "") },
+		"edit": func() { cp := *c; _ = svc.UpdateClient(ctx, &cp, edit) },
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("%s: no panic", what)
+				}
+			}()
+			save()
+		}()
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.SetClientsEnabled(ctx, []*store.Client{c}, what == "edit", nil)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("%s: %v", what, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: a change waits for good", what)
+		}
+	}
+}

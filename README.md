@@ -1663,7 +1663,7 @@ something stops working, and another one when it works again:
 
 | Problem | A message is sent |
 |---|---|
-| Location without contact (distributed mode) | about 7 minutes after the last contact |
+| Location without contact (distributed mode) | about 7 minutes after the last contact, or 10 when its main server is lost too and another one tells |
 | Settings not applied: the VPN or firewall settings of a server failed, or it cannot limit speeds | after 1 minute |
 | Scheduled backup failed | at once |
 | Audit log not forwarded | after 5 minutes |

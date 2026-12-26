@@ -1004,6 +1004,12 @@ off rather than ended as if it were complete.
   server that asked somebody to confirm who they are, or for a passkey, knows
   the answer. The page **Locations** shows the workers that report to the
   server that shows it as online, and the others as offline.
+- A server that loses its power or network in the middle of a change can leave
+  it open in the database. Until the database gives up on it, after about two
+  hours with the usual settings, the others can wait for it, and a client that
+  used up its data stays connected. End that sooner in `WGSUI_DB_DSN`: with
+  `idle_in_transaction_session_timeout=60000` for PostgreSQL, or
+  `idle_transaction_timeout=60` for MariaDB.
 - Whoever can write to the database can make themselves an administrator:
   protect its password like an administrator's.
 

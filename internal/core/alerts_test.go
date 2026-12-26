@@ -757,6 +757,78 @@ func TestAlertsOfWorkerElsewhere(t *testing.T) {
 	minutes(t, at2(false), 79, 90, []string{""}, b)
 }
 
+// A worker that could not apply its settings and then reports to another
+// server tells that one whether it works. And the message about one that is
+// lost with its server names its last contact with any.
+func TestAlertsOfWorkerThatMoves(t *testing.T) {
+	a, b, hook, at := twoServers(t, 0)
+	a.Cfg.Cluster.Mode, b.Cfg.Cluster.Mode = "main", "main"
+	l := join(t, a, mkLocation(t, a, "Berlin"), strings.Repeat("a", 64))
+	start := time.Now()
+	a.locStatus, b.locStatus = map[string]*LocationStatus{}, map[string]*LocationStatus{}
+	to := func(svc *Service, wrong string) func(time.Duration, ...*Service) []string {
+		return func(d time.Duration, running ...*Service) []string {
+			now := start.Add(d)
+			svc.locStatus[l.ID] = &LocationStatus{LastSeen: now, Complete: true, Error: wrong}
+			if err := svc.Store.TouchLocation(t.Context(), l.ID, l.TLSPin, now.Unix(), "wireguard", "0.14.6"); err != nil {
+				t.Fatal(err)
+			}
+			return at(d, running...)
+		}
+	}
+	told := func(want int) {
+		t.Helper()
+		if err := a.deliverAlerts(t.Context()); err != nil || len(hook.got()) != want {
+			t.Errorf("%d messages, want %d: %v (%v)", len(hook.got()), want, hook.got(), err)
+		}
+	}
+	to(b, "")(0, a, b)
+	to(a, "tc: not found")(time.Minute, a, b)
+	minutes(t, to(a, "tc: not found"), 3, 30, []string{"a: tc: not found"}, a, b)
+	told(1)
+	to(b, "")(30*time.Minute, a, b)
+	minutes(t, to(b, ""), 36, 60, nil, a, b)
+	told(2)
+	to(b, "nft: failed")(60*time.Minute, a, b)
+	minutes(t, to(b, "nft: failed"), 62, 70, []string{"b: nft: failed"}, a, b)
+	told(3)
+	to(a, "")(70*time.Minute, a, b)
+	minutes(t, to(a, ""), 76, 300, nil, a, b)
+	told(4)
+	at(310*time.Minute, b) // the other one too is gone
+	at(316*time.Minute, b)
+	open, err := b.Store.OpenAlerts(t.Context())
+	if err != nil || len(open) != 1 || open[0].Kind != AlertOffline {
+		t.Fatal(open, err)
+	}
+	if since := time.Unix(open[0].RaisedAt, 0).Sub(start); since < 299*time.Minute || since > 300*time.Minute {
+		t.Errorf("without contact since %v", since)
+	}
+}
+
+// A contact that was recorded while the clock was ahead is put right with the
+// next: other servers go by it.
+func TestContactRecordedAhead(t *testing.T) {
+	ctx := t.Context()
+	svc := mainService(t)
+	l := join(t, svc, mkLocation(t, svc, "Berlin"), strings.Repeat("a", 64))
+	now := time.Now().Unix()
+	report := func() {
+		t.Helper()
+		if err := svc.LocationReport(ctx, l, Report{Version: "1.0.0", Implementation: "wireguard"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report()
+	if err := svc.Store.TouchLocation(ctx, l.ID, l.TLSPin, now+7200, "wireguard", "1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	report()
+	if l, err := svc.Store.GetLocation(ctx, l.ID); err != nil || l.LastSeen > now+60 {
+		t.Errorf("last contact %d s ahead (%v)", l.LastSeen-now, err)
+	}
+}
+
 // The problem of a server that stops goes on with the one that is started
 // in its place. Another one does not say that it is solved.
 func TestAlertsOfStoppedServer(t *testing.T) {

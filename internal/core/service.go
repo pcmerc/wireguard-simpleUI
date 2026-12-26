@@ -480,18 +480,39 @@ func (svc *Service) RunBackground(ctx context.Context) {
 	go svc.watchHistory(ctx)
 	go svc.watchAlerts(ctx)
 	go svc.watchUpdate(ctx)
+	go svc.watchPurge(ctx)
 	go svc.watchBackups(ctx, 5*time.Minute, backupHangs)
 	if svc.Mailer != nil {
 		go svc.Mailer.Run(ctx)
 	}
 	expiry := time.NewTicker(30 * time.Second)
-	purge := time.NewTicker(time.Hour)
 	resync := time.NewTicker(5 * time.Minute)
 	retry := time.NewTicker(retryInterval)
 	defer retry.Stop()
 	defer expiry.Stop()
-	defer purge.Stop()
 	defer resync.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-expiry.C:
+			svc.expire(ctx)
+		case <-retry.C:
+			svc.retrySync(ctx)
+		case <-resync.C:
+			// Periodically re-assert state in case something else changed
+			// the interface or firewall.
+			_ = svc.resync(ctx)
+		}
+	}
+}
+
+// watchPurge deletes what is old, once an hour. It does so on its own: when
+// the database holds it up, such as for a server that vanished in the middle
+// of a change, clients still expire.
+func (svc *Service) watchPurge(ctx context.Context) {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
 	// The clock may be set only now, when the host has just started.
 	svc.purgeFrom = time.Now()
 	svc.purgeClock.right(svc.purgeFrom.Round(0), 0)
@@ -501,19 +522,10 @@ func (svc *Service) RunBackground(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-expiry.C:
-			svc.expire(ctx)
-		case <-purge.C:
-			svc.purge(ctx)
+		case <-t.C:
 		case <-first.C:
-			svc.purge(ctx)
-		case <-retry.C:
-			svc.retrySync(ctx)
-		case <-resync.C:
-			// Periodically re-assert state in case something else changed
-			// the interface or firewall.
-			_ = svc.resync(ctx)
 		}
+		svc.purge(ctx)
 	}
 }
 
@@ -587,7 +599,10 @@ func (svc *Service) restoreRules(ctx context.Context) {
 }
 
 func (svc *Service) expire(ctx context.Context) {
-	expired, err := svc.Store.DisableExpiredClients(ctx, time.Now().Unix())
+	// When the database holds it up, resync leaves out those that expired.
+	dctx, cancel := context.WithTimeout(ctx, readTimeout)
+	expired, err := svc.Store.DisableExpiredClients(dctx, time.Now().Unix())
+	cancel()
 	if err != nil {
 		svc.Log.Error("expiring clients failed", "err", err)
 		return

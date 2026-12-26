@@ -1419,7 +1419,7 @@ func (svc *Service) LocationReport(ctx context.Context, l *store.Location, r Rep
 	svc.statsMu.Unlock()
 	// The database records contact at most once a minute, and only while
 	// the worker is still the location's.
-	if prev == nil || now.Sub(time.Unix(cur.LastSeen, 0)) >= time.Minute || prev.Version != r.Version || cur.AppVersion != r.Version {
+	if prev == nil || now.Sub(time.Unix(cur.LastSeen, 0)).Abs() >= time.Minute || prev.Version != r.Version || cur.AppVersion != r.Version {
 		if err := svc.Store.TouchLocation(ctx, l.ID, l.TLSPin, now.Unix(), r.Implementation, r.Version); err != nil {
 			svc.Log.Warn("recording worker contact failed", "location", l.ID, "err", err)
 		}

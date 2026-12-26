@@ -24,6 +24,7 @@ func TestHideAddresses(t *testing.T) {
 		"j***@example.com":     "j***@example.com",
 		"a@x.example,b@y.test": "a***@x.example,b***@y.test",
 		"two@at@signs.example": "t***@at***@signs.example",
+		`login "jo doe"@example.com or "x" and "a\"b"@y`:              `login "***"@example.com or "x" and "a\"***"@y`,
 		`550 "5.1.1 <jo.doe@xn--bcher-kva.example>: no such mailbox"`: `550 "5.1.1 <j***@xn--bcher-kva.example>: no such mailbox"`,
 		"Duplicate entry 'jo.doe@example.com' for key 'email'":        "Duplicate entry '***@example.com' for key 'email'",
 		"no account for jo.doe@example.com (jo.doe@example.com)":      "no account for j***@example.com (j***@example.com)",
@@ -59,15 +60,17 @@ func TestHideInLog(t *testing.T) {
 }
 
 // The server is given an international address in A-labels, and repeats that.
+// An address can have slashes.
 func TestInternationalAddressNotInLog(t *testing.T) {
 	var log bytes.Buffer
-	const to = "jo.doe@bücher.example"
-	rec := &Recorder{Err: errors.New("550 5.1.1 <" + sendable(to) + ">: no such mailbox")}
-	m := NewMailer(func(context.Context) (Config, error) {
-		return Config{Host: "mail.example.com", From: "vpn@example.com"}, nil
-	}, rec, slog.New(slog.NewTextHandler(&log, nil)))
-	if err := m.deliver(t.Context(), Message{To: to, Subject: "x"}); err == nil {
-		t.Error("no error")
+	for _, to := range []string{"jo.doe@bücher.example", "/g=jo.doe/@example.com"} {
+		rec := &Recorder{Err: errors.New("550 5.1.1 <" + sendable(to) + ">: no such mailbox")}
+		m := NewMailer(func(context.Context) (Config, error) {
+			return Config{Host: "mail.example.com", From: "vpn@example.com"}, nil
+		}, rec, slog.New(slog.NewTextHandler(&log, nil)))
+		if err := m.deliver(t.Context(), Message{To: to, Subject: "x"}); err == nil {
+			t.Error("no error")
+		}
 	}
 	if s := log.String(); strings.Contains(s, "jo.doe") {
 		t.Error(s)

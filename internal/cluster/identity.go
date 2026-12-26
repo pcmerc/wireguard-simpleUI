@@ -38,9 +38,14 @@ type Identity struct {
 	Cert []byte // DER
 }
 
-// identity lifetime: the certificates are pinned, not trusted for their
-// dates, but TLS checks the dates, so they last long.
-const certLifetime = 50 * 365 * 24 * time.Hour
+// The certificates are pinned, not trusted for their dates, but TLS checks
+// them. So they do not go by the clock, which can be wrong at the first start:
+// a certificate from a host that believed to be in 1970 has ended by now. A
+// worker whose own clock is that wrong still trusts none.
+var (
+	certFrom = time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	certTo   = time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+)
 
 // NewIdentity makes a key and certificate: for the main server (a TLS
 // server certificate for ServerName) or for a worker (a client certificate).
@@ -53,11 +58,10 @@ func NewIdentity(main bool) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
-		NotBefore:    now.Add(-time.Hour),
-		NotAfter:     now.Add(certLifetime),
+		NotBefore:    certFrom,
+		NotAfter:     certTo,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 	}
 	if main {

@@ -8,13 +8,16 @@ import (
 
 // anAddress matches an email address as far as its domain. What stands
 // around one, as in the answer of a mail server, or before one, as in a URL,
-// is not part of it.
-var anAddress = regexp.MustCompile(`([^\s@<>()\[\],;:"\\/])[^\s@<>()\[\],;:"\\/]*@([^\s@])`)
+// is not part of it. aQuoted matches one like "jo doe"@example.com.
+var (
+	anAddress = regexp.MustCompile(`([^\s@<>()\[\],;:"\\/])[^\s@<>()\[\],;:"\\/]*@([^\s@])`)
+	aQuoted   = regexp.MustCompile(`"[^"]*"@([^\s@])`)
+)
 
 // HideAddresses returns text with every email address in it as redact shows
 // it.
 func HideAddresses(text string) string {
-	return anAddress.ReplaceAllString(text, "$1***@$2")
+	return anAddress.ReplaceAllString(aQuoted.ReplaceAllString(text, `"***"@$1`), "$1***@$2")
 }
 
 // HideInLog hides the email addresses in what is logged: in messages,

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -803,6 +804,46 @@ func TestAlertsOfWorkerThatMoves(t *testing.T) {
 	}
 	if since := time.Unix(open[0].RaisedAt, 0).Sub(start); since < 299*time.Minute || since > 300*time.Minute {
 		t.Errorf("without contact since %v", since)
+	}
+}
+
+// Clients that expired, or were not used, are named in the service's log and
+// disconnected as soon as they are disabled.
+func TestDisabledClientsLogged(t *testing.T) {
+	ctx := t.Context()
+	svc := mainService(t)
+	var log bytes.Buffer
+	svc.Log = slog.New(slog.NewTextHandler(&log, nil))
+	late, idle := mkClient(t, svc, "late", ""), mkClient(t, svc, "idle", "")
+	mkClient(t, svc, "kept", "")
+	peers := func(want int) {
+		t.Helper()
+		if ps, err := svc.applier.Device.Peers(ctx); err != nil || len(ps) != want {
+			t.Errorf("%d connected, not %d (%v)", len(ps), want, err)
+		}
+	}
+	if err := svc.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	peers(3)
+	storetest.Exec(t, svc.Store, "UPDATE clients SET expires_at = 1000 WHERE id = '"+late.ID+"'")
+	svc.expire(ctx)
+	peers(2)
+	tr := newTracker(t, svc)
+	tr.restart(true)
+	unusedAfter(t, svc, 30, 7)
+	if _, _, err := svc.UpdateSettings(ctx, func(s *Settings) error { s.UnusedFrom = 0; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	age(t, svc, tr.now, 100)
+	storetest.Exec(t, svc.Store, "UPDATE clients SET idle_noted = "+strconv.FormatInt(tr.now.Unix()-20*86400, 10)+", keep_unused = (name = 'kept')")
+	watch(t, svc, store.MainLocation, tr.now, 50)
+	svc.disableUnused(ctx, tr.now)
+	peers(1)
+	for c, action := range map[*store.Client]string{late: "client.expired", idle: "client.unused"} {
+		if want := "msg=audit actor=system action=" + action + " target=" + c.Name + " "; strings.Count(log.String(), want) != 1 {
+			t.Errorf("%q is not there once:\n%s", want, log.String())
+		}
 	}
 }
 

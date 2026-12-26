@@ -624,7 +624,7 @@ func (s *Store) DeleteClient(ctx context.Context, c *Client) error {
 	})
 }
 
-// expireWait bounds disabling one client that expired.
+// expireWait bounds disabling one client that expired or was not used.
 const expireWait = 5 * time.Second
 
 // DisableExpiredClients disables enabled clients whose expiry has passed, each
@@ -688,8 +688,14 @@ func (s *Store) disableExpired(ctx context.Context, id string, at int64, e *Audi
 
 // DisableUnusedClient disables the client c, which was last used at since
 // at the latest, together with writing the audit entry e, and returns whether
-// it did: not when it was used, changed or exempted since c was read.
+// it did: not when it was used, changed or exempted since c was read. The end
+// of ctx does not cut it off, as with those that expired.
 func (s *Store) DisableUnusedClient(ctx context.Context, c *Client, since int64, e *AuditEntry) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), expireWait)
+	defer cancel()
 	done := false
 	err := s.retryTx(ctx, func(tx *sql.Tx) error {
 		done = false

@@ -3,6 +3,7 @@ package mail
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -112,7 +113,7 @@ func (m *Mailer) deliver(ctx context.Context, msg Message) error {
 	}
 	if err != nil {
 		// The mail server's answer often repeats the address.
-		m.log.Warn("sending email failed", "to", redact(msg.To), "err", HideAddresses(err.Error()))
+		m.log.Warn("sending email failed", "to", redact(msg.To), "err", HideAddresses(strings.ReplaceAll(err.Error(), msg.To, redact(msg.To))))
 		return err
 	}
 	m.log.Info("email sent", "to", redact(msg.To), "subject", msg.Subject)

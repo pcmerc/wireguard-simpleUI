@@ -27,6 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A server that waits for the database to delete what is old still disables clients that expire. They were disconnected, but stayed enabled and were missing in the audit log. A client that expired, or was not used, is disabled together with writing its audit entry, so that a stop at that moment cannot leave the entry out.
 - **Clients**: an expiry date before 1970, such as a year typed as 27, which is the year 0027 to a browser, is refused. The client was saved without an expiry date: look for clients without one that should have one.
 - **Audit log** and **Activity**: with SQLite, the search finds names with capital letters such as Ö, É or Д.
+- **Distributed mode**: a main server whose clock was wrong when it first started in this mode, such as a board without a clock of its own, can have workers once the clock is right. They refused its certificate. The README, under *Upgrading to 0.14.6*, says how to repair a server that has such a certificate already.
 - Without sign-in by password (`WGSUI_LOCAL_LOGIN=false`), an account whose password has to be changed can be used after single sign-on.
 - A cache in front of the server gets no cookies with the style sheets and scripts, and keeps none of another version.
 - The email about a change of an account by an administrator no longer names the address that the administrator works from.

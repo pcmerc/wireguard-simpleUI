@@ -163,6 +163,9 @@ func (svc *Service) disableUnused(ctx context.Context, now time.Time) {
 	changed := false
 	var soon, not, off []string // to be noted
 	for _, c := range clients {
+		if ctx.Err() != nil {
+			return
+		}
 		if cut[c.ID] && c.IdleFrom/86400 < now.Unix()/86400 {
 			// These days do not count when it can be used again.
 			off = append(off, c.ID)

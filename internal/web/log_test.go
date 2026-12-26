@@ -39,7 +39,7 @@ func TestAuditedAddressNotInLog(t *testing.T) {
 	e.enableMail()
 	admin := e.login("admin")
 	e.setEmail(e.users["admin"], "jo.admin@example.test")
-	var log bytes.Buffer
+	var log lockedBuffer
 	e.svc.Log = slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{ReplaceAttr: mail.HideInLog}))
 	b := e.anon()
 	b.get("/login")
@@ -59,7 +59,15 @@ func TestAuditedAddressNotInLog(t *testing.T) {
 			t.Errorf("%s: %v %+v", action, err, entries)
 		}
 	}
-	time.Sleep(50 * time.Millisecond) // it is logged after it is stored
+	for range 500 { // it is logged after it is stored
+		if strings.Count(log.String(), "msg=audit") >= 3 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := strings.Count(log.String(), "***@example.test"); n != 3 {
+		t.Errorf("%d addresses in the log:\n%s", n, log.String())
+	}
 	for l := range strings.Lines(log.String()) {
 		if strings.Contains(l, "jo.") {
 			t.Error(l)

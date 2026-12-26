@@ -234,6 +234,11 @@ below too.
 - **Workers**: one whose secret key is missing or damaged disconnects its
   clients before it stops. If the key comes from a file on a volume that is
   mounted late, start the worker after it.
+- A **main server** that no worker can join, with `certificate has expired or is
+  not yet valid` in the worker's log although all clocks are right, was started
+  first with a wrong clock. If no worker ever joined, stop it, run
+  `DELETE FROM app_settings WHERE name IN ('cluster_key', 'cluster_cert')` in its
+  database, start it, and make a new join token.
 - **Email**: a new SMTP server needs the password to be entered again. If you
   changed the server before without entering it, that server got the password of
   the one before: change this password.

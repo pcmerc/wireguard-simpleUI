@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -200,6 +201,30 @@ func eventually(t *testing.T, what string, f func() bool) {
 			t.Fatalf("timed out waiting: %s", what)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A certificate does not go by the clock of the host that made it, which can
+// be wrong when it starts for the first time. One whose own clock is wrong
+// trusts none.
+func TestCertificateDates(t *testing.T) {
+	for _, main := range []bool{true, false} {
+		id, err := NewIdentity(main)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := x509.ParseCertificate(id.Cert)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := x509.NewCertPool()
+		roots.AddCert(cert)
+		for year, want := range map[int]bool{1970: false, 2024: false, 2025: true, 2026: true, 2076: true, 2099: true, 2101: false} {
+			_, err := cert.Verify(x509.VerifyOptions{Roots: roots, CurrentTime: time.Date(year, 6, 1, 0, 0, 0, 0, time.UTC), KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}})
+			if (err == nil) != want {
+				t.Errorf("main %t in %d: %v", main, year, err)
+			}
+		}
 	}
 }
 

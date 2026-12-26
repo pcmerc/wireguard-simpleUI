@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.14.9] - 2026-12-26
+
 ### Security
 - What clients send to other networks by UDP no longer leaves from the port that WireGuard listens on, so it cannot get in the way of another client's connection. Where the server runs on the host itself, not in a container with a network of its own, a device that could not connect because of this before the upgrade can again once it was off for two minutes, or after a restart of the host.
 

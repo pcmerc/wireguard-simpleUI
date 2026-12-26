@@ -159,16 +159,19 @@ private keys, so the web UI is treated as a high-value target.
   password change and a password set through a link do not write back the
   rest of the account as it was when the request started, so an
   administrator's change made meanwhile (disabling, a new role, a password
-  reset, the name, the address or its confirmation) is kept. A password change goes
-  through only from the password it checked, and an address change only
-  from the address the user saw. The profile, user and group forms send the fields
-  as they showed them, and a save writes only what was changed there; groups and members join or leave one at a time. A change someone
-  else made since the form was opened (another administrator, the
+  reset, the name, the address or its confirmation) is kept. A password
+  change goes through only from the password it checked, and an address
+  change only from the address the user saw. The profile, user and group
+  forms send the fields as they showed them, and a save writes only what was
+  changed there; groups and members join or leave one at a time. A change
+  someone else made since the form was opened (another administrator, the
   account's own user, a sign-in's role or group sync) is kept, and nobody
-  can hold off an administrator's change by changing another field. A field
-  both changed, to different values, refuses the save: the page names those
-  fields and shows their current values, with the administrator's other
-  changes kept, to check and save again. Groups and members that are not
+  can hold off an administrator's change by changing another field. In the
+  user and group forms, a field both changed, to different values, refuses
+  the save: the page names those fields and shows their current values, with
+  the administrator's other changes kept, to check and save again. In the
+  profile, the name and the language that the user enters count, and an
+  address that was changed meanwhile is refused. Groups and members that are not
   there, or not in the form, change nothing, and they are checked against
   one reading each, so a long list of them costs no more than the form.
 
@@ -1004,6 +1007,10 @@ off rather than ended as if it were complete.
 - Give each server a host name of its own: which of them counted what a client
   moved is told by it. With the same name on two of them, data counts twice
   when one was down for a minute, and a data limit is used up too early.
+- When a worker goes back to a server that it had left, what its clients moved
+  in the last minute can count twice. For a client that was deleted and made
+  again with its key in the last 10 seconds before that, it is what the key
+  moved since the worker had left.
 - Behind one name, send all requests of a browser to the same server: only the
   server that asked somebody to confirm who they are, or for a passkey, knows
   the answer. The page **Locations** shows the workers that report to the

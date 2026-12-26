@@ -374,7 +374,7 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	d := &auditDetails{}
 	d.text("role=" + u.Role)
-	d.list("groups", s.auditGroups(r, groups))
+	d.list("groups", s.auditGroups(r)(groups))
 	if u.Bandwidth.Set {
 		d.text("their own bandwidth: " + u.Bandwidth.String())
 	}
@@ -438,11 +438,12 @@ func (s *Server) loadGroup(w http.ResponseWriter, r *http.Request) (*store.Group
 	return g, s.found(w, r, err)
 }
 
-// found reports whether err, of reading what the address names, is nil, and
-// answers otherwise.
+// found reports whether err is nil, and answers otherwise: that there is no
+// such page, when what the address names, or the own account, is not there or
+// not any more.
 func (s *Server) found(w http.ResponseWriter, r *http.Request, err error) bool {
 	switch {
-	case errors.Is(err, store.ErrNotFound):
+	case errors.Is(err, store.ErrNotFound), errors.Is(err, core.ErrLocation), errors.Is(err, core.ErrLocationNotReady):
 		s.notFound(w, r)
 	case err != nil:
 		s.serverError(w, r, err)

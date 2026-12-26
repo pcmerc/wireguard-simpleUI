@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- All texts of the user interface in the nine other languages were compared with the English ones, and about 200 were corrected. In French and Italian, one word stood for both the sign-in of an owner and the connection or access of a client; in Russian, one for both a disabled client and one that is only disconnected; the hours until the next sign-in had no unit in Japanese.
+- The hints next to email addresses say that links and messages go there, too, and not only that they serve for the avatar. *Speed limits not applied* replaces *No speed limits* at a location where they could not be set. The email about a changed address says which of the two gets no more messages. The hint for deleting a group says that owners still see their clients.
+
+### Fixed
+- Something that somebody deletes in the moment in which it is used is reported as not found, instead of as an internal error: a location, the group of a client whose configuration is opened, and the own account. A configuration for all locations leaves out one that is deleted meanwhile.
+- On a phone, the page of a client is no longer wider than the screen in Russian.
+- **Audit log**: an entry about a changed group, resource or location, and about groups from single sign-on, no longer names something as added and removed that somebody deleted in that moment.
+- **Data limits and history**: when a client gets the key that another one had at a location without contact, and the main server is started again before the location is back, everything that the key had moved no longer counts for the new client and its owner.
+- A new client with the key that a disabled client had before counts for itself from the first moment, instead of after up to a minute.
+- When several servers share a database, and a worker goes back to one that it had left, what a client moved that was made again with its key less than a minute before no longer counts twice; within about 10 seconds, it still can.
+
 ## [0.14.6] - 2026-12-26
 
 ### Changed

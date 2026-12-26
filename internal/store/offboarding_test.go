@@ -329,3 +329,24 @@ func TestReleaseOrphans(t *testing.T) {
 		}
 	}
 }
+
+// One that is being disabled for not being used when the server stops is
+// finished, together with its audit entry.
+func TestUnusedClientAtStop(t *testing.T) {
+	s := storetest.Open(t)
+	_, plain, _, _ := owned(t, s)
+	free := storetest.Uncommitted(t, s, "UPDATE clients SET notes = 'x' WHERE id = '"+plain.ID+"'")
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+		time.Sleep(200 * time.Millisecond)
+		free()
+	}()
+	done, err := s.DisableUnusedClient(ctx, plain, 100, &AuditEntry{Action: "client.unused", Target: plain.Name})
+	c, gerr := s.GetClient(t.Context(), plain.ID)
+	_, n, aerr := s.ListAudit(t.Context(), AuditFilter{Actions: []string{"client.unused"}}, 1, 0)
+	if err != nil || !done || gerr != nil || c.Enabled || aerr != nil || n != 1 {
+		t.Errorf("done %t, %d entries: %v %v %v; %+v", done, n, err, gerr, aerr, c)
+	}
+}

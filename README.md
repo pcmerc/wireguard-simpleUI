@@ -239,7 +239,9 @@ below too.
   not yet valid` in the worker's log although all clocks are right, was started
   first with a wrong clock. If no worker ever joined, stop it, run
   `DELETE FROM app_settings WHERE name IN ('cluster_key', 'cluster_cert')` in its
-  database, start it, and make a new join token.
+  database, start it, and make a new join token. With SQLite, the database is
+  the file `wireguard-simpleui.db` in the data directory or volume; the image
+  has no `sqlite3` command, so use one of the host.
 - **Email**: a new SMTP server needs the password to be entered again. If you
   changed the server before without entering it, that server got the password of
   the one before: change this password.
@@ -1724,9 +1726,9 @@ is told once. When a location is turned off or deleted, or backups or the
 forwarding of the audit log are turned off, their problems end without a
 message. When several servers share a database, each one reports its own
 problems, with its host name, and no other says that they are solved; those
-of one that stops go on when it is started again under the same name, and
-otherwise end without a message. This
-server cannot tell you that it is down itself: watch `/healthz` from
+of one that stops go on when it is started again under the same name, or
+when another one is started after it, and otherwise end without a message.
+This server cannot tell you that it is down itself: watch `/healthz` from
 elsewhere for that.
 
 A channel is an email address (this needs [email](#email)), a Slack incoming

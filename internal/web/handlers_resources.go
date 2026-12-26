@@ -190,48 +190,49 @@ func (s *Server) handleNoGroupAccess(w http.ResponseWriter, r *http.Request) {
 // noGroupLabel names the clients without a group in the audit log.
 const noGroupLabel = "(clients without a group)"
 
-// resourceNames returns the names of the resources ids for the audit log.
-func (s *Server) resourceNames(r *http.Request, ids []string) []string {
-	byID := map[string]string{}
-	all, err := s.svc.Store.ListResources(r.Context())
-	if err != nil {
-		s.log.Error("reading the names of the resources failed", "err", err)
-	}
-	for _, x := range all {
-		byID[x.ID] = x.Name
-	}
-	return names(byID, ids)
-}
-
-// groupLabels names the groups ids in the audit log.
-func (s *Server) groupLabels(r *http.Request, ids []string) []string {
-	byID := map[string]string{"": noGroupLabel}
-	groups, err := s.svc.Store.ListGroups(r.Context())
-	if err != nil {
-		s.log.Error("reading the names of the groups failed", "err", err)
-	}
-	for _, g := range groups {
-		byID[g.ID] = g.Name
-	}
-	return names(byID, ids)
-}
-
-// userLabels returns what names accounts by their IDs in the audit log.
-func (s *Server) userLabels(r *http.Request) func(ids []string) []string {
-	var byID map[string]string // read once, so that two lists can be compared
-	return func(ids []string) []string {
-		if byID == nil && len(ids) > 0 {
-			byID = map[string]string{}
-			users, err := s.svc.Store.ListUsers(r.Context())
-			if err != nil {
-				s.log.Error("reading the names of the accounts failed", "err", err)
-			}
-			for _, u := range users {
-				byID[u.ID] = u.Username
-			}
+// resourceNames returns the namer of resources.
+func (s *Server) resourceNames(r *http.Request) func(ids []string) []string {
+	return namer(func() map[string]string {
+		byID := map[string]string{}
+		all, err := s.svc.Store.ListResources(r.Context())
+		if err != nil {
+			s.log.Error("reading the names of the resources failed", "err", err)
 		}
-		return names(byID, ids)
-	}
+		for _, x := range all {
+			byID[x.ID] = x.Name
+		}
+		return byID
+	})
+}
+
+// groupLabels returns the namer of groups that have clients.
+func (s *Server) groupLabels(r *http.Request) func(ids []string) []string {
+	return namer(func() map[string]string {
+		byID := map[string]string{"": noGroupLabel}
+		groups, err := s.svc.Store.ListGroups(r.Context())
+		if err != nil {
+			s.log.Error("reading the names of the groups failed", "err", err)
+		}
+		for _, g := range groups {
+			byID[g.ID] = g.Name
+		}
+		return byID
+	})
+}
+
+// userLabels returns the namer of accounts.
+func (s *Server) userLabels(r *http.Request) func(ids []string) []string {
+	return namer(func() map[string]string {
+		byID := map[string]string{}
+		users, err := s.svc.Store.ListUsers(r.Context())
+		if err != nil {
+			s.log.Error("reading the names of the accounts failed", "err", err)
+		}
+		for _, u := range users {
+			byID[u.ID] = u.Username
+		}
+		return byID
+	})
 }
 
 func accessState(a store.GroupAccess) string {
@@ -255,7 +256,7 @@ func (s *Server) accessDetail(r *http.Request, d *auditDetails, a store.GroupAcc
 	if a.SignInHours > 0 {
 		d.text(signInState(a))
 	}
-	d.list("resources", s.resourceNames(r, a.Resources))
+	d.list("resources", s.resourceNames(r)(a.Resources))
 	if a.ClientBandwidth != (store.Bandwidth{}) {
 		d.text("each client: " + a.ClientBandwidth.String())
 	}
@@ -266,7 +267,8 @@ func (s *Server) accessDetail(r *http.Request, d *auditDetails, a store.GroupAcc
 
 // accessDiff adds a change of the access of a group to d.
 func (s *Server) accessDiff(r *http.Request, d *auditDetails, before, after store.GroupAccess) {
-	b, a := s.resourceNames(r, before.Resources), s.resourceNames(r, after.Resources)
+	label := s.resourceNames(r)
+	b, a := label(before.Resources), label(after.Resources)
 	state := "clients " + accessState(after)
 	if before.Restricted != after.Restricted {
 		state = "clients " + accessState(before) + " -> " + accessState(after)
@@ -428,7 +430,7 @@ func (s *Server) confirmResource(w http.ResponseWriter, r *http.Request, id stri
 // resourceDetail describes a resource for the audit log.
 func (s *Server) resourceDetail(r *http.Request, res *store.Resource, groups []string) *auditDetails {
 	d := &auditDetails{}
-	d.list("groups", s.groupLabels(r, groups))
+	d.list("groups", s.groupLabels(r)(groups))
 	d.list("rules", res.Rules)
 	return d
 }
@@ -439,7 +441,8 @@ func (s *Server) resourceDiff(r *http.Request, ch *core.ResourceChange) *auditDe
 	if ch.Before.Name != ch.After.Name {
 		d.text("name=" + auditText(ch.Before.Name) + " -> " + auditText(ch.After.Name))
 	}
-	d.change("groups", s.groupLabels(r, ch.GroupsBefore), s.groupLabels(r, ch.GroupsAfter))
+	label := s.groupLabels(r)
+	d.change("groups", label(ch.GroupsBefore), label(ch.GroupsAfter))
 	d.change("rules", ch.Before.Rules, ch.After.Rules)
 	if ch.Before.Description != ch.After.Description {
 		d.text(fmt.Sprintf("description=%q -> %q", ch.Before.Description, ch.After.Description))

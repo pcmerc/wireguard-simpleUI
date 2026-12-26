@@ -271,7 +271,7 @@ func (s *Server) handleLocationCreate(w http.ResponseWriter, r *http.Request) {
 		if saved {
 			d := &auditDetails{}
 			d.text(fmt.Sprintf("enabled=%t", f.Enabled))
-			d.list("groups", s.auditGroups(r, f.Groups))
+			d.list("groups", s.auditGroups(r)(f.Groups))
 			d.fields(core.LocationSettings{}, f.fields().Settings)
 			s.auditAll(r, "location.created", l.Name, d)
 		}
@@ -332,7 +332,8 @@ func (s *Server) handleLocationUpdate(w http.ResponseWriter, r *http.Request) {
 			d := &auditDetails{}
 			d.text(fmt.Sprintf("enabled=%t", f.Enabled))
 			d.fields(before.fields(), f.fields())
-			d.change("groups", s.auditGroups(r, before.Groups), s.auditGroups(r, f.Groups))
+			label := s.auditGroups(r)
+			d.change("groups", label(before.Groups), label(f.Groups))
 			s.auditAll(r, "location.updated", s.locationLabel(f), d)
 		}
 		if errs = validationErrs(err); err != nil && errs == nil {
@@ -362,9 +363,9 @@ func (f *locationForm) fields() locationFields {
 	return locationFields{Name: strings.TrimSpace(f.Name), Enabled: f.Enabled, OfflineHours: f.OfflineHours, Settings: ls}
 }
 
-// auditGroups names the groups of a location in the audit log.
-func (s *Server) auditGroups(r *http.Request, ids []string) []string {
-	return names(s.groupNames(r, i18n.Fallback), ids)
+// auditGroups returns the namer of the groups of a location or an account.
+func (s *Server) auditGroups(r *http.Request) func(ids []string) []string {
+	return namer(func() map[string]string { return s.groupNames(r, i18n.Fallback) })
 }
 
 // locationLabel names a location in the audit log.
@@ -399,8 +400,7 @@ func (s *Server) handleLocationToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret, exp, err := s.svc.CreateJoinToken(r.Context(), f.Location)
-	if err != nil {
-		s.serverError(w, r, err)
+	if !s.found(w, r, err) {
 		return
 	}
 	token, err := cluster.EncodeToken(addr, secret, s.svc.ClusterCert)
@@ -432,7 +432,7 @@ func (s *Server) handleLocationDelete(w http.ResponseWriter, r *http.Request) {
 		s.locationFormPage(w, r, http.StatusConflict, f, []string{msg})
 		return
 	} else if err != nil && !notApplied(err) {
-		s.serverError(w, r, err)
+		s.found(w, r, err)
 		return
 	}
 	s.audit(r, "location.deleted", f.Name, "")

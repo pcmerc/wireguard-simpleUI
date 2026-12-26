@@ -744,7 +744,8 @@ func (s *Server) applySSOMappings(r *http.Request, u *store.User, d auth.Decisio
 
 // auditSSOGroups records that single sign-on changed the groups of u.
 func (s *Server) auditSSOGroups(r *http.Request, u *store.User, before, ids []string) {
-	if b, a := s.auditGroups(r, before), s.auditGroups(r, ids); !slices.Equal(b, a) {
+	label := s.auditGroups(r)
+	if b, a := label(before), label(ids); !slices.Equal(b, a) {
 		det := &auditDetails{}
 		det.change("groups", b, a)
 		s.auditAll(r, "user.groups_synced", u.Username, det)

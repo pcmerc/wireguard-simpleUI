@@ -135,7 +135,7 @@ type historian struct {
 	// gone are clients that were given to someone else and then deleted, as
 	// they were last, by ID: a worker may still tell what they moved.
 	gone map[string]goneClient
-	// stale says that a client has another owner, or key, than in clients.
+	// stale says that a client has another owner than in clients.
 	stale atomic.Bool
 }
 
@@ -542,13 +542,14 @@ func (svc *Service) observe(ctx context.Context, h *historian, now time.Time) er
 			fresh = false // whether their clients are still there
 		}
 		for pub := range stats[loc] {
-			if h.clients[pub] == nil {
+			if c := h.clients[pub]; c == nil || !svc.givenTo(loc, c) {
 				fresh = false
 			}
 		}
 	}
-	// The clients are read anew at each save, when there is a new one, and
-	// when one was given to someone else, also by another server.
+	// The clients are read anew at each save, when there is a new one, also
+	// with the key of another one, and when one was given to someone else,
+	// also by another server.
 	handover, err := svc.Store.Handovers(ctx)
 	if err != nil {
 		return err
@@ -654,6 +655,9 @@ func (svc *Service) countPresent(h *historian, loc string, peers map[string]wg.P
 			continue
 		}
 		changes = append(changes, change{had, c, st})
+	}
+	if len(changes) > 0 {
+		h.saved = time.Time{} // save it now: a worker can go to another server, which knows only what was saved
 	}
 	// Two clients can have got each other's key.
 	for _, g := range changes {
@@ -762,12 +766,15 @@ func (h *historian) movedSince(c *store.Client, last *store.Activity, st wg.Peer
 		// The first reading of this peer, whatever was known of another one.
 		last = &store.Activity{}
 	}
+	// Its key can have been another one's when the peer was added. Then what is
+	// known of the client at a worker is of the key that it had before, unless
+	// it was connected since. The counters of this server's own interface are
+	// from when it stopped, so they go on.
+	another := !r.known && st.PublicKey == c.PublicKey && c.HandedAt > c.OwnedFrom && st.Added.Unix() < c.HandedAt
 	switch {
-	case last == nil || last.RxBytes < 0:
+	case last == nil || last.RxBytes < 0 || another && last.LocationID != store.MainLocation && last.LastSeen <= c.HandedAt:
 		// Nothing is known of what it moved until now: count from here,
-		// unless it was added since, for this client: its key can have been
-		// another one's.
-		another := !r.known && st.PublicKey == c.PublicKey && c.HandedAt > c.OwnedFrom && st.Added.Unix() < c.HandedAt
+		// unless it was added since, for this client.
 		if another || !st.Added.After(h.began) {
 			return 0, 0
 		}

@@ -47,6 +47,7 @@ func TestSenderStops(t *testing.T) {
 		t.Helper()
 		storetest.Exec(t, e.svc.Store, q)
 	}
+	var u *store.User
 	for _, role := range []string{rbac.RoleOperator, rbac.RoleViewer} {
 		u, _, rc := fresh(role, "a", "b")
 		if err := e.svc.Store.SetUserGroups(ctx, u.ID, []string{b.ID, a.ID}); err != nil || !same(rc) {
@@ -56,22 +57,22 @@ func TestSenderStops(t *testing.T) {
 			t.Errorf("%s: goes on without a group: %v", role, err)
 		}
 	}
-	u, sess, rc := fresh(rbac.RoleOperator, "a")
+	_, sess, rc := fresh(rbac.RoleOperator, "a")
 	set("UPDATE sessions SET mfa_pending = TRUE WHERE id_hash = '" + sess.IDHash + "'")
 	if same(rc) {
 		t.Error("goes on before its second step")
 	}
-	u, sess, rc = fresh(rbac.RoleOperator, "a")
+	_, sess, rc = fresh(rbac.RoleOperator, "a")
 	set("UPDATE sessions SET expires_at = 5 WHERE id_hash = '" + sess.IDHash + "'")
 	if same(rc) {
 		t.Error("goes on with an expired session")
 	}
-	u, sess, rc = fresh(rbac.RoleOperator, "a")
+	u, _, rc = fresh(rbac.RoleOperator, "a")
 	set("UPDATE app_users SET disabled = TRUE WHERE id = '" + u.ID + "'")
 	if same(rc) {
 		t.Error("goes on with a disabled account")
 	}
-	u, sess, rc = fresh(rbac.RoleOperator, "a")
+	u, _, rc = fresh(rbac.RoleOperator, "a")
 	set("UPDATE app_users SET role = 'viewer' WHERE id = '" + u.ID + "'")
 	if same(rc) {
 		t.Error("goes on with another role")

@@ -20,7 +20,6 @@ import (
 type unsteady struct {
 	t    *testing.T
 	fail []string
-	end  string // what the last one does when the forwarding stops
 
 	mu      sync.Mutex
 	have    map[string]bool
